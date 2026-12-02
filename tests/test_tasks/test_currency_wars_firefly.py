@@ -3042,6 +3042,21 @@ def test_completed_snow_team_releases_fifth_breaker_for_support_or_second_sustai
     assert b.used==9 and policy.deployment(b)==()
 
 
+def test_level_nine_keeps_hanya_pair_but_completes_rappa_first():
+    names = ("流萤", "花火", "忘归人", "风堇", "乱破", "寒鸦", "千冶·刃", "大丽花", "白露")
+    field = [slot("front" if i < 3 else "back", i if i < 3 else i - 3,
+                  replace(CORE, name=n, stars=2 if n == "流萤" else 1)) for i, n in enumerate(names)]
+    bench = [slot("bench", 0, replace(CORE, name="乱破", stars=1)), slot("bench", 1), slot("bench", 2)]
+    state = board(*field, *bench, stage="3-2", level=9, used=10, capacity=10, hp=31,
+                  recent_loss=18, gold=6, lineup=policy.LINEUP)
+    hanya = policy.Offer("寒鸦", 4, (1, 1), 0)
+    rappa = policy.Offer("乱破", 3, (2, 1), 1)
+    assert policy.shop_purchase(state, (hanya, rappa)) == rappa
+    assert policy.shop_purchase(state, (hanya,)) == hanya
+    field[5] = replace(field[5], unit=replace(field[5].unit, stars=2))
+    assert policy.shop_purchase(replace(state, slots=tuple(field + bench)), (hanya,)) is None
+
+
 def test_plane_two_searches_fourth_breaker_after_large_loss_only_when_level_unaffordable():
     ff = policy
 

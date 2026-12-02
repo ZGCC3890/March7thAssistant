@@ -2267,9 +2267,13 @@ def _potential_offer(board: Board, offer: Offer) -> Unit:
 def _field_star_targets(board: Board) -> dict[str, int]:
     targets = dict(board.lineup.stars)
     if board.core == "流萤" and _progress(board)[0] == 3:
+        supports = {"雪衣", "风堇"}
+        if (board.level or 0) >= 9:
+            supports.update(("寒鸦", "花火", "千冶·刃", "翡翠"))
+        elif one_loss_from_exit(board):
+            supports.update(("寒鸦", "花火"))
         for slot in board.field:
-            if slot.unit and (slot.unit.name in {"雪衣", "风堇"}
-                              or one_loss_from_exit(board) and slot.unit.name in {"寒鸦", "花火"}):
+            if slot.unit and slot.unit.name in supports:
                 targets[slot.unit.name] = max(2, targets.get(slot.unit.name, 0))
     return targets
 
