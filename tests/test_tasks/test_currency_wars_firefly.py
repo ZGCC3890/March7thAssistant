@@ -1519,6 +1519,21 @@ def test_survival_recipe_and_reforge_reserve_firefly_materials():
     assert surplus_for_reforge(inv("轮滑鞋","以太钻头"), needs_survival=False, seek_second_boot=True)[1] == "以太钻头"
 
 
+def test_shop_recovers_missing_purple_price_and_clipped_blue_name(monkeypatch):
+    purple, blue, gold = (367 + 269 * i for i in (1, 3, 4))
+    image = CANVAS.copy()
+    draw = ImageDraw.Draw(image)
+    for x, color in ((purple, (143, 109, 248)), (blue, (89, 112, 226)), (gold, tuple(map(int, ui.CARD_COST_PALETTE[4])))):
+        draw.rectangle((x + 152, 293, x + 169, 316), fill=color)
+    frame = Frame(image, labels(("藿藿", purple + 50, 302), ("光", blue + 45, 302),
+                                ("3", blue + 227, 302), ("雪衣", gold + 48, 302)))
+    monkeypatch.setattr(frame, "match", lambda *args, **kwargs: None)
+    read = Mock(return_value="爻光")
+    monkeypatch.setattr(frame, "read_local", read)
+    assert [(o.column, o.name, o.cost) for o in frame.offers] == [(1, "藿藿", 4), (3, "爻光", 3), (4, "雪衣", 5)]
+    read.assert_called_once_with((blue + 3, 289, blue + 159, 318))
+
+
 @pytest.mark.parametrize("buttons, expected", [(None, Page.UNKNOWN), (((1706, 711), (1821, 711)), Page.BOARD)])
 def test_synthesis_preview_can_cover_board_advance(buttons, expected):
     frame = Frame(CANVAS, labels(("备战阶段", 402, 48), ("2-7", 401, 83),

@@ -314,6 +314,11 @@ class Frame(common.Frame):
                 return Page.BOARD
         return Page.UNKNOWN
 
+    def offer_border_cost(self, x: int) -> int | None:
+        color = np.median(self.crop((x + 152, 293, x + 169, 316)).reshape(-1, 3), axis=0)
+        hits = np.flatnonzero(np.abs(CARD_COST_PALETTE - color).sum(axis=1) < 39)
+        return int(hits[0]) + 1 if len(hits) == 1 else None
+
     @cached_property
     def offers(self) -> tuple[Offer, ...]:
         offers = []
@@ -347,6 +352,11 @@ class Frame(common.Frame):
                 cost = self.offer_border_cost(x)
                 if cost is None:
                     cost = self.number((x + 208, 286, x + 240, 327), 5, local=True)
+            elif stars == 1 and (cost := self.offer_border_cost(x)) is not None:
+                # 全屏 OCR 偶尔只读到“爻光”的“光”。只从该格子已经确认的彩色底栏重读名字。
+                name = self.read_local((x + 3, 289, x + 159, 318))
+                if name not in SUPPLY_COST:
+                    continue
             else:
                 continue
             # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
