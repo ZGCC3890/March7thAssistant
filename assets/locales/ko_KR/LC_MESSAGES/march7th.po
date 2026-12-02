@@ -13542,3 +13542,7 @@ msgstr ""
 #: module/game/adb_transport.py:86
 msgid "adb_game_client 必须为 cn（国服原生 App）或 cloud（国服云·星穹铁道 App）"
 msgstr "adb_game_client는 cn(중국 서버 기본 앱) 또는 cloud(중국 서버 클라우드 스타레일 앱)여야 합니다"
+
+#: assets/currency_wars_strategies/s2_herta_high.py:3
+msgid "连击大黑塔"
+msgstr "연격 대헤르타"

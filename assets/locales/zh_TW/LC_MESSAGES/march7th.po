@@ -13407,3 +13407,7 @@ msgstr "雲 App 啟動超時，本次任務已中斷，請在裝置上檢查登�
 #: module/game/adb_transport.py:86
 msgid "adb_game_client 必须为 cn（国服原生 App）或 cloud（国服云·星穹铁道 App）"
 msgstr "adb_game_client 必須為 cn（國服原生 App）或 cloud（國服雲·星穹鐵道 App）"
+
+#: assets/currency_wars_strategies/s2_herta_high.py:3
+msgid "连击大黑塔"
+msgstr "連擊大黑塔"

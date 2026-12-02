@@ -22,6 +22,7 @@ a = Analysis(
     hiddenimports=[
         'tasks.weekly.currency_wars_board',
         'tasks.weekly.currency_wars_firefly_ui',
+        'tasks.weekly.currency_wars_herta',
         'utils.currency_wars_logs',
         # CredRead 读取已有凭据时，pywin32 会动态导入此模块来转换 LastWritten。
         'win32timezone',

@@ -6,6 +6,7 @@ from module.localization import tr
 import pytest
 from PySide6.QtCore import Qt
 
+from tasks.weekly.currency_wars_herta import HIGH_HERTA
 from tasks.weekly.currency_wars_strategy import (
     A820_ANAXA, DEFAULT_STRATEGY, HIGH_ANAXA, HIGH_FIREFLY, HIGH_SERVAL, PROMOTION_CAP_DIFFICULTY,
 )
@@ -69,16 +70,18 @@ def test_currency_wars_old_config_requires_explicit_migration(open_currency, leg
     (None, DEFAULT_STRATEGY),
     (DEFAULT_STRATEGY, DEFAULT_STRATEGY),
     (HIGH_ANAXA, HIGH_ANAXA),
+    (A820_ANAXA, A820_ANAXA),
+    (HIGH_HERTA, HIGH_HERTA),
     (HIGH_FIREFLY, HIGH_FIREFLY),
     (HIGH_SERVAL, None),
 ])
-def test_currency_wars_settings_lists_default_and_anaxa_strategies(open_currency, configured, displayed):
+def test_currency_wars_settings_lists_visible_strategies(open_currency, configured, displayed):
     config, page = open_currency(f"currencywars_strategy: {configured}\n" if configured else "{}\n")
     widget = page.host
 
     assert page.notice.isHidden()
     combo = widget.currencywarsStrategySelectCard.comboBox
-    assert [combo.itemData(index) for index in range(combo.count())] == [DEFAULT_STRATEGY, HIGH_ANAXA, A820_ANAXA, HIGH_FIREFLY]
+    assert [combo.itemData(index) for index in range(combo.count())] == [DEFAULT_STRATEGY, HIGH_ANAXA, A820_ANAXA, HIGH_FIREFLY, HIGH_HERTA]
     assert combo.currentData() == displayed
     config._load_config()
     assert config.get_value("currencywars_strategy") == (configured or DEFAULT_STRATEGY)

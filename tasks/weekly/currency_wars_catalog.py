@@ -5,6 +5,7 @@ LINEUP 定义阵容，EQUIPMENT_FOCUS 可选。模块可覆盖 deployment、shop
 should_buy_exp、should_refresh、equipment_order 等棋盘决策。需要分模式运营时，
 MODE_PROFILES 以模式为键，值依次为显示名称、本模块的阵容和装备关注名单。
 需要专用执行流程的模块可以导出 CurrencyWars 子类 RUNNER，复用截图和输入回执。
+通过共用执行器处理快照和动作的策略可以导出 AUTONOMOUS_STRATEGY 工厂，每局保持独立状态。
 """
 import ast
 from dataclasses import dataclass, replace
