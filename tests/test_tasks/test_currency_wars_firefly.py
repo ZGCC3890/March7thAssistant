@@ -217,6 +217,16 @@ def test_firefly_opens_many_boxes_before_normal_preparation(monkeypatch, world, 
     assert fallback.call_count == (0 if boxes_decrease else 1)
 
 
+def test_firefly_prefers_real_enemy_execute_over_the_weapon_master_buff(world):
+    world.war.lineup = policy.LINEUP
+    cards = page(Page.CHOICE, ("爆仓", 460, 490),
+                 ("我方小队攻击敌方目标后，若其生命值百分比少于16%，将其【斩杀】。", 460, 535),
+                 ("全武行", 960, 490), ("获得1个武器大师，武器大师额外提供5%速度增幅。", 960, 535),
+                 ("采购专员·金", 1460, 490), ("每7次刷新，商店会刷出5张费用相同的角色。", 1460, 535),
+                 stage="1-3", choice="请选择投资策略")
+    assert world.war._choice_option(cards).text == "爆仓"
+
+
 def test_firefly_spends_rail_power_on_core_material_and_requires_a_receipt(monkeypatch, world):
     war = world.war
     war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
@@ -750,6 +760,42 @@ def test_two_star_firefly_keeps_break_support_and_both_opening_damage_bonds(supp
     assert {"流萤", support, "灵砂"} <= field
     assert {"群攻", "仙舟舰队", "击破"} <= set(policy.opening_bonds(field))
     assert any(s.zone == "front" and s.unit.name == "流萤" for s in final.field)
+
+
+@pytest.mark.parametrize("charges", (1, 2))
+def test_firefly_reclaims_sundays_bench_item_before_firefly_is_recruited(world, monkeypatch, charges):
+    war = world.war
+    war.equipment_focus = policy.EQUIPMENT_FOCUS
+    sunday = slot("bench", 1, replace(SUNDAY, equipment=1))
+    boothill = slot("front", 0, replace(CORE, name="波提欧", equipment=0))
+    fugue = slot("back", 1, replace(CER, name="忘归人", equipment=0))
+    b = board(sunday, boothill, fugue, stage="1-3", hp=84, used=2, capacity=2, lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=b.stage)
+    tool = (1844, 165)
+    monkeypatch.setattr(frame, "disassembly_tool", lambda: tool)
+    monkeypatch.setattr(frame, "wrench_charges", lambda _: charges)
+    remove = Mock(return_value=frame)
+    monkeypatch.setattr(war, "_remove_worn_equipment", remove)
+    war._reclaim_bench_gear(frame, b)
+    if charges == 2:
+        args = remove.call_args.args
+        assert args[:3] == (frame, b, sunday) and args[3] in b.field and args[4] == tool
+    else:
+        remove.assert_not_called()
+
+
+def test_firefly_holds_support_equipment_while_filling_an_opening_slot(world, monkeypatch):
+    sunday = slot("front", 0, replace(SUNDAY, equipment=0))
+    bailu = slot("bench", 0, replace(BAILU, equipment=0))
+    spare = slot("back", 0)
+    b = board(sunday, bailu, spare, stage="1-3", used=1, capacity=2, lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=b.stage)
+    monkeypatch.setattr(frame, "final_inventory", lambda: (((1820, 215), "武器大师"),))
+    monkeypatch.setattr(policy, "deployment", lambda _: ((bailu, spare),))
+    send = Mock()
+    monkeypatch.setattr(world.war, "_distribute_equipment", send)
+    assert world.war._equip_firefly_allies(frame, b) is frame
+    send.assert_not_called()
 
 
 def test_firefly_only_recovers_outsiders_and_replaced_duplicates():

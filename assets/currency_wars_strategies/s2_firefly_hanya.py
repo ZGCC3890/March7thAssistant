@@ -967,6 +967,13 @@ def investment_cost_text(effect):
 
 
 def investment_fit(effect, stage, board, boss_stages):
+    if "爆仓" in effect and "敌方目标" in effect and "斩杀" in effect:
+        threshold = re.search(r"生命(?:值)?百分比(?:少于|低于)([1-9]\d?)%", effect)
+        if threshold:
+            percent = int(threshold[1])
+            return min(38, 2 * percent), f"我方攻击后斩杀生命低于 {percent}% 的敌方目标，适合限时战收尾"
+    if "全武行" in effect and "武器大师" in effect:
+        return 8, "立刻获得一件武器大师，额外增益要求实际有人佩戴"
     if "藏一手" in effect:
         hp = board.hp if board else None
         if hp is not None and (hp <= 40 or hp <= board.recent_loss):
@@ -4485,8 +4492,9 @@ class FireflyExecutor(SharedExecutor):
         if self._keep_core_wrench(frame, board, tool):
             return frame
         receivers = [s for s in board.field if s.unit and s.unit.stars and not s.blocked and s.unit.name not in SPECIAL
-                     and s.unit.equipment is not None and s.unit.equipment < 3
-                     and not self._equipment_waiting(frame, board, s)]
+                     and s.unit.equipment is not None and s.unit.equipment < 3]
+        if board.stage != board.final_node and (frame.wrench_charges(tool) or 0) < 2:
+            receivers = [s for s in receivers if s.unit.name == board.core]
         if not receivers:
             return frame
         target = max(receivers, key=lambda s: (s.unit.name == board.core, slot_priority(board, s.unit, s.zone)))
@@ -5285,7 +5293,11 @@ class FireflyExecutor(SharedExecutor):
                 saw_core = next((s for s in board.field if s.zone == "front" and s.unit
                                  and s.unit.name == board.core and not s.blocked
                                  and frame.card_equipment(s) in (0, 1, 2)), None)
-            leaving = {source.point for source, dest in deployment(board) if dest.zone == "bench"} if recipes else set()
+            moves = deployment(board) if recipes else ()
+            # 升人口后第一步往往只是填空位，下一次布阵才决定谁退场。
+            if moves and board.stage.startswith("1-") and self._deployment_layout(board) not in self.deployment_history:
+                return frame
+            leaving = {source.point for source, dest in moves if dest.zone == "bench"}
             for slot in board.field:
                 if not slot.unit or slot.blocked or slot.unit.name in SPECIAL or slot.point in leaving:
                     continue
@@ -7154,7 +7166,11 @@ class FireflyExecutor(SharedExecutor):
             def send(f, target, *, mark_sent):
                 return self._tap(f, target, mark_sent=mark_sent, before_click=mark_refresh)
 
+            last_titles = None
+            titles_since = 0.0
+
             def changed(f):
+                nonlocal last_titles, titles_since
                 if f.page != Page.CHOICE or f.choice != kind:
                     return False
                 if not issued:
@@ -7162,8 +7178,15 @@ class FireflyExecutor(SharedExecutor):
                 if f.investment_refresh_points != refresh_points or f.investment_refresh_count(point) != quota - 1:
                     return False
                 current = f.investment_titles()
-                if compare_alternatives and any(current[i] != titles[i] for i in range(len(titles)) if i not in group):
-                    return False
+                if compare_alternatives:
+                    if any(current[i] != titles[i] for i in range(len(titles)) if i not in group):
+                        return False
+                    # 翻牌中的「全武」随后才补成「全武行」，下一栏要以稳定的卡名重新评分。
+                    if current != last_titles:
+                        last_titles, titles_since = current, time.monotonic()
+                        return False
+                    if time.monotonic() - titles_since < 0.6:
+                        return False
                 return any(current[index] not in (None, titles[index]) for index in group)
 
             try:
