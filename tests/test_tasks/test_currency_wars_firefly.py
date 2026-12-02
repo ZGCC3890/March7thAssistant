@@ -1953,6 +1953,25 @@ def test_firefly_fast_nine_investment_values_actual_payouts_and_lethal_condition
     assert war._choice_option(frame).text == "幸运星祝福"
 
 
+@pytest.mark.parametrize("name, cost", [("千冶·刃", 4), ("寒鸦", 4), ("翡翠", 5), ("白厄", 5), ("缇宝", 4)])
+def test_first_plane_natural_late_support_during_transition(name, cost):
+    front = [slot("front", i, replace(FILLER, name=n, stars=2 if n == "流萤" else 1))
+             for i, n in enumerate(("桂乃芬", "流萤", "大丽花", "景元"))]
+    back = [slot("back", 0, BAILU), slot("back", 1, replace(FILLER, name="云璃"))]
+    bench = [slot("bench", i, replace(FILLER, name=n) if n else None)
+             for i, n in enumerate(("波提欧", "绯英", "真珠", None, None))]
+    state = board(*front, *back, *bench, lineup=policy.LINEUP, stage="1-8", used=7, capacity=7,
+                  gold=33, level=6, exp=(3, 40))
+    offer = policy.Offer(name, cost, (0, 0), 4, back=True)
+    wanted = name in {"千冶·刃", "寒鸦", "翡翠"}
+    assert policy.shop_purchase(state, (offer,)) == (offer if wanted else None)
+    held = replace(bench[-1], unit=replace(FILLER, name=name), occupied=True)
+    state = replace(state, slots=(*front, *back, *bench[:-1], held))
+    assert policy.shop_purchase(state, (offer,)) is None
+    if wanted:
+        assert held not in policy.off_roster_bench(state)
+
+
 def test_first_high_cost_support_before_eight_to_nine_budget():
     lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
     fly = replace(CORE, name="流萤", stars=2, cost=2)
