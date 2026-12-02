@@ -1621,12 +1621,13 @@ def test_firefly_can_recover_one_missed_level_nine_press(world, monkeypatch, out
 @pytest.mark.parametrize(("charges","worn","has_spare","expect"),[
     (4,("绝对热量",),False,True),(1,("绝对热量",),False,False),
     (4,(None,),False,False),(4,("星航履",),False,False),(4,("绝对热量",),True,False)])
-def test_stage_three_healer_change_reuses_verified_defense_preserving_main_wrench(world,monkeypatch,charges,worn,has_spare,expect):
+@pytest.mark.parametrize("stage", ["1-7", "3-1"])
+def test_healer_change_reuses_verified_defense_preserving_main_wrench(world,monkeypatch,charges,worn,has_spare,expect,stage):
     war=world.war
     gale=slot("back",0,replace(BAILU,name="风堇",equipment=0))
     old=slot("bench",0,replace(BAILU,equipment=1))
-    state=board(gale,old,stage="3-1",lineup=rules.LINEUPS[rules.HIGH_FIREFLY],used=1,capacity=1)
-    f=page(Page.BOARD,stage="3-1",active_reward_node=False)
+    state=board(gale,old,stage=stage,lineup=rules.LINEUPS[rules.HIGH_FIREFLY],used=1,capacity=1)
+    f=page(Page.BOARD,stage=stage,active_reward_node=False)
     detail=page(Page.DETAIL)
     bag=[((1500,550),"绝对热量")] if has_spare else []
     monkeypatch.setattr(f,"final_inventory",lambda:tuple(bag))
@@ -1652,7 +1653,7 @@ def test_stage_three_healer_change_reuses_verified_defense_preserving_main_wrenc
     after,updated=war._prepare_priority_gear(f,state)
     assert after is f and sent.called == expect
     assert applied.called == (has_spare or expect)
-    assert updated.needs_survival_gear != (has_spare or expect)
+    assert updated.needs_survival_gear == (not (has_spare or expect) and (stage == "3-1" or charges >= 2))
 
 
 def test_interrupted_firefly_stash_replans_once_only_after_confirming_both_ends(monkeypatch, world):

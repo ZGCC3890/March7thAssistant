@@ -4845,6 +4845,13 @@ class FireflyExecutor(SharedExecutor):
         early_stock = (sum(n in ui.ITEMS[:8] for _, n in inventory) >= 4
                        or any(n in SURVIVAL_GEAR for _, n in inventory))
         survival_due = board.stage.startswith(("2-", "3-")) or board.stage.startswith("1-") and early_stock
+        reclaim_only = (not survival_due and _first_plane(board) and not firefly_sustain_optional(board.stage)
+                        and any(s.zone == "bench" and not s.blocked and s.unit and s.unit.name in board.sustain
+                                and s.unit.removable_equipment for s in board.slots)
+                        and any(s.unit and not s.blocked and s.unit.name in board.sustain
+                                and s.unit.equipment in (0, 1, 2) for s in board.field)
+                        and (tool := frame.disassembly_tool()) is not None and (frame.wrench_charges(tool) or 0) >= 2)
+        survival_due = survival_due or reclaim_only
         if not snow and not survival_due:
             return frame, board
         gear = {}
@@ -4910,7 +4917,7 @@ class FireflyExecutor(SharedExecutor):
                 and not any(n in SURVIVAL_GEAR for _, n in frame.final_inventory())):
             recipients = [s for s in board.field if s.unit and not s.blocked
                           and frame.card_equipment(s) in (0, 1, 2)]
-            plan = survival_recipe(frame.final_inventory(), board, recipients)
+            plan = None if reclaim_only else survival_recipe(frame.final_inventory(), board, recipients)
             if plan:
                 product, first, second = plan
                 frame = self._use_inventory_pair(frame, board, product, first, second)
