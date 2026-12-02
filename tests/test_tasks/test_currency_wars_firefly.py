@@ -2203,6 +2203,20 @@ def test_supply_armor_buff_prefers_fielded_front_with_free_slot():
     assert ranks[0] == 0 < ranks[1] < ranks[2]
 
 
+def test_new_population_keeps_backline_abilities_while_waiting_for_a_recruit():
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
+    sparkle = slot("front", 1, SPARKLE)
+    dahlia = slot("front", 2, replace(CORE, name="大丽花", back=True))
+    fugue = slot("front", 3, replace(CER, name="忘归人", front=True, back=True))
+    b = board(fly, sparkle, dahlia, fugue, slot("back", 0, BAILU), slot("back", 1), slot("back", 2),
+              slot("bench", 0), stage="2-2", used=5, capacity=6, lineup=policy.LINEUP)
+    for holder in (dahlia, fugue):
+        moves = policy.deployment(b)
+        assert len(moves) == 1 and moves[0][0] == holder and moves[0][1].zone == "back"
+        b = apply_deployment(b, moves[0])
+    assert policy.deployment(b) == ()
+
+
 def test_dahlia_uses_spare_rear_for_immediate_domain_without_shuffling():
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
     flower = slot("front", 1, replace(CORE, name="大丽花", back=True))

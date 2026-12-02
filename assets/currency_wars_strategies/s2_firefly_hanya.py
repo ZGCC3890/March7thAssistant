@@ -447,8 +447,9 @@ def _dahlia_prefers_back(board: Board, *, filling_last_seat: bool = False) -> bo
     if board.core != "流萤" or not board.stage.startswith(("2-", "3-")):
         return False
     front = {s.unit.name for s in board.field if s.zone == "front" and s.unit and not s.blocked}
-    return (board.used + int(filling_last_seat) == board.capacity and board.core in front
-            and bool(front - SPECIAL - {board.core, "大丽花"}))
+    other_front = front - SPECIAL - {board.core, "大丽花"}
+    full = board.used + int(filling_last_seat) == board.capacity
+    return board.core in front and bool(other_front if full else other_front - {"忘归人"})
 
 
 def _firefly_weak_opening(board: Board) -> bool:
@@ -1783,7 +1784,7 @@ def slot_priority(board: Board, unit: Unit, zone: Zone) -> int:
 
 
 def _front_fill_candidate(board: Board, unit: Unit) -> bool:
-    if unit.name == "大丽花" and _dahlia_prefers_back(board):
+    if unit.name in {"大丽花", "忘归人"} and _dahlia_prefers_back(board):
         return False
     # 忘归人等后台辅助在满编时挪到前排不会增加出战人数，还会与知更鸟反复互换。
     if (board.lineup and board.core == "流萤" and board.used >= board.capacity
@@ -1799,9 +1800,11 @@ def _front_vacancy_move(board: Board, front: tuple[Slot, ...], rear: tuple[Slot,
     if overflow or board.lineup is None:
         return ()
     if _dahlia_prefers_back(board):
-        dahlia = next((s for s in front if s.unit and s.unit.name == "大丽花" and not s.blocked), None)
-        if dahlia and (seat := next((s for s in rear if can_move(board, dahlia, s)), None)):
-            return ((dahlia, seat),)
+        supports = ("大丽花", "忘归人") if board.used < board.capacity else ("大丽花",)
+        for name in supports:
+            support = next((s for s in front if s.unit and s.unit.name == name and not s.blocked), None)
+            if support and (seat := next((s for s in rear if can_move(board, support, s)), None)):
+                return ((support, seat),)
     target = next((slot for slot in front if not slot.occupied and not slot.blocked), None)
     source = _front_vacancy_source(board, rear) if target is not None else None
     return ((source, target),) if source is not None and can_move(board, source, target) else ()
