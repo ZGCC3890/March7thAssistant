@@ -2669,6 +2669,33 @@ def test_parked_healer_can_lend_mixed_gear_and_remain_available(world, monkeypat
         remove.assert_not_called()
 
 
+@pytest.mark.parametrize(("charges", "item", "losses", "recover"), [
+    (3, "武器大师", 0, True), (1, "武器大师", 0, False),
+    (3, "武器大师", 2, False), (3, "痛觉阻断芯片", 0, False),
+])
+def test_standby_bailu_shares_support_gear_with_active_team(world, monkeypatch, charges, item, losses, recover):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    active = slot("back", 0, replace(BAILU, name="风堇", equipment=1))
+    ally = slot("back", 1, replace(BAILU, name="忘归人", equipment=0))
+    bailu = slot("bench", 0, replace(BAILU, equipment=1))
+    snow = slot("front", 1, replace(CORE, name="雪衣", equipment=0))
+    dahlia = slot("back", 2, replace(BAILU, name="大丽花", equipment=1))
+    b = board(fly, active, ally, snow, dahlia, bailu, stage="3-4", hp=33, used=5, capacity=5, level=9,
+              consecutive_losses=losses, lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=b.stage)
+    tool = (1844, 165)
+    monkeypatch.setattr(frame, "disassembly_tool", lambda: tool)
+    monkeypatch.setattr(frame, "wrench_charges", lambda _: charges)
+    monkeypatch.setattr(world.war, "_read_priority_gear", lambda f, s, **kw: (frame, (item,)))
+    remove = Mock(return_value=frame)
+    monkeypatch.setattr(world.war, "_remove_worn_equipment", remove)
+    world.war._reclaim_bench_gear(frame, b)
+    if recover:
+        remove.assert_called_once_with(frame, b, bailu, ally, tool)
+    else:
+        remove.assert_not_called()
+
+
 def test_3_5_spend_down_while_healthy_keeps_five_gold_for_next_shelf():
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
     b = board(fly, slot("back", 0, BAILU), slot("bench", 0), slot("bench", 1), stage="3-5",

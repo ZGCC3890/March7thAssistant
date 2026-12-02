@@ -4470,8 +4470,10 @@ class FireflyExecutor(SharedExecutor):
                                  and s.unit.stars == 1 and not s.unit.has_halo and s.unit.removable_equipment
                                  and s not in holders)
         source = next((s for s in holders if (board.stage, s.unit.name) not in self.disassembly_attempted), None)
-        if source is None or not tool:
+        if not tool:
             return frame
+        if source is None:
+            return self._recover_reserve_support_gear(frame, board, tool)
         if self._keep_core_wrench(frame, board, tool):
             return frame
         receivers = [s for s in board.field if s.unit and s.unit.stars and not s.blocked and s.unit.name not in SPECIAL
@@ -4481,6 +4483,32 @@ class FireflyExecutor(SharedExecutor):
             return frame
         target = max(receivers, key=lambda s: (s.unit.name == board.core, slot_priority(board, s.unit, s.zone)))
         return self._remove_worn_equipment(frame, board, source, target, tool)
+
+    def _recover_reserve_support_gear(self, frame, board, tool):
+        if (not board.stage.startswith("3-") or board.used != board.capacity
+                or firefly_sustain_count(board) != 1 or (frame.wrench_charges(tool) or 0) < 2):
+            return frame
+        active = {s.unit.name for s in board.field if s.unit}
+        receivers = [s for s in board.field if s.unit and not s.blocked and s.unit.name not in SPECIAL
+                     and s.unit.name not in {board.core, "雪衣"} and s.unit.equipment == 0]
+        if not active & board.sustain or not receivers:
+            return frame
+        for donor in protected_sustain_bench(board):
+            unit = donor.unit
+            if (unit.name in active or unit.has_halo or not unit.removable_equipment
+                    or unit.removable_equipment != unit.equipment or (board.stage, unit.name) in self.disassembly_attempted):
+                continue
+            frame, worn = self._read_priority_gear(frame, donor, check_portrait=True)
+            if frame.page != Page.BOARD or frame.stage != board.stage:
+                return frame
+            if not worn or len(worn) != unit.equipment or not set(worn) <= SUPPORT:
+                continue
+            ranked = [(min(equipment_score(board, EquipmentOption(s, ui.Equipment(item), ())) for item in worn), s)
+                      for s in receivers]
+            score, target = max(ranked, key=lambda entry: entry[0])
+            if score >= 48 and frame.disassembly_tool() == tool and (frame.wrench_charges(tool) or 0) >= 2:
+                return self._remove_worn_equipment(frame, board, donor, target, tool)
+        return frame
 
     def _remove_worn_equipment(self, frame, board, source, target, tool_origin, *, refit=False, storm=False, snow_refit=False):
         unit = source.unit
@@ -5249,8 +5277,9 @@ class FireflyExecutor(SharedExecutor):
                 saw_core = next((s for s in board.field if s.zone == "front" and s.unit
                                  and s.unit.name == board.core and not s.blocked
                                  and frame.card_equipment(s) in (0, 1, 2)), None)
+            leaving = {source.point for source, dest in deployment(board) if dest.zone == "bench"} if recipes else set()
             for slot in board.field:
-                if not slot.unit or slot.blocked or slot.unit.name in SPECIAL:
+                if not slot.unit or slot.blocked or slot.unit.name in SPECIAL or slot.point in leaving:
                     continue
                 if slot.unit.name == board.core and slot != saw_core:
                     continue
