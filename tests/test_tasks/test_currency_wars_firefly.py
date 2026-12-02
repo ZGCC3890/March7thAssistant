@@ -3086,6 +3086,40 @@ def test_completed_snow_team_releases_fifth_breaker_for_support_or_second_sustai
     assert b.used==9 and policy.deployment(b)==()
 
 
+def test_final_aha_reward_is_sellable_only_as_an_unequipped_reserve():
+    aha = slot("bench", 0, replace(CORE, name="星神★阿哈", stars=None, equipment=0))
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    b = board(fly, aha, used=1, capacity=1, stage="3-7", final_node="3-7", lineup=policy.LINEUP)
+    assert aha in policy.retired_firefly_carries(b)
+    assert not policy.retired_firefly_carries(replace(b, stage="3-6"))
+    assert not policy.retired_firefly_carries(replace(b, used=0))
+    for protected in (replace(aha, zone="front"), replace(aha, blocked=True),
+                      replace(aha, unit=replace(aha.unit, name="佩佩")),
+                      replace(aha, unit=replace(aha.unit, equipment=1)),
+                      replace(aha, unit=replace(aha.unit, has_halo=True))):
+        assert not policy.retired_firefly_carries(replace(b, slots=(fly, protected)))
+
+
+@pytest.mark.parametrize(("name", "price", "allowed"), [
+    ("星神★阿哈", 4, True), ("星神★阿哈", 1, False), ("星神★阿哈", None, False), ("佩佩", 4, False),
+])
+def test_reserve_aha_sale_checks_price_and_identity_on_detail(world, monkeypatch, name, price, allowed):
+    aha = slot("bench", 0, replace(CORE, name="星神★阿哈", stars=None, equipment=0))
+    before = page(Page.BOARD, stage="3-7", gold=1)
+    detail = page(Page.DETAIL, ("出售", 1790, 918), stage="3-7", sell_price=price)
+    war = world.war
+    war.last_board = board(aha, used=9, capacity=9, stage="3-7", final_node="3-7", lineup=policy.LINEUP)
+    monkeypatch.setattr(war, "_open_detail", lambda *a, **k: detail)
+    monkeypatch.setattr(war, "_close_detail", lambda _: before)
+    monkeypatch.setattr(detail, "employee_name", lambda **k: name)
+    monkeypatch.setattr(detail, "employee_deployment_locked", lambda: False)
+    monkeypatch.setattr(detail, "equipped_slots", lambda: ())
+    send = Mock(return_value=before)
+    monkeypatch.setattr(war, "_action", send)
+    war._sell_reserve(before, aha, identified=True, retire_carry=True)
+    assert send.call_count == int(allowed)
+
+
 def test_level_nine_keeps_hanya_pair_but_completes_rappa_first():
     names = ("流萤", "花火", "忘归人", "风堇", "乱破", "寒鸦", "千冶·刃", "大丽花", "白露")
     field = [slot("front" if i < 3 else "back", i if i < 3 else i - 3,

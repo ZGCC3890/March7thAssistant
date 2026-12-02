@@ -222,6 +222,14 @@ def snow_break_core_ready(board):
             and {"流萤", "雪衣", "大丽花", "忘归人"} <= field)
 
 
+def final_reserve_aha(board, slot):
+    unit = slot.unit
+    return (board is not None and board.core == "流萤" and board.stage == board.final_node
+            and board.used == board.capacity and slot.zone == "bench" and slot.occupied and not slot.blocked
+            and unit is not None and unit.name == "星神★阿哈" and unit.stars in (1, None)
+            and unit.equipment == 0 and not unit.has_halo)
+
+
 def retired_firefly_carries(board: Board) -> tuple[Slot, ...]:
     field = {s.unit.name for s in board.field if s.unit}
     ready = (board.core == "流萤" and board.used == board.capacity
@@ -240,9 +248,9 @@ def retired_firefly_carries(board: Board) -> tuple[Slot, ...]:
             if (len(copies) == 1 and copies[0].zone == "bench" and copies[0].unit.stars == 1
                     and copies[0].unit.equipment == 0):
                 retired.add("缇宝")
-    return tuple(s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit
-                 and s.unit.name in retired and s.unit.stars and not s.unit.has_halo
-                 and s.unit.equipment is not None)
+    return tuple(s for s in board.slots if final_reserve_aha(board, s) or (
+        s.zone == "bench" and not s.blocked and s.unit and s.unit.name in retired
+        and s.unit.stars and not s.unit.has_halo and s.unit.equipment is not None))
 
 
 def has_four_breakers(board: Board) -> bool:
@@ -5937,6 +5945,8 @@ class FireflyExecutor(SharedExecutor):
                             s.unit.name for s in self.last_board.field if s.unit}))
                    and not slot.unit.has_halo)
         inventory_before = len(before.final_inventory()) if reclaim and slot.unit.equipment else None
+        final_aha = (identified and retire_carry and self.last_board and self.last_board.stage == before.stage
+                     and final_reserve_aha(self.last_board, slot))
 
         def sell(f):
             current = f.employee_name(local=identified)
@@ -5946,7 +5956,7 @@ class FireflyExecutor(SharedExecutor):
                         or any(s.point == slot.point for s in protected_sustain_bench(state))):
                     return None
             if (f.preparation_banner or f.shop_open or f.employee_deployment_locked()
-                    or (current or name) in SPECIAL
+                    or (current or name) in SPECIAL and not (final_aha and current == name and f.sell_price == 4)
                     or (name and current and current != name)
                     or (reclaim or identified and name in HIGH_SUSTAIN) and current != name
                     or not reclaim and any(mark.std(axis=(0, 1)).max() >= 24 for mark in f.equipped_slots())):
@@ -5956,6 +5966,7 @@ class FireflyExecutor(SharedExecutor):
 
         def cleared(f):
             return (f.page in BOARD_PAGES and f.stage == before.stage and not f.shop_open
+                    and (not final_aha or before.gold is not None and f.gold == before.gold + 4)
                     and (not f.slot_occupied(slot.point)
                          or cv2.absdiff(f.slot_mark(slot.point), portrait).mean() > 27))
 
