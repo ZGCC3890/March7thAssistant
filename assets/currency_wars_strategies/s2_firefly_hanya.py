@@ -6256,6 +6256,17 @@ class FireflyExecutor(SharedExecutor):
             frame, ready = self._collect_preparation_rewards(frame)
             if not ready:
                 return frame
+        if self.lineup and self.lineup.core == "流萤" and (stage, "开拓商店查看") not in self.deferred_operations:
+            if self._rail_entry(frame):
+                key = stage, "开拓商店查看"
+                try:
+                    return self._click_to(frame, lambda f: ui.point(self._rail_entry(f)) if f.stage == stage else None,
+                                          lambda f: f.page == Page.RAIL_SHOP and f.stage == stage,
+                                          "未打开开拓商店", seconds=5, attempts=1,
+                                          before_click=lambda: self.deferred_operations.add(key))
+                except CurrencyWarsRecoverable:
+                    self.deferred_operations.add(key)
+                    return self._expect(lambda f: f.page in PLAY_PAGES, 5, "查看开拓商店后未识别棋盘")
         if self.default_strategy:
             frame = self._prepare_default_team(frame)
             if frame.page != Page.BOARD or frame.stage != stage:
@@ -9247,6 +9258,33 @@ class FireflyExecutor(SharedExecutor):
         log.debug(f"{current.stage}商店正在强制刷新，刷完再读商品")
         return self._expect(settled, SHOP_FORCED_REFRESH_SECONDS, "商店强制刷新后商品尚未稳定")
 
+    @staticmethod
+    def _rail_entry(frame):
+        if frame.page == Page.BOARD and frame.has("有商品可购买", area=(270, 314, 625, 394)):
+            return frame.find("打开商店", area=(300, 240, 630, 319))
+
+    @staticmethod
+    def _rail_purchase(frame):
+        if frame.page != Page.RAIL_SHOP or not frame.rail_catalog_ready():
+            return None
+        balance = frame.number((565, 81, 718, 137), 9999)
+        if not balance:
+            return None
+        priorities = ("反重力皮靴", "光速螺旋桨", "轮滑鞋", "特权武装箱", "进阶武装箱",
+                      "简易武装箱", "员工投影仪", "好运令牌")
+        choices = []
+        for x in ui.RAIL_COLUMNS:
+            price = frame.number((x + 38, 350, x + 119, 409), 9999)
+            if not price or price > balance:
+                continue
+            for i, name in enumerate(priorities):
+                label = frame.find(name, area=(x - 122, 350, x + 37, 409))
+                if label:
+                    choices.append((i, price, x, label))
+        if choices:
+            _, price, _, label = min(choices, key=lambda c: c[:3])
+            return label, price, balance
+
     def _rail_shop(self, frame):
         stage = frame.stage
         next_pages = PREP_OVERLAYS - {Page.RAIL_SHOP} | {Page.BOARD, Page.END_MATCH_CONFIRM}
@@ -9298,6 +9336,35 @@ class FireflyExecutor(SharedExecutor):
                 log.info("已确认免费开拓商店启动项或新的备战页面")
             if not current_shop(frame):
                 return frame
+            if self.lineup and self.lineup.core == "流萤":
+                items = frame.texts((395, 348, 1439, 412))
+                log.info("开拓商店货架：" + "、".join(item.text for item in items))
+                for _ in ui.RAIL_COLUMNS:
+                    offer = self._rail_purchase(frame)
+                    if not offer:
+                        break
+                    label, price, balance = offer
+                    key_purchase = stage, f"开拓兑换-{label.text}-{balance}"
+                    if key_purchase in self.deferred_operations:
+                        break
+
+                    def locate(f):
+                        if f.stage == stage and self._rail_purchase(f) == offer:
+                            return label.point
+
+                    def received(f):
+                        return (f.stage == stage and f.page == Page.RAIL_SHOP and f.rail_catalog_ready()
+                                and f.number((565, 81, 718, 137), 9999) == balance - price)
+
+                    try:
+                        frame = self._click_to(frame, locate, received, "未核实开拓力扣减", seconds=5, attempts=1,
+                                               before_click=lambda: self.deferred_operations.add(key_purchase))
+                    except CurrencyWarsRecoverable:
+                        frame = self._expect(lambda f: advanced(f) or catalog(f), 5, "开拓兑换后未识别界面")
+                        if not current_shop(frame):
+                            return frame
+                        break
+                    log.info(f"开拓商店已兑换{label.text}，开拓力 {balance} → {balance-price}")
             return self._action(
                 frame, close_target, close, advanced, "未从开拓商店返回备战", seconds=6, attempts=3,
             )

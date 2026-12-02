@@ -217,6 +217,24 @@ def test_firefly_opens_many_boxes_before_normal_preparation(monkeypatch, world, 
     assert fallback.call_count == (0 if boxes_decrease else 1)
 
 
+def test_firefly_spends_rail_power_on_core_material_and_requires_a_receipt(monkeypatch, world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    entry = page(Page.BOARD, ("打开商店", 550, 282), ("有商品可购买", 452, 352), stage="1-2")
+    assert war._rail_entry(entry).text == "打开商店"
+    details = tuple(("详情", x, 442) for x in ui.RAIL_COLUMNS)
+    def catalog(power, left):
+        return page(Page.RAIL_SHOP, *details, ("累计消耗解锁", 1552, 333), (str(power), 637, 109),
+                    (left, 498, 382), ("20", 634, 382), ("员工投影仪", 760, 382), ("60", 890, 382),
+                    stage="1-2")
+    before = catalog(20, "轮滑鞋")
+    spent = catalog(0, "已售罄")
+    state = drive(monkeypatch, world, before, lambda s,p: setattr(s, "frame", spent if s.frame is before else entry))
+    assert war._rail_shop(before) is entry
+    assert state.clicks == [(Page.RAIL_SHOP, (498, 382)), (Page.RAIL_SHOP, (12, 12))]
+    assert war._rail_purchase(catalog(19, "轮滑鞋")) is None
+
+
 def test_firefly_refreshes_other_columns_and_protects_the_new_best_card(monkeypatch, world):
     war = world.war
     war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
