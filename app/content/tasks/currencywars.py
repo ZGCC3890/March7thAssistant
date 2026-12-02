@@ -7,12 +7,7 @@ from app.card.expandable_switch_setting_card import ExpandableComboBoxSettingCar
 from module.config import cfg
 from module.localization import tr
 from module.search.setting_text import choice_texts
-from tasks.weekly.currency_wars_strategy import (
-    A820_ANAXA,
-    DEFAULT_STRATEGY as CURRENCY_WARS_DEFAULT,
-    HIGH_ANAXA,
-    STRATEGY_NAMES,
-)
+from tasks.weekly.currency_wars_registry import STRATEGY_NAMES, VISIBLE_STRATEGIES
 
 
 def build(host):
@@ -39,16 +34,15 @@ def build(host):
         texts=choice_texts("currencywars_rank_difficulty"),
         parent=host.card_parent,
     )
-    visible_strategies = (CURRENCY_WARS_DEFAULT, HIGH_ANAXA, A820_ANAXA)
     host.currencywarsStrategySelectCard = ExpandableComboBoxSettingCard(
         "currencywars_strategy",
         UiIcon.LIST,
         tr("货币战争策略"),
         "",
-        texts={tr(STRATEGY_NAMES[value]): value for value in visible_strategies},
+        texts={tr(STRATEGY_NAMES[value]): value for value in VISIBLE_STRATEGIES},
         parent=host.card_parent,
     )
-    if cfg.get_value("currencywars_strategy") not in visible_strategies:
+    if cfg.get_value("currencywars_strategy") not in VISIBLE_STRATEGIES:
         with QSignalBlocker(host.currencywarsStrategySelectCard.comboBox):
             host.currencywarsStrategySelectCard.comboBox.setCurrentIndex(-1)
         host.currencywarsStrategySelectCard.comboBox.setPlaceholderText(tr("实验性"))

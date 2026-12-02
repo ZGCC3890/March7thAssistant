@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import re
 import zlib
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 import pytest
@@ -20,6 +21,72 @@ from tasks.weekly.currency_wars_ui import Frame, Label, Page
 from utils.pause import RunStopRequested
 
 CANVAS = Image.new("RGB", (1920, 1080), (35, 30, 74))
+
+
+@pytest.mark.parametrize("scale", (52, 54, 56, 58, 60, 62, 64, 68, 72))
+def test_s2_extra_atlas_icons_stay_distinct_in_inventory_crops(scale):
+    atlas = ui.template("screen/currency_wars/s2_extra_equipment.png")
+    for index, name in enumerate(ui.EXTRA_EQUIPMENT):
+        art = atlas[:, index * 64:(index + 1) * 64]
+        icon = cv2.resize(art, (scale, scale), interpolation=cv2.INTER_AREA)
+        start = (scale - 48) // 2
+        assert ui.equipment_name(icon[start:start + 48, start:start + 48], a820=True) == name
+
+
+def test_s2_inventory_templates_keep_the_standard_equipment_atlas_distinct():
+    atlas = ui.template("screen/currency_wars/s2_equipment.png")
+    for index, name in enumerate(ui.ITEMS):
+        for row in range(0, atlas.shape[0], 40):
+            icon = atlas[row:row + 40, index * 40:(index + 1) * 40]
+            assert ui.equipment_name(icon) == ui.equipment_name(icon, a820=True) == name
+
+
+@pytest.mark.parametrize(("name", "filename"), (
+    ("生命之环", "s2_live_life_ring.png"),
+    ("掩体生成枪", "s2_live_cover_generator.png"),
+    ("信心注入器", "s2_live_confidence_injector.png"),
+))
+def test_live_s2_equipment_crops_keep_their_names(name, filename):
+    icon = ui.template(f"screen/currency_wars/{filename}")
+    image = CANVAS.copy()
+    image.paste(Image.fromarray(icon), (1646 - icon.shape[1] // 2, 817 - icon.shape[0] // 2))
+    frame = Frame(image, ())
+    frame.s2_features = True
+    assert frame.equipped_names() == (name,)
+
+
+@pytest.mark.parametrize("offset", ((-2, 0), (2, 0), (0, -2), (0, 2)))
+def test_s2_equipment_icon_checks_pure_axis_offsets(monkeypatch, offset):
+    frame = page(Page.BOARD, s2_features=True)
+    x, y = 1646, 817
+    dx, dy = offset
+    wanted = x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24
+    monkeypatch.setattr(frame, "crop", lambda area: area)
+    monkeypatch.setattr(ui, "equipment_name", lambda area, *, a820: "闪光手榴弹" if area == wanted else None)
+    assert frame._equipment_icon(x, y) == "闪光手榴弹"
+
+
+def test_herta_lower_craft_prompt_is_detected_without_the_stage_number():
+    image = CANVAS.copy()
+    draw = ImageDraw.Draw(image)
+    for x, color in ((1600, (240, 75, 75)), (1717, (70, 190, 95))):
+        draw.rectangle((x - 46, 790, x + 46, 830), fill=(240, 240, 240))
+        draw.rectangle((x - 10, 802, x + 10, 818), fill=color)
+    frame = Frame(image, (Label("备战阶段", (286, 72)),))
+    frame.s2_features = True
+    assert frame.stage is None
+    assert frame.page == Page.INVENTORY_CRAFT
+    assert frame.inventory_craft_prompt[:2] == ((1600, 810), (1717, 810))
+
+
+def test_herta_inventory_uses_the_visible_left_icon_when_one_frame_edge_is_occluded(monkeypatch):
+    frame = page(Page.BOARD, s2_features=True)
+    right = tuple((1844, 248 + 77 * i) for i in (0, 1, 3, 4, 5))
+    monkeypatch.setattr(frame, "inventory_items", lambda: right)
+    monkeypatch.setattr(frame, "_inventory_cell", lambda *_: False)
+    monkeypatch.setattr(frame, "_inventory_cell_edges", lambda x, y: (0, 0.8) if y == 248 else (0, 0))
+    monkeypatch.setattr(frame, "_equipment_icon", lambda x, y: {(1767, 248): "星航履"}.get((x, y)))
+    assert frame.inventory_equipment() == (*((point, None) for point in right), ((1767, 248), "星航履"))
 
 
 def labels(*entries):
@@ -111,6 +178,159 @@ def drive(monkeypatch, world, initial, on_click=None, after_capture=None):
     world.auto.press_key.side_effect = lambda key: state.keys.append((state.frame.page, key))
     observe()
     return state
+
+
+@pytest.mark.parametrize("operation", ("confirm", "recover", "cancel_when_stage_unknown"))
+def test_inventory_craft_controls_work_while_stage_and_pixels_flicker(monkeypatch, world, operation):
+    confirm = operation == "confirm"
+    stage = "1-9"
+    source, target = (1844, 248), (1844, 325)
+    cancel, accept = (1600, 560), (1717, 560)
+    parts = ("以太钻头", "量产型装甲")
+    item = "闪光手榴弹"
+    recipe = task.cw.Equipment(item, (parts[0], None) if confirm else parts)
+    prompt = cancel, accept, recipe
+    shown = page(Page.INVENTORY_CRAFT, stage=stage, inventory_craft_prompt=prompt)
+    missing = page(Page.INVENTORY_CRAFT, stage=None, inventory_craft_prompt=prompt)
+    assert shown.action_context == missing.action_context == (Page.INVENTORY_CRAFT, None, None)
+    before = page(Page.BOARD, stage=stage, capacity=(4, 6),
+                  inventory_equipment=lambda: tuple(zip((source, target), parts)))
+    result = page(Page.BOARD, stage=stage, capacity=(4, 6), inventory_equipment=lambda: ((source, item),))
+    for f in (shown, missing, before):
+        monkeypatch.setattr(f, "same_control", lambda *_: False)
+
+    def flicker(state):
+        if state.frame in (shown, missing):
+            state.frame = missing if state.frame is shown else shown
+
+    def click(state, point):
+        assert point == (accept if confirm else cancel)
+        if len(state.clicks) == 2:
+            state.frame = result
+
+    initial = before if confirm else shown
+    state = drive(monkeypatch, world, initial, click, flicker)
+    if confirm:
+        def drag(*_args, **_kwargs):
+            state.frame = shown
+            return True
+
+        world.auto.drag_mouse.side_effect = drag
+        b = board(stage=stage, used=4, capacity=6)
+        assert world.war._inventory_equipment_action(before, b, task.cw.Equipment(item, parts), autonomous=True) == (
+            result, True, None,
+        )
+        assert world.auto.drag_mouse.call_args.kwargs == dict(duration=0.7, end_pause=0.35, take_screenshot=False)
+    elif operation == "recover":
+        assert world.war._recover_equipment_menu(stage) is result
+        world.auto.drag_mouse.assert_not_called()
+    else:
+        assert world.war.frame is missing
+        assert world.war._close_inventory_craft(missing) is result
+        world.auto.drag_mouse.assert_not_called()
+    assert state.clicks == [(Page.INVENTORY_CRAFT, accept if confirm else cancel)] * 2
+
+
+@pytest.mark.parametrize(("zone", "name"), (("front", "火花"), ("back", "刻律德菈")))
+def test_autonomous_wear_retries_only_with_unchanged_stock_and_recipient(monkeypatch, world, zone, name):
+    unit = replace(CER, name=name, equipment=0)
+    recipient = slot(zone, 1, unit)
+    b = board(recipient, stage="2-7", used=1, capacity=8)
+    item = "电磁弹射器"
+    items = (((1844, 248), item),)
+
+    def view(stock, count):
+        return page(Page.BOARD, stage=b.stage, capacity=(b.used, b.capacity),
+                    inventory_equipment=lambda: stock, card_equipment=lambda _: count,
+                    slot_mark=lambda _: CANVAS, slot_occupied=lambda p: p == recipient.point,
+                    slot_portrait_matches=lambda p, mark: p == recipient.point and mark is CANVAS,
+                    same_control=lambda *_: False)
+
+    before, after = view(items, 0), view((), 1)
+    state = drive(monkeypatch, world, before)
+
+    def drag(*_args, **_kwargs):
+        if world.auto.drag_mouse.call_count == 2:
+            state.frame = after
+        return True
+
+    world.auto.drag_mouse.side_effect = drag
+    assert world.war._inventory_equipment_action(before, b, task.cw.Equipment(item), slot=recipient,
+                                                 autonomous=True) == (after, True, None)
+    assert world.auto.drag_mouse.call_count == 2
+    assert all(call.kwargs == dict(duration=0.7, end_pause=0.35, take_screenshot=False)
+               for call in world.auto.drag_mouse.call_args_list)
+
+
+@pytest.mark.parametrize("same_title", (False, True))
+def test_autonomous_consecutive_boxes_credit_each_reward_before_the_board_returns(monkeypatch, world, same_title):
+    war = world.war
+    war.configured_strategy = task.strategy.HIGH_HERTA
+    war._set_strategy_for_mode("normal")
+    stage = "2-7"
+    worn = ("高周波电锯",) * 3
+    core = slot("front", 0, replace(CORE, name="大黑塔", equipment=3))
+    war.last_board = board(core, stage=stage, used=1)
+    war._remember_autonomous_worn(core, worn)
+    war._observe_autonomous_inventory(stage, ("暗月之匙",), ((core.point, worn),))
+    choices = ("轮滑鞋", 590, 336), ("和平手枪", 880, 336)
+    first = page(Page.CHOICE, *choices, choice="简易武装箱", stage=stage)
+    second_item = "生命之花" if same_title else "和平手枪"
+    second_title = "简易武装箱" if same_title else "阿哈·简易武装箱"
+    second = page(Page.CHOICE, choices[0], (second_item, 880, 336), choice=second_title, stage=None)
+    restored = page(Page.BOARD, stage=stage)
+    war.last_result_stage = stage
+    routes = {(590, 336): second, (880, 336): restored}
+    state = drive(monkeypatch, world, first, lambda s, p: setattr(s, "frame", routes[p]))
+
+    assert war._run_autonomous_dialog(first) is second
+    snapshot = war._autonomous_dialog_snapshot(second)
+    assert snapshot.stage == stage and snapshot.inventory_items == ("暗月之匙",)
+    assert snapshot.worn_gear == ((core.point, worn),)
+    assert dict(snapshot.acquired_basic_counts)["轮滑鞋"] == 1
+    assert war._run_autonomous_dialog(second) is restored
+    assert state.clicks == [(Page.CHOICE, (590, 336)), (Page.CHOICE, (880, 336))]
+    before = war._autonomous_acquired_counts()
+    for _ in range(2):
+        war._observe_autonomous_inventory(stage, ("轮滑鞋", second_item), ((core.point, worn),))
+        assert war._autonomous_acquired_counts() == before
+
+
+def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypatch, world):
+    war = world.war
+    war.configured_strategy = task.strategy.HIGH_HERTA
+    war._set_strategy_for_mode("normal")
+    stage = "1-9"
+    centers = (605, 960, 1315)
+    options = ((Label("白露", (605, 566)), "轮滑鞋", True), (Label("白露", (960, 566)), "轮滑鞋", True),
+               (Label("知更鸟", (1315, 566)), "和平手枪", True))
+
+    def supply(selected):
+        return page(Page.CHOICE, (f"已选择{len(selected)}/2", 1683, 924), stage=stage, choice="补给阶段",
+                    supply_layout=centers, supply_card_selected=selected.__contains__,
+                    supply_cards=lambda _: tuple(opt for opt in options if opt[0].point[0] not in selected))
+
+    initial, first, both = supply(set()), supply({605}), supply({605, 1315})
+    result = page(Page.BOARD, stage=stage)
+    routes = {(605, 566): first, (1315, 566): both, (1692, 984): result}
+    state = drive(monkeypatch, world, initial, lambda s, p: setattr(s, "frame", routes[p]))
+    decide = war.autonomous_strategy.decide_dialog
+    snapshots = []
+
+    def track(snapshot):
+        snapshots.append(snapshot)
+        return decide(snapshot)
+
+    monkeypatch.setattr(war.autonomous_strategy, "decide_dialog", track)
+    assert war._run_autonomous_dialog(initial) is result
+    assert state.clicks == [(Page.CHOICE, p) for p in routes]
+    assert len(snapshots) == 2 and snapshots[-1].attempted_indices == frozenset({605})
+    assert next(card for card in snapshots[-1].cards if card.index == 605).supply_item == "轮滑鞋"
+    acquired = dict(war._autonomous_acquired_counts())
+    assert acquired["轮滑鞋"] == acquired["和平手枪"] == 1
+    war._observe_autonomous_inventory(stage, (), ())
+    war._observe_autonomous_inventory(stage, ("电磁弹射器",), ())
+    assert dict(war._autonomous_acquired_counts()) == acquired
 
 
 @pytest.mark.parametrize("count", (6, 7, 8, 9))
@@ -9157,6 +9377,18 @@ def test_high_reward_space_treats_off_roster_healers_as_ordinary_reserves(high_l
     assert policy.disposable_bench(b) == (b.slots[3], b.slots[5])
     without_pearl = replace(b, slots=(*b.slots[:2], *b.slots[3:]), used=2)
     assert policy.disposable_bench(without_pearl) == (without_pearl.slots[2], without_pearl.slots[4])
+
+
+@pytest.mark.parametrize("a820", [False, True])
+def test_shop_and_recruitment_normalize_blade_aliases_without_changing_blade(a820):
+    names = ("干冶·刃", "千冶刃", "刃")
+    expected = ("千冶·刃", "千冶·刃", "刃")
+    recruit = Frame(CANVAS, labels(*((name, 485 + i * 269, 390) for i, name in enumerate(names))))
+    recruit.a820 = a820
+    assert tuple(card.text for card in recruit.recruitment_cards) == expected
+    shop = Frame(CANVAS, labels(*((f"{name}4", 485 + i * 269, 310) for i, name in enumerate(names))))
+    shop.a820 = a820
+    assert tuple(card.name for card in shop.offers) == expected
 
 
 def test_two_star_shop_offer_uses_displayed_quote_and_considers_existing_core(monkeypatch, high_lineup):

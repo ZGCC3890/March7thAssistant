@@ -4,7 +4,7 @@ import sys
 
 from module.connection_values import configured_backend, configured_profile
 from module.content_pages import PAGE_BY_ID
-from tasks.weekly.currency_wars_strategy import STRATEGY_NAMES
+from tasks.weekly.currency_wars_registry import STRATEGY_NAMES
 from utils.desktop_twin import in_desktop_twin
 
 TOUCH_PAGES = {"power", "echo", "reward", "daily"}

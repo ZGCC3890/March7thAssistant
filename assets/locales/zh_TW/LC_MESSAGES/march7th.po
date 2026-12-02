@@ -7510,15 +7510,15 @@ msgstr "請更新貨幣戰爭策略"
 msgid "仅在首领节点处理装备"
 msgstr "僅在首領節點處理裝備"
 
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_registry.py:14
 msgid "连击那刻夏"
 msgstr "連擊那刻夏"
 
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_registry.py:14
 msgid "寒鸦流萤（高难）"
 msgstr "寒鴉流螢（高難）"
 
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_registry.py:14
 msgid "寒鸦希露瓦（高难）"
 msgstr "寒鴉希露瓦（高難）"
 
@@ -12910,6 +12910,22 @@ msgstr "功能與設定詳解"
 msgid "按界面位置查找每个页面和设置的说明。"
 msgstr "按介面位置查詢每個頁面和設定的說明。"
 
-#: module/search/setting_text.py:190 tasks/weekly/currency_wars_strategy.py:152
+#: module/search/setting_text.py:191 tasks/weekly/currency_wars_registry.py:14
 msgid "那刻夏（A820）"
 msgstr "那刻夏（A820）"
+
+#: module/search/setting_text.py:191 tasks/weekly/currency_wars_registry.py:14
+msgid "连击大黑塔"
+msgstr "連擊大黑塔"
+
+#: app/content/tasks/currencywars.py:51
+msgid "启用局内自动推荐攻略阵容"
+msgstr "啟用局內自動推薦攻略陣容"
+
+#: app/content/tasks/currencywars.py:52
+msgid "当读取自动推荐阵容失败时，会用你上面选的货币战争策略阵容"
+msgstr "讀取自動推薦陣容失敗時，會使用你在上方選擇的貨幣戰爭策略陣容"
+
+#: module/search/setting_text.py:3
+msgid "启用局内自动推荐攻略阵容，失败时回退到所选货币战争策略阵容"
+msgstr "啟用局內自動推薦攻略陣容，失敗時改用所選的貨幣戰爭策略陣容"

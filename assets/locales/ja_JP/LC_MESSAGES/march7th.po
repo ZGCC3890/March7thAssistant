@@ -7592,15 +7592,15 @@ msgstr "マネーウォーズの戦略を更新してください"
 msgid "仅在首领节点处理装备"
 msgstr "ボスのマスでのみ装備する"
 
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_registry.py:14
 msgid "连击那刻夏"
 msgstr "連撃・アナイクス"
 
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_registry.py:14
 msgid "寒鸦流萤（高难）"
 msgstr "寒鴉とホタル（高難度）"
 
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_registry.py:14
 msgid "寒鸦希露瓦（高难）"
 msgstr "寒鴉とセーバル（高難度）"
 
@@ -13017,6 +13017,22 @@ msgstr "機能と設定の詳細"
 msgid "按界面位置查找每个页面和设置的说明。"
 msgstr "画面の配置順に、各ページと設定の説明を探せます。"
 
-#: module/search/setting_text.py:190 tasks/weekly/currency_wars_strategy.py:152
+#: module/search/setting_text.py:191 tasks/weekly/currency_wars_registry.py:14
 msgid "那刻夏（A820）"
 msgstr "アナイクス（A820）"
+
+#: module/search/setting_text.py:191 tasks/weekly/currency_wars_registry.py:14
+msgid "连击大黑塔"
+msgstr "連撃・マダム・ヘルタ"
+
+#: app/content/tasks/currencywars.py:51
+msgid "启用局内自动推荐攻略阵容"
+msgstr "対局中におすすめ攻略編成を自動で使用"
+
+#: app/content/tasks/currencywars.py:52
+msgid "当读取自动推荐阵容失败时，会用你上面选的货币战争策略阵容"
+msgstr "おすすめ編成を読み取れない場合は、上で選択したマネーウォーズの戦略編成を使用します。"
+
+#: module/search/setting_text.py:3
+msgid "启用局内自动推荐攻略阵容，失败时回退到所选货币战争策略阵容"
+msgstr "対局中におすすめ攻略編成を使い、読み取れない場合は選択したマネーウォーズの戦略編成に切り替えます。"

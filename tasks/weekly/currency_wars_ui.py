@@ -2,7 +2,6 @@
 
 import re
 from dataclasses import dataclass
-from enum import Enum
 from functools import cached_property, lru_cache
 from pathlib import Path
 
@@ -12,6 +11,7 @@ from PIL import Image
 
 from module.logger import log
 from tasks.weekly import weekly_reward as reward_ui
+from tasks.weekly.currency_wars_driver import NON_COMBAT_ADVANCE, S2_EMPLOYEE_ALIASES, Page
 from tasks.weekly.currency_wars_equipment import (
     BLUE_DIAMOND, DREAM_EMBLEM, EXTRA_EQUIPMENT, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
     A820_RECIPES, Equipment, ITEMS, RECIPES,
@@ -156,7 +156,7 @@ TREASURY_TITLE = (885, 37, 1210, 83)
 TREASURY_PROMPT = (885, 83, 1210, 118)
 TREASURY_REFRESH = (1090, 483, 1255, 540)
 TREASURY_CLAIM = (1340, 483, 1650, 540)
-BOARD_ADVANCE = ("出战", "跳过", "选择主角", "开启宝库", "幕后茶歇", "开始茶歇", "前往茶歇", "前往补给")
+BOARD_ADVANCE = ("出战", "跳过", "选择主角", *NON_COMBAT_ADVANCE)
 REVEAL_CONTINUE = (525, 650, 1780, 1065)
 PARTNER_REVEAL_TITLE = (680, 453, 902, 520)
 PARTNER_REVEAL_CONTINUE = (845, 682, 1080, 726)
@@ -226,54 +226,7 @@ class Label:
 
 
 def _employee_name(text: str) -> str:
-    return "千冶·刃" if text == "干冶·刃" else text
-
-
-class Page(Enum):
-    UNKNOWN = "未知页面"
-    CONFLICT = "识别冲突"
-    HOME = "入画奇航首页"
-    MODES = "模式选择"
-    RANK = "职级选择"
-    END_MATCH_CONFIRM = "结束旧对局确认"
-    WEEKLY = "积分奖励"
-    REWARD_RECEIPT = "奖励展示"
-    REWARD_LIMIT = "助燃券容量提示"
-    REWARD_CLEANUP_CONFIRM = "物品销毁确认"
-    BOARD = "备战"
-    EMPTY_FRONT = "前台未部署提示"
-    BENCH_FULL = "备战席溢出"
-    SHOP = "商店"
-    TIMED_SHOP = "限时商店"
-    RAIL_SHOP = "开拓商店"
-    BLACK_MARKET = "黑市商店"
-    DETAIL = "角色详情"
-    PARTNER_DETAIL = "奇遇伙伴详情"
-    EQUIPMENT = "装备推荐"
-    INVENTORY_CRAFT = "背包装备合成确认"
-    CHOICE = "节点选择"
-    TREASURY = "珠珠鱼宝库"
-    DANCE = "梦境交织共舞"
-    RANGER = "巡海游侠任命"
-    SVAROG_MODIFICATION = "机心巧匠改装"
-    DRAGON_CLEANSE = "苍龙濯世"
-    DRAGON_BOND = "双龙吟"
-    GARDEN = "奇兽花园"
-    PREP_COLLAPSED = "待选择弹层已收起"
-    HACK = "骇入效果"
-    HALO = "主角光环"
-    HALO_DETAIL = "主角光环角色详情"
-    HALO_REPLACE = "替换已有光环提示"
-    HALO_MENTOR = "从师"
-    HALO_TIP = "重选光环提示"
-    HALO_INFO = "主角光环与奇遇详情"
-    TEA = "幕后茶歇"
-    CONFIRM_FIGHT = "出战确认"
-    REVEAL = "节点说明"
-    BATTLE = "战斗"
-    NODE_RESULT = "节点结算"
-    MATCH_RESULT = "对局结算"
-    DISCONNECTED = "云游戏中断"
+    return S2_EMPLOYEE_ALIASES.get(text, text)
 
 
 @lru_cache(maxsize=16)
@@ -297,10 +250,10 @@ def _equipment_icon_patterns():
              (ROASTED_SWEET_POTATO, "s2_live_roasted_sweet_potato.png"),
              (BLUE_DIAMOND, "s2_live_blue_diamond.png"))
     extra = template("screen/currency_wars/s2_extra_equipment.png")
+    extra_arts = [(name, extra[:, index * 64:(index + 1) * 64]) for index, name in enumerate(EXTRA_EQUIPMENT)]
     arts = [(name, template(f"screen/currency_wars/{path}")) for name, path in icons]
-    arts += [(name, extra[:, index * 64:(index + 1) * 64]) for index, name in enumerate(EXTRA_EQUIPMENT)]
     patterns = {}
-    for name, art in arts:
+    for name, art in (*arts, *extra_arts):
         images = tuple(cv2.resize(art, (size, size), interpolation=cv2.INTER_AREA) for size in (32, 36, 40))
         if name in ("反螺旋舞步", "蓄能帆", "生命之环"):
             # 以内侧图案定位，给装备格内的少量偏移留出余量。
@@ -310,7 +263,17 @@ def _equipment_icon_patterns():
             inventory_art = cv2.resize(art, (56, 56), interpolation=cv2.INTER_AREA)
             images += (inventory_art[10:-10, 10:-10], inventory_art[14:-14, 14:-14])
         patterns[name] = (*patterns.get(name, ()), *images)
-    return tuple(patterns.items())
+
+    inventory_patterns = []
+    for name, art in extra_arts:
+        images = []
+        for scale in (52, 56, 60, 64, 68, 72):
+            icon = cv2.resize(art, (scale, scale), interpolation=cv2.INTER_AREA)
+            start = (scale - 48) // 2
+            crop = cv2.resize(icon[start:start + 48, start:start + 48], (40, 40), interpolation=cv2.INTER_AREA)
+            images.append(crop[3:-3, 3:-3])
+        inventory_patterns.append((name, tuple(images)))
+    return tuple(patterns.items()), tuple(inventory_patterns)
 
 
 def equipment_name(mark: np.ndarray, *, a820=False) -> str | None:
@@ -327,18 +290,30 @@ def equipment_name(mark: np.ndarray, *, a820=False) -> str | None:
     scores.sort(reverse=True)
     if a820:
         # 背包与配方小图有留边，允许在固定图标格内少量缩放。
-        matches = sorted(((max(cv2.matchTemplate(sample, art, cv2.TM_CCOEFF_NORMED).max()
-                               for art in patterns), name)
-                          for name, patterns in _equipment_icon_patterns()), reverse=True)
-        score, name = matches[0]
+        def icon_score(patterns):
+            return max(cv2.matchTemplate(sample, art, cv2.TM_CCOEFF_NORMED).max() for art in patterns)
+
+        icons, inventory_icons = _equipment_icon_patterns()
+        matches = {name: icon_score(patterns) for name, patterns in icons}
+        ranked = sorted(((score, name) for name, score in matches.items()), reverse=True)
+        score, name = ranked[0]
         if (score >= 0.75 and (scores[0][1] == name or score - scores[0][0] >= 0.12)
-                and score - matches[1][0] >= 0.08):
+                and score - ranked[1][0] >= 0.08):
+            return name
+        # 放大裁切的中心图案只在原有扩展模板未确认时参与，并与两个图集的候选一起核对。
+        for name, patterns in inventory_icons:
+            matches[name] = max(matches[name], icon_score(patterns))
+        ranked = sorted(((score, name) for name, score in matches.items()), reverse=True)
+        score, name = ranked[0]
+        if (score >= 0.82 and (scores[0][1] == name or score - scores[0][0] >= 0.12)
+                and score - ranked[1][0] >= 0.12):
             return name
     return scores[0][1] if scores[0][0] >= 0.48 and scores[0][0] - scores[1][0] >= 0.10 else None
 
 
 class Frame:
     a820 = False
+    s2_features = False
 
     def __init__(self, image: Image.Image, labels: tuple[Label, ...]):
         self.image = image
@@ -366,7 +341,7 @@ class Frame:
     def action_context(self):
         """输入必须始终属于同一节点和同一层界面。"""
         # 独立弹层的操作只依赖弹层本身。背景节点号漏读或跳变不代表弹层已关闭。
-        if self.page in (Page.SVAROG_MODIFICATION, Page.HALO_MENTOR, Page.TREASURY):
+        if self.page in (Page.SVAROG_MODIFICATION, Page.HALO_MENTOR, Page.TREASURY, Page.INVENTORY_CRAFT):
             return self.page, None, None
         dialog = {Page.CHOICE: "choice", Page.REVEAL: "reveal_kind"}.get(self.page)
         return self.page, self.stage, getattr(self, dialog) if dialog else None
@@ -628,11 +603,8 @@ class Frame:
 
     @cached_property
     def recruitment_cards(self) -> tuple[Label, ...]:
-        cards = tuple(label for label in self.texts((375, 369, 1680, 408))
-                      if re.fullmatch(EMPLOYEE_NAME, label.text))
-        if self.a820:
-            return tuple(Label(_employee_name(label.text), label.point, label.confidence) for label in cards)
-        return cards
+        return tuple(Label(_employee_name(label.text), label.point, label.confidence)
+                     for label in self.texts((375, 369, 1680, 408)) if re.fullmatch(EMPLOYEE_NAME, label.text))
 
     @cached_property
     def combat_progress(self) -> bool:
@@ -794,7 +766,7 @@ class Frame:
                 and (self.has("选择奇美拉", area=GARDEN_SUBTITLE, contains=True)
                      or self.has("确认选择", area=BOARD_EFFECT_CONFIRM))):
             return Page.GARDEN
-        if self.a820 and self.collapsed_preparation is not None:
+        if self.s2_features and self.collapsed_preparation is not None:
             return Page.PREP_COLLAPSED
         if self.has("请选择一个骇入效果", area=EMPLOYEE_EVENT_SUBTITLE) or (
                 self.has("我来当", area=EMPLOYEE_EVENT_TITLE, contains=True)
@@ -846,7 +818,12 @@ class Frame:
         if (self.has("推荐光环", area=(946, 371, 1125, 438))
                 and self.has("推荐装备", area=(946, 552, 1125, 637))):
             return Page.EQUIPMENT
-        if self.stage and self.find("备战阶段", area=BOARD_STAGE):
+        preparing = self.find("备战阶段", area=BOARD_STAGE)
+        if (self.s2_features and not self.a820
+                and (preparing or self.find("商店", area=BOARD_SHOP) and self.board_advance and self._board_rows_visible())
+                and not self.shop_open and self.inventory_craft_prompt):
+            return Page.INVENTORY_CRAFT
+        if preparing and (self.stage or self.s2_features and not self.a820):
             partner_equipment = (self.has("携带装备", area=(1390, 601, 1620, 666))
                                  and self.has("特殊角色携带的装备无法拆除",
                                               area=(1390, 648, 1790, 706), contains=True))
@@ -862,11 +839,13 @@ class Frame:
             if role_panel or detail_buttons or self.employee_name() and (
                     self.has(*DETAIL_RECOMMEND, area=DETAIL_EQUIP) or sell):
                 return Page.DETAIL
+            if not self.stage:
+                return Page.UNKNOWN
             if self.bench_overflow:
                 return Page.BENCH_FULL
             if self.shop_open:
                 return Page.SHOP
-            if self.a820 and self.inventory_craft_prompt:
+            if self.s2_features and self.inventory_craft_prompt:
                 return Page.INVENTORY_CRAFT
             if self.find("商店", area=BOARD_SHOP) and self.board_advance and self._board_rows_visible():
                 return Page.BOARD
@@ -954,8 +933,7 @@ class Frame:
             # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
             # 角色名没有以汉字加单个字母或数字结尾的（银狼LV.999 末尾的数字前面也是数字）。
             name = re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name)
-            if self.a820:
-                name = _employee_name(name)
+            name = _employee_name(name)
             if cost is not None and 1 <= cost <= ceiling:
                 # 卡面右上角上下两枚方块，实心表示能上前台、后台，空心表示不能。只取方块内部，
                 # 避开空心方块的边框和下方的「试用」角标。
@@ -1505,19 +1483,27 @@ class Frame:
         right = self.inventory_items()
         positions = list(right)
         # 右列填满后按同一行高向左扩展。左列从上往下填满，空格之后的场景边缘不属于装备栏。
-        if self.a820 and len(right) == 6:
-            for _, y in right:
-                if not self._inventory_cell(1767, y):
+        expanded = []
+        bottom = right[-1][1] if right else 0
+        if self.s2_features and (len(right) == 6 or not self.a820 and bottom >= 248 + 77 * 5):
+            for y in range(bottom - 77 * 5, bottom + 1, 77):
+                point = (1767, y)
+                if self._inventory_cell(*point):
+                    expanded.append((point, self._equipment_icon(*point)))
+                elif (not self.a820 and max(self._inventory_cell_edges(*point)) >= 0.65
+                      and (name := self._equipment_icon(*point))):
+                    expanded.append((point, name))
+                else:
                     break
-                positions.append((1767, y))
-        return tuple((point, self._equipment_icon(*point)) for point in positions)
+        return (*((point, self._equipment_icon(*point)) for point in positions), *expanded)
 
     def _equipment_icon(self, x, y) -> str | None:
-        name = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), a820=self.a820)
-        if name is not None or not self.a820:
+        name = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), a820=self.s2_features)
+        if name is not None or not self.s2_features:
             return name
         # 先核对小幅横纵偏移，再处理转场中整列装备的垂直位移。
-        for offsets in (((-2, -2), (-2, 2), (2, -2), (2, 2)), ((0, -8), (0, -4), (0, 4), (0, 8))):
+        for offsets in (((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (-2, 2), (2, -2), (2, 2)),
+                        ((0, -8), (0, -4), (0, 4), (0, 8))):
             alternatives = {candidate for dx, dy in offsets if (
                 candidate := equipment_name(self.crop((x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24)), a820=True))}
             if alternatives:
@@ -1533,30 +1519,43 @@ class Frame:
         return tuple(point for x in INVENTORY_COLUMNS[1:] for point in self._inventory_column(x))
 
     def _inventory_column(self, x: int) -> tuple[Point, ...]:
-        positions = []
         # 追踪条会把装备列整体下移约 23 像素。
         start = 271 if self.has("装备追踪中", area=(1695, 99, 1900, 148)) else 248
-        for y in range(start, start + 77 * 6, 77):
-            edges = []
-            for top, bottom in ((y - 43, y - 25), (y + 28, y + 45)):
-                crop = self.crop((x - 29, top, x + 30, bottom)).mean(axis=2)
-                edges.append((np.abs(np.diff(crop, axis=0)) > 16).mean(axis=1).max())
-            if min(edges) >= 0.65:
-                positions.append((x, y))
-        return tuple(positions)
+
+        def cells(offset):
+            positions = []
+            for y in range(offset, offset + 77 * 6, 77):
+                edges = []
+                for top, bottom in ((y - 43, y - 25), (y + 28, y + 45)):
+                    crop = self.crop((x - 29, top, x + 30, bottom)).mean(axis=2)
+                    edges.append((np.abs(np.diff(crop, axis=0)) > 16).mean(axis=1).max())
+                if min(edges) >= 0.65:
+                    positions.append((x, y))
+            return tuple(positions)
+
+        preferred = cells(start)
+        if not self.s2_features or self.a820 or x != INVENTORY_COLUMNS[0] or len(preferred) == 6:
+            return preferred
+        alternate = cells(248 if start == 271 else 271)
+        if len(alternate) > len(preferred) and any(self._equipment_icon(*point) for point in alternate):
+            return alternate
+        return preferred
 
     def _inventory_cell(self, x, y) -> bool:
+        return min(self._inventory_cell_edges(x, y)) >= 0.65
+
+    def _inventory_cell_edges(self, x, y):
         edges = []
         for top, bottom in ((y - 40, y - 28), (y + 29, y + 41)):
             crop = self.crop((x - 29, top, x + 30, bottom)).mean(axis=2)
             edges.append((np.abs(np.diff(crop, axis=0)) > 16).mean(axis=1).max())
-        return min(edges) >= 0.65
+        return edges
 
     @cached_property
     def inventory_craft_prompt(self) -> tuple[Point, Point, Equipment] | None:
         # 拖放后的预览跟随装备格上下移动。定位同一行的红叉与绿勾，再读上方三件装备。
         left, top = 1400, 268
-        colors = self.crop((left, top, 1902, 769)).astype(np.int16)
+        colors = self.crop((left, top, 1902, 887 if not self.a820 else 769)).astype(np.int16)
         red, green, blue = colors.transpose(2, 0, 1)
 
         def buttons(mask):
@@ -1599,13 +1598,13 @@ class Frame:
         column = min((1010, 1147, 1284), key=lambda center: abs(x - 20 - center))
         row = 656 if y < 795 else 845
         icon = self.crop((column - 24, row - 24, column + 24, row + 24))
-        name = equipment_name(icon, a820=self.a820)
+        name = equipment_name(icon, a820=self.s2_features)
         ingredients = ()
         if button.text == "合成":
             ingredients = tuple(equipment_name(self.crop((column + 48, row + dy - 11,
-                                                           column + 70, row + dy + 11)), a820=self.a820) for dy in (-19, 18))
+                                                           column + 70, row + dy + 11)), a820=self.s2_features) for dy in (-19, 18))
             if name is None and all(ingredients):
-                recipes = A820_RECIPES if self.a820 else RECIPES
+                recipes = A820_RECIPES if self.s2_features else RECIPES
                 name = recipes.get(frozenset(ingredients))
         return Equipment(name, ingredients, (column, row))
 
@@ -1981,7 +1980,7 @@ class Frame:
                          if re.fullmatch(EMPLOYEE_NAME, label.text)]
             if len(names) != 1 or len(equipment) > 1:
                 continue
-            if self.a820:
+            if self.s2_features:
                 names[0] = _employee_name(names[0])
             role = self.crop((x + 94, 304, x + 117, 326))
             front = bool((role.min(axis=2) > 210).sum() >= 70)
@@ -2069,7 +2068,7 @@ class Frame:
     def halo_effect(self, *, max_difficulty=0, allow_support=False, allowed=(0, 1), preferred=(),
                     effect_priority=None):
         ranked = []
-        plus = r"\s*[+＋]\s*" if self.a820 else r"\+"
+        plus = r"\s*[+＋]\s*" if self.s2_features else r"\+"
         for index in allowed:
             area = HALO_EFFECTS[index]
             title = self.halo_title_label(index)
@@ -2106,7 +2105,7 @@ class Frame:
 
     def halo_fallbacks(self) -> tuple[Label, ...]:
         cards = []
-        plus = r"\s*[+＋]\s*" if self.a820 else r"\+"
+        plus = r"\s*[+＋]\s*" if self.s2_features else r"\+"
         for index, (lines, point) in enumerate(zip(self.halo_effect_texts(), HALO_OPTION_POINTS)):
             text = "".join(lines)
             disruptive = any(risk in text for risk in HALO_RISKS)

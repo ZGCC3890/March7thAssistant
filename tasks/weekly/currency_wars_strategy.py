@@ -1,21 +1,20 @@
 """货币战争 S2 的战前决策。所有输入都来自当前已观察到的对局状态。"""
 
 from collections.abc import Set
-from dataclasses import dataclass, replace
-from typing import Literal
+from dataclasses import replace
 
-DEFAULT_STRATEGY = "default"
-PROMOTION_CAP_DIFFICULTY = "promotion_cap"
-HIGH_ANAXA = "s2_anaxa_high"
-# S1 的阿格莱雅、希儿和早期普通版那刻夏（s2_anaxa）都并入连击那刻夏。
-LEGACY_STRATEGIES = ("aglaea", "seele", "s2_anaxa")
-A820_ANAXA = "s2_anaxa_a820"
-HIGH_FIREFLY = "s2_firefly_hanya"
-HIGH_SERVAL = "s2_serval_hanya"
+from tasks.weekly.currency_wars_driver import (
+    BACK_LEAD, CORE, EVERNIGHT, HEALERS, HIGH_HEALERS, HIGH_SUSTAIN, INTEREST_CAP, SPECIAL, SUSTAIN,
+    Board, Lineup, Move, Offer, Point, Slot, Unit, Zone, experience_purchases,
+)
+from tasks.weekly.currency_wars_registry import (
+    A820_ANAXA, DEFAULT_STRATEGY, HIGH_ANAXA, HIGH_FIREFLY, HIGH_HERTA, HIGH_SERVAL, LEGACY_STRATEGIES,
+    PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES, VISIBLE_STRATEGIES, create_autonomous_strategy, resolve_strategy,
+)
+
 A820_LOW_HP = 50
 A820_CRITICAL_HP = 35
 INTEREST_STEP = 10
-INTEREST_CAP = 50
 A820_INTEREST_CAPS = {"利息上调": 100, "开源节流": 90}
 A820_ENVIRONMENT_SCORES = {
     "梦境交织邀请": 78, "连击概念股": 73, "红钻贵族": 70, "火药味": 66,
@@ -25,65 +24,11 @@ A820_ENVIRONMENT_SCORES = {
 A820_UNSAFE_HALOS = frozenset(("闭关", "意志传承", "替罪羊", "风眼骑士", "共生战衣",
                              "薪火相传", "炼金术", "枯海行者", "乱披风拳法", "救世主"))
 
-CORE = "那刻夏"
-BACK_LEAD = "刻律德菈"
-EVERNIGHT = "长夜月"
 # 只校验已核对的固定价格。其它角色和可变价格以当前商店的显示为准。
 COSTS = {CORE: 1, "刻律德菈": 1, "火花": 1, "瓦尔特": 1, "灵砂": 1,
          "花火": 2, "星期日": 2, "白露": 2, "知更鸟": 2, "飞霄": 3,
          "寒鸦": 4, "流萤": 2, "希露瓦": 4}
 A820_COSTS = COSTS | {"景元": 1, "万敌": 2, "赛飞儿": 3, "风堇": 4, "昔涟": 4, "千冶·刃": 4}
-HEALERS = frozenset(("白露", "藿藿", "风堇", "罗刹", "灵砂", "加拉赫", "娜塔莎", "玲可", EVERNIGHT))
-SUSTAIN = HEALERS | {"符玄", "砂金", "杰帕德"}
-HIGH_HEALERS = HEALERS | {"真珠"}
-HIGH_SUSTAIN = SUSTAIN | HIGH_HEALERS | {"丹恒·腾荒"}
-# 这些对象的站位或拖放机制有额外规则。
-SPECIAL = frozenset(("白厄", "丹恒·饮月", "星神★阿哈", "星神☆阿哈", "佩佩", "姵姵", "叽米"))
-Zone = Literal["front", "back", "bench"]
-Point = tuple[int, int]
-
-
-@dataclass(frozen=True)
-class Lineup:
-    # 核心角色（可能多个）：主C用 C 标志检测，辅助核心用「主角光环推荐」区块检测。
-    # core 属性返回第一个作为主核心，兼容旧调用；多核心判断用 Board.is_core()。
-    cores: tuple[str, ...]
-    front: tuple[str, ...]
-    back: tuple[str, ...]
-    stars: tuple[tuple[str, int], ...]
-    compatible_front: frozenset[str]
-    dot: frozenset[str] = frozenset()
-    # 遇到就选的主角光环，不为找它额外刷新。
-    halos: tuple[str, ...] = ()
-    # 最早开始买经验的节点（位面, 节点）。
-    level_from: tuple[int, int] = (1, 1)
-    # 人口等级到这里才为三星目标继续收同名卡。None 时按位面判断。
-    three_star_level: int | None = None
-    # 停搜条件：核心二星在场、settle_with 的角色都在场、combo 里至少 combo_goal 人在场。
-    # combo_goal 为 0 时不按停搜判断，刷新照旧按星级目标找牌。
-    settle_with: tuple[str, ...] = ()
-    combo: frozenset[str] = frozenset()
-    combo_goal: int = 0
-    # 关键辅助：还没有时见到就买，满编也不因候补多而暂缓；停搜后只为找它们刷新。
-    key_supports: tuple[str, ...] = ()
-    # 星徽秘典里先于通用顺序挑选的星徽。
-    emblems: tuple[str, ...] = ()
-    # 梦境交织共舞优先指定的角色。
-    dancers: tuple[str, ...] = ()
-    # 卡面的前后台标记是游戏推荐，多数角色照推荐站位；这里列出攻略要求不按推荐、也能站前台的角色。
-    guide_front: frozenset[str] = frozenset()
-    # 丹恒·饮月上阵时，「双龙吟」要加入的羁绊。
-    dragon_bond: str | None = None
-    a820: bool = False
-
-    @property
-    def core(self) -> str:
-        """主核心（第一个），兼容旧调用。"""
-        return self.cores[0] if self.cores else ""
-
-    @property
-    def preferences(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys((*self.cores, *(name for name, _ in self.stars), *self.front, *self.back)))
 
 
 COMBO_SUPPORT = ("刻律德菈", "白露", "寒鸦", "星期日")
@@ -153,155 +98,6 @@ LINEUPS = {
 # 那刻夏穿满三件。
 EQUIPMENT_FOCUS = {HIGH_ANAXA: frozenset((CORE, "昔涟", BACK_LEAD))}
 EQUIPMENT_SPREAD_HP = 80
-STRATEGY_NAMES = {
-    DEFAULT_STRATEGY: "默认",
-    HIGH_ANAXA: "连击那刻夏",
-    A820_ANAXA: "那刻夏（A820）",
-    HIGH_FIREFLY: "寒鸦流萤（高难）",
-    HIGH_SERVAL: "寒鸦希露瓦（高难）",
-}
-
-
-def resolve_strategy(value: str) -> str:
-    if value in LEGACY_STRATEGIES:
-        return HIGH_ANAXA
-    if value in STRATEGY_NAMES:
-        return value
-    raise ValueError("货币战争策略配置无效。请将 currencywars_strategy 设为 default。")
-
-
-@dataclass(frozen=True)
-class Unit:
-    name: str
-    front: bool
-    back: bool
-    stars: int | None = None
-    output: bool = False
-    equipment: int | None = None
-    has_halo: bool = False
-    cost: int | None = None
-
-    @property
-    def is_output(self) -> bool:
-        return self.name == CORE or self.output
-
-
-@dataclass(frozen=True)
-class Slot:
-    zone: Zone
-    index: int
-    point: Point
-    occupied: bool
-    unit: Unit | None = None
-    blocked: bool = False
-
-
-Move = tuple[Slot, Slot]
-
-
-@dataclass(frozen=True)
-class Offer:
-    name: str
-    cost: int
-    point: Point
-    column: int
-    front: bool = False
-    back: bool | None = None
-    stars: int = 1
-
-
-@dataclass(frozen=True)
-class Board:
-    stage: str
-    gold: int | None
-    hp: int | None
-    used: int
-    capacity: int
-    level: int | None
-    exp: tuple[int, int] | None
-    slots: tuple[Slot, ...]
-    lineup: Lineup | None = None
-    final_node: str | None = None
-    interest_bank: int = 0
-    recent_damage: int = 0
-    rejected_recruits: frozenset[str] = frozenset()
-    interest_cap: int = INTEREST_CAP
-    exp_per_purchase: int = 4
-    transition_interest_floor: int | None = None
-    replaced_transitions: frozenset[str] = frozenset()
-    cyrene_perpetual_ready: bool = False
-
-    @property
-    def core(self) -> str:
-        """主核心（第一个），兼容旧调用。"""
-        return self.lineup.core if self.lineup else CORE
-
-    @property
-    def cores(self) -> tuple[str, ...]:
-        """全部核心角色。"""
-        return self.lineup.cores if self.lineup else (CORE,)
-
-    def is_core(self, name: str | None) -> bool:
-        """多核心判断：名字命中任一核心即为真。"""
-        return name is not None and name in self.cores
-
-    @property
-    def healers(self):
-        return HIGH_HEALERS if self.lineup else HEALERS
-
-    @property
-    def sustain(self):
-        return HIGH_SUSTAIN if self.lineup else SUSTAIN
-
-    @property
-    def a820(self) -> bool:
-        return bool(self.lineup and self.lineup.a820)
-
-    @property
-    def units(self) -> tuple[Unit, ...]:
-        return tuple(slot.unit for slot in self.slots if slot.unit is not None)
-
-    @property
-    def field(self) -> tuple[Slot, ...]:
-        return tuple(slot for slot in self.slots if slot.zone != "bench" and slot.occupied)
-
-    @property
-    def core_ready(self) -> bool:
-        # 核心可站后台（动态攻略的后台 C 核心），成型判断也要算上它们。
-        return any(slot.unit and self.is_core(slot.unit.name)
-                   and (slot.unit.stars or 0) >= 2 for slot in self.field)
-
-    @property
-    def core_upgraded(self) -> bool:
-        return any(slot.unit and not slot.blocked and self.is_core(slot.unit.name)
-                   and (slot.unit.stars or 0) >= 2 for slot in self.slots)
-
-    def core_upgraded_for(self, name: str | None) -> bool:
-        """指定核心是否已升星。多核心时不能用全局 core_upgraded：
-        一个核心二星不代表另一个也二星。"""
-        return any(slot.unit and not slot.blocked and slot.unit.name == name
-                   and (slot.unit.stars or 0) >= 2 for slot in self.slots)
-
-    @property
-    def front_count(self) -> int:
-        return sum(slot.occupied for slot in self.slots if slot.zone == "front")
-
-    @property
-    def front_output_count(self) -> int:
-        return sum(slot.zone == "front" and slot.unit is not None and (slot.unit.is_output or self.is_core(slot.unit.name))
-                   for slot in self.field)
-
-    @property
-    def empty_bench(self) -> tuple[Slot, ...]:
-        return tuple(slot for slot in self.slots if slot.zone == "bench" and not slot.occupied and not slot.blocked)
-
-    @property
-    def has_bench_space(self) -> bool:
-        return bool(self.empty_bench)
-
-    @property
-    def purchases_to_level(self) -> int:
-        return experience_purchases(self.exp, self.exp_per_purchase)
 
 
 def slot_priority(board: Board, unit: Unit, zone: Zone) -> int:
@@ -482,11 +278,15 @@ def can_move(board: Board, source: Slot, target: Slot, *, replacing_same_name=Fa
             or target.occupied or target.blocked):
         return False
     if target.zone == "bench":
-        # 核心不能移入备战位：_move() 会拒绝，计划必然进入恢复暂缓。
-        # 同名升星替换是唯一例外（两张同名卡交换，核心已留在场上）。
-        if board.is_core(unit.name) and not replacing_same_name:
+        # 没有 Lineup 的纯棋盘也可以验证同名升星计划的第一步。
+        # 实际拖动前，_move 仍要求后续换入同一卡名的明确计划并重新核对肖像和星级。
+        core = board.is_core(unit.name)
+        implicit_upgrade = (source.zone != "bench" and board.lineup is None and core
+                            and stronger_bench_copy(board, source) is not None)
+        upgrading = replacing_same_name or implicit_upgrade
+        if core and not upgrading:
             return False
-        return source.zone != "bench" and (not unit.has_halo or replacing_same_name)
+        return source.zone != "bench" and (not unit.has_halo or upgrading)
     if not _zone_allowed(board, unit, target.zone):
         return False
     if source.zone == "bench":
@@ -852,7 +652,9 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                        and s.unit.is_output and _can_deploy_to(board, s.unit, "front")]
             # 按前台打分降序：攻略内输出(瓦尔特60+)优先于阵容外输出(火花26)。
             # 不排序会按 slot 顺序抓到 index 小的火花，把攻略主C留在候补。
-            outputs.sort(key=lambda s: slot_priority(board, s.unit, "front"), reverse=True)
+            # 同分时，从同名换卡中断后能核对到星级的那张补回前台。
+            outputs.sort(key=lambda s: (slot_priority(board, s.unit, "front"),
+                                        board.lineup is None and s.unit.stars is not None), reverse=True)
             for source in outputs:
                 if can_move(board, source, empty_front):
                     return ((source, empty_front),)
@@ -1234,15 +1036,6 @@ def should_refresh(board: Board, price: int, refreshes: int, *, experience_price
     if board.lineup is None:
         return False
     return _high_refresh(board, price, refreshes, experience_price)
-
-
-def experience_purchases(experience: tuple[int, int] | None, per_purchase: int = 4) -> int:
-    if experience is None:
-        return 0
-    current, required = experience
-    if not 0 <= current < required:
-        return 0
-    return (required - current + per_purchase - 1) // per_purchase
 
 
 def _can_expand(board: Board, price: int | None) -> bool:
