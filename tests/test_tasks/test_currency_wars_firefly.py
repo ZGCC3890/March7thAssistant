@@ -217,6 +217,39 @@ def test_firefly_opens_many_boxes_before_normal_preparation(monkeypatch, world, 
     assert fallback.call_count == (0 if boxes_decrease else 1)
 
 
+def test_firefly_refreshes_other_columns_and_protects_the_new_best_card(monkeypatch, world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    money = ("长期主义+", "立刻获得9金币，接下来3个节点再获得9金币。")
+    gear = ("装备方案A", "获得反重力皮靴和光速螺旋桨。")
+    weak = ("绕口令", "前后台第一名角色各获得属性。")
+    luck = ("超额幸运", "获得幸运一击率。")
+    def catalog(cards, quotas):
+        entries = []
+        for x, (name, effect), count in zip((460, 960, 1460), cards, quotas):
+            entries.extend(((name, x, 490), (effect, x, 535), (f"刷新次数{count}", x + 17, 856)))
+        return page(Page.CHOICE, *entries, stage="3-2", choice="请选择投资策略")
+
+    first = catalog((money, weak, luck), (1, 1, 1))
+    better = catalog((money, gear, luck), (1, 0, 1))
+    left = catalog((weak, gear, luck), (0, 0, 1))
+    end = catalog((weak, gear, money), (0, 0, 0))
+    assert war._choice_option(first).text == money[0]
+    following = iter((better, left, end))
+    state = drive(monkeypatch, world, first, lambda s, _: setattr(s, "frame", next(following)))
+    assert war._refresh_unusable_investments(first) is end
+    assert war._choice_option(end).text == gear[0]
+    points = first.investment_refresh_points
+    assert state.clicks == [(Page.CHOICE, points[i]) for i in (1, 0, 2)]
+
+    selected = enable_investment_confirm(catalog((money, weak, luck), (1, 1, 1)))
+    assert selected.investment_confirm(enabled_only=True)
+    for protected in (selected, catalog((money, weak, luck), (1, 0, 0))):
+        state = drive(monkeypatch, world, protected)
+        assert war._refresh_unusable_investments(protected) is protected
+        assert not state.clicks
+
+
 def test_firefly_white_silver_investment_reads_three_free_redraws_and_stops_on_usable_card(monkeypatch, world):
     world.war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
     common = (("节省工位", 960, 490), ("只有3个备战席位置。", 960, 535), ("刷新次数3", 976, 856),

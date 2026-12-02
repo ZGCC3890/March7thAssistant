@@ -7096,10 +7096,33 @@ class FireflyExecutor(SharedExecutor):
         # Only spend the free quota visibly present on this catalog. Each click needs a receipt.
         pending = [(group, point) for group, point in zip(frame.investment_groups, refresh_points)
                    for _ in range(frame.investment_refresh_count(point) or 0)]
-        for group, point in pending:
-            if (frame.investment_refresh_points != refresh_points
-                    or frame.investment_confirm(enabled_only=True) or self._choice_option(frame)):
+        independent = ((0,), (1,), (2,))
+        compare_alternatives = (
+            pending and kind in ui.INVESTMENT_CHOICES and self.lineup and self.lineup.core == "流萤"
+            and not self.default_strategy and cfg.get_value("currencywars_investment_priority", "strategy") == "strategy"
+            and frame.investment_groups == independent and len(set(refresh_points)) == 3
+            and self._choice_option(frame) is not None
+        )
+
+        def eligible_groups(f):
+            if f.investment_refresh_points != refresh_points or f.investment_confirm(enabled_only=True):
+                return ()
+            best = self._choice_option(f)
+            if not best:
+                return () if compare_alternatives else f.investment_groups
+            if compare_alternatives and f.investment_groups == independent:
+                protected = [group for group in independent if f.investment_card_title(group[0]) == best]
+                if len(protected) == 1:
+                    return tuple(group for group in independent if group != protected[0])
+            return ()
+
+        while pending:
+            eligible = eligible_groups(frame)
+            candidate = next((entry for entry in pending if entry[0] in eligible), None)
+            if not candidate:
                 break
+            pending.remove(candidate)
+            group, point = candidate
             titles = frame.investment_titles()
             quota = frame.investment_refresh_count(point)
             if not all(titles) or not quota:
@@ -7109,7 +7132,7 @@ class FireflyExecutor(SharedExecutor):
             def available(f):
                 if (f.choice == kind and f.investment_refresh_points == refresh_points
                         and f.investment_titles() == titles and f.investment_refresh_count(point) == quota
-                        and not f.investment_confirm(enabled_only=True) and not self._choice_option(f)):
+                        and group in eligible_groups(f)):
                     return (point,)
                 return None
 
@@ -7124,10 +7147,12 @@ class FireflyExecutor(SharedExecutor):
                 if f.page != Page.CHOICE or f.choice != kind:
                     return False
                 if not issued:
-                    return bool(f.investment_confirm(enabled_only=True) or self._choice_option(f))
+                    return group not in eligible_groups(f)
                 if f.investment_refresh_points != refresh_points or f.investment_refresh_count(point) != quota - 1:
                     return False
                 current = f.investment_titles()
+                if compare_alternatives and any(current[i] != titles[i] for i in range(len(titles)) if i not in group):
+                    return False
                 return any(current[index] not in (None, titles[index]) for index in group)
 
             try:
