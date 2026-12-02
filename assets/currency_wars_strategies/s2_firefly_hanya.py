@@ -7080,13 +7080,8 @@ class FireflyExecutor(SharedExecutor):
                     return label
         if title == "遭遇节点":
             area = (215, 250, 1720, 1005)
-            digits = "一二三四五六七八九"
-            levels = []
-            for label in frame.texts(area):
-                if match := re.fullmatch(r"遭遇其([一二三四五六七八九1-9])", label.text):
-                    number = match[1]
-                    levels.append((digits.index(number) + 1 if number in digits else int(number), label))
-            if levels:
+            levels = frame.encounter_levels
+            if len(levels) == len(ui.ENCOUNTER_CENTERS) or any(level == 1 for level, _ in levels):
                 return min(levels, key=lambda option: (option[0], option[1].point))[1]
             return (frame.find("普通遭遇", "普通挑战", "稳妥迎战", area=area)
                     or frame.find("离开", "跳过", area=area))
@@ -7547,6 +7542,10 @@ class FireflyExecutor(SharedExecutor):
 
     def _choose(self, frame, *, token_loadout=None):
         title = frame.choice
+        if title == "遭遇节点":
+            frame = self._prepare_a820_encounter(frame)
+            if frame.page != Page.CHOICE or frame.choice != title:
+                return frame
         supply_preferred = None
         supply_centers = ()
         supply_layout = ()
@@ -7610,7 +7609,7 @@ class FireflyExecutor(SharedExecutor):
                 if details:
                     return ui.Label("详情上方的奖励", (min(details, key=lambda label: label.point[0]).point[0], 230))
             if title == "遭遇节点":
-                return ui.Label("左侧遭遇", (666, 390))
+                return None
             if reward_choice:
                 centers = {
                     ui.EQUIPMENT_REWARD: ui.EQUIPMENT_REWARD_CENTERS,

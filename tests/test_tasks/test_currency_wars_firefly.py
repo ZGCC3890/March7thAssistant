@@ -2221,6 +2221,16 @@ def test_endangered_four_break_team_can_field_a_natural_vulnerability_support():
     assert policy.shop_purchase(recruited, (offer,)) is None
 
 
+def test_firefly_encounter_waits_for_a_comparison_and_can_select_the_right_card(world):
+    war = world.war
+    title = "遭遇节点"
+    left, right = ui.Label("遭遇其四", (667, 390)), ui.Label("遭遇其一", (1252, 390))
+    for seen, expected in (((), None), (((4, left),), None), (((1, right),), right),
+                           (((4, left), (1, right)), right)):
+        frame = page(Page.CHOICE, choice=title, encounter_levels=seen)
+        assert war._choice_option(frame) == expected
+
+
 def test_new_population_keeps_backline_abilities_while_waiting_for_a_recruit():
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
     sparkle = slot("front", 1, SPARKLE)
