@@ -2228,7 +2228,7 @@ def test_critical_funded_shop_can_sell_one_displaced_filler_without_rebuy():
 def test_transient_unknown_star_never_erases_confirmed_halo_or_wipes_budget(tmp_path):
     path = tmp_path / "review.json"
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
-    state = board(fly, hp=1, gold=0, exp=(2,84), level=9, stage="3-5")
+    state = board(fly, hp=1, gold=0, exp=(2,84), level=9, stage="3-5", recent_loss=25)
     old = policy.RUNNER()
     old.review_budget_path = path
     old.firefly_halo = "五冕之王"
@@ -2242,7 +2242,8 @@ def test_transient_unknown_star_never_erases_confirmed_halo_or_wipes_budget(tmp_
     incomplete = replace(state, slots=(replace(fly,unit=replace(fly.unit,stars=None)),))
     war._review_refresh_budget(incomplete)
     assert path.read_bytes() == saved and war.restore_review_budget
-    war._review_refresh_budget(state)
+    recovered = war._review_refresh_budget(replace(state, recent_loss=0))
+    assert recovered.recent_loss == 25
     assert war.firefly_halo == "五冕之王" and war.consecutive_losses == 3
     assert war.stage_refreshes[state.stage] == 3 and not war.restore_review_budget
 

@@ -3920,13 +3920,16 @@ class FireflyExecutor(SharedExecutor):
                         losses = previous.get("losses")
                         if type(losses) is int and losses >= 0:
                             self.consecutive_losses = losses
-                            board = replace(board, consecutive_losses=losses)
+                            damage = previous.get("recent_loss", board.recent_loss)
+                            if type(damage) is not int or damage < 0:
+                                damage = board.recent_loss
+                            board = replace(board, consecutive_losses=losses, recent_loss=damage)
                             self.last_board = board
-                            log.info(f"{board.stage} 续局保留连续净掉血 {losses} 场")
+                            log.info(f"{board.stage} 续局保留连续净掉血 {losses} 场，上场净掉血 {damage} 点")
                 except (ValueError, OSError) as error:
                     log.warning(f"无法读取人工复核的刷新记录：{error}")
         checkpoint = {"position": position, "refreshes": self.stage_refreshes.get(board.stage, 0),
-                      "losses": self.consecutive_losses, "firefly_halo": self.firefly_halo}
+                      "losses": self.consecutive_losses, "recent_loss": board.recent_loss, "firefly_halo": self.firefly_halo}
         if self.parked_sustains:
             checkpoint["parked_sustains"] = sorted(self.parked_sustains)
         if checkpoint != self.last_review_budget:
