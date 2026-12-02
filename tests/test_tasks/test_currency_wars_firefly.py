@@ -3398,6 +3398,17 @@ def test_lethal_roll_preserves_price_of_immediate_field_merge(gold, roll_price, 
     assert policy.should_refresh(state, roll_price, 1, experience_price=4) is buy_roll
 
 
+@pytest.mark.parametrize("items,halo,sellable", [(1, False, True), (2, False, False), (1, True, False)])
+def test_off_roster_cipher_can_sell_just_her_bound_coin(items, halo, sellable):
+    cipher = slot("bench", 0, replace(CORE, name="赛飞儿", equipment=items, has_halo=halo))
+    front = [slot("front", i, replace(CORE, name=name, equipment=0))
+             for i, name in enumerate(("流萤", "大丽花"))]
+    back = [slot("back", i, replace(CORE, name=name, equipment=0))
+            for i, name in enumerate(("忘归人", "乱破", "风堇"))]
+    b = board(*front, *back, cipher, stage="1-9", used=5, capacity=5, lineup=policy.LINEUP)
+    assert (cipher in policy.off_roster_bench(b)) is sellable
+
+
 def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     tile = Path(__file__).with_name("fixtures") / "firefly_kinetic_sword.png"
     image = CANVAS.copy()

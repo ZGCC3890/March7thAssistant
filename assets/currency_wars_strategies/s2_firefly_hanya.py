@@ -2688,7 +2688,9 @@ def off_roster_bench(board: Board, *, expansion_price: int | None = None) -> tup
     reserve_sustains = protected_sustain_bench(board)
     outsiders = [slot for slot in board.slots
                  if slot.zone == "bench" and not slot.blocked and slot.unit and slot.unit.name not in roster
-                 and slot not in reserve_sustains and slot.unit.name not in SPECIAL and slot.unit.stars is not None and slot.unit.equipment == 0]
+                 and slot not in reserve_sustains and slot.unit.name not in SPECIAL and slot.unit.stars is not None
+                 and (slot.unit.equipment == 0 or slot.unit.name == "赛飞儿" and not slot.unit.has_halo
+                      and slot.unit.removable_equipment == 0 and has_four_breakers(board))]
     if (outsiders and board.core == "流萤" and board.used == board.capacity and expansion_price
             and should_buy_exp(board, expansion_price)):
         # 本轮能买足经验。优先留不同名的可部署候补，升完补位后再清理。
@@ -6022,9 +6024,14 @@ class FireflyExecutor(SharedExecutor):
             if (f.preparation_banner or f.shop_open or f.employee_deployment_locked()
                     or (current or name) in SPECIAL and not (final_aha and current == name and f.sell_price == 4)
                     or (name and current and current != name)
-                    or (reclaim or identified and name in HIGH_SUSTAIN) and current != name
-                    or not reclaim and any(mark.std(axis=(0, 1)).max() >= 24 for mark in f.equipped_slots())):
+                    or (reclaim or identified and name in HIGH_SUSTAIN) and current != name):
                 return None
+            if not reclaim:
+                bound_coin = (identified and current == name == "赛飞儿" and slot.zone == "bench"
+                              and not slot.unit.has_halo and slot.unit.equipment == 1)
+                occupied = sum(mark.std(axis=(0, 1)).max() >= 24 for mark in f.equipped_slots())
+                if occupied > int(bound_coin):
+                    return None
             point = ui.point(f.find("出售", area=ui.DETAIL_SELL))
             return (point,) if point is not None else None
 
