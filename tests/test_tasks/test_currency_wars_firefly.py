@@ -2601,6 +2601,31 @@ def test_recovered_or_crafted_saw_uses_frontline_and_rechecks_firefly(
     assert craft.call_count == int(not returned)
 
 
+@pytest.mark.parametrize("drills,ready,receiver", [(1, False, False), (2, False, True), (1, True, True)])
+def test_spare_drill_and_knife_make_frontline_sword_after_reserving_propeller(monkeypatch, world, drills, ready, receiver):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=2))
+    b = board(fly, stage="1-7", lineup=rules.LINEUPS[rules.HIGH_FIREFLY], used=1, capacity=1,
+              firefly_core_gear_ready=ready)
+    knife = ((1844, 325), "折叠小刀")
+    bits = tuple(((1844, 400 + i * 68), "以太钻头") for i in range(drills))
+    before, after, done = [page(Page.BOARD, stage=b.stage) for _ in range(3)]
+    for frame, bag in ((before, (knife, *bits)), (after, ((knife[0], "动能激发剑"),)), (done, ())):
+        monkeypatch.setattr(frame, "final_inventory", lambda bag=bag: bag)
+        monkeypatch.setattr(frame, "card_equipment", lambda s, frame=frame: 3 if frame is done else 2)
+        monkeypatch.setattr(frame, "field_equipment", lambda s: ("反重力皮靴", "光速螺旋桨") if ready else ())
+        monkeypatch.setattr(frame, "disassembly_tool", lambda: (1844, 163))
+    craft, equip = Mock(return_value=after), Mock(return_value=done)
+    monkeypatch.setattr(world.war, "_use_inventory_pair", craft)
+    monkeypatch.setattr(world.war, "_distribute_equipment", equip)
+    assert world.war._equip_firefly_allies(before, b) is (done if receiver else before)
+    if receiver:
+        craft.assert_called_once_with(before, b, "动能激发剑", knife, bits[-1])
+        equip.assert_called_once_with(after, b, core=fly, only_items=("动能激发剑",))
+    else:
+        craft.assert_not_called()
+        equip.assert_not_called()
+
+
 def test_firefly_chooses_lethal_insurance_over_real_2_2_gear_and_tokens(world):
     war = world.war
     war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]

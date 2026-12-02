@@ -11,7 +11,7 @@ import numpy as np
 import time
 from tasks.weekly.currency_wars_board import (
     Board, can_move, COSTS, DAMAGE, Equipment, EVERNIGHT, experience_purchases, ITEMS, Lineup, Move,
-    one_loss_from_exit, RECIPE_PARTS, RECIPES, SKATE_RECIPES, Slot, SPECIAL, SUPPLY_COST, Unit,
+    one_loss_from_exit, RECIPE_PARTS, RECIPES as BASE_RECIPES, SKATE_RECIPES, Slot, SPECIAL, SUPPLY_COST, Unit,
     _can_deploy_to, _copies_short, _empty, _merge_ready, _owned, _progress, BACK_LEAD, COMBO_SUPPORT,
     CORE, FIREFLY_SUSTAIN, HIGH_SUSTAIN, Offer, Point, SUSTAIN, Zone, _front_competitor, _guards_front,
     _prefers_back, DEFENSE, OPENING, SPEED, EquipmentOption,
@@ -67,6 +67,8 @@ BOARD_TYPE = Board
 EQUIPMENT_FOCUS = frozenset(("流萤", "寒鸦"))
 XUEYI_STORM = "火力风暴潮"
 XUEYI_SAW = "高周波电锯"
+KINETIC_SWORD = "动能激发剑"
+RECIPES = {**BASE_RECIPES, frozenset(("折叠小刀", "以太钻头")): KINETIC_SWORD}
 XUEYI_REPLACEMENTS = frozenset(("乱破", "波提欧"))
 BREAK_SUPPORTS = frozenset(("大丽花", "忘归人"))
 
@@ -908,6 +910,10 @@ def equipment_override(board, option, *, core, imminent, sustain):
         if deployment(board):
             return 0
         return 78 if unit.is_output else 52
+    if item == KINETIC_SWORD:
+        if option.slot.zone != "front" or item in worn:
+            return 0
+        return 120 if core else 95 if unit.name in {"雪衣", "乱破", "波提欧"} else 62 if unit.name in FIREFLY_BREAK else 0
     if item == "幻造巨铠":
         if option.slot.zone != "front" or item in worn:
             return 0
@@ -5322,11 +5328,12 @@ class FireflyExecutor(SharedExecutor):
                     recipes = [entry for entry in recipes if entry[0] != "行星钻地弹" or not entry[2]]
             # 退场返还或刚合成的前台装备可能在本轮后半段才被识别。
             # 用这一帧的主输出空格和扳手决定去向；拖放未确认时留到下一轮核对。
-            saw_core = None
+            temporary_items = {XUEYI_SAW, KINETIC_SWORD}
+            temporary_core = None
             boot_ready = (board.firefly_core_gear_ready and not board.firefly_full_set
                           and "反重力皮靴" in available_firefly_goals(bag))
-            if not boot_ready and any(name == "高周波电锯" for name, _, _ in recipes) and frame.disassembly_tool():
-                saw_core = next((s for s in board.field if s.zone == "front" and s.unit
+            if not boot_ready and any(name in temporary_items for name, _, _ in recipes) and frame.disassembly_tool():
+                temporary_core = next((s for s in board.field if s.zone == "front" and s.unit
                                  and s.unit.name == board.core and not s.blocked
                                  and frame.card_equipment(s) in (0, 1, 2)), None)
             moves = deployment(board) if recipes else ()
@@ -5337,7 +5344,7 @@ class FireflyExecutor(SharedExecutor):
             for slot in board.field:
                 if not slot.unit or slot.blocked or slot.unit.name in SPECIAL or slot.point in leaving:
                     continue
-                if slot.unit.name == board.core and slot != saw_core:
+                if slot.unit.name == board.core and slot != temporary_core:
                     continue
                 count = frame.card_equipment(slot)
                 if count not in (0, 1, 2):
@@ -5346,8 +5353,8 @@ class FireflyExecutor(SharedExecutor):
                 if len(worn) != count:
                     worn = (None,) * count
                 for name, ingredients, pair in recipes:
-                    if (slot == saw_core and name != "高周波电锯"
-                            or name == "高周波电锯" and saw_core and slot != saw_core):
+                    if (slot == temporary_core and name not in temporary_items
+                            or name == XUEYI_SAW and temporary_core and slot != temporary_core):
                         continue
                     if (bag, name, slot.point) in rejected or name in SURVIVAL_GEAR and not survival_recipient(board, slot, name):
                         continue
@@ -5368,14 +5375,14 @@ class FireflyExecutor(SharedExecutor):
                     rejected.add((bag, product))
                     continue
             before = frame.card_equipment(target)
-            if target == saw_core:
+            if target == temporary_core:
                 frame = self._distribute_equipment(frame, board, core=target, only_items=(product,))
             else:
                 frame = self._distribute_equipment(frame, board, recipient=target, only_items=(product,))
             if frame.page != Page.BOARD or frame.stage != board.stage:
                 return frame
             if frame.card_equipment(target) == before:
-                if target == saw_core:
+                if target == temporary_core:
                     return frame
                 rejected.add((frame.final_inventory(), product, target.point))
         return frame
