@@ -499,7 +499,21 @@ class Frame(common.Frame):
                 if all(11 <= b[0] - a[0] <= 24 for a, b in zip(stars, stars[1:])):
                     groups.append(stars)
         if len(groups) == 1:
-            return len(groups[0])
+            stars = groups[0]
+            if slot.zone == "front" and len(stars) == 1 and stars == components(blue):
+                cx, cy = stars[0]
+                if 5 <= abs(cx - radius) <= 14 and 13 <= cy <= 25:
+                    # 紫色连线掩住一颗蓝星时，用固定间距复核另一侧仍可见的蓝边和白芯。
+                    other = round(cx + (18 if cx < radius else -18))
+                    row = round(cy)
+                    patch = img[row-5:row+7, other-6:other+7]
+                    pr, pg, pb = patch.transpose(2, 0, 1)
+                    rim = (pb > 228) & (pg > 190) & (pb - pr > 35)
+                    core = (patch.min(axis=2) > 188) & (patch.max(axis=2) - patch.min(axis=2) < 66)
+                    beam = (pb > 174) & (pr - pg > 18) & (pb - pg > 35)
+                    if rim.sum() >= 5 and core.sum() >= 17 and beam.sum() >= 8:
+                        return 2
+            return len(stars)
         for stars in groups:
             if len(stars) >= 2 and abs((stars[0][0] + stars[-1][0]) / 2 - radius) <= 13:
                 if all(other is stars or len(other) == 1 for other in groups):

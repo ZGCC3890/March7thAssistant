@@ -3439,6 +3439,15 @@ def test_privileged_perpetual_motion_reaches_a_deployed_ultimate_user():
     assert policy.RECIPES[frozenset(("折叠小刀", "生命之花"))] == "杀红眼"
 
 
+def test_firefly_two_stars_survive_the_moving_purple_beam():
+    with Image.open(Path(__file__).with_name("fixtures") / "firefly_stars_beam.png") as strip:
+        for y in range(0, strip.height, 33):
+            image = CANVAS.copy()
+            image.paste(strip.crop((0, y, 78, y+33)), (706, 423))
+            fly = policy.Slot("front", 0, (745, 405), True)
+            assert Frame(image, ()).card_stars(fly, separate_glow=True) == 2
+
+
 def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     tile = Path(__file__).with_name("fixtures") / "firefly_kinetic_sword.png"
     image = CANVAS.copy()
