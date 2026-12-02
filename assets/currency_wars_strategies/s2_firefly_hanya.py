@@ -1465,6 +1465,34 @@ def refresh_override(board, price, refreshes, experience_price):
     return None
 
 
+def emergency_opening_pair(board, offer, offers, unit, field, active):
+    if not active or board.recent_loss < 15 or offer.cost > 2 or len(board.empty_bench) < 2:
+        return False
+    pool = {o.name: _potential_offer(board, o) for o in offers
+            if o.name != offer.name and 0 < o.cost <= 2 and board.gold >= o.cost + offer.cost}
+    reserves = {s.unit.name: s.unit for s in board.slots if s.zone == "bench" and s.unit and not s.blocked}
+    pool.update(reserves)
+    for name, partner in pool.items():
+        if name in field or name == unit.name or not any(
+                bond not in active and bond != "击破" and {name, unit.name} <= members
+                and len(field & members) == need - 2 for bond, need, members in OPENING_BONDS):
+            continue
+        additions = (unit,) if name in reserves else (unit, partner)
+        seats = dict(zip((s.point for s in board.empty_bench), additions))
+        projected = replace(board, slots=tuple(replace(s, unit=seats[s.point], occupied=True)
+                                               if s.point in seats else s for s in board.slots))
+        for _ in range(2):
+            moves = _opening_deployment(projected, _bench_candidates(projected))
+            if not moves:
+                break
+            projected = _opening_after(projected, moves)
+            deployed = {s.unit.name for s in projected.field if s.unit}
+            if ({unit.name, name} <= deployed
+                    and len(set(opening_bonds(deployed)) - {"击破"}) > len(active)):
+                return True
+    return False
+
+
 def opening_offer(board, offer, offers, unit, field, open_bench, target_sustain):
 
     name = offer.name
@@ -1484,7 +1512,8 @@ def opening_offer(board, offer, offers, unit, field, open_bench, target_sustain)
     elif (board.capacity >= 4 and current and name in board.sustain and offer.cost <= 2
           and (name == target_sustain or not any(u.name in board.sustain for u in board.units))):
         value = 119
-    elif pair:
+    elif pair or emergency_opening_pair(board, offer, offers, unit, field, active):
+        pair = True
         value = 112
     elif missing_carry and name in OPENING_CARRIES and offer.cost <= 3:
         value = 120

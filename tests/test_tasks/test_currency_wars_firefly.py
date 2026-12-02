@@ -798,6 +798,24 @@ def test_firefly_holds_support_equipment_while_filling_an_opening_slot(world, mo
     send.assert_not_called()
 
 
+def test_firefly_adds_a_second_damage_bond_after_the_real_25_hp_loss():
+    def member(zone, i, name, front, back, gear=0):
+        return slot(zone, i, policy.Unit(name, front, back, 1, equipment=gear))
+    b = board(member("front", 0, "波提欧", True, False), member("front", 1, "那刻夏", True, False),
+              member("front", 2, "绯英", True, True), slot("front", 3),
+              member("back", 0, "忘归人", False, True), member("back", 1, "白露", False, True, 1),
+              slot("back", 2), slot("back", 3), member("bench", 0, "灵砂", True, True),
+              member("bench", 1, "大丽花", True, True), *(slot("bench", i) for i in range(2, 8)),
+              stage="1-4", used=5, capacity=5, level=5, exp=(0, 20), hp=59, gold=18,
+              recent_loss=25, consecutive_losses=1, lineup=policy.LINEUP)
+    cloud = policy.Offer("云璃", 2, (330, 460), 1, False, True)
+    gui = policy.Offer("桂乃芬", 1, (600, 460), 4, True, False)
+    offers = (cloud, gui)
+    assert policy.shop_purchase(b, offers) in offers
+    assert policy.shop_purchase(replace(b, recent_loss=0, consecutive_losses=0), offers) is None
+    assert policy.shop_purchase(replace(b, gold=0), offers) is None
+
+
 def test_firefly_only_recovers_outsiders_and_replaced_duplicates():
     lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
     fly = replace(CORE, name="流萤", equipment=1)
