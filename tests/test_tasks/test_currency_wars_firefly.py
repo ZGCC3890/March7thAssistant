@@ -1512,6 +1512,11 @@ def test_survival_recipe_and_reforge_reserve_firefly_materials():
     assert plan("量产型装甲","以太钻头","以太钻头")[0]=="闪光手榴弹"
     assert surplus_for_reforge(inv("轮滑鞋","以太钻头","生命之花","光能电池"),needs_survival=True) is None
     assert surplus_for_reforge(inv("轮滑鞋","以太钻头","以太钻头","生命之花"),needs_survival=True)[1]=="以太钻头"
+    pair = inv("和平手枪","以太钻头")
+    assert surplus_for_reforge(pair, needs_survival=False, seek_second_boot=True)[1] == "以太钻头"
+    assert surplus_for_reforge(pair, needs_survival=True, seek_second_boot=True) is None
+    assert surplus_for_reforge(pair, needs_survival=False) is None
+    assert surplus_for_reforge(inv("轮滑鞋","以太钻头"), needs_survival=False, seek_second_boot=True)[1] == "以太钻头"
 
 
 @pytest.mark.parametrize("buttons, expected", [(None, Page.UNKNOWN), (((1706, 711), (1821, 711)), Page.BOARD)])

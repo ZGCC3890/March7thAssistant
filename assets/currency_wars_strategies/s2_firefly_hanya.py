@@ -794,15 +794,15 @@ def survival_recipe(inventory, board, recipients):
     return min(choices)[1:] if choices else None
 
 
-def surplus_for_reforge(inventory, *, needs_survival, seek_drill=False):
+def surplus_for_reforge(inventory, *, needs_survival, seek_drill=False, seek_second_boot=False):
     materials = [(point, n) for point, n in inventory if n in ITEMS[:8]]
     counts = Counter(n for _, n in materials)
     if seek_drill:
         if not counts["轮滑鞋"] or counts["以太钻头"]:
             return None
-    elif len(materials) < 3 or counts["轮滑鞋"] >= 3:
+    elif len(materials) < (2 if seek_second_boot else 3) or counts["轮滑鞋"] >= 3:
         return None
-    protect = {"以太钻头": 1}
+    protect = {"以太钻头": int(needs_survival or not seek_second_boot)}
     if needs_survival:
         protect.update({n: 1 for n in SURVIVAL_PARTS})
     options = [(counts[n] - protect.get(n, 0), n not in SURVIVAL_PARTS, pt, n)
@@ -5044,7 +5044,8 @@ class FireflyExecutor(SharedExecutor):
         if not frame.smelting_furnace or (board.stage, "冶金炉") in self.consumable_attempted:
             return frame
         bag = frame.final_inventory()
-        candidate = surplus_for_reforge(bag, needs_survival=not self.survival_holder)
+        seek_second_boot = (board.firefly_core_gear_ready and not board.firefly_full_set and board.stage != board.final_node)
+        candidate = surplus_for_reforge(bag, needs_survival=not self.survival_holder, seek_second_boot=seek_second_boot)
         drill_candidate = surplus_for_reforge(bag, needs_survival=not self.survival_holder, seek_drill=True)
         if not (candidate or drill_candidate):
             return frame
