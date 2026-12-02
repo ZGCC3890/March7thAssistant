@@ -1,0 +1,2987 @@
+"""货币战争入画奇航的策略、画面判定与流程模拟。"""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+import re
+import zlib
+
+import numpy as np
+from PIL import Image, ImageDraw
+import pytest
+
+from module.automation.automation import Automation
+from module.automation.input_base import begin_input_dispatch
+from module.screen.screen import Screen
+from tasks.weekly import currency_wars as task
+from tasks.weekly import currency_wars_strategy as rules
+from tasks.weekly.currency_wars_catalog import load_strategy
+
+policy = load_strategy("s2_firefly_hanya")
+from tasks.weekly import currency_wars_firefly_ui as ui
+from tasks.weekly.currency_wars_firefly_ui import Frame, Label, Page
+from utils.pause import RunStopRequested
+
+
+
+
+CANVAS = Image.new("RGB", (1920, 1080), (35, 30, 74))
+
+
+def labels(*entries):
+    return tuple(Label(text, (x, y)) for text, x, y in entries)
+
+
+def page(kind, *entries, **properties):
+    frame = Frame(CANVAS, labels(*entries))
+    frame.__dict__.update(page=kind, **properties)
+    return frame
+
+
+def enable_investment_confirm(frame):
+    x, y = frame.investment_confirm().point
+    frame.image = frame.image.copy()
+    ImageDraw.Draw(frame.image).rectangle((x - 57, y - 10, x + 57, y + 10), fill=(235, 235, 235))
+    return frame
+
+
+def slot(zone, index, unit=None, *, occupied=False):
+    return policy.Slot(zone, index, (735 + index * 140, {"front": 405, "back": 670, "bench": 910}[zone]),
+                       occupied or unit is not None, unit)
+
+
+CORE = policy.Unit("那刻夏", True, False, 2, equipment=0)
+
+
+BAILU = policy.Unit("白露", False, True, 1)
+
+
+CER = policy.Unit("刻律德菈", False, True, 1)
+
+
+FILLER = policy.Unit("瓦尔特", True, True, 1)
+
+
+EVERNIGHT = policy.Unit("长夜月", True, True, 2, output=True, equipment=0)
+
+
+def board(*slots, **kwargs):
+    defaults = dict(stage="1-3", gold=16, hp=75, used=2, capacity=3, level=3, exp=(0, 4), slots=slots)
+    return policy.Board(**(defaults | kwargs))
+
+
+@pytest.fixture
+def world(monkeypatch):
+    now = [0.0]
+    cfg = SimpleNamespace(currencywars_type="normal", currencywars_rank_difficulty="current",
+                          currencywars_fast_mode=False, currencywars_bonus_enable=False,
+                          currencywars_strategy=rules.HIGH_FIREFLY, save_timestamp=Mock(), currencywars_timestamp=1,
+                          refresh_hour=4)
+    cfg.get_value = lambda key, default=None: getattr(cfg, key, default)
+    fake_auto = Mock()
+    fake_auto.find_element.side_effect = lambda target, *args, **kwargs: tuple(
+        round(value * scale) for value, scale in zip(target[:2], (1920, 1080))
+    )
+    monkeypatch.setattr(task, "cfg", cfg)
+    monkeypatch.setattr(task, "auto", fake_auto)
+    monkeypatch.setattr(task, "get_ui_profile", lambda _: SimpleNamespace(name="pc_1080"))
+    monkeypatch.setattr(task, "pause_ctl", Mock())
+    monkeypatch.setattr(task, "Base", Mock())
+    monkeypatch.setattr(task, "save_error_screenshot", Mock())
+    monkeypatch.setattr(task, "time", SimpleNamespace(
+        monotonic=lambda: now[0], time=lambda: 1794405000, sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    ))
+    for name in ("cfg", "auto", "get_ui_profile", "time"):
+        monkeypatch.setattr(policy, name, getattr(task, name))
+    war = task.CurrencyWars()
+    assert isinstance(war, policy.RUNNER)
+    war.mode = "normal"
+    return SimpleNamespace(war=war, auto=fake_auto, cfg=cfg, now=now)
+
+
+def drive(monkeypatch, world, initial, on_click=None, after_capture=None):
+    state = SimpleNamespace(frame=initial, clicks=[], keys=[])
+    def observe(*, until=None):
+        world.war._check_budget()
+        if after_capture is not None:
+            after_capture(state)
+        world.war.frame = state.frame
+        return state.frame
+
+    def click(point, *, press_duration):
+        state.clicks.append((state.frame.page, point))
+        if on_click is not None:
+            return on_click(state, point) is not False
+        return True
+
+    monkeypatch.setattr(world.war, "_observe", observe)
+    world.auto.click_element_with_pos.side_effect = click
+    world.auto.press_key.side_effect = lambda key: state.keys.append((state.frame.page, key))
+    observe()
+    return state
+
+
+def apply_deployment(board_before, move, *, replacing_same_name=False):
+    source, target = move
+    assert policy.can_move(board_before, source, target, replacing_same_name=replacing_same_name)
+    changed = tuple(
+        replace(current, occupied=False, unit=None) if current == source
+        else replace(current, occupied=True, unit=source.unit) if current == target
+        else current for current in board_before.slots
+    )
+    used = board_before.used + (source.zone == "bench") - (target.zone == "bench")
+    return replace(board_before, slots=changed, used=used)
+
+
+def home():
+    return page(Page.HOME, ("开始货币战争", 1600, 972), ("积分", 381, 961))
+
+
+def mode(*extra):
+    return page(Page.MODES, ("标准博弈", 160, 224), ("超频博弈", 160, 420), *extra)
+
+
+def battle(auto_on):
+    return page(Page.BATTLE, auto_off=not auto_on)
+
+
+def test_firefly_highest_waits_for_the_complete_difficulty_and_keeps_rank_evidence(monkeypatch, world, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    world.cfg.currencywars_rank_difficulty = "highest"
+    world.war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    mode = ("标准博弈", 154, 884)
+    start = ("开始对局", 1682, 966)
+    flicker = page(Page.RANK, mode, start, enemy_rank=7)
+    stable = page(Page.RANK, mode, start, enemy_rank=67)
+    drive(monkeypatch, world, flicker, after_capture=lambda s: setattr(s, "frame", stable))
+    assert world.war._select_rank(flicker) is stable
+    assert len(list((tmp_path / "logs/currencywars-results").glob("*-rank.png"))) == 1
+
+
+def test_firefly_highest_refuses_fallback_when_adjustment_fails(monkeypatch, world):
+    world.cfg.currencywars_rank_difficulty = "highest"
+    world.war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    current = page(Page.RANK, ("标准博弈", 154, 884), ("返回最高职级", 1380, 960),
+                   ("开始对局", 1682, 966), enemy_rank=7)
+    state = drive(monkeypatch, world, current)
+    monkeypatch.setattr(world.war, "_select_rank", Mock(side_effect=task.CurrencyWarsActionUnready("职级未核实")))
+    with pytest.raises(task.CurrencyWarsActionUnready, match="职级未核实"):
+        world.war._launch(current, False)
+    assert not state.clicks
+
+
+@pytest.mark.parametrize(("worn", "bag", "owner", "expected"), [
+    (("反重力皮靴",), ("轮滑鞋",), "流萤", "以太钻头"),
+    (("反重力皮靴", "光速螺旋桨"), ("轮滑鞋",), "流萤", "轮滑鞋"),
+    (("反重力皮靴",), ("轮滑鞋", "以太钻头"), "流萤", "轮滑鞋"),
+    (("反重力皮靴",), ("轮滑鞋",), "乱破", "轮滑鞋"),
+])
+def test_firefly_box_selects_the_missing_propeller_material(world, monkeypatch, worn, bag, owner, expected):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=len(worn)))
+    war.last_board = board(fly, stage="2-6", lineup=war.lineup)
+    unopened = page(Page.BOARD, ("开启", 564, 953), stage="2-7")
+    choice = page(Page.CHOICE, ("轮滑鞋", 450, 530), ("以太钻头", 850, 530), choice="简易武装箱", stage="2-7")
+    detail = page(Page.DETAIL, stage="2-7")
+    monkeypatch.setattr(unopened, "final_inventory", lambda: tuple(((1820, 220 + i * 70), n) for i, n in enumerate(bag)))
+    monkeypatch.setattr(unopened, "card_equipment", lambda s: len(worn))
+    monkeypatch.setattr(war, "_open_detail", lambda *args, **kw: detail)
+    monkeypatch.setattr(detail, "employee_name", lambda **kw: owner)
+    monkeypatch.setattr(detail, "equipped_names", lambda: worn)
+    monkeypatch.setattr(war, "_return_from_equipment", lambda f: unopened)
+    drive(monkeypatch, world, unopened, lambda s, p: setattr(s, "frame", choice))
+    assert war._open_box(unopened, unopened.find("开启")) is choice
+    assert war._choice_option(choice).text == expected
+
+
+@pytest.mark.parametrize("boxes_decrease", (True, False))
+def test_firefly_opens_many_boxes_before_normal_preparation(monkeypatch, world, boxes_decrease):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    boxes = [page(Page.BOARD, stage="1-3") for _ in range(11)]
+    choice = page(Page.CHOICE, stage="1-3", choice="简易武装箱")
+    lobby = home()
+    remaining = {id(f): 10-i if boxes_decrease else 10 for i, f in enumerate(boxes)}
+    monkeypatch.setattr(war, "_box_count", lambda f: remaining[id(f)])
+    next_frame = iter([f for board_frame in boxes[1:] for f in (choice, board_frame)] + [lobby])
+    monkeypatch.setattr(war, "_play_step", lambda f: next(next_frame))
+    fallback = Mock(return_value=lobby)
+    monkeypatch.setattr(war, "_advance_existing_team", fallback)
+    assert war._play(boxes[0]) is lobby
+    assert war.preparation_progress == (10 if boxes_decrease else 0)
+    assert fallback.call_count == (0 if boxes_decrease else 1)
+
+
+def test_firefly_white_silver_investment_reads_three_free_redraws_and_stops_on_usable_card(monkeypatch, world):
+    world.war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    common = (("节省工位", 960, 490), ("只有3个备战席位置。", 960, 535), ("刷新次数3", 976, 856),
+              ("公司军火更新·银", 1460, 490), ("背包装备变为其他装备。", 1460, 535), ("刷新次数3", 1477, 856))
+    def catalog(quota, name, effect):
+        return page(Page.CHOICE, *common, (name, 460, 490), (effect, 460, 535),
+                    (f"刷新次数{quota}", 477, 856), choice="请选择投资策略")
+    before = catalog(3, "先亏后盈", "损失10点小队生命值。")
+    second = catalog(2, "长线空头", "获得金币。")
+    third = catalog(1, "正能量", "我方小队恢复能量。")
+    following = iter((second, third))
+    state = drive(monkeypatch, world, before, lambda s, _: setattr(s, "frame", next(following)))
+    assert world.war._refresh_unusable_investments(before) is third
+    assert world.war._choice_option(third).text == "正能量"
+    assert state.clicks == [(Page.CHOICE, (389, 856))] * 2
+
+
+SPARKLE = policy.Unit("花火", True, False, 1)
+
+
+SUNDAY = policy.Unit("星期日", True, True, 1)
+
+
+def settle_deployment(current):
+    """按部署方案逐步执行，直到不再有移动。"""
+    for _ in range(6):
+        moves = policy.deployment(current)
+        if not moves:
+            return current
+        for move in moves:
+            current = apply_deployment(current, move)
+    raise AssertionError("部署没有收敛")
+
+
+def test_firefly_supply_reads_character_and_equipment_for_each_card(world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    xs = ui.SUPPLY_CENTERS[:3]
+    names = ("白露", "流萤", "寒鸦")
+    items = ("反重力皮靴", "生命之花", "轮滑鞋")
+    words = [(name, x, 566) for x, name in zip(xs, names)] + [(item, x, 698) for x, item in zip(xs, items)]
+    frame = Frame(CANVAS, labels(*words))
+    war.supply_layout = xs
+    assert [label.text for label in war._firefly_supply(frame)] == ["寒鸦", "流萤", "白露"]
+    war.last_board = board(slot("front", 0, policy.Unit("流萤", True, False, 2)),
+                           slot("back", 0, policy.Unit("寒鸦", False, True, 1)), lineup=war.lineup)
+    assert [label.text for label in war._firefly_supply(frame)] == ["寒鸦", "白露", "流萤"]
+
+
+@pytest.mark.parametrize("fresh_resume", (True, False))
+def test_firefly_third_supply_sixth_break_before_equipped_duplicate(world, fresh_resume):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.supply_stage = "3-3"
+    xs = war.supply_layout = ui.SUPPLY_CENTERS[:2]
+    words = [("大丽花", xs[0], 566), ("雪衣", xs[1], 566),
+             ("反重力皮靴", xs[0], 698), ("反螺旋舞步", xs[1], 698)]
+    frame = Frame(CANVAS, labels(*words))
+    if not fresh_resume:
+        war.last_board = board(*(slot("front" if i < 3 else "back", i, replace(CORE, name=n))
+                                 for i, n in enumerate(("流萤", "波提欧", "大丽花", "乱破", "忘归人"))),
+                               stage="3-2", lineup=war.lineup)
+    assert war._firefly_supply(frame)[0].text == "雪衣"
+
+
+def test_firefly_secures_own_boots_and_propeller_slot_before_hanya():
+    Equipment, EquipmentOption, equipment_order = policy.Equipment, policy.EquipmentOption, policy.equipment_order
+    firefly = slot("front", 0, policy.Unit("流萤", True, False, 2))
+    hanya = slot("back", 0, policy.Unit("寒鸦", False, True, 1))
+    state = board(firefly, hanya, lineup=rules.LINEUPS[rules.HIGH_FIREFLY], final_node="3-7")
+    boots = Equipment("反重力皮靴")
+    choices = EquipmentOption(firefly, boots, ()), EquipmentOption(hanya, boots, ("反重力皮靴",))
+    assert equipment_order(state, choices)[0] == choices[0]
+    geared = replace(choices[0], worn=("光速螺旋桨",))
+    assert equipment_order(state, (geared, choices[1]))[0] == geared
+    second = replace(choices[0], worn=("光速螺旋桨", "反重力皮靴"))
+    assert equipment_order(state, (second, choices[1]))[0] == second
+    prop = EquipmentOption(firefly, Equipment("光速螺旋桨"), ())
+    assert equipment_order(state, (prop, choices[0]))[0] == choices[0]
+    assert equipment_order(state, (replace(prop, worn=("反重力皮靴",)),
+                                  replace(choices[0], worn=("反重力皮靴",))))[0].action == prop.action
+    shoes_recipe = EquipmentOption(firefly, Equipment("星航履", ("光能电池", "轮滑鞋")), ())
+    assert not equipment_order(state, (shoes_recipe,))
+    full_boots = replace(choices[0], worn=("反重力皮靴", "反重力皮靴"))
+    assert not equipment_order(state, (full_boots, choices[1]))
+    assert equipment_order(replace(state, firefly_core_gear_ready=True), (full_boots, choices[1])) == (choices[1],)
+    frame = Frame(CANVAS, labels(("增幅", 420, 430), ("前台强度提高", 420, 520),
+                                 ("破阵", 1500, 430), ("击破效率提高", 1500, 520)))
+    assert frame.halo_effect()[1] == 0 and frame.halo_effect(break_dps=True)[1] == 1
+
+
+def test_firefly_spends_on_a_playable_level_before_paid_searches():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    unit = policy.Unit("流萤", True, False, 1)
+    state = board(slot("front", 0, unit), slot("back", 0, policy.Unit("忘归人", True, True, 1)), slot("front", 1),
+                  slot("bench", 0, FILLER), slot("bench", 1, unit), slot("bench", 2), slot("bench", 3),
+                  lineup=lineup, stage="1-2", used=2, capacity=2, gold=16, exp=(2, 6), final_node="3-7")
+    assert policy.should_buy_exp(state, 4)
+    assert not policy.should_refresh(state, 2, 0, experience_price=4)
+    assert policy.should_refresh(state, 0, 0, experience_price=4)
+    waiting = replace(state, stage="1-8", level=5, exp=(0, 40), hp=54, gold=14)
+    assert not policy.should_refresh(waiting, 2, 0, experience_price=4)
+    assert policy.should_refresh(replace(waiting, gold=26), 2, 2, experience_price=4)
+    assert not policy.should_refresh(replace(waiting, gold=3), 2, 0, experience_price=4)
+    no_pair = replace(waiting, slots=tuple(s for s in waiting.slots if s.zone != "bench" or s.index != 1))
+    assert not policy.should_refresh(no_pair, 2, 0, experience_price=4)
+    assert policy.should_refresh(replace(no_pair, hp=26, recent_loss=28), 2, 0, experience_price=4)
+
+
+def test_firefly_healthy_opening_spends_rolls_at_first_boss_or_after_a_loss():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    boothill = slot("front", 0, replace(CORE, name="波提欧"))
+    fugue = slot("back", 0, replace(CER, name="忘归人", stars=1, equipment=0))
+    state = board(boothill, fugue, slot("bench", 0), slot("bench", 1), lineup=lineup,
+                  stage="1-3", used=2, capacity=2, level=4, hp=84, gold=32)
+    assert not policy.should_refresh(state, 2, 0)
+    assert not policy.should_refresh(replace(state, gold=65), 2, 0)
+    pressured = replace(state, hp=73, stage="1-4", recent_loss=11)
+    assert policy.should_refresh(pressured, 2, 1)
+    assert not policy.should_refresh(pressured, 2, 2)
+    for boss in ("1-6", "1-9"):
+        b = replace(state, stage=boss, first_boss=boss)
+        assert policy.should_refresh(b, 2, 6)
+        assert not policy.should_refresh(replace(b, gold=3), 2, 6)
+        fly = replace(boothill, unit=replace(CORE, name="流萤"))
+        assert not policy.should_refresh(replace(b, slots=(fly, *b.slots[1:])), 2, 6)
+
+
+def test_firefly_keeps_healer_when_xueyi_replaces_boothill_at_59_hp():
+    names = ("流萤", "大丽花", "波提欧", "花火", "灵砂", "乱破", "忘归人", "寒鸦")
+    team = [slot("front" if i < 4 else "back", i % 4,
+                 policy.Unit(name, i < 4, i >= 4 or name == "大丽花", 2 if name in {"流萤", "大丽花", "波提欧", "乱破", "忘归人"} else 1,
+                             output=name == "流萤", equipment=1 if name == "寒鸦" else 0))
+            for i, name in enumerate(names)]
+    xueyi = slot("bench", 0, policy.Unit("雪衣", True, False, 1, equipment=1))
+    state = board(*team, slot("back", 4), xueyi, slot("bench", 1), slot("bench", 2),
+                  used=8, capacity=8, stage="3-4", hp=59, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    moves = policy.deployment(state)
+    assert moves and moves[-1][0] == xueyi
+    assert all(src.unit.name != "灵砂" for src, dst in moves if dst.zone == "bench")
+    assert any(src.unit.name == "波提欧" and dst.zone == "bench" for src, dst in moves)
+
+
+def test_firefly_boothill_gives_his_seat_to_jade_at_full_population():
+    names = ("流萤", "花火", "雪衣", "波提欧", "大丽花", "忘归人", "乱破", "灵砂")
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    team = [slot("front" if i < 4 else "back", i % 4,
+                 policy.Unit(name, i < 4 or name == "大丽花", i >= 4, 2 if name in {"流萤","大丽花"} else 1,
+                             output=name == "流萤", equipment=0)) for i, name in enumerate(names)]
+    jade = slot("bench", 0, policy.Unit("翡翠", False, True, 1, equipment=0))
+    b = board(*team, slot("back", 4), jade, slot("bench", 1), slot("bench", 2),
+              used=8, capacity=8, stage="3-1", hp=31, lineup=lineup)
+    moves = policy.deployment(b)
+    assert moves[0][0].unit.name == "波提欧" and moves[-1][0] == jade
+    expanded = replace(b, capacity=9)
+    assert any(src == jade and dest.zone == "back" for src, dest in policy.deployment(expanded))
+
+
+def test_firefly_final_levels_before_paid_rerolls_then_uses_remaining_gold():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = policy.Unit("流萤", True, False, 2, True)
+    state = board(slot("front", 0, fly), slot("back", 0, BAILU), slot("front", 1), slot("bench", 0, FILLER),
+                  slot("bench", 1), slot("bench", 2), lineup=lineup, stage="3-7", final_node="3-7",
+                  used=2, capacity=2, hp=3, gold=47, level=7, exp=(44, 52))
+    assert policy.should_buy_exp(state, 4)
+    assert not policy.should_refresh(state, 2, 0, experience_price=4)
+    leveled = replace(state, gold=21, level=8, exp=(0, 72))
+    assert policy.should_refresh(leveled, 2, 8, experience_price=4)
+    assert policy.should_refresh(replace(leveled, gold=4), 2, 24, experience_price=4)
+    assert policy.should_refresh(replace(leveled, gold=2), 2, 25, experience_price=4)
+    assert not policy.should_refresh(replace(leveled, gold=1), 2, 26, experience_price=4)
+
+
+def test_firefly_transition_keeps_gold_when_a_new_seat_would_be_empty():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=1))
+    state = board(fly, slot("back", 0, BAILU), slot("front", 1), slot("bench", 0), slot("bench", 1),
+                  lineup=lineup, stage="1-3", hp=84, used=2, capacity=2, level=4, gold=32, exp=(0, 6))
+    assert not policy.should_buy_exp(state, 4)
+    without_break = replace(state, slots=(*state.slots, slot("bench", 2, FILLER)),
+                            stage="1-9", level=6, hp=49, gold=65, exp=(4, 40))
+    assert not policy.should_buy_exp(without_break, 4)
+    with_dahlia = replace(without_break, slots=(*without_break.slots, slot("bench", 3, replace(CER, name="大丽花"))),
+                          gold=66)
+    assert not policy.should_buy_exp(with_dahlia, 4)
+    lacking_core = replace(state, stage="2-5", level=7, hp=38, gold=65)
+    assert not policy.should_refresh(lacking_core, 2, 3)
+    assert policy.should_buy_exp(lacking_core, 4)
+
+
+def test_firefly_final_places_last_component_before_unknown_in_last_slot(monkeypatch, world):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=2))
+    b = board(fly, stage="3-7", final_node="3-7", used=1, capacity=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    before, after = (page(Page.BOARD, stage=b.stage, capacity=(1, 1), gold=1) for _ in range(2))
+    point = (1844, 248)
+    unknown = ((1844, 325), None)
+    for frame in (before, after):
+        monkeypatch.setattr(frame, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(frame, "slot_portrait_matches", lambda *_: True)
+    monkeypatch.setattr(before, "card_equipment", lambda _: 2)
+    monkeypatch.setattr(after, "card_equipment", lambda _: 3)
+    monkeypatch.setattr(before, "final_inventory", lambda: ((point, "折叠小刀"), unknown))
+    monkeypatch.setattr(after, "final_inventory", lambda: (unknown,))
+    state = drive(monkeypatch, world, before)
+    world.auto.drag_mouse.side_effect = lambda *_args, **_kwargs: setattr(state, "frame", after)
+    assert world.war._distribute_final_inventory(before, b) is after
+    world.auto.drag_mouse.assert_called_once()
+
+
+@pytest.mark.parametrize(("name", "worn", "has_icon", "accepted"),
+                         ((None, 1, True, True), (None, 0, False, False),
+                          ("随便骰子", 0, True, True), ("随便骰子", 1, True, False)))
+def test_firefly_final_verifies_unknown_icons_and_dice_slots(monkeypatch, world, name, worn, has_icon, accepted):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=worn))
+    b = board(fly, stage="3-7", final_node="3-7", used=1, capacity=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    before, after = (page(Page.BOARD, stage=b.stage, capacity=(1, 1), gold=0) for _ in range(2))
+    point = (1844, 248)
+    if has_icon:
+        before.image = before.image.copy()
+        ImageDraw.Draw(before.image).rectangle((1826, 230, 1844, 246), fill=(230, 130, 20))
+    for frame in (before, after):
+        monkeypatch.setattr(frame, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(frame, "slot_portrait_matches", lambda *_: True)
+    monkeypatch.setattr(before, "card_equipment", lambda _: worn)
+    monkeypatch.setattr(after, "card_equipment", lambda _: worn + 1)
+    monkeypatch.setattr(before, "final_inventory", lambda: ((point, name),))
+    monkeypatch.setattr(after, "final_inventory", lambda: ())
+    state = drive(monkeypatch, world, before)
+    world.auto.drag_mouse.side_effect = lambda *_a, **_k: setattr(state, "frame", after)
+    assert world.war._distribute_final_inventory(before, b) is (after if accepted else before)
+    assert world.auto.drag_mouse.call_count == int(accepted)
+
+
+def test_firefly_final_can_start_a_two_card_upgrade_on_field():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = replace(CORE, name="流萤")
+    fugue = replace(CER, name="忘归人", stars=1, equipment=0)
+    state = board(slot("front", 0, fly), slot("back", 0, fugue), slot("bench", 0), slot("bench", 1),
+                  lineup=lineup, stage="3-7", final_node="3-7", used=2, capacity=2, hp=3, gold=12, level=8)
+    offer = policy.Offer("忘归人", 1, (0, 0), 0)
+    assert policy.shop_purchase(state, (offer,)) == offer
+    assert policy.shop_purchase(replace(state, gold=1), (offer,)) is None
+    fly_offer = replace(offer, name="流萤", cost=2)
+    assert policy.shop_purchase(state, (fly_offer,)) == fly_offer
+
+
+def test_firefly_full_team_keeps_fugue_in_the_back():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    firefly = slot("front", 0, policy.Unit("流萤", True, False, 2, True))
+    fugue = slot("back", 0, policy.Unit("忘归人", True, True, 1))
+    state = board(firefly, slot("front", 1), fugue, slot("back", 1), slot("bench", 0),
+                  lineup=lineup, used=2, capacity=2, stage="1-9")
+    assert not policy.deployment(state)
+
+
+def test_firefly_free_market_precedes_generic_equipment_environment(world):
+    world.war.default_strategy = False
+    world.war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    frame = page(Page.CHOICE, ("火药味", 460, 393), ("获得简易武装箱", 460, 483),
+                 ("自由市场", 960, 393), ("获得简易装备时转换为集装箱", 960, 483),
+                 ("连击概念股", 1460, 393), ("获得连击角色", 1460, 483), choice="投资环境")
+    assert world.war._choice_option(frame).text == "自由市场"
+
+
+def test_firefly_compares_a_known_opening_with_a_random_environment(world):
+    world.war.default_strategy = False
+    world.war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    frame = page(Page.CHOICE, ("人才储备", 460, 393), ("开局补给替换为3个随机3费角色", 460, 483),
+                 ("蓝海", 960, 393), ("随机投资环境，额外获得6金币", 960, 483),
+                 ("群攻概念股", 1460, 393), ("获得群攻角色和初始简易装备", 1460, 483), choice="投资环境")
+    assert world.war._choice_option(frame).text == "群攻概念股"
+
+
+def test_firefly_halo_checks_which_employee_can_trigger_action_advance():
+    frame = Frame(CANVAS, labels(("强化激素", 420, 430), ("该角色使我方角色行动提前后获得40%伤害增幅", 420, 520),
+                                 ("虚弱猎手", 1500, 430), ("该角色在场时敌人造成的伤害降低", 1500, 520)))
+    boothill = policy.Unit("波提欧", True, False, 2)
+    assert frame.halo_effect(firefly_holder=boothill)[2].text == "虚弱猎手"
+    only_stimulant = Frame(CANVAS, labels(("强化激素", 420, 430), ("该角色使我方角色行动提前后获得40%伤害增幅", 420, 520)))
+    assert only_stimulant.halo_effect(firefly_holder=boothill) is None
+    assert only_stimulant.halo_effect(firefly_holder=replace(boothill, name="花火"))[2].text == "强化激素"
+    fly = replace(boothill, name="流萤")
+    stars = Frame(CANVAS, labels(("双数跃迁", 420, 430), ("2费角色进入战斗前临时升至3星", 420, 520),
+                                 ("前台专家", 1500, 430), ("获得40%前台强度", 1500, 520)))
+    assert stars.halo_effect(firefly_holder=fly, break_dps=True)[2].text == "双数跃迁"
+    assert stars.halo_effect(firefly_holder=replace(fly, stars=3), break_dps=True)[2].text == "前台专家"
+
+
+@pytest.mark.parametrize("failure,retry", [(task.CurrencyWarsReadTimeout, True), (task.CurrencyWarsReceiptTimeout, False)])
+def test_firefly_rechecks_equipment_navigation_once_after_read_failure(world, monkeypatch, failure, retry):
+    war = world.war
+    team = board(lineup=rules.LINEUPS[rules.HIGH_FIREFLY], stage="3-2")
+    current = page(Page.BOARD, stage=team.stage)
+    attempt = Mock(side_effect=failure("装备推荐层未就绪"))
+    monkeypatch.setattr(war, "_equip_board", attempt)
+    monkeypatch.setattr(war, "_recover_equipment_menu", lambda stage: current)
+    if retry:
+        with pytest.raises(task.CurrencyWarsEquipmentReplan):
+            war._equip(current, team)
+    assert war._equip(current, team) is current
+    assert war._equip(current, team) is current
+    assert attempt.call_count == 1 + int(retry)
+
+
+def test_firefly_last_copy_with_one_hp_and_a_full_bench():
+    fly = policy.Unit("流萤", True, False, 2, True)
+    one = replace(fly, stars=1)
+    group = (slot("front", 0, fly), slot("front", 1, FILLER), slot("back", 0, BAILU),
+             slot("bench", 0, fly), slot("bench", 1, one), slot("bench", 2, one))
+    state = board(*group, lineup=rules.LINEUPS[rules.HIGH_FIREFLY], stage="3-5", gold=5, hp=1,
+                  level=8, capacity=3, used=3, exp=(6, 72))
+    assert policy.should_refresh(state, 2, 3, experience_price=4)
+    assert not policy.should_refresh(replace(state, gold=3), 2, 3, experience_price=4)
+    offer = policy.Offer("流萤", 2, (400, 480), 0)
+    assert policy.shop_purchase(replace(state, gold=3), (offer,), experience_price=4) == offer
+    seven = replace(state, stage="3-1", level=7, exp=(0, 52), gold=59, hp=32,
+                    slots=(*group[:-1], slot("bench", 2)))
+    assert policy.should_buy_exp(seven, 4)
+    assert not policy.should_refresh(seven, 2, 0, experience_price=4)
+
+
+def test_firefly_replaces_combo_with_dahlia_at_full_capacity():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = policy.Unit("流萤", True, False, 2, True)
+    hanya = policy.Unit("寒鸦", False, True, 2)
+    dahlia = policy.Unit("大丽花", True, True, 1, True)
+    state = board(slot("front", 0, fly), slot("back", 0, CER), slot("back", 1, BAILU),
+                  slot("back", 2, hanya), slot("bench", 0, dahlia), slot("bench", 1),
+                  lineup=lineup, stage="2-5", used=4, capacity=4)
+    assert not policy.search_settled(state)
+    moves = policy.deployment(state)
+    assert moves[-1][0].unit == dahlia
+    assert moves[0][0].unit.name in {"刻律德菈", "白露"}
+    field = tuple(replace(s, unit=dahlia) if s == moves[0][0] else s for s in state.slots)
+    assert policy.search_settled(replace(state, slots=field))
+    assert not policy.search_settled(replace(state, slots=field, capacity=6))
+
+
+def test_firefly_buys_second_break_before_combo_support():
+    state = board(slot("front", 0, policy.Unit("流萤", True, False, 2)),
+                  slot("back", 0, BAILU), slot("bench", 0), slot("bench", 1),
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY], used=2, capacity=2)
+    offers = tuple(policy.Offer(n, c, (0, 0), i) for i, (n, c) in
+                   enumerate((("寒鸦", 4), ("波提欧", 1), ("刻律德菈", 1))))
+    assert policy.shop_purchase(state, offers) == offers[1]
+
+
+def test_firefly_keeps_last_sustain_and_core_while_adding_dahlia():
+    fly = policy.Unit("流萤", True, False, 2, True)
+    dahlia = policy.Unit("大丽花", True, True, 1, True)
+    state = board(slot("front", 0, fly), slot("front", 1), slot("back", 0, CER),
+                  slot("back", 1, BAILU), slot("bench", 0, dahlia), slot("bench", 1),
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY], used=3, capacity=3, hp=13)
+    moves = policy.deployment(state)
+    assert moves[0][0].unit == CER
+    assert moves[-1][0].unit == dahlia
+
+
+def test_firefly_restores_sustain_without_breaking_active_bond():
+    fly = policy.Unit("流萤", True, False, 2, True)
+    fugue = policy.Unit("忘归人", True, True, 1)
+    state = board(slot("front", 0, fly), slot("back", 0, fugue), slot("back", 1, CER),
+                  slot("bench", 0, BAILU), slot("bench", 1),
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY], used=3, capacity=3, hp=13)
+    moves = policy.deployment(state)
+    assert moves[0][0].unit == CER and moves[-1][0].unit == BAILU
+
+
+def test_firefly_late_supports_follow_four_break_and_eight_capacity():
+    units = (policy.Unit("流萤", True, False, 2), policy.Unit("波提欧", True, False, 2),
+             policy.Unit("忘归人", True, True, 2), policy.Unit("大丽花", True, True, 2))
+    state = board(*(slot("front", i, u) for i, u in enumerate(units[:2])),
+                  *(slot("back", i, u) for i, u in enumerate(units[2:])),
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY], capacity=8)
+    blade = policy.Unit("千冶·刃", False, True, 1)
+    hanya = policy.Unit("寒鸦", False, True, 1)
+    assert policy.slot_priority(state, blade, "back") > policy.slot_priority(state, hanya, "back")
+    early = replace(state, capacity=6)
+    assert policy.slot_priority(early, blade, "back") < policy.slot_priority(early, hanya, "back")
+
+
+def test_firefly_reward_advances_before_shop_exp_or_equipment(world, monkeypatch):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.pointer_parked_stage = "2-6"
+    war.shop_catalog = task.ShopCatalog("2-6", (), 0, 0)
+    f = page(Page.BOARD, ("奖励", 1228, 91), stage="2-6")
+    monkeypatch.setattr(war, "_settle_board", lambda frame: frame)
+    monkeypatch.setattr(f, "halo_preview", lambda: False)
+    final = page(Page.BATTLE, stage="2-6")
+    advance = Mock(return_value=final)
+    monkeypatch.setattr(war, "_advance_ready_team", advance)
+    for method in ("_collect_preparation_rewards", "_shop", "_buy_exp", "_equip", "_reclaim_bench_gear"):
+        monkeypatch.setattr(war, method, Mock(side_effect=AssertionError(method)))
+    checked = board(slot("front", 0, CORE), slot("back", 0, BAILU), stage="2-6", lineup=war.lineup)
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, checked))
+    assert war._prepare(f) is final
+    advance.assert_called_once_with(f, reward=True)
+
+
+def test_refit_keeps_last_slot_for_craftable_second_boot(monkeypatch, world):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=2))
+    b = board(fly, used=1, capacity=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    f = page(Page.BOARD, stage=b.stage)
+    monkeypatch.setattr(f, "slot_occupied", lambda _: True)
+    monkeypatch.setattr(f, "card_equipment", lambda _: 2)
+    monkeypatch.setattr(f, "final_inventory", lambda: (((1844, 248), "星航履"),
+                                                       ((1844, 325), "轮滑鞋"), ((1844, 402), "轮滑鞋")))
+    assert world.war._distribute_equipment(f, b, core=fly, worn_names=("光速螺旋桨", "反重力皮靴"),
+                                           allow_filler=False) is f
+    world.auto.drag_mouse.assert_not_called()
+
+
+def test_firefly_refit_compares_every_possible_unread_equipment_slot():
+    firefly_refit_improves = policy.firefly_refit_improves
+    goal = {"反重力皮靴"}
+    assert firefly_refit_improves(("光速螺旋桨", "星航履", None), goal)
+    assert not firefly_refit_improves(("光速螺旋桨", "反重力皮靴", None), goal)
+    assert not firefly_refit_improves((None, None, None), goal)
+
+
+def test_firefly_saves_skates_while_transition_units_hold_the_board():
+    Equipment, EquipmentOption, equipment_order = policy.Equipment, policy.EquipmentOption, policy.equipment_order
+    supporter = slot("back", 0, CER)
+    b = board(slot("front", 0, CORE), supporter, lineup=rules.LINEUPS[rules.HIGH_FIREFLY], final_node="3-7")
+    craft = EquipmentOption(supporter, Equipment("电磁弹射器", ("和平手枪", "轮滑鞋")), ())
+    finished_boot = EquipmentOption(supporter, Equipment("反重力皮靴"), ())
+    finished_other = EquipmentOption(supporter, Equipment("电磁弹射器"), ())
+    assert equipment_order(b, (craft, finished_boot, finished_other)) == (finished_other,)
+    assert not equipment_order(replace(b, stage="3-7"), (craft,))
+
+
+@pytest.mark.parametrize("healer_on_field", (False, True))
+def test_firefly_opening_fields_dot_and_redeploys_bench_healer_at_one_seven(healer_on_field):
+    kafka = policy.Unit("卡芙卡", True, False, 1, output=True)
+    swan = policy.Unit("黑天鹅", False, True, 1)
+    gui = policy.Unit("桂乃芬", False, True, 1)
+    on_field, reserve = (BAILU, gui) if healer_on_field else (gui, BAILU)
+    current = board(slot("front", 0, kafka), slot("back", 0, swan), slot("back", 1, on_field),
+                    slot("bench", 0, reserve), slot("bench", 1), used=3, capacity=3, stage="1-6",
+                    lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    opening = settle_deployment(current)
+    names = {s.unit.name for s in opening.field}
+    assert "持续伤害" in policy.opening_bonds(names)
+    assert names.isdisjoint(opening.sustain)
+    assert any(s.zone == "bench" and s.unit == BAILU for s in opening.slots)
+    encounter = settle_deployment(replace(opening, stage="1-7"))
+    assert any(s.unit == BAILU for s in encounter.field)
+
+
+@pytest.mark.parametrize("support", ("忘归人", "大丽花"))
+def test_two_star_firefly_keeps_break_support_and_both_opening_damage_bonds(support):
+    current = board(slot("front", 0, replace(FILLER, name="灵砂")),
+                    slot("front", 1, replace(FILLER, name="桂乃芬")),
+                    slot("front", 2, replace(CORE, name="波提欧", stars=1)),
+                    slot("front", 3, replace(CORE, name="流萤")),
+                    slot("back", 0, FILLER), slot("back", 1),
+                    slot("bench", 0, replace(CER, name=support)), slot("bench", 1),
+                    used=5, capacity=5, stage="1-7", hp=59, consecutive_losses=3,
+                    lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    final = settle_deployment(current)
+    field = {s.unit.name for s in final.field}
+    assert {"流萤", support, "灵砂"} <= field
+    assert {"群攻", "仙舟舰队", "击破"} <= set(policy.opening_bonds(field))
+    assert any(s.zone == "front" and s.unit.name == "流萤" for s in final.field)
+
+
+def test_firefly_only_recovers_outsiders_and_replaced_duplicates():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = replace(CORE, name="流萤", equipment=1)
+    upgraded = replace(CORE, name="大丽花", stars=2, equipment=2)
+    sunday = slot("bench", 0, replace(SUNDAY, equipment=2))
+    spare = slot("bench", 1, replace(upgraded, stars=1, equipment=1))
+    protected = [replace(fly, stars=1), replace(BAILU, equipment=2), upgraded,
+                 replace(FILLER, name="叽米", equipment=2), replace(FILLER, equipment=None)]
+    b = board(slot("front", 0, fly), slot("back", 0, upgraded), spare, sunday,
+              *(slot("bench", i + 2, u) for i, u in enumerate(protected)),
+              replace(sunday, blocked=True), lineup=lineup, capacity=2)
+    assert policy.retired_gear_holders(b) == (sunday, spare)
+    assert not policy.retired_gear_holders(replace(b, used=1))
+    assert not policy.retired_gear_holders(replace(b, lineup=rules.LINEUPS[rules.HIGH_ANAXA]))
+
+
+@pytest.mark.parametrize(("name", "worn", "retained"), [("星期日", 1, 0), ("赛飞儿", 2, 1)])
+def test_firefly_wrench_reclaims_only_detachable_gear_from_bench(monkeypatch, world, name, worn, retained):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.equipment_focus = frozenset(("流萤", "寒鸦"))
+    holder = slot("bench", 0, replace(SUNDAY, name=name, equipment=worn))
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=2))
+    b = board(fly, holder, stage="3-2", used=1, capacity=1, lineup=war.lineup)
+    before, after = (page(Page.BOARD, stage=b.stage, capacity=(1, 1)) for _ in range(2))
+    tool = (1844, 163)
+    for frame in (before, after):
+        monkeypatch.setattr(frame, "disassembly_tool", lambda: tool)
+        monkeypatch.setattr(frame, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(frame, "slot_portrait_matches", lambda *_: True)
+        monkeypatch.setattr(frame, "card_stars", lambda s, **_: s.unit.stars)
+    monkeypatch.setattr(before, "inventory_items", lambda: ())
+    monkeypatch.setattr(after, "inventory_items", lambda: ((1844, 248),))
+    monkeypatch.setattr(before, "card_equipment", lambda s: s.unit.equipment)
+    monkeypatch.setattr(after, "card_equipment", lambda s: retained if s == holder else s.unit.equipment)
+    state = drive(monkeypatch, world, before)
+    world.auto.drag_mouse.side_effect = lambda *_args, **_kwargs: setattr(state, "frame", after)
+    if retained:
+        coin_only = replace(holder, unit=replace(holder.unit, equipment=retained))
+        assert war._reclaim_bench_gear(before, replace(b, slots=(fly, coin_only))) is before
+        world.auto.drag_mouse.assert_not_called()
+    full = replace(fly, unit=replace(fly.unit, equipment=3))
+    assert war._reclaim_bench_gear(before, replace(b, slots=(full, holder))) is before
+    world.auto.drag_mouse.assert_not_called()
+    assert war._reclaim_bench_gear(before, b) is after
+    assert war._reclaim_bench_gear(after, b) is after
+    world.auto.drag_mouse.assert_called_once()
+
+
+def test_firefly_level_six_natural_copies_and_savings_for_last_pair():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = policy.Unit("流萤", True, False, 2, True)
+    fugue = policy.Unit("忘归人", True, True, 2)
+    state = board(slot("front", 0, fly), slot("back", 0, fugue), slot("bench", 0, fly),
+                  slot("bench", 1, replace(fly, stars=1)), slot("bench", 2), slot("bench", 3),
+                  lineup=lineup, stage="2-4", level=6, gold=34, hp=80, used=2, capacity=2)
+    offer = policy.Offer("流萤", 2, (900, 800), 0)
+    assert policy.shop_purchase(state, (offer,)) == offer
+    assert not policy.should_refresh(state, 2, 0)
+    assert policy.should_refresh(replace(state, gold=54), 2, 0)  # 自然货架缺生存，有预算时补战力
+    assert not policy.should_refresh(state, 2, 4)
+    assert not policy.should_refresh(replace(state, gold=33), 2, 0)
+    assert policy.shop_purchase(replace(state, gold=2), (offer,)) == offer
+    assert not policy.should_refresh(replace(state, slots=tuple(s for s in state.slots
+                                   if s.zone != "bench" or s.index != 1)), 2, 0)
+
+
+def test_plane_two_levels_even_after_natural_seventh_firefly_copy():
+    fly = replace(CORE, name="流萤", stars=2)
+    field = (slot("front", 0, fly), slot("front", 1, replace(FILLER, name="波提欧")),
+             slot("front", 2, replace(FILLER, name="花火")), slot("back", 0, BAILU),
+             slot("back", 1, replace(CER, name="忘归人")), slot("back", 2, replace(CER, name="大丽花")))
+    seats = (*field, slot("back", 3), slot("bench", 0, fly), slot("bench", 1), slot("bench", 2))
+    state = board(*seats, stage="2-4", level=6, used=6, capacity=6, exp=(20, 40),
+                  gold=70, hp=80, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.should_buy_exp(state, 4)
+    assert not policy.should_buy_exp(replace(state, gold=19), 4)
+    assert not policy.should_refresh(replace(state, gold=19), 2, 0, experience_price=4)
+    assert policy.should_refresh(replace(state, gold=19), 0, 0, experience_price=4)
+    assert policy.should_buy_exp(replace(state, recent_loss=10), 4)
+    assert policy.should_buy_exp(replace(state, slots=(*seats[:-1], slot("bench", 2, occupied=True))), 4)
+    offer = policy.Offer("流萤", 2, (900, 800), 0)
+    assert policy.shop_purchase(state, (offer,), experience_price=4) == offer
+
+    close = replace(state, slots=(*seats[:-2], slot("bench", 1, replace(fly, stars=1)),
+                                  slot("bench", 2), slot("bench", 3)))
+    assert policy.should_buy_exp(close, 4)
+    assert not policy.should_refresh(replace(close, gold=54), 2, 0, experience_price=4)
+    assert not policy.should_refresh(replace(close, gold=53), 2, 0, experience_price=4)
+
+
+@pytest.mark.parametrize(("kind", "icon"), (("员工投影仪", "projector"), ("完美投影仪", "projector2"), ("好运令牌", "token")))
+def test_firefly_consumable_inventory_icons(kind, icon):
+    image = CANVAS.copy()
+    glyph = Image.open(f"assets/images/share/aglaea/{icon}.png")
+    image.paste(glyph, (1745, 143))
+    assert Frame(image, ()).firefly_consumables == {kind: (1745 + glyph.width // 2, 143 + glyph.height // 2)}
+    assert not Frame(CANVAS, ()).firefly_consumables
+
+
+def test_firefly_projectors_respect_cost_bench_and_merge():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=2, cost=2, equipment=3))
+    support = slot("back", 0, replace(BAILU, name="大丽花", cost=4, equipment=1))
+    pair = slot("bench", 0, support.unit)
+    b = board(fly, support, pair, slot("bench", 1), lineup=lineup, stage="2-1")
+    assert policy.firefly_tool_target(replace(b, stage="1-9"), "完美投影仪") is None
+    assert policy.firefly_tool_target(b, "员工投影仪") == fly
+    assert policy.firefly_tool_target(b, "完美投影仪") == support
+    assert policy.firefly_tool_target(b, "好运令牌") == support
+    full = replace(b, slots=b.slots[:-1])
+    assert policy.firefly_tool_target(full, "员工投影仪") is None
+    assert policy.firefly_tool_target(full, "完美投影仪") == support
+    assert policy.firefly_tool_target(replace(b, lineup=None), "好运令牌") is None
+
+
+@pytest.mark.parametrize("receipt", ("merge", "ambiguous", "token", "token_worn"))
+def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    token = receipt.startswith("token")
+    kind = "好运令牌" if token else "员工投影仪"
+    unit = replace(CORE, name="流萤", stars=1, cost=2, equipment=2 if receipt == "token_worn" else 0)
+    fly = slot("front", 0, unit)
+    b = board(fly, slot("bench", 0, unit), slot("bench", 1), used=1, capacity=1, lineup=war.lineup)
+    merged = replace(b, slots=(replace(fly, unit=replace(unit, stars=2)), slot("bench", 0), slot("bench", 1)))
+    point = (1766, 163)
+    before = page(Page.BOARD, stage=b.stage, capacity=(1, 1), firefly_consumables={kind: point})
+    after = page(Page.BOARD, stage=b.stage, capacity=(1, 1), firefly_consumables={})
+    for f in (before, after):
+        monkeypatch.setattr(f, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
+        monkeypatch.setattr(f, "card_equipment", lambda _: unit.equipment)
+        monkeypatch.setattr(f, "card_stars", lambda s, **_: s.unit.stars)
+    choose = page(Page.CHOICE, ("星航履", 593, 325), ("反重力皮靴", 1464, 325), ("光速螺旋桨", 883, 325),
+                  ("确认", 960, 980), choice=ui.EQUIPMENT_REWARD)
+    if receipt == "token_worn":
+        detail = page(Page.DETAIL)
+        monkeypatch.setattr(war, "_open_detail", lambda *_, **_k: detail)
+        monkeypatch.setattr(detail, "employee_name", lambda **_: "流萤")
+        monkeypatch.setattr(detail, "equipped_names", lambda: ("反重力皮靴", "光速螺旋桨"))
+        monkeypatch.setattr(war, "_close_detail", lambda _: before)
+    state = drive(monkeypatch, world, before, on_click=lambda state, _: setattr(state, "frame", after))
+    world.auto.drag_mouse.side_effect = lambda *_a, **_k: setattr(state, "frame", choose if token else after)
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, merged if receipt == "merge" else b))
+    assert war._use_firefly_consumable(before, b) is after
+    assert ((b.stage, kind) in war.consumable_attempted) == (receipt == "ambiguous")
+    if token:
+        assert (Page.CHOICE, (1464, 325)) in state.clicks
+    if receipt == "ambiguous":
+        assert war._use_firefly_consumable(before, b) is None
+    world.auto.drag_mouse.assert_called_once()
+
+
+@pytest.mark.parametrize("wrench,reward", [(True, False), (False, False), (True, True)])
+def test_firefly_wears_spare_finished_items_on_core_only(monkeypatch, world, wrench, reward):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=1))
+    support = slot("back", 0, replace(BAILU, equipment=0))
+    b = board(fly, support, stage="2-3", used=2, capacity=2, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    items = (((1766, 325), "火力风暴潮"), ((1766, 248), "杀红眼"), ((1844, 248), "折叠小刀"))
+    frames = [page(Page.BOARD, stage=b.stage, capacity=(2, 2), active_reward_node=reward) for _ in range(3)]
+    for n, f in enumerate(frames):
+        monkeypatch.setattr(f, "final_inventory", lambda n=n: items[n:])
+        monkeypatch.setattr(f, "disassembly_tool", lambda: (1844, 163) if wrench else None)
+        monkeypatch.setattr(f, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
+        monkeypatch.setattr(f, "card_equipment", lambda s, n=n: n + 1 if s == fly else 0)
+    detail = page(Page.DETAIL, stage=b.stage)
+    monkeypatch.setattr(world.war, "_open_detail", lambda *args, **kwargs: detail)
+    monkeypatch.setattr(world.war, "_close_detail", lambda _: frames[0])
+    monkeypatch.setattr(detail, "employee_name", lambda **_: "流萤")
+    monkeypatch.setattr(detail, "equipped_names", lambda: ("反螺旋舞步",))
+    recommended = Mock(side_effect=lambda f, *_a, **_k: f)
+    monkeypatch.setattr(world.war, "_equip_team", recommended)
+    state = drive(monkeypatch, world, frames[0])
+    def drag(src, dst, **_args):
+        assert src in ((1766/1920, 325/1080), (1766/1920, 248/1080))
+        assert dst == (fly.point[0]/1920, fly.point[1]/1080)
+        state.frame = frames[frames.index(state.frame) + 1]
+    world.auto.drag_mouse.side_effect = drag
+    # 火力风暴潮是流萤能直接利用的成装。其余临时输出装仅在还有扳手时穿。
+    equipped = 2 if wrench else 1
+    assert world.war._equip_firefly_core(frames[0], b) == frames[equipped]
+    assert world.auto.drag_mouse.call_count == equipped
+    assert world.war.firefly_temporary_gear == (equipped == 2)
+    recommended.assert_not_called()
+
+
+@pytest.mark.parametrize("worn, goal, refit", [
+    (("光速螺旋桨", "反重力皮靴", "杀红眼"), "反重力皮靴", True),
+    (("反重力皮靴", "杀红眼", "火力风暴潮"), "光速螺旋桨", True),
+    (("光速螺旋桨", "反重力皮靴", "星航履"), "反重力皮靴", True),
+    (("光速螺旋桨", "反重力皮靴", "反重力皮靴"), "星航履", False),
+    (("光速螺旋桨", "反重力皮靴", "杀红眼"), "光速螺旋桨", False),
+    (("光速螺旋桨", None, None), ("轮滑鞋", "轮滑鞋"), True),
+    (("光速螺旋桨", None, None), ("轮滑鞋",), False),
+    (("反重力皮靴", "星航履", "火力风暴潮"), ("轮滑鞋", "以太钻头"), True),
+    (("光速螺旋桨", "反重力皮靴", "星航履"), ("轮滑鞋", "轮滑鞋"), True),
+])
+def test_firefly_refit_only_for_real_improvement(monkeypatch, world, worn, goal, refit):
+    war = world.war
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    b = board(fly, stage="2-4", used=1, capacity=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    initial, emptied, filled = (page(Page.BOARD, stage=b.stage, capacity=(1, 1), active_reward_node=False)
+                               for _ in range(3))
+    tool = (1844, 163)
+    monkeypatch.setattr(initial, "disassembly_tool", lambda: tool)
+    bag = (goal,) if isinstance(goal, str) else goal
+    war.firefly_temporary_gear = None in worn
+    monkeypatch.setattr(initial, "final_inventory", lambda: tuple(((1844, 248+i*77), n) for i, n in enumerate(bag)))
+    for f, n in ((initial, 3), (emptied, 0), (filled, 3)):
+        monkeypatch.setattr(f, "card_equipment", lambda _, n=n: n)
+    detail = page(Page.DETAIL)
+    monkeypatch.setattr(detail, "employee_name", lambda **_: "流萤")
+    monkeypatch.setattr(detail, "equipped_names", lambda: worn)
+    monkeypatch.setattr(war, "_open_detail", lambda *_a, **_k: detail)
+    monkeypatch.setattr(war, "_close_detail", lambda _: initial)
+    remove = Mock(return_value=emptied)
+    product = goal if isinstance(goal, str) else "反重力皮靴" if len(set(goal)) == 1 else "光速螺旋桨"
+    real_bag = initial.final_inventory()
+    packed = page(Page.BOARD, stage=b.stage)
+    monkeypatch.setattr(emptied, "final_inventory", lambda: real_bag)
+    monkeypatch.setattr(packed, "final_inventory", lambda: (((1844, 248), product),))
+    craft = Mock(return_value=packed)
+    put_back = Mock(return_value=filled)
+    monkeypatch.setattr(war, "_use_inventory_pair", craft)
+    monkeypatch.setattr(war, "_remove_worn_equipment", remove)
+    monkeypatch.setattr(war, "_distribute_equipment", put_back)
+    assert war._equip_firefly_core(initial, b) is (filled if refit else initial)
+    if refit:
+        remove.assert_called_once_with(initial, b, fly, fly, tool, refit=True)
+        assert craft.called == (len(real_bag) == 2)
+        put_back.assert_called_once_with(packed if len(real_bag) == 2 else emptied, b, core=fly,
+                                         worn_names=(), only_items=(product,))
+    else:
+        remove.assert_not_called()
+
+
+def test_firefly_crafts_after_last_wrench_and_leaves_other_slots_open(monkeypatch, world):
+    war = world.war
+    war.firefly_temporary_gear = True
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    b = board(fly, stage="3-2", used=1, capacity=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    old, empty, equipped = (page(Page.BOARD, stage=b.stage, active_reward_node=False) for _ in range(3))
+    for f, count in ((old, 3), (empty, 0), (equipped, 2)):
+        monkeypatch.setattr(f, "card_equipment", lambda _, n=count: n)
+    monkeypatch.setattr(old, "disassembly_tool", lambda: (1844, 163))
+    monkeypatch.setattr(equipped, "disassembly_tool", lambda: None)
+    monkeypatch.setattr(old, "final_inventory", lambda: (((1844, 404), "轮滑鞋"), ((1844, 482), "轮滑鞋")))
+    detail = page(Page.DETAIL)
+    monkeypatch.setattr(detail, "employee_name", lambda **_: "流萤")
+    monkeypatch.setattr(detail, "equipped_names", lambda: (None, None, "光速螺旋桨"))
+    monkeypatch.setattr(war, "_open_detail", lambda *_a, **_k: detail)
+    monkeypatch.setattr(war, "_close_detail", lambda _: old)
+    monkeypatch.setattr(war, "_remove_worn_equipment", Mock(return_value=empty))
+    parts = old.final_inventory()
+    monkeypatch.setattr(empty, "final_inventory", lambda: parts)
+    packed = page(Page.BOARD, stage=b.stage)
+    monkeypatch.setattr(packed, "final_inventory", lambda: (((1844, 404), "反重力皮靴"),))
+    direct = Mock(return_value=equipped)
+    craft = Mock(return_value=packed)
+    monkeypatch.setattr(war, "_distribute_equipment", direct)
+    monkeypatch.setattr(war, "_use_inventory_pair", craft)
+    monkeypatch.setattr(war, "_equip_team", Mock(side_effect=AssertionError("不打开推荐装备列表")))
+    assert war._equip_firefly_core(old, b) is equipped
+    direct.assert_called_once_with(packed, b, core=fly, worn_names=(), only_items=("反重力皮靴",))
+    craft.assert_called_once_with(empty, b, "反重力皮靴", *parts)
+
+
+def test_firefly_reserves_last_wrench_for_core(monkeypatch, world):
+    b = board(slot("front", 0, replace(CORE, name="流萤", equipment=3)),
+              lineup=rules.LINEUPS[rules.HIGH_FIREFLY], stage="2-4", final_node="3-7")
+    f = page(Page.BOARD)
+    world.war.firefly_temporary_gear = True
+    monkeypatch.setattr(f, "final_inventory", lambda: ())
+    for charges, expected in ((1, True), (2, False), (None, True)):
+        monkeypatch.setattr(f, "wrench_charges", lambda _, n=charges: n)
+        assert world.war._keep_core_wrench(f, b, (1844, 163)) == expected
+
+
+def test_firefly_wrench_refit_verifies_full_card_and_returned_inventory(monkeypatch, world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    b = board(fly, used=1, capacity=1, stage="2-4", lineup=war.lineup)
+    tool = (1844, 163)
+    before, after = (page(Page.BOARD, stage=b.stage, capacity=(1, 1)) for _ in range(2))
+    for f in (before, after):
+        monkeypatch.setattr(f, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
+        monkeypatch.setattr(f, "card_stars", lambda s, **_: s.unit.stars)
+        monkeypatch.setattr(f, "disassembly_tool", lambda: tool)
+    monkeypatch.setattr(before, "card_equipment", lambda _: 3)
+    monkeypatch.setattr(after, "card_equipment", lambda _: 0)
+    monkeypatch.setattr(before, "inventory_items", lambda: ((1844,248),))
+    monkeypatch.setattr(after, "inventory_items", lambda: ((1844,248), (1844,325), (1844,402), (1844,479)))
+    state = drive(monkeypatch, world, before)
+    world.auto.drag_mouse.side_effect = lambda *_a, **_k: setattr(state, "frame", after)
+    assert war._remove_worn_equipment(before, b, fly, fly, tool, refit=True) is after
+    world.auto.drag_mouse.assert_called_once()
+    assert (b.stage, b.core) in war.disassembly_attempted
+
+
+def test_firefly_missing_core_keeps_roll_budget_before_filler_level_six():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    boothill = slot("front", 0, replace(CORE, name="波提欧", stars=1))
+    healer = slot("back", 0, replace(BAILU, name="灵砂"))
+    filler = slot("bench", 0, replace(FILLER, name="烛光璀璨"))
+    b = board(boothill, healer, filler, slot("bench", 1), slot("bench", 2), slot("back", 1),
+              *(slot("front", i, replace(FILLER, name=n)) for i,n in enumerate(("托帕&账账","桂乃芬","花火"), 1)), lineup=lineup,
+              stage="1-4", used=5, capacity=5, level=5, hp=75, gold=28, exp=(4, 20))
+    assert not policy.should_buy_exp(b, 4)
+    assert "仙舟舰队" in policy.opening_bonds({s.unit.name for s in b.field if s.unit})
+    assert not policy.should_refresh(b, 3, 0, experience_price=4)
+    weak = replace(b, slots=tuple(replace(s, unit=replace(s.unit, name="虎克"))
+                                  if s.unit and s.unit.name == "桂乃芬" else s for s in b.slots))
+    assert policy.should_refresh(weak, 3, 0, experience_price=4)
+    assert not policy.should_refresh(b, 3, 1, experience_price=4)
+    assert not policy.should_refresh(replace(b, gold=18), 3, 0, experience_price=4)
+    danger = replace(b, hp=47, gold=13, stage="1-7", level=6, exp=(4, 40))
+    assert policy.should_refresh(danger, 3, 1, experience_price=4)
+    assert not policy.should_refresh(replace(danger, gold=4), 3, 1, experience_price=4)
+    assert policy.should_refresh(danger, 3, 32, experience_price=4)
+    fugue = replace(filler, unit=replace(filler.unit, name="忘归人"))
+    assert not policy.should_buy_exp(replace(b, gold=70, slots=(boothill, healer, fugue, *b.slots[3:])), 4)
+
+
+@pytest.mark.parametrize("stage", ("1-1", "1-5", "1-9", "2-1"))
+@pytest.mark.parametrize("stars", (1, 2))
+def test_firefly_team_duplicates_wait_until_second_plane(stage, stars):
+    ally = replace(FILLER, name="波提欧", stars=1)
+    fly = replace(CORE, name="流萤", stars=1)
+    b = board(slot("front", 0, ally), slot("front", 1, fly), slot("bench", 0, ally),
+              slot("bench", 1), slot("bench", 2), stage=stage, gold=70,
+              lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    card = policy.Offer("波提欧", 3 if stars == 2 else 1, (0, 0), 0, stars=stars)
+    assert policy.shop_purchase(b, (card,)) == (card if stage == "2-1" else None)
+    main = policy.Offer("流萤", 2, (0, 0), 0, front=True)
+    assert policy.shop_purchase(b, (main,)) == main
+
+
+def test_firefly_missing_main_uses_welt_and_lingsha_on_first_plane():
+    healer = slot("back", 0, replace(BAILU, name="灵砂"))
+    luocha = slot("front", 0, replace(FILLER, name="罗刹"))
+    welt = slot("bench", 0, FILLER)
+    s = board(luocha, healer, welt, slot("bench", 1), slot("front", 1),
+              used=2, capacity=2, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    moves = policy.deployment(s)
+    assert moves[0][0] == luocha and moves[-1][0] == welt
+    assert moves[-1][1].zone == "front"
+    assert policy.opening_bonds(["灵砂", "灵砂"]) == ()
+    assert policy.opening_bonds(["灵砂", "瓦尔特"]) == ("群攻",)
+
+
+def test_firefly_first_boss_preserves_interest_after_two_star_main_and_four_break():
+    names = ("流萤", "波提欧", "花火", "灵砂", "乱破", "忘归人")
+    field = tuple(slot("front" if j < 3 else "back", j % 3,
+                       policy.Unit(n, j < 3, j >= 3, 2 if n == "流萤" else 1))
+                  for j, n in enumerate(names))
+    carry = slot("bench", 0, replace(FILLER, name="云璃"))
+    b = board(*field, slot("front", 3), carry, used=6, capacity=6, level=6, stage="1-9",
+              hp=88, gold=49, exp=(0, 40), lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert not policy.should_buy_exp(b, 4)
+    assert policy.should_buy_exp(replace(b, gold=90), 4)
+    assert policy.should_buy_exp(replace(b, exp=(32, 40)), 4)
+    assert policy.should_buy_exp(replace(b, gold=90, slots=(replace(field[0], unit=replace(field[0].unit, stars=3)), *b.slots[1:])), 4)
+
+
+@pytest.mark.parametrize(("level", "expected"), ((6, "风堇"), (8, "风堇")))
+def test_firefly_chooses_sustain_by_shop_level(world, level, expected):
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = slot("front", 0, replace(CORE, name="流萤"))
+    state = board(fly, slot("back", 0), slot("bench", 0), slot("bench", 1),
+                  lineup=lineup, level=level, stage="2-4", gold=15, used=1, capacity=level)
+    prices = {"灵砂": 1, "白露": 2, "风堇": 4}
+    offers = tuple(policy.Offer(name, cost, (100 + i * 200, 200), i, back=True)
+                   for i, (name, cost) in enumerate(prices.items()))
+    assert policy.shop_purchase(state, offers).name == expected
+    war = world.war
+    war.lineup, war.last_board = lineup, state
+    xs = war.supply_layout = ui.SUPPLY_CENTERS[:3]
+    words = [(name, x, 566) for name, x in zip(prices, xs)]
+    words += [(item, x, 698) for item, x in zip(("反重力皮靴", "生命之花", "轮滑鞋"), xs)]
+    assert war._firefly_supply(Frame(CANVAS, labels(*words)))[0].text == "风堇"
+    no_shoes = [(("幸运星" if name == "轮滑鞋" else name), x, y) for name,x,y in words]
+    assert war._firefly_supply(Frame(CANVAS, labels(*no_shoes)))[0].text == expected
+
+
+def test_firefly_hyacine_takes_equipped_sustain_slot_at_eight():
+    fly = slot("front", 0, replace(CORE, name="流萤"))
+    old = slot("back", 0, replace(BAILU, name="灵砂", stars=2, equipment=3))
+    new = slot("bench", 0, replace(BAILU, name="风堇", stars=1, equipment=0))
+    spare = slot("bench", 1)
+    state = board(fly, old, new, spare, lineup=rules.LINEUPS[rules.HIGH_FIREFLY],
+                  stage="3-1", level=8, used=2, capacity=2)
+    assert [src for src, _ in policy.deployment(state)] == [old, new]
+    after = replace(state, slots=(fly, replace(old, unit=new.unit), replace(new, unit=old.unit), spare))
+    assert not policy.deployment(after)
+
+
+def test_firefly_late_team_prefers_bailu_and_keeps_cipher_until_jade():
+    names = ("流萤", "波提欧", "花火", "大丽花", "灵砂", "忘归人", "乱破", "赛飞儿")
+    field = tuple(slot("front" if j < 4 else "back", j % 4, policy.Unit(
+        n, j < 4, j >= 4, 2 if n in {"流萤", "灵砂", "乱破"} else 1, equipment=int(n == "赛飞儿")))
+        for j, n in enumerate(names))
+    bailu = slot("bench", 0, replace(BAILU, equipment=0))
+    b = board(*field, bailu, slot("bench", 1), slot("bench", 2), stage="3-1", used=8, capacity=8,
+              level=8, hp=100, gold=57, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert [s.unit.name for s, _ in policy.deployment(b)] == ["灵砂", "白露"]
+    inverse = replace(b, slots=(*field[:-1], replace(field[-1], unit=bailu.unit),
+                                replace(bailu, unit=field[-1].unit), *b.slots[-2:]))
+    moves = policy.deployment(inverse)
+    assert [s.unit.name for s, _ in moves] == ["灵砂"]
+    jade = replace(bailu, unit=replace(bailu.unit, name="翡翠"))
+    moves = policy.deployment(replace(b, slots=(*field, jade, *b.slots[-2:])))
+    assert moves[-1][0] == jade and moves[0][0].unit.name == "赛飞儿"
+    wounded = replace(b, hp=82, recent_loss=18, stage="3-2", gold=47)
+    assert not policy.should_refresh(wounded, 2, 5)
+    late = replace(wounded, stage="3-5")
+    assert policy.should_refresh(late, 2, 5)
+    assert policy.should_refresh(replace(late, gold=22), 2, 5)
+
+
+def test_firefly_reward_buys_missing_breaks_with_one_seat_and_keeps_all_rerolls(world, monkeypatch):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.pointer_parked_stage = "1-8"
+    rap = policy.Offer("乱破", 3, (0, 0), 4)
+    xue = policy.Offer("雪衣", 5, (0, 0), 1)
+    boothill = replace(CORE, name="波提欧")
+    b = board(slot("front", 0, boothill), slot("bench", 0), stage="1-8", used=1, capacity=1,
+              lineup=war.lineup, gold=8)
+    assert policy.shop_purchase(b, (rap, xue)) == xue
+    assert policy.shop_purchase(b, (rap,)) == rap
+    assert policy.shop_purchase(b, (xue,)) == xue
+    assert policy.shop_purchase(replace(b, gold=2), (rap,)) is None
+    held = replace(b, slots=(*b.slots, slot("bench", 1, replace(CORE, name="乱破"))))
+    assert policy.shop_purchase(held, (rap, xue)) == xue
+    f = page(Page.BOARD, stage=b.stage, active_reward_node=True)
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_read_board", Mock(side_effect=[(f, b), (f, held)]))
+    war.shop_catalog = task.ShopCatalog(b.stage, (rap,), 0, 0)
+    buy = Mock(return_value=(f, 0, True))
+    monkeypatch.setattr(war, "_shop", buy)
+    advance = Mock(return_value=f)
+    monkeypatch.setattr(war, "_advance_ready_team", advance)
+    assert war._prepare(f) is f
+    buy.assert_called_once_with(f, b, 0, natural_only=True)
+    advance.assert_called_once_with(f, reward=True)
+
+
+def test_retired_carries_sell_only_after_firefly_transition():
+    fly = slot("front", 0, replace(CORE, name="流萤"))
+    boothill = slot("front", 1, replace(CORE, name="波提欧"))
+    anaxa = slot("bench", 0, replace(CORE, equipment=1))
+    herta = slot("bench", 1, replace(CORE, name="大黑塔"))
+    halo = slot("bench", 2, replace(CORE, has_halo=True))
+    b = board(fly, boothill, anaxa, herta, halo, used=2, capacity=2, stage="1-9",
+              lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.retired_firefly_carries(b) == (anaxa, herta)
+    assert not policy.retired_firefly_carries(replace(b, used=1))
+    assert not policy.retired_firefly_carries(replace(b, slots=(boothill, anaxa)))
+    assert not policy.retired_firefly_carries(replace(b, lineup=rules.LINEUPS[rules.HIGH_ANAXA]))
+
+
+def test_firefly_rushes_level_seven_from_2_1_regardless_of_filler():
+    fly = slot("front", 0, replace(CORE, name="流萤"))
+    boothill = slot("front", 1, replace(CORE, name="波提欧"))
+    old = slot("bench", 0, CORE)
+    b = board(fly, boothill, slot("front", 2), old, used=6, capacity=6, level=6, stage="2-1",
+              hp=52, gold=41, exp=(18, 40), lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.should_buy_exp(b, 4)
+    new = slot("bench", 0, replace(CORE, name="雪衣"))
+    assert policy.should_buy_exp(replace(b, slots=(fly, boothill, slot("front", 2), new)), 4)
+    third = slot("back", 0, replace(CORE, name="忘归人"))
+    critical = replace(b, hp=32, slots=(fly, boothill, third, slot("front", 2), new))
+    assert policy.should_buy_exp(critical, 4)
+
+
+def test_firefly_finished_storm_outranks_star_boots_in_selection_and_refitting():
+    Equipment, EquipmentOption, equipment_order, firefly_refit_improves = policy.Equipment, policy.EquipmentOption, policy.equipment_order, policy.firefly_refit_improves
+    fly = slot("front", 0, replace(CORE, name="流萤"))
+    b = board(fly, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    gear = ("反重力皮靴", "光速螺旋桨", "火力风暴潮", "星航履")
+    options = tuple(EquipmentOption(fly, Equipment(n), ()) for n in reversed(gear))
+    assert tuple(o.action.name for o in equipment_order(b, options)) == gear
+    other = ("反重力皮靴", "光速螺旋桨")
+    assert firefly_refit_improves((*other, "星航履"), {"火力风暴潮"})
+    assert not firefly_refit_improves((*other, "火力风暴潮"), {"星航履"})
+
+
+@pytest.mark.parametrize("stage", ["1-9", "2-7", "3-7"])
+def test_xueyi_cannot_use_skates_or_drill_until_firefly_wears_both(stage):
+    Equipment, EquipmentOption, equipment_order = policy.Equipment, policy.EquipmentOption, policy.equipment_order
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    xue = slot("front", 1, replace(CORE, name="雪衣", equipment=0))
+    b = board(fly, xue, stage=stage, final_node="3-7", hp=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    def choices(*actions):
+        return tuple(EquipmentOption(xue, a, ()) for a in actions)
+    blocked = choices(Equipment("星航履", ("光能电池", "轮滑鞋")), Equipment("星航履", (None, None)),
+                      Equipment(None, (None, "以太钻头")), Equipment(None, ("折叠小刀", None)),
+                      Equipment("轮滑鞋"), Equipment("以太钻头"), Equipment("光速螺旋桨"), Equipment("反重力皮靴"))
+    assert equipment_order(b, blocked) == ()
+    safe = choices(Equipment("高周波电锯", ("折叠小刀", "幸运星")), Equipment("星航履"))
+    assert set(equipment_order(b, safe)) == set(safe)
+    assert equipment_order(replace(b, firefly_core_gear_ready=True), blocked[:1]) == blocked[:1]
+
+
+@pytest.mark.parametrize("identity,worn,ready", [
+    ("流萤", ("反重力皮靴", "光速螺旋桨", None), True),
+    ("流萤", ("反重力皮靴", "星航履", None), False),
+    ("流萤", ("光速螺旋桨", "星航履", "火力风暴潮"), False),
+    ("雪衣", ("反重力皮靴", "光速螺旋桨"), False),
+])
+def test_only_the_deployed_fireflys_own_two_items_unlock_teammate_recipes(world, monkeypatch, identity, worn, ready):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    xue = slot("front", 1, replace(CORE, name="雪衣", equipment=0))
+    b = board(fly, xue, stage="2-7", lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    f, detail = page(Page.BOARD, stage=b.stage), page(Page.DETAIL)
+    monkeypatch.setattr(f, "card_equipment", lambda _: 3)
+    monkeypatch.setattr(world.war, "_open_detail", lambda f, s, check_portrait: detail)
+    monkeypatch.setattr(world.war, "_close_detail", lambda _: f)
+    monkeypatch.setattr(detail, "employee_name", lambda **_: identity)
+    monkeypatch.setattr(detail, "equipped_names", lambda: worn)
+    frame, checked = world.war._check_firefly_materials(f, b)
+    assert frame is f and checked.firefly_core_gear_ready == ready
+
+
+def test_firefly_investment_replays_actual_3_2_and_checks_threshold(world, monkeypatch):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    field = tuple(slot("back", i, replace(FILLER, name=n)) for i,n in
+                  enumerate(("乱破", "大丽花", "千冶·刃", "藿藿", "灵砂")))
+    b = board(*field, stage="3-1", hp=51, lineup=war.lineup, final_node="3-7")
+    f = page(Page.CHOICE, ("返利+", 460, 490), ("每购买3个5费角色获得3金币。立刻获得6金币。", 460, 553),
+             ("片场解散", 960, 490), ("你的主角们主角光环全部失效。", 960, 553),
+             ("应援团", 1460, 490), ("进入战斗时，如果后排至少有4个角色，我方小队速度增幅提高15%。", 1460, 553),
+             choice="请选择投资策略", stage="3-2")
+    war.last_board = b
+    assert war._choice_option(f).text == "应援团"
+    war.last_board = replace(b, slots=field[:2])
+    assert war._choice_option(f).text == "返利+"
+    war.last_board = b
+    f.image = f.image.copy()
+    ImageDraw.Draw(f.image).line((340, 192, 580, 192), fill="white", width=4)
+    assert f.investment_selected_column() == 0
+    confirm = task.ui.Label("确认", (960, 984))
+    monkeypatch.setattr(f, "investment_confirm", lambda **_: confirm)
+    monkeypatch.setattr(war, "_refresh_unusable_investments", lambda f: f)
+    def check(frame, option, confirm, advanced, message, **kw):
+        assert not kw["ready_confirm"](frame)
+        assert option(frame, 0).text == "应援团"
+        selected = page(Page.CHOICE, choice=frame.choice, stage=frame.stage)
+        selected.labels = frame.labels
+        selected.image = frame.image.copy()
+        ImageDraw.Draw(selected.image).line((340, 192, 580, 192), fill="black", width=4)
+        ImageDraw.Draw(selected.image).line((1340, 192, 1580, 192), fill="white", width=4)
+        monkeypatch.setattr(selected, "investment_confirm", lambda **_: task.ui.Label("确认", (960, 984)))
+        assert kw["ready_confirm"](selected)
+        kw["on_confirm"](selected)
+        return page(Page.BOARD, stage="3-2")
+    monkeypatch.setattr(war, "_choose_single", check)
+    assert war._choose_investment(f).page == Page.BOARD
+    assert "应援团" in war.firefly_investments
+
+
+def test_firefly_neutral_investment_beats_harm_and_does_not_pick_an_empty_column(world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    f = page(Page.CHOICE, ("片场解散", 460, 490), ("你的主角光环全部失效。", 460, 574),
+             ("其他投资", 1460, 490), ("改变本次开拓的背景音乐。", 1460, 574), choice="请选择投资策略")
+    assert war._choice_option(f).text == "其他投资"
+
+
+def test_firefly_joint_investments_score_and_confirm_both_effects(world, monkeypatch):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    f = page(Page.CHOICE, ("选择一个", 515, 248), ("两个都带走", 1220, 248), choice="请选择投资策略")
+    x, y, z = [f.investment_card_point(i)[0] for i in range(3)]
+    f.labels += labels(("其他投资", x, 568), ("改变当前背景。", x, 622),
+                       ("小复制", y, 568), ("获得员工投影仪", y, 622),
+                       ("片场解散", z, 568), ("主角光环全部失效", z, 622))
+    assert war._choice_option(f).text == "其他投资"
+    f.image = f.image.copy()
+    for center in (y, z):
+        ImageDraw.Draw(f.image).line((center-118, 190, center+118, 190), fill="white", width=4)
+    assert f.investment_selected_column() in (1, 2)
+    monkeypatch.setattr(war, "_choice_option", lambda _: task.ui.Label("小复制", (y, 568)))
+    monkeypatch.setattr(war, "_refresh_unusable_investments", lambda f: f)
+    monkeypatch.setattr(f, "investment_confirm", lambda **_: task.ui.Label("确认", (960, 984)))
+    def confirm_group(frame, option, confirm, advanced, message, **kw):
+        assert kw["ready_confirm"](frame)
+        kw["on_confirm"](frame)
+        return page(Page.BOARD)
+    monkeypatch.setattr(war, "_choose_single", confirm_group)
+    war._choose_investment(f)
+    assert {"小复制", "片场解散"} <= war.firefly_investments
+
+
+def test_firefly_requires_readable_investment_before_confirming_prefilled_card(monkeypatch, world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    f = enable_investment_confirm(page(Page.CHOICE, choice="投资环境"))
+    after = page(Page.BOARD)
+    def recheck(frame, option, confirm, advanced, message, **kw):
+        assert not kw["ready_confirm"](frame)
+        assert option(frame, 0) is None
+        return after
+    monkeypatch.setattr(war, "_choose_single", recheck)
+    assert war._choose_investment(f) is after
+
+
+def test_firefly_investment_three_threes_counts_fielded_stars_cost_and_worn_gear(world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    core = replace(CORE, name="流萤", stars=3, equipment=3, cost=2)
+    field = (slot("front", 0, core), slot("back", 0, replace(FILLER, name="乱破", cost=3, stars=2, equipment=0)),
+             slot("back", 1, replace(FILLER, name="寒鸦", cost=4, stars=1, equipment=0)))
+    war.last_board = board(*field, lineup=war.lineup, stage="3-1", final_node="3-7")
+    f = page(Page.CHOICE, ("打人就打脸·金", 460, 490), ("幸运一击后使敌人受到的伤害提高10%。", 460, 574),
+             ("四费晋升", 960, 490), ("你购买的下1个4费角色将立刻升到2星。获得12金币。", 960, 574),
+             ("三三三", 1460, 490), ("3星/3费/穿戴3件装备的角色，获得10%速度增幅和25%前/后台强度。", 1460, 574),
+             choice="请选择投资策略", stage="3-2")
+    assert war._choice_option(f).text == "三三三"
+    assert "流萤可吃 2 层" in war._firefly_investment_fit("三三三", "3-2")[1]
+    war.last_board = replace(war.last_board, slots=(slot("bench", 0, core),
+                             slot("front", 0, replace(core, stars=None, equipment=None)), field[2]))
+    assert war._choice_option(f).text == "四费晋升"
+    assert "流萤可吃 0 层" in war._firefly_investment_fit("三三三", "3-2")[1]
+
+
+def test_firefly_prefers_level_nine_and_skips_retired_six_break_search():
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=3, equipment=3))
+    other = tuple(slot("back", i, replace(FILLER, name=n)) for i, n in
+                  enumerate(("乱破", "大丽花", "波提欧", "忘归人", "灵砂", "白露")))
+    spare = (slot("front", 1), slot("bench", 0), slot("bench", 1), slot("bench", 2))
+    b = board(fly, *other, *spare, lineup=rules.LINEUPS[rules.HIGH_FIREFLY],
+              used=9, capacity=9, stage="3-2", level=8, hp=100, gold=71, exp=(4,72), final_node="3-7")
+    assert policy.should_buy_exp(b, 4)
+    assert not policy.should_buy_exp(replace(b, gold=67), 4)
+    assert policy.should_buy_exp(replace(b, gold=77), 4)
+    encounter = replace(b, level=9, stage="3-5", gold=14)
+    assert policy.should_refresh(encounter, 2, 0, experience_price=4)
+    assert policy.should_refresh(replace(encounter, gold=12), 2, 1, experience_price=4)
+    assert policy.should_refresh(replace(encounter, gold=10), 2, 2, experience_price=4)
+    xueyi = policy.Offer("雪衣", 5, (460,200), 0, front=True)
+    healer = policy.Offer("风堇", 4, (960,200), 1)
+    final = replace(encounter, stage="3-7", gold=79)
+    assert policy.shop_purchase(final, (healer,), experience_price=4) == healer
+    assert policy.shop_purchase(final, (replace(healer, name="藿藿"),), experience_price=4) is None
+    assert policy.shop_purchase(final, (healer, xueyi), experience_price=4) == xueyi
+    parked = replace(encounter, slots=(*encounter.slots, slot("bench", 3, replace(FILLER, name="雪衣"))))
+    assert policy.should_refresh(parked, 2, 0, experience_price=4)
+
+
+def test_firefly_prices_growing_team_speed_over_backline_blessing_in_first_plane(world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.mode = "normal"
+    war.last_board = board(stage="1-2", hp=84, lineup=war.lineup, final_node="3-7")
+    f = page(Page.CHOICE, ("和平手枪祝福", 460, 490), ("获得1个和平手枪。我方小队获得30%后台强度和15初始能量。", 460, 578),
+             ("打通上下游·金", 960, 490), ("我方小队速度增幅提高10%。每个节点开始时，速度增幅额外提高1%。", 960, 578),
+             ("公司军火更新·金", 1460, 490), ("每次进入新节点时，物品栏里的装备变为同品质的其他装备。", 1460, 578),
+             choice="请选择投资策略", stage="1-3")
+    assert war._choice_option(f).text == "打通上下游·金"
+    assert war._firefly_investment_fit("打通上下游·金", "1-3")[0] > war._firefly_investment_fit("打通上下游·金", "3-7")[0]
+    war.last_board = replace(war.last_board, hp=35)
+    assert war._firefly_investment_fit("健康充值", "3-2")[0] > war._firefly_investment_fit("和平手枪祝福", "3-2")[0]
+
+
+def test_firefly_healthy_plane_two_encounter_buys_and_fields_one_sustain_before_damage():
+    fly = replace(CORE, name="流萤", stars=2, equipment=1)
+    other = tuple(slot("back", i, replace(FILLER, name=n, stars=1, equipment=0)) for i,n in
+                  enumerate(("波提欧", "大丽花", "乱破", "忘归人")))
+    field = (slot("front", 0, fly), slot("front", 1, replace(SPARKLE, equipment=0)), *other)
+    bench = (slot("bench", 0, fly), slot("bench", 1, replace(fly, stars=1)), slot("bench", 2), slot("bench", 3))
+    b = board(*field, slot("back", 4), *bench, lineup=rules.LINEUPS[rules.HIGH_FIREFLY],
+              stage="2-5", final_node="3-7", capacity=6, used=6, level=6, hp=100, gold=89, exp=(15,40))
+    assert policy.firefly_copy_count(b, "流萤") == 7
+    assert not policy.should_refresh(b, 2, 4, experience_price=4)
+    assert not policy.should_refresh(b, 2, 12, experience_price=4)
+    assert policy.should_buy_exp(b, 4)
+    offer = policy.Offer("娜塔莎", 2, (460,200), 0)
+    assert policy.shop_purchase(b, (offer,), experience_price=4) == offer
+    heal = slot("bench", 2, replace(BAILU, name="娜塔莎", equipment=0))
+    held = replace(b, slots=(*field, slot("back", 4), *bench[:2], heal, bench[-1]))
+    moves = policy.deployment(held)
+    assert any(source == heal for source, _ in moves)
+    assert all(source.unit.name != "流萤" for source, _ in moves)
+    assert not policy.should_refresh(replace(held, gold=32), 2, 4, experience_price=4)
+
+
+def test_firefly_only_pays_for_third_star_at_1_7_and_levels_in_plane_two():
+    fly = replace(CORE, name="流萤", stars=2)
+    field = (slot("front", 0, fly), slot("back", 0, BAILU), slot("bench", 0, fly),
+             slot("bench", 1, replace(fly, stars=1)), slot("bench", 2), slot("bench", 3))
+    b = board(*field, stage="1-7", level=6, gold=44, hp=85, used=2, capacity=2,
+              exp=(20, 40), lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.should_refresh(b, 2, 2, experience_price=4)
+    assert not policy.should_buy_exp(b, 4)
+    assert not policy.should_refresh(replace(b, gold=13), 2, 2, experience_price=4)
+    assert not policy.should_refresh(replace(b, stage="2-3"), 2, 2, experience_price=4)
+    assert policy.should_buy_exp(replace(b, stage="2-3"), 4)
+    one = replace(b, slots=(slot("front", 0, replace(fly, stars=1)), *field[1:2], *field[-2:]))
+    assert not policy.should_refresh(replace(one, stage="1-8", gold=4), 2, 0, experience_price=4)
+    assert policy.should_refresh(replace(one, stage="1-8", gold=24), 2, 0, experience_price=4)
+    assert policy.should_buy_exp(replace(one, stage="2-1"), 4)
+
+
+def test_five_break_benches_boothill_for_support_and_accepts_xueyi():
+    fly, bh, dahlia, fugue, rappa = [replace(CORE, name=n, equipment=0) for n in
+                                     ("流萤", "波提欧", "大丽花", "忘归人", "乱破")]
+    state = board(slot("front",0,fly), slot("front",1,bh), slot("front",2), slot("back",0,dahlia),
+                  slot("back",1,fugue), slot("back",2,rappa), slot("back",3), slot("bench",0,BAILU),
+                  slot("bench",1), stage="2-3", used=5, capacity=5, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    moves = policy.deployment(state)
+    assert moves[0][0].unit.name == "波提欧" and moves[-1][0].unit.name == "白露"
+    six = replace(state, used=6, capacity=7,
+                  slots=tuple(slot("back",4,BAILU) if s.zone=="bench" and s.unit==BAILU else s for s in state.slots)
+                  + (slot("bench",2,replace(fly,name="雪衣")),))
+    assert policy.deployment(six)[-1][0].unit.name == "雪衣"
+
+
+def test_firefly_storm_and_survival_do_not_cost_core_materials():
+    Equipment, EquipmentOption, equipment_score = policy.Equipment, policy.EquipmentOption, policy.equipment_score
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=1))
+    snow = slot("front", 1, replace(CORE, name="雪衣", equipment=0))
+    heal = slot("back", 0, BAILU)
+    b = board(fly,snow,heal,lineup=rules.LINEUPS[rules.HIGH_FIREFLY],stage="2-1",needs_survival_gear=True)
+    def score(who,name,parts=()):
+        return equipment_score(b,EquipmentOption(who, Equipment(name,parts), ()))
+    assert score(snow,"火力风暴潮") > score(fly,"火力风暴潮") == 0
+    assert score(snow,"火力风暴潮",("轮滑鞋","折叠小刀")) == 0
+    assert score(heal,"掩体生成枪",("生命之花","和平手枪")) > score(heal,"生命之环")
+    assert score(heal,"生命之花") == score(fly,"痛觉阻断芯片") == 0
+
+
+@pytest.mark.parametrize(("gear","tool","expected"), [
+    (("火力风暴潮","反重力皮靴"), True, True),
+    (("火力风暴潮","反重力皮靴"), False, False),
+    ((None,"反重力皮靴"), True, False),
+])
+def test_transfer_only_identified_storm_after_xueyi_joins(world, monkeypatch, gear, tool, expected):
+    fly = slot("front",0,replace(CORE,name="流萤",equipment=2))
+    snow = slot("front",1,replace(CORE,name="雪衣",equipment=0))
+    b = board(fly,snow,stage="3-1",lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    before, bag, after = [page(Page.BOARD,stage=b.stage,active_reward_node=False) for _ in range(3)]
+    for frame in (before,bag,after):
+        monkeypatch.setattr(frame,"final_inventory",lambda frame=frame: (((1800,240),"火力风暴潮"),) if frame is bag else ())
+        monkeypatch.setattr(frame,"card_equipment",lambda s,frame=frame: int(frame is after) if s==snow else 2)
+        monkeypatch.setattr(frame,"disassembly_tool",lambda: (1800,170) if tool else None)
+    detail = page(Page.DETAIL,stage=b.stage)
+    monkeypatch.setattr(detail,"employee_name",lambda **kw:"流萤")
+    monkeypatch.setattr(detail,"equipped_names",lambda:gear)
+    monkeypatch.setattr(world.war,"_open_detail",lambda *a,**kw:detail)
+    monkeypatch.setattr(world.war,"_return_from_equipment",lambda f:before)
+    wrench = Mock(return_value=bag)
+    distribute = Mock(return_value=after)
+    monkeypatch.setattr(world.war,"_remove_worn_equipment",wrench)
+    monkeypatch.setattr(world.war,"_distribute_equipment",distribute)
+    result, checked = world.war._prepare_priority_gear(before,b)
+    assert checked.xueyi_has_storm is expected
+    if expected:
+        assert result is after
+        pending_defense = replace(b, needs_survival_gear=True)
+        wrench.assert_called_once_with(before,pending_defense,fly,snow,(1800,170),storm=True)
+        distribute.assert_called_once_with(bag,pending_defense,only_items=("火力风暴潮",))
+    else:
+        wrench.assert_not_called()
+        distribute.assert_not_called()
+
+
+@pytest.mark.parametrize("phase",["prepare","advance"])
+def test_firefly_first_reward_picks_up_blue_and_silver_before_combat(world, monkeypatch, phase):
+    war=world.war
+    war.lineup=rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.pointer_parked_stage="1-1"
+    before=page(Page.BOARD,stage="1-1",active_reward_node=True,shop_open=False)
+    popup=page(Page.CHOICE,stage="1-1")
+    monkeypatch.setattr(war,"_settle_board",lambda frame:frame)
+    monkeypatch.setattr(before,"halo_preview",lambda:False)
+    monkeypatch.setattr(before,"reward_orbs",lambda:((1426,290),(1395,400)))
+    take=Mock(return_value=(popup,False))
+    monkeypatch.setattr(war,"_collect_preparation_rewards",take)
+    monkeypatch.setattr(war,"_advance_board",Mock(side_effect=AssertionError("出战前还有奖励球")))
+    fn = war._prepare if phase=="prepare" else war._advance_ready_team
+    assert fn(before) is popup
+    take.assert_called_once_with(before)
+
+
+@pytest.mark.parametrize("reverse_reserves", (False, True))
+def test_firefly_opening_four_break_uses_spare_seat_and_stops(reverse_reserves):
+    fly = replace(CORE, name="流萤", stars=1)
+    reserves = [replace(CER, name="大丽花", front=True), CER, CORE]
+    if reverse_reserves:
+        reserves.reverse()
+    state = board(slot("front",0,fly), slot("front",1,replace(fly,name="波提欧")), slot("front",2),
+                  slot("back",0,replace(BAILU,name="真珠")), slot("back",1,replace(CER,name="忘归人")),
+                  slot("back",2,replace(BAILU,name="灵砂")),slot("back",3),
+                  *(slot("bench",i,u) for i,u in enumerate(reserves)),slot("bench",3),slot("bench",4),
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY],stage="1-6",used=5,capacity=6,level=6,hp=60)
+    prior=set()
+    while moves := policy.deployment(state):
+        layout=task.CurrencyWars._deployment_layout(state)
+        assert layout not in prior and len(prior) < 10
+        prior.add(layout)
+        for move in moves:
+            state=apply_deployment(state,move)
+    field={s.unit.name for s in state.field if s.unit}
+    assert state.used==6 and {"流萤","波提欧","忘归人","大丽花"} <= field
+    assert len(field & state.sustain) <= 1
+    assert not policy.deployment(state)
+
+
+def test_survival_recipe_and_reforge_reserve_firefly_materials():
+    surplus_for_reforge, survival_recipe = policy.surplus_for_reforge, policy.survival_recipe
+    heal=slot("back",0,BAILU)
+    state=board(heal,lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    def inv(*names):
+        return tuple(((1800,245+65*i),n) for i,n in enumerate(names))
+    def plan(*names):
+        return survival_recipe(inv(*names),state,[heal])
+    assert plan("生命之花","光能电池","量产型装甲")[0]=="绝对热量"
+    assert plan("生命之花","量产型装甲")[0]=="痛觉阻断芯片"
+    assert plan("量产型装甲","以太钻头","轮滑鞋") is None
+    assert plan("量产型装甲","以太钻头","以太钻头")[0]=="闪光手榴弹"
+    assert surplus_for_reforge(inv("轮滑鞋","以太钻头","生命之花","光能电池"),needs_survival=True) is None
+    assert surplus_for_reforge(inv("轮滑鞋","以太钻头","以太钻头","生命之花"),needs_survival=True)[1]=="以太钻头"
+
+
+@pytest.mark.parametrize("buttons, expected", [(None, Page.UNKNOWN), (((1706, 711), (1821, 711)), Page.BOARD)])
+def test_synthesis_preview_can_cover_board_advance(buttons, expected):
+    frame = Frame(CANVAS, labels(("备战阶段", 402, 48), ("2-7", 401, 83),
+                                 ("商店", 1620, 977), ("前台区域", 950, 315), ("后台区域", 950, 578)))
+    frame.synthesis_buttons = buttons
+    assert frame.board_advance is None
+    assert frame.page == expected
+
+
+def test_firefly_halo_counts_actual_star_fee_gear_and_one_cost_teammates():
+    fly = policy.Unit("流萤",True,False,2,equipment=1,cost=2)
+    frame = Frame(CANVAS,labels(("三项冠军",420,430),("每满足一项获得伤害增幅和幸运一击伤害",420,520),
+                                ("从师",1500,430),("受益于师父的非独立羁绊效果",1500,520)))
+    assert frame.halo_effect(firefly_holder=fly,break_dps=True)[2].text=="从师"
+    assert frame.halo_effect(firefly_holder=replace(fly,equipment=3,stars=3),break_dps=True)[2].text=="三项冠军"
+    ants=Frame(CANVAS,labels(("蚁群效应",420,430),("每位1费提高前/后台强度",420,520)))
+    assert ants.halo_effect(firefly_holder=fly,one_cost_stacks=0) is None
+    assert ants.halo_effect(firefly_holder=fly,one_cost_stacks=2)[2].text=="蚁群效应"
+
+
+@pytest.mark.parametrize("shift", (0,1,2))
+def test_firefly_evolution_beats_off_team_stock_in_each_environment_column(world,shift):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    cards=(("进化算法","进入新节点时，所有场上角色获得4%前后台强度和2%伤害减免，该效果可叠加。"),
+           ("千星商会概念股","开局时获得千星商会角色和初始简易装备。"),
+           ("银·金·彩","左中右的选项分别为银金彩品质，并且投资策略刷新次数+2。"))
+    ordered=cards[shift:]+cards[:shift]
+    words=[(value,x,y) for x,(title,desc) in zip((460,960,1460),ordered)
+           for value,y in ((title,400),(desc,485))]
+    f=page(Page.CHOICE,*words,choice="投资环境",stage="1-1")
+    assert war._choice_option(f).text=="进化算法"
+    assert "场上角色" in war._firefly_investment_fit("进化算法","1-1")[1]
+
+
+@pytest.mark.parametrize(("count","slots","stage","surplus"), ((1,2,"2-7",0),(2,2,"2-7",0),
+                         (3,2,"2-7",1),(4,2,"2-7",2),(1,3,"2-7",None),(1,2,"3-7",None)))
+def test_last_two_skates_wait_for_fireflys_empty_third_slot(world,monkeypatch,count,slots,stage,surplus):
+    Equipment, uses_second_boot_material = policy.Equipment, policy.uses_second_boot_material
+    fly=slot("front",0,replace(CORE,name="流萤",equipment=slots))
+    state=board(fly,stage=stage,final_node="3-7",lineup=rules.LINEUPS[rules.HIGH_FIREFLY],firefly_core_gear_ready=True)
+    f=page(Page.BOARD,stage=stage)
+    monkeypatch.setattr(f,"card_equipment",lambda target: slots)
+    free=world.war._spare_skates(f,state,[((i,0),"轮滑鞋") for i in range(count)])
+    assert free == surplus
+    assert uses_second_boot_material(Equipment("电磁弹射器",("和平手枪","轮滑鞋")),free) == (free==0)
+    assert uses_second_boot_material(Equipment("反重力皮靴",(None,None)),free) == (free in (0,1))
+    assert not uses_second_boot_material(Equipment("闪光手榴弹",("以太钻头","量产型装甲")),free)
+    assert not uses_second_boot_material(Equipment("电磁弹射器"),free)
+
+
+@pytest.mark.parametrize(("ending_gold", "ending_exp", "accepted"), [
+    (63, (30, 72), True), (63, (26, 72), False), (62, (30, 72), False), (63, (32, 72), False),
+])
+def test_firefly_level_nine_recognizes_an_exact_four_xp_extra_charge(world, monkeypatch,
+                                                                     ending_gold, ending_exp, accepted):
+    state = board(slot("front", 0, replace(CORE, name="流萤", stars=2)), stage="3-4", hp=1,
+                  used=9, capacity=9, level=8, exp=(26, 72), gold=68, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    def view(gold, exp):
+        return page(Page.BOARD, ("购买经验", 296, 866), stage="3-4", gold=gold, level=8,
+                    capacity=(9, 9), experience=exp, experience_cost=4, experience_gain=False)
+    before, after = view(68, (26, 72)), view(ending_gold, ending_exp)
+    driven = drive(monkeypatch, world, before)
+    world.auto.press_key.side_effect = lambda _: setattr(driven, "frame", after) or True
+    if accepted:
+        assert world.war._buy_exp(before, state, 4) is after
+        assert world.war.experience_paid_prices["3-4", 4] == 5
+        assert world.war._can_buy_exp(replace(state, gold=58, exp=(34, 72)), 4)
+        assert not world.war._can_buy_exp(replace(state, gold=50), 4)
+    else:
+        with pytest.raises(task.CurrencyWarsReceiptTimeout):
+            world.war._buy_exp(before, state, 4)
+        assert not world.war.experience_paid_prices
+    assert not driven.clicks
+
+
+@pytest.mark.parametrize("outcome", ["credit", "unchanged", "gold_changed"])
+def test_firefly_can_recover_one_missed_level_nine_press(world, monkeypatch, outcome):
+    war = world.war
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    state = board(slot("front", 0, replace(CORE, name="流萤", stars=2)), stage="3-2", hp=25,
+                  used=9, capacity=9, level=8, exp=(20, 72), gold=57, lineup=lineup)
+    def ready(gold, exp):
+        return page(Page.BOARD, ("购买经验", 296, 866), stage=state.stage, gold=gold, level=8,
+                    capacity=(9, 9), experience=exp, experience_cost=4, experience_gain=False)
+    before = ready(57, (20, 72))
+    after = ready(53, (24, 72))
+    driven = drive(monkeypatch, world, before, lambda run, p: setattr(run, "frame", after)
+                   if outcome == "credit" else None)
+    if outcome == "gold_changed":
+        world.auto.press_key.side_effect = lambda _: setattr(driven, "frame", ready(53, (20, 72))) or True
+    if outcome == "credit":
+        assert war._buy_exp(before, state, 4) is after
+        assert driven.clicks == [(Page.BOARD, (296, 866))]
+    else:
+        with pytest.raises(task.CurrencyWarsReceiptTimeout):
+            war._buy_exp(before, state, 4)
+        assert len(driven.clicks) == (outcome == "unchanged")
+        if outcome == "unchanged":
+            with pytest.raises(task.CurrencyWarsReceiptTimeout):
+                war._buy_exp(before, state, 4)
+            assert len(driven.clicks) == 1
+
+
+@pytest.mark.parametrize(("charges","worn","has_spare","expect"),[
+    (4,("绝对热量",),False,True),(1,("绝对热量",),False,False),
+    (4,(None,),False,False),(4,("星航履",),False,False),(4,("绝对热量",),True,False)])
+def test_stage_three_healer_change_reuses_verified_defense_preserving_main_wrench(world,monkeypatch,charges,worn,has_spare,expect):
+    war=world.war
+    gale=slot("back",0,replace(BAILU,name="风堇",equipment=0))
+    old=slot("bench",0,replace(BAILU,equipment=1))
+    state=board(gale,old,stage="3-1",lineup=rules.LINEUPS[rules.HIGH_FIREFLY],used=1,capacity=1)
+    f=page(Page.BOARD,stage="3-1",active_reward_node=False)
+    detail=page(Page.DETAIL)
+    bag=[((1500,550),"绝对热量")] if has_spare else []
+    monkeypatch.setattr(f,"final_inventory",lambda:tuple(bag))
+    monkeypatch.setattr(f,"card_equipment",lambda s:s.unit.equipment)
+    monkeypatch.setattr(f,"disassembly_tool",lambda:(1725,150))
+    monkeypatch.setattr(f,"wrench_charges",lambda tool:charges)
+    monkeypatch.setattr(war,"_open_detail",lambda *args,**kw:detail)
+    monkeypatch.setattr(detail,"employee_name",lambda **kw:"白露")
+    monkeypatch.setattr(detail,"equipped_names",lambda:worn)
+    monkeypatch.setattr(war,"_return_from_equipment",lambda *args:f)
+    def remove(frame,board,donor,target,tool):
+        assert donor==old and target==gale
+        bag.append(((1500,550),"绝对热量"))
+        return f
+    sent=Mock(side_effect=remove)
+    monkeypatch.setattr(war,"_remove_worn_equipment",sent)
+    def distribute(frame,board,**kw):
+        assert "绝对热量" in kw["only_items"] and bag
+        war.survival_holder="风堇"
+        return f
+    applied=Mock(side_effect=distribute)
+    monkeypatch.setattr(war,"_distribute_equipment",applied)
+    after,updated=war._prepare_priority_gear(f,state)
+    assert after is f and sent.called == expect
+    assert applied.called == (has_spare or expect)
+    assert updated.needs_survival_gear != (has_spare or expect)
+
+
+def test_interrupted_firefly_stash_replans_once_only_after_confirming_both_ends(monkeypatch, world):
+    active = slot("front", 1, CORE)
+    spare = slot("bench", 1)
+    team = board(active, spare, stage="3-5", lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    frame = page(Page.BOARD, stage=team.stage)
+    monkeypatch.setattr(world.war, "_stable_preparation", lambda *_: frame)
+    monkeypatch.setattr(world.war, "_read_board", lambda f: (f, team))
+    err = task.CurrencyWarsActionUnready("计划被打断")
+    for deferred in (False, True):
+        world.war.held_deployment = (active, spare)
+        assert world.war._recover_deployment(team, err) is frame
+        assert ((team.stage, "部署") in world.war.deferred_operations) is deferred
+        assert world.war.held_deployment is None
+
+
+def test_firefly_preserves_matching_two_cost_halo_only_when_extra_difficulty_is_affordable():
+    fly = replace(CORE, name="流萤", cost=2, stars=1)
+    f = page(Page.HALO, ("双数成阵", 410, 430), ("获得30%伤害增幅", 410, 550),
+             ("敌人难度+3", 410, 640), ("五冕之王", 1530, 430), ("获得30%幸运一击率", 1530, 550))
+    circumstances = dict(break_dps=True, firefly_holder=fly, two_cost_stars=4)
+    assert f.halo_effect(**circumstances, safe_break_field=True)[2].text == "双数成阵"
+    assert f.halo_effect(**circumstances)[2].text == "五冕之王"
+
+
+def test_firefly_injector_goes_to_an_ally_targeting_support():
+    Equipment, EquipmentOption, equipment_score = policy.Equipment, policy.EquipmentOption, policy.equipment_score
+    state = board(lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    def score(name):
+        holder = slot("front", 0, replace(CORE, name=name))
+        return equipment_score(state, EquipmentOption(holder, Equipment("信心注入器"), ()))
+    assert score("花火") > score("白露")
+    assert score("花火") > score("流萤")
+    assert not policy.RUNNER._spare_finished_item(None, None, "信心注入器")
+
+
+def test_gear_emblems_are_identifiable_and_do_not_fill_the_firefly_damage_slot():
+    atlas = ui.template("screen/currency_wars/s2_firefly_equipment.png")
+    x = ui.ITEMS.index("追击星徽") * 40
+    assert ui.equipment_name(atlas[:40, x:x + 40]) == "追击星徽"
+    assert not policy.RUNNER._spare_finished_item(None, None, "追击星徽")
+    assert policy.RUNNER._spare_finished_item(None, None, "杀红眼")
+
+
+def test_two_shoes_make_second_boot_then_drag_product_to_main(world, monkeypatch):
+    war = world.war
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=2))
+    b = board(fly, stage="2-4", used=1, capacity=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    before, packed, after = (page(Page.BOARD, stage=b.stage, active_reward_node=False) for _ in range(3))
+    parts = (((1766, 248), "轮滑鞋"), ((1844, 402), "轮滑鞋"))
+    for f, inventory, count in ((before, parts, 2), (packed, ((parts[0][0], "反重力皮靴"),), 2), (after, (), 3)):
+        monkeypatch.setattr(f, "final_inventory", lambda inventory=inventory: inventory)
+        monkeypatch.setattr(f, "card_equipment", lambda _, count=count: count)
+        monkeypatch.setattr(f, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
+    detail = page(Page.DETAIL)
+    monkeypatch.setattr(detail, "employee_name", lambda **_: "流萤")
+    monkeypatch.setattr(detail, "equipped_names", lambda: ("反重力皮靴", "光速螺旋桨"))
+    monkeypatch.setattr(war, "_open_detail", lambda *args, **kw: detail)
+    monkeypatch.setattr(war, "_close_detail", lambda _: before)
+    monkeypatch.setattr(war, "_equip_team", Mock(side_effect=AssertionError("不走推荐列表")))
+    state = drive(monkeypatch, world, before)
+    actions = []
+    def drag(src, dst, **kw):
+        actions.append((src, dst))
+        state.frame = packed if state.frame is before else after
+    world.auto.drag_mouse.side_effect = drag
+    assert war._equip_firefly_core(before, b) is after
+    norm = lambda p: (p[0]/1920, p[1]/1080)
+    assert actions == [(norm(parts[0][0]), norm(parts[1][0])), (norm(parts[0][0]), norm(fly.point))]
+
+
+@pytest.mark.parametrize("stage", ("1-1", "1-2", "1-3", "1-4", "1-5", "1-6"))
+def test_firefly_can_enter_opening_without_sustain(world, monkeypatch, stage):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    state = board(slot("front", 0, replace(CORE, name="椒丘")), slot("bench", 0),
+                  stage=stage, lineup=war.lineup)
+    ready = page(Page.BOARD, stage=stage)
+    battle = page(Page.BATTLE, stage=stage)
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, state))
+    monkeypatch.setattr(war, "_shop", Mock(side_effect=AssertionError("生存门槛前不为进战强制搜牌")))
+    click = Mock(return_value=battle)
+    monkeypatch.setattr(war, "_click_to", click)
+    assert war._advance_board(ready, Label("出战", (1800, 750))) is battle
+    click.assert_called_once()
+    assert (stage, "生存出战复核") not in war.deferred_operations
+
+
+@pytest.mark.parametrize("zone", ("front", "back", "bench"))
+@pytest.mark.parametrize("partner", (None, "景元", "风堇"))
+def test_firefly_never_counts_evernight_as_sustain(zone, partner):
+    firefly = policy
+    team = [slot(zone, 0, EVERNIGHT), slot("bench", 1)]
+    if partner:
+        team.append(slot("back", 2, replace(BAILU, name=partner)))
+    b = board(*team, stage="1-7", lineup=firefly.LINEUP, parked_sustains=frozenset({"长夜月"}))
+    assert "长夜月" not in b.healers
+    assert "长夜月" not in b.sustain
+    assert {s.unit.name for s in firefly.sustain_pair(b)} == ({"风堇"} if partner == "风堇" else set())
+    assert "符玄" in b.sustain
+
+
+@pytest.mark.parametrize("moon_on_bench", (False, True))
+def test_firefly_rolled_shelf_takes_fuxuan_with_hyacine(moon_on_bench):
+    firefly = policy
+    names = ("流萤", "忘归人", "乱破", "大丽花", "寒鸦", "风堇")
+    team = tuple(slot("front" if i < 2 else "back", i, replace(FILLER, name=n, stars=2))
+                 for i, n in enumerate(names))
+    b = board(*team, slot("bench", 0, EVERNIGHT if moon_on_bench else None), slot("bench", 1),
+              stage="3-5", gold=67, used=6, capacity=6, level=9, lineup=firefly.LINEUP)
+    fuxuan, moon = (policy.Offer(n, cost, (i, 0), i, front=True, back=True)
+                    for i, (n, cost) in enumerate((("符玄", 3), ("长夜月", 1))))
+    assert policy.shop_purchase(b, (moon, fuxuan)) == fuxuan
+    assert policy.shop_purchase(b, (fuxuan, moon)) == fuxuan
+    assert policy.shop_purchase(b, (moon,)) is None
+    held = replace(b, slots=(*b.slots[:-1], slot("bench", 1, replace(FILLER, name="符玄"))))
+    assert {s.unit.name for s in firefly.sustain_pair(held)} == {"风堇", "符玄"}
+    assert firefly.firefly_sustain_count(held) == 1
+    if moon_on_bench:
+        assert b.slots[-2] in firefly.retired_firefly_carries(b)
+
+
+@pytest.mark.parametrize("stage", ("1-7", "1-8", "1-9", "2-1", "3-7"))
+def test_firefly_refuses_fight_without_fielded_sustain(world, monkeypatch, stage):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    b = board(slot("front",0,replace(CORE,name="流萤")),slot("bench",0,BAILU),stage=stage,lineup=war.lineup)
+    f = page(Page.BOARD,stage=b.stage)
+    monkeypatch.setattr(war,"_read_board",lambda f:(f,b))
+    assert war._advance_board(f,Label("出战",(1800,750))) is f
+    with pytest.raises(task.CurrencyWarsUnavailable):
+        war._advance_board(f,Label("出战",(1800,750)))
+    world.auto.click_element.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ("2-5", "3-1", "3-4", "3-5", "3-6"))
+def test_firefly_banks_until_shop_nine_even_with_bonus_population(stage):
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    state = board(slot("front", 0, replace(CORE, name="流萤", stars=2)),
+                  slot("back", 0, BAILU), slot("bench", 0), stage=stage,
+                  lineup=lineup, level=8, gold=33, hp=51, used=8, capacity=9,
+                  exp=(16, 72), final_node="3-7")
+    assert policy.should_refresh(state, 2, 0, experience_price=4) == (stage == "3-5")
+    assert not policy.should_buy_exp(state, 4)
+    affordable = replace(state, gold=56)
+    assert policy.should_buy_exp(affordable, 4)
+    assert not policy.should_refresh(affordable, 2, 0, experience_price=4)
+
+
+@pytest.mark.parametrize(("name", "cost"), (("流萤", 2), ("雪衣", 5)))
+@pytest.mark.parametrize("stage", ("1-7", "2-6", "3-5", "3-7"))
+def test_visible_firefly_carries_take_last_affordable_seat(stage, name, cost):
+    person = replace(CORE, name=name, stars=2)
+    state = board(slot("front", 0, person), slot("back", 0, BAILU),
+                  slot("bench", 0), stage=stage, level=8, gold=cost,
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY], final_node="3-7")
+    offer = policy.Offer(name, cost, (900, 800), 0)
+    assert policy.shop_purchase(state, (offer,), experience_price=4) == offer
+    capped = replace(state, slots=(slot("front", 0, replace(person, stars=3)), *state.slots[1:]))
+    assert policy.shop_purchase(capped, (offer,), experience_price=4) is None
+
+
+def test_firefly_verified_recipe_restarts_before_any_equipment_or_shop_action(world, monkeypatch):
+    war = world.war
+    f = page(Page.BOARD, stage="2-4")
+    new = page(Page.BOARD, stage="2-4")
+    state = board(slot("front", 0, replace(CORE, name="流萤")), stage="2-4", lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    monkeypatch.setattr(f, "final_inventory", lambda: (((1700, 400), "轮滑鞋"), ((1700, 490), "轮滑鞋")))
+    monkeypatch.setattr(war, "_use_firefly_consumable", Mock(return_value=None))
+    def equip_once(*args):
+        assert war.checking_firefly_assets
+        raise policy.FireflyAssetChanged(new)
+    monkeypatch.setattr(war, "_equip", equip_once)
+    monkeypatch.setattr(war, "_equip_wealth_gem", Mock(side_effect=AssertionError("应先重读棋盘")))
+    assert war._firefly_assets(f, state) == (new, True)
+    assert not war.checking_firefly_assets
+
+
+def test_firefly_drill_and_battery_follow_the_verified_core_and_sustain():
+    RECIPES, Equipment, EquipmentOption, equipment_score = policy.RECIPES, policy.Equipment, policy.EquipmentOption, policy.equipment_score
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = slot("front",0,replace(CORE,name="流萤"))
+    attack = slot("back",0,replace(CORE,name="忘归人"))
+    state = board(fly,attack,lineup=lineup,stage="2-1",firefly_core_gear_ready=True)
+    pair = ("以太钻头","光能电池")
+    assert RECIPES[frozenset(pair)] == "行星钻地弹"
+    option = EquipmentOption(attack,Equipment("行星钻地弹",pair),())
+    assert equipment_score(state, option) >= 60
+    assert equipment_score(replace(state,firefly_core_gear_ready=False),option) == 0
+    assert equipment_score(replace(state,needs_survival_gear=True),option) == 0
+    assert equipment_score(state,replace(option,slot=fly)) == 0
+
+
+def test_cached_firefly_gear_rechecks_changed_icons_and_preserves_second_boot(monkeypatch,world):
+    war = world.war
+    fly = slot("front",0,replace(CORE,name="流萤",equipment=3))
+    team = board(fly,slot("back",0,BAILU),lineup=rules.LINEUPS[rules.HIGH_FIREFLY],stage="2-2")
+    before = page(Page.BOARD)
+    detail = page(Page.DETAIL)
+    gear = np.random.default_rng(131).integers(0,255,(34,156,3),dtype=np.uint8)
+    monkeypatch.setattr(before,"crop",lambda _:gear)
+    monkeypatch.setattr(before,"card_equipment",lambda _:3)
+    monkeypatch.setattr(before,"disassembly_tool",lambda:(120,120))
+    opened = Mock(return_value=detail)
+    monkeypatch.setattr(war,"_open_detail",opened)
+    monkeypatch.setattr(war,"_close_detail",lambda f:before)
+    monkeypatch.setattr(detail,"employee_name",lambda **kw:"流萤")
+    monkeypatch.setattr(detail,"equipped_names",lambda:("光速螺旋桨","反重力皮靴","蓄能帆"))
+    _, checked = war._check_firefly_materials(before,team)
+    assert war._spare_skates(before,checked,(((1,1),"轮滑鞋"),)) == 0
+    _, second = war._check_firefly_materials(before,replace(team,gold=team.gold-4))
+    assert second.firefly_core_gear_ready and not second.firefly_full_set
+    assert opened.call_count == 1
+    gear[:,30:60] = 0
+    monkeypatch.setattr(detail,"equipped_names",lambda:("光速螺旋桨","反重力皮靴","反重力皮靴"))
+    _, third = war._check_firefly_materials(before,team)
+    assert third.firefly_full_set and opened.call_count == 2
+
+
+def test_fifth_breaker_fills_spare_slot_before_boothill_retires():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = replace(CORE,name="流萤",stars=1)
+    bh = replace(CORE,name="波提欧",stars=1)
+    rappa = replace(CORE,name="乱破",front=False,back=True,stars=1)
+    team = board(slot("front",0,fly),slot("front",1,bh),slot("front",2,replace(CORE,name="花火")),
+                 slot("front",3,replace(CORE,name="大丽花")),slot("back",0,BAILU),
+                 slot("back",1,replace(CORE,name="忘归人",back=True)),slot("back",2),
+                 slot("back",3),slot("bench",0,fly),slot("bench",1,rappa),slot("bench",2),
+                 stage="2-4",capacity=7,used=6,lineup=lineup)
+    assert not policy.boothill_retired(team)
+    moves = policy.deployment(team)
+    assert moves and moves[0][0].unit == rappa and moves[0][1].zone == "back"
+    after = policy._opening_after(team,moves)
+    assert not policy.boothill_retired(after)
+    with_support = replace(after, slots=(*after.slots,slot("bench",3,replace(CORE,name="寒鸦",front=False,back=True))))
+    assert policy.boothill_retired(with_support)
+
+
+def test_precision_wrench_precedes_consumable_and_has_unlimited_uses(monkeypatch):
+    frame = page(Page.BOARD)
+    monkeypatch.setattr(frame,"match",lambda path,*args:(1730,165) if "precision" in path else (1850,165))
+    tool = frame.disassembly_tool()
+    assert tool == (1730,165)
+    assert frame.wrench_charges(tool) == float("inf")
+
+
+def test_firefly_halo_catalog_and_current_board_thresholds():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = replace(CORE, name="流萤", stars=2, cost=2, equipment=3)
+    state = board(slot("front", 0, fly), stage="2-7", lineup=lineup, level=8, gold=28, hp=68)
+    assert len(policy.FIREFLY_HALO_POINTS) == 82
+    assert policy.firefly_halo_score("双数跃迁", fly, state) == 92
+    assert policy.firefly_halo_score("双数跃迁", replace(fly, stars=3), state) == 0
+    assert policy.firefly_halo_score("速度专家", fly, replace(state, firefly_core_gear_ready=True)) == 94
+    assert policy.firefly_halo_score("蚁群效应", fly, state) == 0
+    assert policy.firefly_halo_score("双数成阵", fly, state) == 68
+    assert policy.firefly_halo_score("与死神赛跑", fly, state) == 65
+    assert policy.firefly_halo_score("战场学者·精英", fly, state) == 86
+    assert policy.firefly_halo_upgrade("五冕之王", "伤痕击破者", 98, fly, state)
+    assert not policy.firefly_halo_upgrade("双数跃迁", "伤痕击破者", 98, fly, state)
+    assert not policy.firefly_halo_upgrade(None, "伤痕击破者", 98, fly, state)
+    assert not policy.firefly_halo_upgrade("五冕之王", "未识别", 98, fly, state)
+
+
+@pytest.mark.parametrize("snow", (False, True))
+def test_plane_two_firefly_or_snow_gets_first_consideration(monkeypatch, world, snow):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.firefly_halo = "五冕之王"
+    fly = slot("front", 0, replace(CORE, name="流萤", cost=2, has_halo=True))
+    second = slot("back", 0, replace(CORE, name="雪衣" if snow else "乱破"))
+    state = board(fly, second, stage="2-7", lineup=war.lineup)
+    before = page(Page.BOARD, ("选择主角", 1818, 750), stage=state.stage)
+    monkeypatch.setattr(before, "assigned_halo", lambda point: point == fly.point)
+    entered = page(Page.HALO)
+    drive(monkeypatch, world, before, lambda s, p: setattr(s, "frame", entered))
+    assert war._enter_halo(before, state) is entered
+    assert war.halo_candidate.cards[0][0] == (second if snow else fly)
+
+
+def test_firefly_fast_nine_investment_values_actual_payouts_and_lethal_condition(world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.last_board = board(stage="3-2", hp=46, gold=49, level=8, exp=(18,72), lineup=war.lineup)
+    gold = "长期主义+现在及接下来3次进入新节点时，每次获得9金币。"
+    lucky = "幸运星祝福获得1个幸运星，我方小队获得15%幸运一击率和5%速度增幅。"
+    harm = "创伤小组我方小队伤害增幅提高15%，进入战斗时生命上限降低30%，受到致命攻击时行动值惩罚减少20点。"
+    frame = page(Page.CHOICE, ("长期主义+",460,490),(gold,460,555),("幸运星祝福",960,490),(lucky,960,555),
+                 ("创伤小组",1460,490),(harm,1460,555),stage="3-2",choice="请选择投资策略")
+    assert war._choice_option(frame).text == "长期主义+"
+    score, reason = war._firefly_investment_fit(gold, "3-2")
+    assert "36 金" in reason and "56 金" in reason
+    assert war._firefly_investment_fit(gold, "3-7")[0] < score
+    war.last_board = replace(war.last_board,hp=20,gold=12)
+    assert war._choice_option(frame).text == "幸运星祝福"
+
+
+def test_first_high_cost_support_before_eight_to_nine_budget():
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = replace(CORE, name="流萤", stars=2, cost=2)
+    dahlia = replace(CORE, name="大丽花", stars=1, cost=3)
+    fields = (slot("front",0,fly),slot("front",1,replace(CORE,name="缇宝")),
+              slot("front",2,replace(CORE,name="花火")),slot("front",3,dahlia),
+              slot("back",0,replace(BAILU,stars=2)),slot("back",1,replace(CER,name="忘归人")),
+              slot("back",2,replace(CER,name="乱破")),slot("back",3,replace(CER,name="藿藿")),
+              slot("back",4,replace(CER,name="佩佩")),slot("back",5),slot("bench",0,dahlia),
+              slot("bench",1,replace(fly,stars=1)),slot("bench",2),slot("bench",3))
+    b = board(*fields,lineup=lineup,stage="3-2",hp=46,gold=58,used=9,capacity=9,level=8,exp=(18,72),
+              recent_loss=23,consecutive_losses=1,final_node="3-7")
+    cold = policy.Offer("寒鸦",4,(0,0),1)
+    assert policy.should_buy_exp(b,4)
+    assert policy.shop_purchase(b,(cold,),experience_price=4) == cold
+    assert policy.shop_purchase(replace(b,gold=49),(cold,),experience_price=4) == cold
+    assert policy.shop_purchase(replace(b,gold=60),(cold,),experience_price=4) == cold
+    for name,price in (("流萤",2),("雪衣",5),("大丽花",3)):
+        required = policy.Offer(name,price,(0,0),0)
+        assert policy.shop_purchase(b,(cold,required),experience_price=4) == required
+
+
+def test_supply_armor_buff_prefers_fielded_front_with_free_slot():
+    Equipment, EquipmentOption, equipment_score = policy.Equipment, policy.EquipmentOption, policy.equipment_score
+
+    lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    front = slot("front", 1, replace(CORE, name="大丽花", output=False))
+    back = slot("back", 0, replace(CORE, name="乱破"))
+    output = slot("front", 2, replace(CORE, name="雪衣", output=True))
+    state = board(front, back, output, stage="3-4", lineup=lineup)
+    action = Equipment("幻造巨铠")
+    ranks = [equipment_score(state, EquipmentOption(s, action, ())) for s in (back,front,output)]
+    assert ranks[0] == 0 < ranks[1] < ranks[2]
+
+
+def test_dahlia_uses_spare_rear_for_immediate_domain_without_shuffling():
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
+    flower = slot("front", 1, replace(CORE, name="大丽花", back=True))
+    sparkle = slot("front", 2, SPARKLE)
+    rear = slot("back", 1)
+    state = board(fly, flower, sparkle, slot("front", 3), slot("back", 0, BAILU), rear,
+                  slot("bench", 0), stage="3-2", used=4, capacity=4,
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.deployment(state) == ((flower, rear),)
+    after = apply_deployment(state, (flower, rear))
+    assert policy.deployment(after) == ()
+    packed = replace(state, slots=tuple(s for s in state.slots if s != rear))
+    assert policy.deployment(packed) == ()
+
+
+def test_one_hp_battery_after_shop_needs_complete_core_and_one_known_part(world, monkeypatch):
+    war = world.war
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    hanya = slot("back", 0, replace(CER, name="寒鸦", equipment=0))
+    state = board(fly, hanya, stage="3-5", hp=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    frame = page(Page.BOARD, stage="3-5")
+    after = page(Page.BOARD, stage="3-5")
+    bag = (((1844,248), "光能电池"),)
+    monkeypatch.setattr(frame, "final_inventory", lambda: bag)
+    monkeypatch.setattr(after, "final_inventory", lambda: ())
+    monkeypatch.setattr(frame, "card_equipment", lambda s: s.unit.equipment)
+    monkeypatch.setattr(war, "_check_firefly_materials", lambda f,b: (f,b))
+    transfer = Mock(return_value=after)
+    monkeypatch.setattr(war, "_distribute_equipment", transfer)
+    assert war._equip_last_material(frame,state) == (frame,False)
+    full = replace(state,firefly_full_set=True)
+    assert war._equip_last_material(frame,full) == (after,True)
+    transfer.assert_called_once_with(frame,full,recipient=hanya,only_items=("光能电池",))
+    monkeypatch.setattr(frame, "final_inventory", lambda: (*bag,((1844,325),"生命之花")))
+    assert war._equip_last_material(frame,full) == (frame,False)
+
+
+def test_critical_funded_shop_can_sell_one_displaced_filler_without_rebuy():
+    names = ("流萤","花火","大丽花","忘归人","乱破","藿藿","白露","寒鸦","翡翠")
+    field = [slot("front" if i < 3 else "back", i if i<3 else i-3,
+                  replace(CORE,name=name,back=True)) for i,name in enumerate(names)]
+    filler = slot("bench",0,replace(CORE,name="缇宝",stars=1,equipment=0,back=True))
+    b = board(*field,filler,slot("bench",1),stage="3-5",level=9,hp=1,consecutive_losses=3,
+              used=9,capacity=9,gold=0,lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.retired_firefly_carries(b) == (filler,)
+    assert not policy.retired_firefly_carries(replace(b,hp=75))
+    assert not policy.retired_firefly_carries(replace(b,gold=8))
+    after = replace(b,slots=(*field,slot("bench",0),slot("bench",1)),gold=4)
+    assert policy.shop_purchase(after,(policy.Offer("缇宝",4,(300,500),0),)) is None
+
+
+def test_transient_unknown_star_never_erases_confirmed_halo_or_wipes_budget(tmp_path):
+    path = tmp_path / "review.json"
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
+    state = board(fly, hp=1, gold=0, exp=(2,84), level=9, stage="3-5")
+    old = policy.RUNNER()
+    old.review_budget_path = path
+    old.firefly_halo = "五冕之王"
+    old.consecutive_losses = 3
+    old.stage_refreshes[state.stage] = 3
+    old._review_refresh_budget(state)
+    saved = path.read_bytes()
+    war = policy.RUNNER()
+    war.review_budget_path = path
+    war.restore_review_budget = True
+    incomplete = replace(state, slots=(replace(fly,unit=replace(fly.unit,stars=None)),))
+    war._review_refresh_budget(incomplete)
+    assert path.read_bytes() == saved and war.restore_review_budget
+    war._review_refresh_budget(state)
+    assert war.firefly_halo == "五冕之王" and war.consecutive_losses == 3
+    assert war.stage_refreshes[state.stage] == 3 and not war.restore_review_budget
+
+
+@pytest.mark.parametrize("owner", ("流萤", "花火"))
+def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypatch, owner):
+    war = world.war
+    fly = slot("front",0,replace(CORE,name="流萤",has_halo=True))
+    before = page(Page.BOARD,stage="2-7")
+    detail = page(Page.DETAIL,("主角光环",1750,590),stage="2-7")
+    worn = page(Page.DETAIL,("主角光环",1750,590),("五冕之王",1580,650),stage="2-7")
+    for panel in (detail,worn):
+        monkeypatch.setattr(panel,"employee_name",lambda **kw:owner)
+    monkeypatch.setattr(war,"_open_detail",lambda f,s,**kw:detail)
+    monkeypatch.setattr(war,"_close_detail",lambda f:before)
+    state = drive(monkeypatch,world,detail,lambda runtime,p:setattr(runtime,"frame",worn))
+    assert war._read_worn_firefly_halo(before,fly) is before
+    assert war.firefly_halo == ("五冕之王" if owner=="流萤" else None)
+    assert state.clicks == ([(Page.DETAIL,(1750,590))] if owner=="流萤" else [])
+
+
+def test_unknown_old_halo_is_read_before_comparing_in_plane_two(world, monkeypatch):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    fly = slot("front",0,replace(CORE,name="流萤",has_halo=True))
+    ally = slot("back",0,replace(CER,name="乱破"))
+    state = board(fly,ally,stage="2-7",lineup=war.lineup)
+    before = page(Page.BOARD,("选择主角",1818,750),stage="2-7")
+    entered = page(Page.HALO)
+    monkeypatch.setattr(before,"assigned_halo",lambda point:point==fly.point)
+    def read(frame,holder):
+        assert holder == fly
+        war.firefly_halo = "五冕之王"
+        return frame
+    read = Mock(side_effect=read)
+    monkeypatch.setattr(war,"_read_worn_firefly_halo",read)
+    drive(monkeypatch,world,before,lambda s,p:setattr(s,"frame",entered))
+    assert war._enter_halo(before,state) is entered
+    assert war.halo_candidate.cards[0][0] == fly and read.call_count == 1
+
+
+@pytest.mark.parametrize("stars", [None, 1, 2])
+def test_dahlia_stays_back_when_firefly_star_mark_changes(stars):
+    fly = replace(CORE, name="流萤", stars=stars)
+    dahlia = replace(CER, name="大丽花", front=True)
+    slots = (slot("front", 0, fly), slot("front", 1, replace(CORE, name="大黑塔")),
+             slot("front", 2), slot("front", 3, CORE), slot("back", 0, BAILU),
+             slot("back", 1, replace(CER, name="忘归人")), slot("back", 2, dahlia),
+             slot("back", 3, replace(CER, name="乱破", stars=2)), slot("back", 4),
+             slot("bench", 0, replace(fly, stars=1)), slot("bench", 1))
+    team = board(*slots, stage="2-2", used=7, capacity=7, level=7, hp=1, gold=3,
+                 recent_loss=11, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert not policy.deployment(team)
+    # 换掉波提欧时直接利用后台空位。
+    incoming = replace(team, slots=tuple(
+        slot("front", 2, replace(CORE, name="波提欧")) if (s.zone, s.index) == ("front", 2)
+        else slot("back", 2) if (s.zone, s.index) == ("back", 2)
+        else slot("bench", 0, dahlia) if (s.zone, s.index) == ("bench", 0) else s for s in team.slots))
+    assert [(src.unit.name, dst.zone) for src, dst in policy.deployment(incoming)] == [
+        ("波提欧", "bench"), ("大丽花", "back")]
+
+
+def test_first_boss_has_bounded_extra_search_for_unarmed_two_star_firefly():
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=2, equipment=0))
+    team = board(fly, slot("front", 1, CORE), slot("front", 2, FILLER),
+                 slot("back", 0, BAILU), slot("back", 1, replace(CER, name="忘归人")),
+                 slot("back", 2, replace(CER, name="大黑塔")), slot("bench", 0, replace(CORE, name="波提欧")),
+                 slot("bench", 1), stage="1-9", gold=35, hp=46, used=6, capacity=6, level=6,
+                 exp=(2, 40), lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.should_refresh(team, 2, 5)
+    assert not policy.should_refresh(team, 2, 6)
+    assert not policy.should_refresh(replace(team, hp=70), 2, 3)
+    assert not policy.should_refresh(replace(team, gold=12), 2, 3)
+    for equipment in (None, 1):
+        geared = replace(fly, unit=replace(fly.unit, equipment=equipment))
+        assert not policy.should_refresh(replace(team, slots=(geared, *team.slots[1:])), 2, 3)
+
+
+def test_lethal_repeat_alone_keeps_one_healer_until_two_actual_losses():
+    slots = (slot("front", 0, replace(CORE, name="流萤")), slot("front", 1, replace(CORE, name="波提欧")),
+             slot("front", 2, CORE), slot("front", 3, replace(CORE, name="大黑塔")),
+             slot("back", 0, BAILU), slot("back", 1, replace(CER, name="忘归人")),
+             slot("back", 2, replace(CER, name="乱破")), slot("back", 3), slot("bench", 0), slot("bench", 1))
+    team = board(*slots, stage="2-1", hp=12, recent_loss=34, consecutive_losses=0,
+                 used=7, capacity=7, gold=8, level=7, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    heal = policy.Offer("藿藿", 4, (1100, 300), 4, front=False, back=True)
+    assert policy.firefly_sustain_count(team) == 1
+    assert policy.shop_purchase(team, (heal,)) == heal
+    losing = replace(team, consecutive_losses=2)
+    assert policy.firefly_sustain_count(losing) == 2
+    assert policy.shop_purchase(losing, (heal,)) == heal
+    assert policy.firefly_sustain_count(replace(team, hp=60)) == 1
+    assert policy.firefly_sustain_count(replace(team, stage="1-9")) == 1
+
+
+@pytest.mark.parametrize("visible", [("闪光手榴弹", "痛觉阻断芯片"), (None, None)])
+def test_survival_read_uses_confirmed_field_icon_or_detail_name(world, monkeypatch, visible):
+    healer = slot("back", 0, replace(BAILU, equipment=2))
+    team = board(healer, stage="2-1", lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    frame = page(Page.BOARD, stage="2-1")
+    detail = page(Page.DETAIL, stage="2-1")
+    monkeypatch.setattr(frame, "card_equipment", lambda s: 2)
+    monkeypatch.setattr(frame, "field_equipment", lambda s: visible)
+    monkeypatch.setattr(frame, "final_inventory", lambda: ())
+    monkeypatch.setattr(detail, "employee_name", lambda **kw: "白露")
+    monkeypatch.setattr(detail, "equipped_names", lambda: ("闪光手榴弹", "痛觉阻断芯片"))
+    read = Mock(return_value=detail)
+    world.war.survival_holder = "白露"
+    monkeypatch.setattr(world.war, "_open_detail", read)
+    monkeypatch.setattr(world.war, "_return_from_equipment", lambda f: frame)
+    for gold in (56, 52, 48):
+        final, observed = world.war._prepare_priority_gear(frame, replace(team, gold=gold))
+    assert final is frame and not observed.needs_survival_gear
+    if visible[0]:
+        read.assert_not_called()
+    else:
+        read.assert_called_once_with(frame, healer)
+
+
+def test_first_boss_protects_a_recruit_for_the_sixth_seat_and_keeps_four_breakers():
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=2, equipment=1))
+    field = (fly, slot("front", 1, replace(CORE, name="波提欧")), slot("front", 2), slot("front", 3),
+             slot("back", 0, BAILU), slot("back", 1, replace(CER, name="忘归人")),
+             slot("back", 2, replace(CER, name="乱破")), slot("back", 3))
+    entrant = policy.Unit("镜流", True, True, 1, True, 0)
+    other = slot("bench", 0, replace(entrant, name="遐蝶"))
+    jingliu, duplicate = slot("bench", 1, entrant), slot("bench", 2, entrant)
+    state = board(*field, other, jingliu, duplicate, slot("bench", 3), stage="1-9",
+                  level=5, used=5, capacity=5, exp=(8, 20), gold=59, hp=39,
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.should_buy_exp(state, 4)
+    assert policy.off_roster_bench(state, expansion_price=4) == (duplicate,)
+    assert jingliu in policy.off_roster_bench(replace(state, gold=2), expansion_price=4)
+    expanded = settle_deployment(replace(state, slots=tuple(s for s in state.slots if s != duplicate),
+                                         capacity=6, level=6, exp=(0, 40), gold=47))
+    names = {s.unit.name for s in expanded.field}
+    assert len(names) == 6 and names & policy.FIREFLY_BREAK == {"流萤", "波提欧", "忘归人", "乱破"}
+    assert "镜流" in names and "白露" in names
+    assert other not in policy.off_roster_bench(expanded, expansion_price=4)
+    assert other in policy.off_roster_bench(replace(expanded, gold=20), expansion_price=4)
+
+
+def test_three_cloud_quintet_competes_for_the_actual_opening_board():
+    field = (slot("front", 0, replace(CORE, name="忘归人")), slot("front", 1, replace(CORE, name="景元")),
+             slot("front", 2, replace(CORE, name="波提欧")), slot("front", 3), slot("back", 0, BAILU),
+             slot("back", 1), slot("back", 2), slot("back", 3))
+    state = board(*field, slot("bench", 0), slot("bench", 1), slot("bench", 2),
+                  stage="1-4", level=4, capacity=4, used=4, gold=25, hp=54,
+                  lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    offer = policy.Offer("镜流", 3, (742, 194), 1, front=True, back=True)
+    assert policy.shop_purchase(state, (offer,)) == offer
+    unit = policy.Unit("镜流", True, True, 1, True, 0)
+    recruit = slot("bench", 0, unit)
+    for capacity in (4, 5):
+        expanded = replace(state, slots=(*field, recruit, slot("bench", 1, replace(unit, name="万敌")),
+                                         slot("bench", 2)), capacity=capacity, level=capacity)
+        stable = settle_deployment(expanded)
+        assert {"白露", "景元", "镜流"} <= {s.unit.name for s in stable.field}
+        assert not policy.deployment(stable)
+    four = replace(state, slots=(*state.slots, slot("bench", 3, replace(CORE, name="流萤")),
+                                 slot("bench", 4, replace(CER, name="乱破"))))
+    assert policy.shop_purchase(four, (offer,)) is None
+
+
+@pytest.mark.parametrize(("worn", "drills", "grenade", "can_craft"), [
+    (("光速螺旋桨",), 2, False, True), (("反重力皮靴",), 2, False, False),
+    (("反重力皮靴",), 3, False, True), (("光速螺旋桨",), 2, True, False),
+    (("光速螺旋桨", "虫洞掘进钻头"), 3, False, False),
+])
+def test_temporary_double_drill_preserves_core_and_survival_materials(worn, drills, grenade, can_craft):
+    firefly = policy
+
+    bag = [((1844, 248), "量产型装甲"), ((1844, 479), "轮滑鞋")]
+    bag.extend(((1740, 248 + 77*i), "以太钻头") for i in range(drills))
+    pair = firefly.spare_drill_pair(bag, worn, reserve_grenade=grenade)
+    assert bool(pair) == can_craft
+    if pair:
+        assert pair[0][0] != pair[1][0] and all(name == "以太钻头" for _, name in pair)
+
+
+@pytest.mark.parametrize("charges", [0, 3])
+def test_temporary_double_drill_uses_spares_after_propeller(world, monkeypatch, charges):
+    war = world.war
+    core = slot("front", 0, replace(CORE, name="流萤", equipment=1))
+    team = board(core, stage="2-4", hp=29, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    frame, after = page(Page.BOARD, stage=team.stage), page(Page.BOARD, stage=team.stage)
+    detail = page(Page.DETAIL, stage=team.stage)
+    product = "虫洞掘进钻头"
+    bag = (((1844, 248), "量产型装甲"), ((1844, 325), "以太钻头"),
+           ((1844, 402), "以太钻头"), ((1844, 479), "轮滑鞋"))
+    war.survival_holder = "白露"
+    monkeypatch.setattr(frame, "card_equipment", lambda _: 1)
+    monkeypatch.setattr(frame, "final_inventory", lambda: bag)
+    monkeypatch.setattr(after, "final_inventory", lambda: (bag[0], ((1844, 325), product), bag[-1]))
+    monkeypatch.setattr(frame, "disassembly_tool", lambda: (1844, 170))
+    monkeypatch.setattr(frame, "wrench_charges", lambda _: charges)
+    monkeypatch.setattr(war, "_open_detail", lambda *a, **k: detail)
+    monkeypatch.setattr(war, "_close_detail", lambda _: frame)
+    monkeypatch.setattr(detail, "employee_name", lambda **kw: "流萤")
+    monkeypatch.setattr(detail, "equipped_names", lambda: ("光速螺旋桨",))
+    pair = Mock(return_value=after)
+    equip = Mock(return_value=after)
+    monkeypatch.setattr(war, "_use_inventory_pair", pair)
+    monkeypatch.setattr(war, "_distribute_equipment", equip)
+    war._equip_firefly_core(frame, team)
+    if charges:
+        pair.assert_called_once_with(frame, team, product, bag[1], bag[2])
+        equip.assert_called_once_with(after, team, core=core, worn_names=("光速螺旋桨",), only_items=(product,))
+    else:
+        pair.assert_not_called()
+    firefly_refit_improves = policy.firefly_refit_improves
+    assert firefly_refit_improves(("反重力皮靴", "光速螺旋桨", product), {"反重力皮靴"})
+
+
+def test_reading_firefly_gear_uses_field_icons_and_checks_identity_on_fallback(world, monkeypatch):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=1))
+    board_frame = page(Page.BOARD, stage="2-5")
+    detail = page(Page.DETAIL, stage="2-5")
+    monkeypatch.setattr(board_frame, "card_equipment", lambda _: 1)
+    monkeypatch.setattr(board_frame, "field_equipment", lambda _: ("光速螺旋桨",))
+    identify = Mock(return_value=detail)
+    monkeypatch.setattr(world.war, "_open_detail", identify)
+    monkeypatch.setattr(world.war, "_close_detail", lambda _: board_frame)
+    assert world.war._read_firefly_gear(board_frame, fly) == (board_frame, ("光速螺旋桨",))
+    identify.assert_not_called()
+    # 换上未识别的新图标才需要打开详情。只改变货架时沿用原先已认出的螺旋桨。
+    changed = np.random.default_rng(67).integers(0, 255, (26, 30, 3), dtype=np.uint8)
+    monkeypatch.setattr(board_frame, "crop", lambda _: changed)
+    monkeypatch.setattr(board_frame, "field_equipment", lambda _: (None,))
+    monkeypatch.setattr(detail, "employee_name", lambda **kw: "乱破")
+    monkeypatch.setattr(detail, "equipped_names", lambda: ("反重力皮靴",))
+    assert world.war._read_firefly_gear(board_frame, fly) == (board_frame, None)
+    identify.assert_called_once_with(board_frame, fly, check_portrait=False)
+    monkeypatch.setattr(detail, "employee_name", lambda **kw: "流萤")
+    assert world.war._read_firefly_gear(board_frame, fly) == (board_frame, ("反重力皮靴",))
+
+
+def test_opening_environment_rerolls_weak_catalog_once_with_new_titles_and_lower_quota(world, monkeypatch):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    def catalog(names, count):
+        rows = [(title, x, 391) for title, x in zip(names, (445,960,1480))]
+        rows.extend((desc, x, 450) for desc, x in zip(
+            ("获得一个召唤星徽", "随机费用概率翻倍", "在2-6额外进行一次投资三选一"), (445,960,1480)))
+        return page(Page.CHOICE, *rows, (f"剩余次数：{count}", 770,984), choice="投资环境")
+    weak = ("召唤邀请", "轮岗", "联席决策")
+    frame, exhausted = catalog(weak, 1), catalog(weak, 0)
+    unknown = catalog(("召唤邀请", "其他环境", "联席决策"), 1)
+    next_frame = catalog(("轮岗", "追击概念股", "召唤邀请"), 0)
+    assert frame.environment_refresh_remaining == 1 and exhausted.environment_refresh_remaining == 0
+    assert war._choice_option(exhausted).text == "联席决策"
+    assert war._refresh_opening_environment(exhausted) is exhausted
+    assert war._refresh_opening_environment(unknown) is unknown
+    def click(current, locate, received, message, **options):
+        assert current is frame and locate(frame) == (672, 984) and not locate(exhausted)
+        assert not received(exhausted) and not received(catalog(("轮岗", "追击概念股", "召唤邀请"), 1))
+        assert received(next_frame)
+        options["before_click"]()
+        return next_frame
+    dispatch = Mock(side_effect=click)
+    monkeypatch.setattr(war, "_click_to", dispatch)
+    assert war._refresh_opening_environment(frame) is next_frame
+    assert war._choice_option(next_frame).text == "追击概念股"
+    assert war._refresh_opening_environment(frame) is frame
+    dispatch.assert_called_once()
+
+
+def test_opening_uses_owned_planarcadia_trio_until_four_native_breakers_are_ready():
+    main = policy.Unit("火花", True, True, 1, True, 1)
+    healer = slot("back", 0, replace(BAILU, name="真珠"))
+    third = slot("bench", 0, replace(main, name="绯英", equipment=0))
+    field = (slot("front", 0, replace(CORE, name="忘归人")), slot("front", 1, main),
+             slot("front", 2, replace(CORE, name="大丽花")), slot("front", 3), healer,
+             slot("back", 1), slot("back", 2), slot("back", 3))
+    state = board(*field, third, slot("bench", 1, replace(CORE, name="景元", equipment=1)),
+                  slot("bench", 2), slot("bench", 3), lineup=rules.LINEUPS[rules.HIGH_FIREFLY],
+                  stage="1-3", hp=84, used=4, capacity=4, level=4, gold=18)
+    stable = settle_deployment(state)
+    assert {"真珠", "火花", "绯英"} <= {s.unit.name for s in stable.field}
+    assert "幻月游戏" in policy.opening_bonds(s.unit.name for s in stable.field)
+    assert not policy.deployment(stable)
+    assert "幻月游戏" not in policy.opening_bonds(("真珠", "火花", "花火"))
+    with_four = replace(state, slots=(*state.slots, slot("bench", 4, replace(CORE, name="流萤")),
+                                      slot("bench", 5, replace(CORE, name="波提欧"))))
+    offer = policy.Offer("星期日", 2, (742,194), 1, front=True, back=True)
+    assert policy.shop_purchase(with_four, (offer,)) is None
+
+
+def test_1_7_losing_streak_keeps_searching_for_two_star_with_exact_purchase_budget():
+    field = (slot("front", 0, replace(CORE, name="波提欧", stars=1, output=True)), slot("front", 1, replace(CORE, name="忘归人", stars=1)),
+             slot("front", 2, replace(CORE, name="大丽花", stars=1)), slot("back", 0, BAILU),
+             slot("back", 1, replace(CER, name="乱破")), slot("bench", 0), slot("bench", 1))
+    state = board(*field, stage="1-7", level=5, used=5, capacity=5, exp=(6, 20),
+                  hp=50, recent_loss=11, consecutive_losses=3, gold=21, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.should_refresh(state, 2, 6, experience_price=4)
+    assert policy.should_refresh(replace(state, gold=8), 2, 12, experience_price=4)
+    assert not policy.should_refresh(replace(state, gold=7), 2, 12, experience_price=4)
+    assert policy.should_refresh(replace(state, consecutive_losses=0), 2, 6, experience_price=4)
+    upgraded = replace(state, slots=(*field, slot("bench", 2, replace(CORE, name="流萤", stars=2))))
+    assert not policy.should_refresh(upgraded, 2, 6, experience_price=4)
+    boss = replace(state, stage="1-9", hp=24, recent_loss=0, consecutive_losses=4,
+                   level=6, gold=29, exp=(0,40), slots=(*field, slot("bench", 2, replace(CORE, name="流萤", stars=1))))
+    assert policy.should_refresh(boss, 2, 3, experience_price=4)
+    assert not policy.should_refresh(replace(boss, gold=5), 2, 3, experience_price=4)
+
+
+@pytest.mark.parametrize("returned,wrench,core_count,front_ally,rejected,expected", [
+    (True, True, 1, True, False, "流萤"),
+    (True, True, 1, True, True, "流萤"),
+    (True, False, 1, True, False, "花火"),
+    (True, True, 3, True, False, "花火"),
+    (True, True, 3, False, False, None),
+    (False, True, 1, True, False, "流萤"),
+])
+def test_recovered_or_crafted_saw_uses_frontline_and_rechecks_firefly(
+        monkeypatch, world, returned, wrench, core_count, front_ally, rejected, expected):
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=core_count))
+    support = slot("back", 0, replace(BAILU, name="忘归人", equipment=1))
+    side = slot("front", 1, replace(CORE, name="花火", equipment=0))
+    field = (fly, support, side) if front_ally else (fly, support)
+    b = board(*field, stage="2-1", lineup=rules.LINEUPS[rules.HIGH_FIREFLY], capacity=len(field), used=len(field))
+    a, c = (1844, 248), (1844, 325)
+    initial, recovered, done = [page(Page.BOARD, stage=b.stage) for _ in range(3)]
+    bag = ((a, "高周波电锯"),)
+    parts = ((a, "折叠小刀"), (c, "幸运星"))
+    for fr, contents in ((initial, bag if returned else parts), (recovered, bag), (done, ())):
+        monkeypatch.setattr(fr, "final_inventory", lambda contents=contents: contents)
+        monkeypatch.setattr(fr, "disassembly_tool", lambda: (1844, 163) if wrench else None)
+        monkeypatch.setattr(fr, "card_equipment", lambda s, fr=fr: s.unit.equipment + int(
+            fr is done and s.unit.name == expected))
+    craft = Mock(return_value=recovered)
+    monkeypatch.setattr(world.war, "_use_inventory_pair", craft)
+    sent = []
+    def equip(frame, board, *, core=None, recipient=None, only_items):
+        assert only_items == ("高周波电锯",)
+        assert (core is fly) == (expected == "流萤")
+        sent.append((core or recipient).unit.name)
+        return frame if rejected else done
+    monkeypatch.setattr(world.war, "_distribute_equipment", equip)
+    result = world.war._equip_firefly_allies(initial, b)
+    assert sent == ([expected] if expected else [])
+    assert result is (initial if rejected or not expected else done)
+    assert craft.call_count == int(not returned)
+
+
+def test_firefly_chooses_lethal_insurance_over_real_2_2_gear_and_tokens(world):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    war.mode = "normal"
+    field = (slot("front", 0, replace(CORE, name="流萤", equipment=1)),
+             slot("back", 0, replace(FILLER, name="忘归人", equipment=2)),
+             slot("back", 1, replace(BAILU, equipment=0)))
+    war.last_board = board(*field, stage="2-1", level=7, hp=13, lineup=war.lineup)
+    labels = (("好运令牌·彩", 460, 490), ("获得1个好运令牌。每累计进入4个节点后，获得1个好运令牌。", 460, 574),
+              ("入职礼包", 960, 490), ("携带了2件装备的至多4个角色会获得一件推荐列表中的随机进阶装备。", 960, 574),
+              ("藏一手", 1460, 490), ("我方小队生命值将降低至0时，免疫这次伤害并将生命值变为40点，并获得30点经验和80金币。", 1460, 574))
+    f = page(Page.CHOICE, *labels, choice="请选择投资策略", stage="2-2")
+    assert war._choice_option(f).text == "藏一手"
+    assert "1 名上阵" in war._firefly_investment_fit("入职礼包", "2-2")[1]
+    assert "4 个" in war._firefly_investment_fit("好运令牌·彩", "2-2")[1]
+    costly = page(Page.CHOICE, *labels, ("同时出售一名角色。", 1460, 620), choice="请选择投资策略", stage="2-2")
+    assert war._choice_option(costly).text == "好运令牌·彩"
+    war.last_board = replace(war.last_board, hp=100, slots=tuple(
+        replace(s, unit=replace(s.unit, equipment=2)) for s in field))
+    assert war._choice_option(f).text == "入职礼包"
+
+
+def test_firefly_compares_opening_four_cost_rainbow_and_lone_counter_emblem(world):
+    firefly = policy
+    war = world.war
+    war.lineup = firefly.LINEUP
+    actual = (("彩虹时代", 460, 391), ("这局的投资策略均为棱彩品质。", 460, 450),
+              ("反击邀请", 960, 391), ("获得一个反击星徽。", 960, 450),
+              ("人才引进", 1460, 391), ("开局拥有1个随机4费角色。", 1460, 450))
+    f = page(Page.CHOICE, *actual, choice="投资环境")
+    assert war._choice_option(f).text == "人才引进"
+    assert not firefly.reroll_opening_environments(f.investment_titles())
+    assert firefly.reroll_opening_environments(("反击邀请", "联席决策", "轮岗"))
+    ranks = ["战力飙升", "人才引进", "击破邀请获得一个击破星徽", "彩虹时代", "反击邀请获得一个反击星徽"]
+    scores = [war._firefly_investment_fit(title, "1-1")[0] for title in ranks]
+    assert scores == sorted(scores, reverse=True) and len(set(scores)) == len(scores)
+
+
+@pytest.mark.parametrize("zone,slots,receipt", [
+    ("front", 0, True), ("back", 3, True), ("front", 1, False), ("bench", 0, False),
+])
+def test_hacker_chip_targets_deployed_silver_wolf_and_verifies_inventory(
+        monkeypatch, world, zone, slots, receipt):
+    firefly = policy
+    wolf = slot(zone, 1, replace(CORE, name="银狼LV.999", equipment=slots))
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=0))
+    b = board(wolf, fly, stage="1-6", lineup=firefly.LINEUP, capacity=5, used=2)
+    chip, shoe = ((1844, 479), firefly.HACKER_CHIP), ((1844, 248), "轮滑鞋")
+    before, accepted, unread = [page(Page.BOARD, stage=b.stage, capacity=(2, 5)) for _ in range(3)]
+    for fr, bag in ((before, (shoe, chip)), (accepted, (shoe,)), (unread, ())):
+        monkeypatch.setattr(fr, "final_inventory", lambda bag=bag: bag)
+        monkeypatch.setattr(fr, "card_equipment", lambda s: s.unit.equipment)
+        monkeypatch.setattr(fr, "slot_occupied", lambda p: p == wolf.point)
+        monkeypatch.setattr(fr, "slot_portrait_matches", lambda p, *_: p == wolf.point)
+    def action(frame, locate, drag, changed, message, **options):
+        assert locate(before) == (chip[0], wolf.point) and locate(accepted) is None
+        assert not changed(before) and not changed(unread) and changed(accepted)
+        if not receipt:
+            raise task.CurrencyWarsReceiptTimeout(message)
+        return accepted
+    dispatch = Mock(side_effect=action)
+    monkeypatch.setattr(world.war, "_action", dispatch)
+    world.war.frame = before
+    assert world.war._equip_firefly_allies(before, b) is (accepted if receipt else before)
+    if not receipt:
+        assert world.war._equip_firefly_allies(before, b) is before
+    assert dispatch.call_count == (0 if zone == "bench" else 1)
+    assert not world.war._spare_finished_item(before, chip[0], chip[1])
+
+
+@pytest.mark.parametrize("price", [0, 2])
+def test_open_reward_shop_checks_chest_at_actual_refresh_button(world, monkeypatch, price):
+    war = world.war
+    war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
+    under = page(Page.SHOP, ("出战", 1819, 747), stage="1-8", gold=28, shop_refresh_price=price)
+    visible = page(Page.SHOP, ("出战", 1819, 747), stage="1-8", gold=28, shop_refresh_price=price)
+    visible.image = visible.image.copy()
+    visible.image.paste(Image.fromarray(ui.template("screen/currency_wars/s2_reward_advance.png")), (1673, 727))
+    assert not under.active_reward_node and visible.active_reward_node
+    forbidden = Mock(side_effect=AssertionError("奖励关点击刷新"))
+    monkeypatch.setattr(war, "_click_to", forbidden)
+    assert war._refresh_shop(visible, price, 0, "1-8") == (visible, False)
+    forbidden.assert_not_called()
+    # 商店打开动画结束后才露出蓝色宝箱时，派发点击的最后一帧也必须检查。
+    def rechecking(before, locate, received, message, **kwargs):
+        assert locate(visible) is None
+        return page(Page.BOARD, stage="1-8")
+    monkeypatch.setattr(war, "_click_to", rechecking)
+    _, pressed = war._refresh_shop(under, price, 0, "1-8")
+    assert not pressed and "1-8" not in war.stage_refreshes
+
+
+def test_2_7_saw_waits_for_the_last_ally_and_dahlia_to_settle():
+    firefly = policy
+
+    front = tuple(slot("front", i, replace(FILLER, name=name, equipment=count)) for i, (name, count) in
+                  enumerate((("流萤", 3), ("大丽花", 0), ("花火", 0), ("忘归人", 3))))
+    back = tuple(slot("back", i, replace(BAILU, name=name) if name else None) for i, name in
+                 enumerate(("真珠", None, "乱破", None, "千冶·刃", None)))
+    b = board(*front, *back, slot("bench", 0, replace(BAILU, name="寒鸦")), slot("bench", 1),
+              stage="2-7", level=8, used=7, capacity=8, hp=68, lineup=firefly.LINEUP)
+    def saw_score(state, name):
+        s = next(s for s in state.field if s.unit and s.unit.name == name)
+        return policy.equipment_score(state, task.EquipmentOption(s, ui.Equipment("高周波电锯"), ()))
+    for name, zone in (("寒鸦", "back"), ("大丽花", "back")):
+        assert saw_score(b, "大丽花") == saw_score(b, "花火") == 0
+        moves = policy.deployment(b)
+        assert moves and (moves[-1][0].unit.name, moves[-1][1].zone) == (name, zone)
+        b = firefly._opening_after(b, moves)
+    assert not policy.deployment(b)
+    assert saw_score(b, "大丽花") == 0 < saw_score(b, "花火")
+
+
+@pytest.mark.parametrize("name, fee", [("寒鸦", 4), ("翡翠", 5), ("雪衣", 5), ("白厄", 5)])
+def test_3_1_high_cost_before_exp_and_healthy_single_sustain(name, fee):
+    firefly = policy
+    front = tuple(slot("front", i, replace(FILLER, name=n, equipment=3 if n == "流萤" else 0) if n else None)
+                  for i, n in enumerate(("流萤", None, "花火", "忘归人")))
+    back = tuple(slot("back", i, replace(BAILU, name=n, equipment=3 if n == "真珠" else 0) if n else None)
+                 for i, n in enumerate(("真珠", "风堇", "乱破", "大丽花", "千冶·刃", None)))
+    reserve = tuple(slot("bench", i) for i in range(6))
+    b = board(*front, *back, *reserve, lineup=firefly.LINEUP, stage="3-1", level=8, exp=(42, 72),
+              used=8, capacity=8, hp=70, gold=32)
+    offer = policy.Offer(name, fee, (0, 0), 0, front=name == "雪衣", back=name != "雪衣")
+    assert policy.should_buy_exp(b, 4)
+    assert policy.shop_purchase(b, (offer,), experience_price=4) == (None if name == "白厄" else offer)
+    if name != "寒鸦":
+        return
+    b = replace(b, slots=(*front, *back, replace(reserve[0], occupied=True, unit=replace(BAILU, name=name)), *reserve[1:]))
+    for _ in range(6):
+        moves = policy.deployment(b)
+        if not moves:
+            break
+        for move in moves:
+            b = apply_deployment(b, move)
+    else:
+        pytest.fail("换下多余生存后仍在调位")
+    names = {s.unit.name for s in b.field if s.unit}
+    assert names & b.sustain == {"风堇"} and "寒鸦" in names
+    pearl = next(s for s in b.slots if s.zone == "bench" and s.unit and s.unit.name == "真珠")
+    assert pearl not in firefly.retired_firefly_carries(b)
+    # 拆装后保留候补。白露实际到账后，风堇与白露占两个名额，再轮换多出的真珠。
+    emptied = replace(pearl, unit=replace(pearl.unit, equipment=0))
+    extra = next(s for s in b.empty_bench)
+    reserve = replace(b, parked_sustains=frozenset({"真珠"}), slots=tuple(
+        emptied if s == pearl else replace(s, occupied=True, unit=BAILU) if s == extra else s for s in b.slots))
+    assert [s.unit.name for s in firefly.sustain_pair(reserve)] == ["风堇", "白露"]
+    assert emptied in firefly.surplus_sustain_bench(reserve)
+    before_bailu = replace(reserve, slots=tuple(extra if s.point == extra.point else s for s in reserve.slots))
+    assert emptied in firefly.protected_sustain_bench(before_bailu)
+    for seller in (policy.off_roster_bench, policy.disposable_bench, policy.overflow_reserves):
+        assert emptied not in seller(before_bailu)
+    losing = replace(b, consecutive_losses=2)
+    assert any(src == pearl and dest.zone != "bench" for src, dest in policy.deployment(losing))
+    assert [s.unit.name for s in firefly.retired_firefly_carries(replace(b, consecutive_losses=2))] == []
+
+
+def test_priority_gear_details_are_rechecked_after_same_count_icon_changes(world, monkeypatch):
+    from PIL import ImageDraw
+    unit = slot("back", 0, replace(BAILU, name="真珠", equipment=3))
+    first, changed = (page(Page.BOARD, stage="3-1") for _ in range(2))
+    changed.image = changed.image.copy()
+    x, y = unit.point
+    cx = round(x + (x - 960) * 0.04)
+    ImageDraw.Draw(changed.image).rectangle((cx-16, y+65, cx+16, y+95), fill=(225, 40, 40))
+    for f in (first, changed):
+        monkeypatch.setattr(f, "card_equipment", lambda s: 3)
+    detail = page(Page.DETAIL, stage="3-1")
+    monkeypatch.setattr(detail, "employee_name", lambda **kw: "真珠")
+    names = Mock(side_effect=[("痛觉阻断芯片", "生命之环", "蓄能帆"), ("痛觉阻断芯片", "闪光手榴弹", "蓄能帆")])
+    monkeypatch.setattr(detail, "equipped_names", names)
+    opened = Mock(return_value=detail)
+    monkeypatch.setattr(world.war, "_open_detail", opened)
+    monkeypatch.setattr(world.war, "_return_from_equipment", lambda f: first)
+    before = world.war._read_priority_gear(first, unit)[1]
+    assert world.war._read_priority_gear(first, unit)[1] == before
+    assert world.war._read_priority_gear(changed, unit)[1][1] == "闪光手榴弹"
+    assert opened.call_count == 2
+
+
+@pytest.mark.parametrize("parked, charges, recovered", [(True, 2, True), (False, 2, False), (True, 1, False)])
+def test_parked_healer_can_lend_mixed_gear_and_remain_available(world, monkeypatch, parked, charges, recovered):
+    hyacine = slot("back", 0, replace(BAILU, name="风堇", equipment=1))
+    pearl = slot("bench", 0, replace(BAILU, name="真珠", equipment=2))
+    team = board(hyacine, pearl, stage="3-2", lineup=rules.LINEUPS[rules.HIGH_FIREFLY],
+                 parked_sustains=frozenset({"真珠"}) if parked else frozenset())
+    frame = page(Page.BOARD, stage=team.stage)
+    tool = (1844, 165)
+    monkeypatch.setattr(frame, "disassembly_tool", lambda: tool)
+    monkeypatch.setattr(frame, "wrench_charges", lambda p: charges)
+    monkeypatch.setattr(world.war, "_read_priority_gear", lambda f, s, **kw: (frame, ("痛觉阻断芯片", "蓄能帆")))
+    remove = Mock(return_value=frame)
+    monkeypatch.setattr(world.war, "_remove_worn_equipment", remove)
+    assert world.war._recover_benched_survival(frame, team, [hyacine]) is frame
+    if recovered:
+        remove.assert_called_once_with(frame, team, pearl, hyacine, tool)
+    else:
+        remove.assert_not_called()
+
+
+def test_3_5_spend_down_while_healthy_keeps_five_gold_for_next_shelf():
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
+    b = board(fly, slot("back", 0, BAILU), slot("bench", 0), slot("bench", 1), stage="3-5",
+              level=9, gold=70, hp=76, used=9, capacity=9, final_node="3-7", lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    balance = b.gold
+    rolls = 0
+    while policy.should_refresh(replace(b, gold=balance), 2, rolls, experience_price=4):
+        balance -= 2
+        rolls += 1
+        assert rolls <= 35
+    assert (balance, rolls) == (6, 32)
+    assert policy.should_refresh(replace(b, gold=7), 2, 33, experience_price=4)
+    assert not policy.should_refresh(replace(b, gold=6), 2, 33, experience_price=4)
+    assert not policy.should_refresh(replace(b, stage="3-4", gold=25), 2, 6, experience_price=4)
+
+
+def test_any_visible_shelf_can_complete_sustain_pair_without_triggering_paid_search():
+    fly = policy
+    names = ("流萤", "雪衣", "忘归人", "乱破", "大丽花", "寒鸦", "翡翠", "风堇", "千冶·刃")
+    slots = tuple(slot("front" if i<3 else "back", i if i<3 else i-3,
+                       replace(FILLER, name=n, stars=3 if n in {"流萤", "雪衣"} else 2))
+                  for i,n in enumerate(names))
+    b = board(*slots, slot("bench", 0), slot("bench", 1), stage="3-5", hp=76, gold=70,
+              level=9, used=9, capacity=9, final_node="3-7", lineup=fly.LINEUP)
+    bailu, pearl = (policy.Offer(n, fee, (i,0),i,back=True) for i,(n,fee) in enumerate((("白露",2),("真珠",1))))
+    assert policy.shop_purchase(b, (pearl, bailu)) == bailu
+    assert policy.shop_purchase(b, (pearl,)) == pearl
+    assert not policy.should_refresh(b, 2, 0, experience_price=4)
+    reserve = replace(b, slots=(*slots, slot("bench",0,BAILU), slot("bench",1)))
+    assert policy.shop_purchase(reserve, (pearl,)) is None
+    assert not policy.should_refresh(reserve, 2, 0, experience_price=4)
+    duplicate = replace(b, slots=(*slots, slot("bench",0,replace(BAILU,name="风堇")),slot("bench",1)))
+    assert policy.shop_purchase(duplicate, (pearl,)) == pearl
+
+
+def test_firefly_shop_only_changes_leave_equipment_alone_but_recheck_tools_and_assets(world, monkeypatch):
+    war = world.war
+    core = slot("front", 0, replace(CORE, name="流萤", equipment=3))
+    state = board(core, slot("back", 0, BAILU), slot("bench", 0),
+                  stage="3-5", level=9, gold=70, hp=76, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    frame = page(Page.BOARD, stage=state.stage, smelting_furnace=None)
+    bag = [((1700, 400), "轮滑鞋")]
+    tile = np.random.default_rng(671).integers(24, 206, (26, 30, 3), dtype=np.uint8)
+    monkeypatch.setattr(frame, "final_inventory", lambda: tuple(bag))
+    monkeypatch.setattr(frame, "disassembly_tool", lambda: None)
+    monkeypatch.setattr(frame, "crop", lambda rect: tile.copy())
+    observed_tools = Mock(return_value=None)
+    monkeypatch.setattr(war, "_use_firefly_consumable", observed_tools)
+    equip = Mock(return_value=frame)
+    monkeypatch.setattr(war, "_equip", equip)
+    monkeypatch.setattr(war, "_equip_wealth_gem", lambda f, _: f)
+    for roll in range(25):
+        war._firefly_assets(frame, replace(state, gold=70 - roll * 2, exp=(roll, 84)))
+    assert equip.call_count == 1 and observed_tools.call_count == 25
+    tile[:] += 1
+    war._firefly_assets(frame, state)
+    assert equip.call_count == 1
+    tile[:, :15] = 0
+    war._firefly_assets(frame, state)
+    assert equip.call_count == 2
+    bag.append(((1700, 490), "轮滑鞋"))
+    war._firefly_assets(frame, state)
+    assert equip.call_count == 3
+    upgraded = replace(core, unit=replace(core.unit, stars=3))
+    war._firefly_assets(frame, replace(state, slots=(upgraded, *state.slots[1:])))
+    assert equip.call_count == 4
+    observed_tools.return_value = frame
+    assert war._firefly_assets(frame, state) == (frame, True)
+    assert equip.call_count == 4
+    observed_tools.return_value = None
+    war._firefly_assets(frame, state)
+    assert equip.call_count == 5
+
+
+@pytest.mark.parametrize("donor", ("乱破", "波提欧", "千冶·刃"))
+@pytest.mark.parametrize("stage", ("1-6", "1-9", "3-7"))
+def test_snow_takes_only_an_allowed_break_damage_slot(donor, stage):
+    fly = policy
+    names = ("流萤", "忘归人", "大丽花", "风堇", donor)
+    group = [slot("front" if i < 2 else "back", i if i < 2 else i-2,
+                  policy.Unit(n, True, True, 2, n in {"流萤", "乱破", "波提欧"}, 0)) for i,n in enumerate(names)]
+    snow = slot("bench", 0, policy.Unit("雪衣", True, False, 1, True, 0))
+    b = board(*group, slot("front", 2), slot("back", 4), snow, slot("bench", 1),
+              stage=stage, used=5, capacity=5, level=8, lineup=fly.LINEUP)
+    for _ in range(10):
+        plan = policy.deployment(b)
+        if not plan:
+            break
+        if any(src.unit and src.unit.name == "雪衣" and src.zone == "bench" for src, _ in plan):
+            assert plan[0][0].unit.name in fly.XUEYI_REPLACEMENTS
+        for move in plan:
+            b = apply_deployment(b,move)
+    else:
+        pytest.fail("雪衣与原阵容反复换位")
+    field = {s.unit.name for s in b.field if s.unit}
+    assert {"大丽花", "忘归人"} <= field
+    assert ("雪衣" in field) == (donor in fly.XUEYI_REPLACEMENTS)
+
+
+@pytest.mark.parametrize("full,charges,expected_moves", ((False,2,2),(True,3,3),(False,0,0)))
+def test_snow_inherits_two_storms_and_saw_from_actual_holders(world, monkeypatch, full, charges, expected_moves):
+    fly = policy
+    war=world.war
+    frame=page(Page.BOARD,stage="3-7")
+    gear={"流萤":["反重力皮靴","反重力皮靴","光速螺旋桨"], "大丽花":["高周波电锯"],
+          "乱破":["火力风暴潮","火力风暴潮"], "雪衣":(["杀红眼"]*3 if full else []), "忘归人":[]}
+    bag=[]
+    moves=[]
+    def team():
+        slots=tuple(slot("front" if i<2 else "back",i,policy.Unit(n,True,True,2,True,len(gear[n])))
+                    for i,n in enumerate(("流萤","雪衣","大丽花","忘归人","乱破")))
+        return board(*slots,slot("bench",0),lineup=fly.LINEUP,stage="3-7",used=5,capacity=5,firefly_full_set=True)
+    monkeypatch.setattr(frame,"disassembly_tool",lambda:(1800,170) if charges else None)
+    monkeypatch.setattr(frame,"wrench_charges",lambda _:charges-len(moves))
+    monkeypatch.setattr(frame,"final_inventory",lambda:tuple(((1700,220+i*77),n) for i,n in enumerate(bag)))
+    monkeypatch.setattr(frame,"field_equipment",lambda s:tuple(gear[s.unit.name]))
+    monkeypatch.setattr(war,"_read_priority_gear",lambda f,s,**kw:(f,tuple(gear[s.unit.name])))
+    def remove(f,b,src,dst,tool,**kw):
+        assert dst.unit.name=="雪衣" and src.unit.name!="流萤"
+        moves.append(src.unit.name);bag.extend(gear[src.unit.name]);gear[src.unit.name].clear()
+        war.disassembly_attempted.add((b.stage,src.unit.name))
+        return f
+    def equip(f,b,*,recipient,only_items):
+        assert recipient.unit.name=="雪衣"
+        n=only_items[0];bag.remove(n);gear["雪衣"].append(n)
+        return f
+    monkeypatch.setattr(war,"_remove_worn_equipment",remove)
+    monkeypatch.setattr(war,"_distribute_equipment",equip)
+    for _ in range(9):
+        war._handoff_xueyi_gear(frame,team())
+    assert len(moves)==expected_moves
+    if charges:
+        assert sorted(gear["雪衣"])==sorted(("火力风暴潮","火力风暴潮","高周波电锯"))
+
+
+@pytest.mark.parametrize("late_receipt",(False,True))
+def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,late_receipt):
+    ff = policy
+    war=world.war
+    f=page(Page.BOARD,stage="3-7",shop_open=False,capacity=(3,3))
+    fly=slot("front",0,replace(CORE,name="流萤",equipment=3,has_halo=True))
+    wind=slot("back",0,replace(BAILU,name="风堇",equipment=3))
+    blade=slot("back",1,replace(BAILU,name="千冶·刃",equipment=0))
+    spare=slot("bench",0)
+    b=board(fly,wind,blade,spare,stage=f.stage,lineup=ff.LINEUP,used=3,capacity=3)
+    active=[fly.point]
+    monkeypatch.setattr(f,"blade_empowered",lambda s:s.point==active[0])
+    monkeypatch.setattr(f,"card_equipment",lambda s:s.unit.equipment)
+    monkeypatch.setattr(f,"slot_occupied",lambda pt:pt!=spare.point)
+    monkeypatch.setattr(war,"_wait",lambda fn,secs:f if fn(f) else None)
+    monkeypatch.setattr(f,"slot_portrait_score",lambda *args:0.91)
+    monkeypatch.setattr(f,"assigned_halo",lambda pt:pt==fly.point)
+    monkeypatch.setattr(war,"_card_stars",lambda frame,s:fly.unit.stars)
+    parked=replace(spare,occupied=True,unit=fly.unit)
+    empty=replace(fly,occupied=False,unit=None)
+    moved=replace(b,used=2,slots=(empty,wind,blade,parked))
+    monkeypatch.setattr(war,"_read_board",lambda frame:(frame,moved))
+    calls=[]
+    def move(frame,board,src,dst,**opts):
+        calls.append((src.point,dst.point,opts))
+        if dst.point==fly.point:
+            active[0]=fly.point
+            if late_receipt:
+                raise task.CurrencyWarsActionUnready("延迟回场回执")
+        return f
+    monkeypatch.setattr(war,"_move",move)
+    assert war._check_blade_empowerment(f,b) is None
+    active[0]=wind.point
+    assert war._check_blade_empowerment(f,b) is f
+    assert calls[0]==(fly.point,spare.point,{"refresh_blade":True})
+    assert calls[1][:2]==(spare.point,fly.point) and calls[1][2]["restore"]
+    np.testing.assert_array_equal(calls[1][2]["original_face"],f.slot_mark(fly.point))
+    active[0]=wind.point
+    assert war._check_blade_empowerment(f,b) is None
+
+
+@pytest.mark.parametrize("broken", (False, True))
+def test_final_nine_keeps_break_core_after_snow_replaces_two_star_rappa(broken):
+    ff = policy
+    units = {n: policy.Unit(n, n not in {"风堇","寒鸦","千冶·刃","翡翠"}, n != "流萤" and n != "雪衣",
+                            3 if n=="流萤" else 2 if n in {"大丽花","乱破","千冶·刃","寒鸦"} else 1,
+                            n in {"流萤","雪衣","乱破"}, 3 if n in {"雪衣","流萤","忘归人"} else 0)
+             for n in ("流萤","雪衣","忘归人","花火","大丽花","乱破","千冶·刃","寒鸦","翡翠","风堇","白露")}
+    front=["流萤","雪衣","花火",None if broken else "忘归人"]
+    rear=["寒鸦","风堇","乱破" if broken else None,"翡翠","千冶·刃","大丽花"]
+    bench=["白露","忘归人" if broken else "乱破",None,None]
+    group=[slot(z,i,units.get(n)) for z,names in (("front",front),("back",rear),("bench",bench))
+           for i,n in enumerate(names)]
+    b=board(*group,stage="3-7",final_node="3-7",level=9,hp=80,gold=46,used=9,capacity=9,lineup=ff.LINEUP)
+    if broken:
+        assert not any(s.unit.name=="忘归人" for s in ff.retired_gear_holders(b))
+    for _ in range(12):
+        plan=policy.deployment(b)
+        if not plan:
+            break
+        assert not any(src.unit.name in {"雪衣","大丽花","忘归人"} and dst.zone=="bench" for src,dst in plan)
+        for move in plan:b=apply_deployment(b,move)
+    else:
+        pytest.fail("九人口反复换副输出")
+    field={s.unit.name for s in b.field if s.unit}
+    assert {"流萤","雪衣","大丽花","忘归人","风堇","花火","千冶·刃","翡翠","寒鸦"}==field
+
+
+def test_confirmed_shop_refresh_tolerates_blade_flame_but_checks_changed_gear(world, monkeypatch):
+    ff = policy
+    f=page(Page.BOARD,stage="3-7",smelting_furnace=None)
+    snow=slot("front",1,replace(CORE,name="雪衣",equipment=3))
+    b=board(snow,slot("bench",0),stage=f.stage,lineup=ff.LINEUP)
+    w=world.war
+    tile=np.random.default_rng(731).integers(40,170,(12,16,3),dtype=np.int16)
+    marks=[tile.copy() for _ in range(3)]
+    monkeypatch.setattr(w,"_gear_icon_marks",lambda *args:[a.copy() for a in marks])
+    monkeypatch.setattr(f,"blade_empowered",lambda s:s==snow)
+    monkeypatch.setattr(f,"final_inventory",lambda:(((1700,400),"轮滑鞋"),))
+    monkeypatch.setattr(f,"disassembly_tool",lambda:None)
+    monkeypatch.setattr(w,"_use_firefly_consumable",lambda *args:None)
+    monkeypatch.setattr(w,"_equip_wealth_gem",lambda f,b:f)
+    monkeypatch.setattr(w,"_distribute_final_inventory",lambda f,b:f)
+    equip=Mock(return_value=f);monkeypatch.setattr(w,"_equip",equip)
+    w._firefly_assets(f,b)
+    marks[1][:3]+=60
+    w.equipment_economy_stage=b.stage
+    w._firefly_assets(f,replace(b,gold=15))
+    assert equip.call_count==1
+    marks[1]=255-tile
+    w.equipment_economy_stage=b.stage
+    w._firefly_assets(f,b)
+    assert equip.call_count==2
+
+
+def test_retired_rappa_at_final_never_gets_bought_back():
+    ff = policy
+    group=tuple(slot("front",i,replace(CORE,name=n)) for i,n in enumerate(("流萤","雪衣","大丽花","忘归人")))
+    reserve=slot("bench",0,replace(CORE,name="乱破",equipment=3))
+    b=board(*group,reserve,slot("bench",1),stage="3-7",final_node="3-7",used=4,capacity=4,lineup=ff.LINEUP)
+    assert reserve in ff.retired_firefly_carries(b)
+    cleared=replace(b,slots=(*group,slot("bench",0),slot("bench",1)))
+    assert policy.shop_purchase(cleared,(policy.Offer("乱破",3,(0,0),0),)) is None
+
+
+def test_empty_furnace_never_reopens_equipped_snow(world, monkeypatch):
+    ff = policy
+
+    f = page(Page.BOARD, stage="3-7", smelting_furnace=(1846,157))
+    snow = slot("front", 1, replace(CORE, name="雪衣", equipment=3))
+    b = board(snow, slot("bench",0), stage=f.stage, lineup=ff.LINEUP)
+    monkeypatch.setattr(f, "final_inventory", lambda: ())
+    monkeypatch.setattr(f, "disassembly_tool", lambda: None)
+    monkeypatch.setattr(world.war, "_use_firefly_consumable", lambda *args: None)
+    equip = Mock(side_effect=AssertionError("空炉不应打开雪衣面板"))
+    monkeypatch.setattr(world.war, "_equip", equip)
+    for gold in (48,46,44):
+        world.war.firefly_equipment_state = None
+        assert world.war._firefly_assets(f, replace(b,gold=gold)) == (f,False)
+    equip.assert_not_called()
+
+
+def test_firefly_equipped_equal_star_jade_replaces_bare_copy_once():
+    ff = policy
+
+    bare = replace(BAILU, name="翡翠", equipment=0)
+    geared = replace(bare, equipment=1)
+    jade = slot("back", 2, bare)
+    reserve = slot("bench", 6, geared)
+    b = board(jade, reserve, slot("bench", 0), stage="3-7", lineup=ff.LINEUP)
+    assert policy.stronger_bench_copy(b, jade) == reserve
+    assert policy.stronger_bench_copy(b, replace(jade, unit=replace(bare, has_halo=True))) is None
+    swapped = replace(b, slots=(replace(jade, unit=geared),replace(reserve, unit=bare)))
+    assert policy.stronger_bench_copy(swapped, swapped.slots[0]) is None
+    choices = board(slot("bench",2,bare),reserve,lineup=ff.LINEUP)
+    assert policy._bench_candidates(choices) == (reserve,)
+    assert policy.stronger_bench_copy(replace(b,lineup=rules.LINEUPS[rules.HIGH_ANAXA]),jade) is None
+
+
+def test_final_fugue_shifts_to_free_rear_without_benching_jade():
+    ff = policy
+
+    front = [slot("front",i,replace(CORE,name=name,back=name=="忘归人",equipment=3 if name in {"雪衣","流萤"} else 0))
+             for i,name in enumerate(("流萤","忘归人","花火","雪衣"))]
+    rear = [slot("back",i,replace(BAILU,name=name,equipment=1) if name else None)
+            for i,name in enumerate(("寒鸦","风堇",None,"翡翠","千冶·刃","大丽花"))]
+    b = board(*front,*rear,slot("bench",0,replace(BAILU,name="缇宝",stars=2)),
+              slot("bench",1),stage="3-7",final_node="3-7",used=9,capacity=9,lineup=ff.LINEUP)
+    assert policy.deployment(b) == ((front[1],rear[2]),)
+
+
+def test_gray_equipment_on_right_bench_card_uses_bench_perspective():
+    f=page(Page.BOARD)
+    f.image=f.image.copy()
+    reserve=slot("bench", 0)
+    reserve=replace(reserve,point=(1190,912))
+    draw=ImageDraw.Draw(f.image)
+    draw.rectangle((1171,973,1204,1005),outline=(175,175,175),width=2,fill=(30,25,24))
+    assert f.card_equipment(reserve)==1
+    assert f.card_equipment(replace(reserve,point=(1065,912)))==0
+
+
+@pytest.mark.parametrize("stage,gold,rolls", (("1-7",23,6),("1-9",48,3)))
+def test_one_missing_firefly_checks_affordable_roll_after_old_cutoff(stage,gold,rolls):
+    ff = policy
+
+    fly=replace(CORE,name="流萤",stars=1,equipment=1)
+    on_field=slot("front",0,fly)
+    reserve=slot("bench",0,replace(fly,equipment=0))
+    allies=(slot("back",0,BAILU), *(slot("back",i,replace(BAILU,name=name))
+            for i,name in enumerate(("忘归人","大丽花","波提欧"),1)))
+    state=board(on_field,*allies,reserve,slot("bench",1),stage=stage,
+                gold=gold,hp=68,level=6,used=5,capacity=5,lineup=ff.LINEUP)
+    assert policy.should_refresh(state,2,rolls,experience_price=4)
+    assert policy.should_refresh(replace(state,gold=4),2,rolls,experience_price=4)
+    assert not policy.should_refresh(replace(state,gold=3),2,rolls,experience_price=4)
+    ready=replace(state,slots=(replace(on_field,unit=replace(fly,stars=2)),*allies,slot("bench",0),slot("bench",1)))
+    assert not policy.should_refresh(ready,2,rolls,experience_price=4)
+
+
+@pytest.mark.parametrize("centers", ((734,752),(725,742,760)))
+def test_flame_dimmed_star_cores_remain_readable(monkeypatch,centers):
+    f=page(Page.BOARD)
+    f.image=f.image.copy()
+    fly=replace(slot("front",0),point=(745,405))
+    draw=ImageDraw.Draw(f.image)
+    for cx in centers:
+        draw.polygon(((cx,437),(cx+2,442),(cx+6,443),(cx+2,445),(cx,449),
+                      (cx-2,445),(cx-6,443),(cx-2,442)),fill=(190,201,212))
+    monkeypatch.setattr(f,"blade_empowered",lambda s:s==fly)
+    assert f.card_stars(fly,separate_glow=True)==len(centers)
+
+
+@pytest.mark.parametrize("losses,recruit",((0,"寒鸦"),(3,"白露")))
+def test_completed_snow_team_releases_fifth_breaker_for_support_or_second_sustain(losses,recruit):
+    ff = policy
+
+    front=[slot("front",i,replace(CORE,name=n,equipment=3 if n in {"流萤","雪衣"} else 1))
+           for i,n in enumerate(("流萤","雪衣","花火"))]
+    rear=[slot("back",i,replace(BAILU,name=n,stars=2))
+          for i,n in enumerate(("乱破","大丽花","风堇","忘归人","千冶·刃","翡翠"))]
+    bench=[slot("bench",i,replace(BAILU,name=n)) for i,n in enumerate(("寒鸦","白露"))]
+    b=board(*front,*rear,*bench,slot("bench",2),stage="3-7",final_node="3-7",used=9,capacity=9,
+            hp=13,level=9,lineup=ff.LINEUP,consecutive_losses=losses)
+    plan=policy.deployment(b)
+    assert [s.unit.name for s,_ in plan]==["乱破",recruit]
+    for move in plan:b=apply_deployment(b,move)
+    assert b.used==9 and policy.deployment(b)==()
+
+
+def test_plane_two_searches_fourth_breaker_after_large_loss_only_when_level_unaffordable():
+    ff = policy
+
+    front=[slot("front",i,replace(CORE,name=n,stars=2 if n=="流萤" else 1)) for i,n in enumerate(("流萤","花火","椒丘"))]
+    rear=[slot("back",i,replace(BAILU,name=n)) for i,n in enumerate(("波提欧","白露","忘归人","桂乃芬"))]
+    spare=slot("bench",1)
+    b=board(*front,*rear,slot("bench",0),spare,stage="2-2",hp=32,recent_loss=15,
+            consecutive_losses=1,gold=36,used=7,capacity=7,exp=(8,52),level=7,lineup=ff.LINEUP)
+    assert policy.should_refresh(b,2,0,experience_price=4)
+    assert policy.should_refresh(replace(b,gold=25),2,2,experience_price=4)
+    for changes in ({"gold":24},{"gold":44},{"recent_loss":8},{"hp":45},
+                    {"slots":(*b.slots[:-1],replace(spare,occupied=True,unit=replace(BAILU,name="大丽花")))}):
+        assert not policy.should_refresh(replace(b,**changes),2,0,experience_price=4)
+    assert not policy.should_refresh(b,2,3,experience_price=4)
+    assert not policy.should_refresh(b,2,0,experience_price=None)
+
+
+@pytest.mark.parametrize("worn,packed,free", [
+    ((), (), (1, 2)),
+    (("反重力皮靴",), (), (3, 2)),
+    (("反重力皮靴", "光速螺旋桨"), (), (4, 3)),
+    (("反重力皮靴", "光速螺旋桨"), ("反重力皮靴",), (6, 3)),
+    (("反重力皮靴", "反重力皮靴", "光速螺旋桨"), (), (6, 3)),
+])
+def test_firefly_reserves_only_missing_parts_from_all_columns(worn, packed, free):
+    ally_inventory = policy.ally_inventory
+    team = replace(board(stage="2-5"), firefly_worn_goals=worn)
+    items = ("轮滑鞋",) * 6 + ("以太钻头",) * 3 + ("幸运星",) * 5 + packed
+    bag = tuple(((1844 - i // 6 * 78, 248 + i % 6 * 77), name) for i, name in enumerate(items))
+    surplus = [name for _, name in ally_inventory(bag, team)]
+    assert (surplus.count("轮滑鞋"), surplus.count("以太钻头")) == free
+    assert surplus.count("幸运星") == 5
+    assert "反重力皮靴" not in surplus
+
+
+@pytest.mark.parametrize("rest,held", [
+    ((1844, 325), (1844, 325)), ((1766, 402), (1723, 402)), ((1688, 479), (1602, 479)),
+    ((1610, 556), (1481, 556)), ((1532, 633), (1360, 633)),
+])
+def test_synthesis_drops_on_actual_expanded_material_column(rest, held):
+    from tasks.weekly.currency_wars_firefly_ui import synthesis_drop_point
+    assert synthesis_drop_point(rest) == held

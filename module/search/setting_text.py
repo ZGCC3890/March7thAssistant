@@ -123,6 +123,7 @@ DESCRIPTIONS = {
     'hotkey_toggle_autoplot': '设置切换自动对话的全局快捷键（支持后台）',
     'hotkey_warp': '设置打开跃迁的按键',
     'instance_team_enable': '是否在打副本时自动切换队伍',
+    'kitchen_done_at': '奖励领完后标记，任务会收到列表最下面',
     'launcher_path': '米哈游启动器安装路径',
     'launcher_title_name': '启动器类型及窗口标题，可选 米哈游启动器、HoYoPlay',
     'local_control_mode': '后台操作遇到鼠标干扰时会等待并重试；下次启动任务生效。',
@@ -162,6 +163,18 @@ DESCRIPTIONS = {
     'universe_operation_mode': '模拟宇宙运行方式，可选 "源码"（source）或 "集成"（exe）',
     'universe_timeout': '超过设定时间强制停止（单位小时）',
     'universe_timestamp': '上次运行模拟宇宙的时间戳，用于记录和控制运行频率',
+    'unknowable_count': '只算通关，战败和重开不计',
+    'unknowable_difficulty': '没解锁时自动用已解锁的最高等级',
+    'unknowable_done_at': '奖励领完后标记，任务会收到列表最下面',
+    'unknowable_fourth_plane': '第三位面获胜后继续；额外轮次不够时正常结算退出',
+    'unknowable_max_restarts': '识别或操作出错、对局没法继续时，最多结算重开几次',
+    'unknowable_mode': '分形档案可以选难题和次数；庸众集按顺序挑战六关，跳过已打勾的关卡',
+    'unknowable_retry_defeat': '直到达到通关次数，不占用异常重开次数；每局重新计时',
+    'unknowable_rewrite_limit': '0 表示不覆写；会先留够后面改装权杖要用的碎片',
+    'unknowable_team_number': '角色槽全空时下载这一队；已有角色就沿用当前编队',
+    'unknowable_tendency': '新开局时选择；继续已有对局时沿用那一局的倾向',
+    'unknowable_time_limit': '每局挑战的分钟数，0 表示不限时',
+    'unknowable_workbench': '改装权杖、合成和覆写组件，顺路推进「重整模型」累计目标',
     'update_download_proxy': '更新下载代理，留空则使用系统代理',
     'update_full_enable': '更新将包含依赖组件，建议保持开启。若关闭此选项，需自行手动更新依赖组件，可能会导致出现不可预期的错误。',
     'update_game_timeout': '更新游戏超时时间（时）',
@@ -177,6 +190,9 @@ DESCRIPTIONS = {
     'window_memory': '选择启动时恢复的窗口状态',
 }
 
+from tasks.weekly.currency_wars_catalog import catalog
+
+
 CHOICES = {
     'instance_type': {'拟造花萼（金）': '拟造花萼（金）', '拟造花萼（赤）': '拟造花萼（赤）', '凝滞虚影': '凝滞虚影', '侵蚀隧洞': '侵蚀隧洞', '饰品提取': '饰品提取'},
     'adb_device_type': {'auto': '自动判断', 'emulator': '模拟器', 'physical': '实体机'},
@@ -188,7 +204,7 @@ CHOICES = {
     'control_backend': {'local': '本地客户端', 'cloud': '云·星穹铁道', 'adb': '安卓设备'},
     'currencywars_investment_priority': {'strategy': '策略优先', 'catalog': '图鉴优先'},
     'currencywars_rank_difficulty': {'highest': '最高职级', 'current': '当前职级', 'lowest': '最低职级', 'promotion_cap': '晋升点封顶档'},
-    'currencywars_strategy': {'default': '默认', 's2_anaxa_high': '连击那刻夏', 's2_anaxa_a820': '那刻夏（A820）', 's2_herta_high': '连击大黑塔', 's2_firefly_hanya': '寒鸦流萤（高难）', 's2_serval_hanya': '寒鸦希露瓦（高难）'},
+    'currencywars_strategy': {key: entry.title for key, entry in catalog().items()},
     'currencywars_type': {'normal': '标准博弈', 'overclock': '超频博弈'},
     'currencywars_unfinished_match': {'restart': '结算后重新开局', 'resume': '继续进度'},
     'divergent_type': {'normal': '常规演算', 'cycle': '周期演算'},
@@ -209,6 +225,8 @@ CHOICES = {
     'universe_category': {'divergent': '差分宇宙', 'universe': '模拟宇宙'},
     'universe_frequency': {'weekly': '每周', 'daily': '每天'},
     'universe_operation_mode': {'exe': '集成', 'source': '源码'},
+    'unknowable_mode': {'分形档案': '分形档案', '庸众集': '庸众集'},
+    'unknowable_tendency': {'终结技': '终结技', '持续伤害': '持续伤害', '追加攻击': '追加攻击', '击破': '击破'},
     'update_source': {'GitHub': '海外源', 'MirrorChyan': 'Mirror 酱'},
     'weekly_divergent_type': {'normal': '常规演算', 'cycle': '周期演算'},
     'weekly_relic_cleanup_day_of_week': {1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日'},
@@ -218,6 +236,7 @@ CHOICES = {
 PAGE_DESCRIPTIONS = {
     'overview': '查看开拓力、完整运行清单与最近结果。',
     'tasks': '选择任务并调整完整运行的内容。',
+    'special': '运行限时活动和一次性玩法，奖励领完就不用再开。',
     'run': '查看运行日志、控制任务或管理定时计划。',
     'warp': '查看、导入和导出跃迁记录。',
     'tools': '使用截图、兑换码和角色面板导出等工具。',

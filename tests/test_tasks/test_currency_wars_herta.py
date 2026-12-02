@@ -15,7 +15,8 @@ from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly import currency_wars_herta as herta
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars import CurrencyWars, CurrencyWarsActionUnready, CurrencyWarsPageBlocked
-from tasks.weekly.currency_wars_registry import HIGH_HERTA, create_autonomous_strategy
+from tasks.weekly.currency_wars_catalog import load_strategy
+from tasks.weekly.currency_wars_herta import HIGH_HERTA
 
 POLICY = herta.HertaAutonomousStrategy()
 
@@ -106,7 +107,7 @@ def test_herta_strategy_keeps_pure_driver_boundary():
     imported |= {alias.name for n in ast.walk(source) if isinstance(n, ast.Import) for alias in n.names}
     assert "tasks.weekly.currency_wars_driver" in imported
     assert imported - {"tasks.weekly.currency_wars_driver"} <= sys.stdlib_module_names
-    assert create_autonomous_strategy(HIGH_HERTA).cores == ("大黑塔",)
+    assert load_strategy(HIGH_HERTA).AUTONOMOUS_STRATEGY().cores == ("大黑塔",)
 
 
 @pytest.mark.parametrize("stage,mode", [("1-9", "normal"), ("1-6", "overclock")])
@@ -2869,7 +2870,7 @@ def test_driver_reforge_counts_deducted_charge_if_new_icon_is_unreadable(monkeyp
         (point, None if name == "幸运星" else name) for point, name in inventory(f)
     ))
     frame = task.screen(cw.Page.BOARD)
-    result, applied = task._a820_reforge(frame, task.board, frame.inventory_equipment()[0], autonomous=True)
+    result, applied = task._autonomous_reforge(frame, task.board, frame.inventory_equipment()[0])
     assert applied and result.reforge_charges == 0 and task.events == [("reforge", "以太钻头")]
     assert task.autonomous_basic_spent["以太钻头"] == 1
 

@@ -4,7 +4,7 @@ import sys
 
 from module.connection_values import configured_backend, configured_profile
 from module.content_pages import PAGE_BY_ID
-from tasks.weekly.currency_wars_registry import STRATEGY_NAMES
+from tasks.weekly.currency_wars_strategy import STRATEGY_NAMES
 from utils.desktop_twin import in_desktop_twin
 
 TOUCH_PAGES = {"power", "echo", "reward", "daily"}
@@ -23,6 +23,7 @@ class Visibility:
     invalid: bool
     known_strategy: bool
     twin: bool
+    collection: bool = False  # 不可知域选了庸众集：分形档案的设置不生效
 
     @classmethod
     def read(cls, config, platform=None):
@@ -34,7 +35,8 @@ class Visibility:
         invalid_profile = profile not in ("pc_1080", "touch_720")
         touch = backend == "adb" if invalid_profile else profile == "touch_720"
         return cls(backend, touch, windows, invalid_backend or invalid_profile,
-                   config.get_value("currencywars_strategy") in tuple(STRATEGY_NAMES), in_desktop_twin())
+                   config.get_value("currencywars_strategy") in tuple(STRATEGY_NAMES), in_desktop_twin(),
+                   config.get_value("unknowable_mode") == "庸众集")
 
     def page(self, page):
         if page == "accounts":
@@ -60,8 +62,10 @@ class Visibility:
         if self.touch and item.id == "reward_redemption_code_enable" and self.backend != "adb":
             return False
         if item.id in {"currencywarsStrategyCard", "currencywars_strategy", "currencywars_investment_priority",
-                       "currencywars_unfinished_match"}:
+                       "currencywars_unfinished_match", "currencywars_inmatch_guide"}:
             return not self.known_strategy if item.role == "header" else self.known_strategy
+        if item.page == "unknowable" and item.section == "fractal":
+            return not self.collection
         return True
 
     def tool(self, key):

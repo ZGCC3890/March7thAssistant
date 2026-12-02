@@ -6,7 +6,8 @@ from module.localization import tr
 from module.overview.shortcuts import available_actions
 from module.task_catalog import BY_ID, PAGE_ACTIONS, TASKS, estimate, status
 from module.settings_registry import SETTINGS
-from tasks.weekly.currency_wars_registry import DEFAULT_STRATEGY, HIGH_ANAXA, PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES
+from tasks.weekly.currency_wars_catalog import available_choice
+from tasks.weekly.currency_wars_strategy import DEFAULT_STRATEGY, HIGH_ANAXA, PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES
 from .settings_state import config_events
 from .visibility import setting_visible
 
@@ -151,6 +152,9 @@ class TaskModel(QObject):
                 "promotion": ("overclock", PROMOTION_CAP_DIFFICULTY, HIGH_ANAXA, False),
                 "rank": ("normal", "highest", HIGH_ANAXA, False),
             }[preset]
+            strategy = available_choice(strategy, self.config.get_value("currencywars_strategy"))
+            if strategy is None:
+                return False
             values = dict(currencywars_type=mode, currencywars_rank_difficulty=difficulty,
                           currencywars_strategy=strategy, currencywars_fast_mode=fast)
         else:
@@ -170,5 +174,8 @@ class TaskModel(QObject):
     def update_strategy(self):
         if not self.notice("currencywars"):
             return False
-        self.config.set_value("currencywars_strategy", HIGH_ANAXA)
+        selected = available_choice(HIGH_ANAXA)
+        if selected is None:
+            return False
+        self.config.set_value("currencywars_strategy", selected)
         return True

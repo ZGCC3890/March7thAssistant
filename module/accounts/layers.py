@@ -15,7 +15,7 @@ _EXTRA = {
     Scope.STATE: "weekly_relic_cleanup_timestamp already_used_codes",
     Scope.PLAN: (
         "calyx_golden_preference fuel_ticket_batch_enable daily_tasks "
-        "divergent_team_type currencywars_remembrance_trailblazer_name"
+        "divergent_team_type currencywars_remembrance_trailblazer_name full_run_order"
     ),
     Scope.SECRET: "telemetry_secret",
     Scope.GLOBAL: (
@@ -27,8 +27,8 @@ _EXTRA = {
         "browser_debug_port browser_mirror_urls hotkey_toggle_autoplot_enable genshin_starRail_fps_unlocker_path "
         "scheduled_run_enable autoplot_phone_detect_enable window_x adb_service_jar autoplot_enable "
         "window_height auto_update browser_dump_cookies_enable log_retention_days autoplot_hero_chronicle_enable "
-        "window_width evernight_unlocked evernight_theme_button_used scheduled_on_conflict game_title_name fight_path "
-        "game_process_name universe_path"
+        "window_width window_sidebar_width evernight_unlocked evernight_theme_button_used scheduled_on_conflict game_title_name fight_path "
+        "game_process_name universe_path unknowable_debug adb_game_client"
     ),
 }
 for scope, names in _EXTRA.items():

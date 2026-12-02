@@ -388,7 +388,7 @@ def test_disabled_same_config_bytes(config, store):
     assert not store.path(A, "state.yaml").exists()
 
 
-@pytest.mark.parametrize("task", ["currencywarstemp", "divergenttemp", "workflow"])
+@pytest.mark.parametrize("task", ["currencywarstemp", "divergenttemp", "workflow", "kitchen"])
 @pytest.mark.skipif(sys.platform != "win32", reason="需要 Windows 本地账号开关生效")
 def test_identity_mismatch_blocks_writes(config, store, monkeypatch, task):
     layers.set_enabled(store, config, True, logged_uid=A)
@@ -589,6 +589,21 @@ def test_instance_difference_translates_stored_names_once(monkeypatch):
     monkeypatch.setattr(module, "get_instance_names", lambda: {"Calyx (Golden)": {"Storage Zone": ""}})
     assert module.value_text("instance_names", "收容舱段", "拟造花萼（金）") == "Storage Zone"
     assert translate.call_count == 2
+
+
+def test_full_run_order_difference_reads_as_an_order_and_links_to_the_overview():
+    from types import SimpleNamespace
+    from module.accounts.differences import differences, value_text
+    from module.overview.plan import ORDER_UNITS
+
+    custom = ["prepare", "reward", "daily", *(key for key in ORDER_UNITS if key not in ("prepare", "reward", "daily"))]
+    assert value_text("full_run_order", []) == value_text("full_run_order", list(ORDER_UNITS)) == "默认顺序"
+    assert value_text("full_run_order", custom) == "日常准备 → 日常领奖 → 每日实训 → 合成自塑尘脂 → …"
+    config = SimpleNamespace(account_overrides=lambda uid=None, store=None: {"full_run_order": custom},
+                             shared_value=lambda key: [])
+    (row,) = differences(config)
+    assert (row.title, row.page, row.page_title, row.link) == ("完整运行顺序", "overview", "总览", "page:overview")
+    assert (row.account_text, row.shared_text) == (value_text("full_run_order", custom), "默认顺序")
 
 
 def test_team_difference_identifies_character_and_technique():

@@ -5,9 +5,9 @@ from app.card.switchsettingcard1 import SwitchSettingCard1
 from app.card.spinboxsettingcard1 import SpinBoxSettingCard1
 from app.card.expandable_switch_setting_card import ExpandableComboBoxSettingCard
 from module.config import cfg
+from tasks.weekly.currency_wars_catalog import catalog
 from module.localization import tr
 from module.search.setting_text import choice_texts
-from tasks.weekly.currency_wars_registry import STRATEGY_NAMES, VISIBLE_STRATEGIES
 
 
 def build(host):
@@ -34,22 +34,23 @@ def build(host):
         texts=choice_texts("currencywars_rank_difficulty"),
         parent=host.card_parent,
     )
+    visible_strategies = {key: entry.title for key, entry in catalog().items() if entry.visible}
     host.currencywarsStrategySelectCard = ExpandableComboBoxSettingCard(
         "currencywars_strategy",
         UiIcon.LIST,
         tr("货币战争策略"),
         "",
-        texts={tr(STRATEGY_NAMES[value]): value for value in VISIBLE_STRATEGIES},
+        texts={tr(title): key for key, title in visible_strategies.items()},
         parent=host.card_parent,
     )
-    if cfg.get_value("currencywars_strategy") not in VISIBLE_STRATEGIES:
+    if cfg.get_value("currencywars_strategy") not in visible_strategies:
         with QSignalBlocker(host.currencywarsStrategySelectCard.comboBox):
             host.currencywarsStrategySelectCard.comboBox.setCurrentIndex(-1)
         host.currencywarsStrategySelectCard.comboBox.setPlaceholderText(tr("实验性"))
     host.currencywarsInmatchGuideCard = SwitchSettingCard1(
         UiIcon.OPTIONS,
         tr('启用局内自动推荐攻略阵容'),
-        tr('当读取自动推荐阵容失败时，会用你上面选的货币战争策略阵容'),
+        tr('当自动读取推荐阵容失败时，会用你上面选的货币战争策略阵容'),
         "currencywars_inmatch_guide",
         parent=host.card_parent,
     )

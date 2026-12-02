@@ -6,8 +6,9 @@ from module.localization import tr
 import pytest
 from PySide6.QtCore import Qt
 
-from tasks.weekly.currency_wars_registry import (
-    A820_ANAXA, DEFAULT_STRATEGY, HIGH_ANAXA, HIGH_FIREFLY, HIGH_HERTA, HIGH_SERVAL, PROMOTION_CAP_DIFFICULTY,
+from tasks.weekly.currency_wars_herta import HIGH_HERTA
+from tasks.weekly.currency_wars_strategy import (
+    A820_ANAXA, DEFAULT_STRATEGY, HIGH_ANAXA, HIGH_FIREFLY, HIGH_SERVAL, PROMOTION_CAP_DIFFICULTY,
 )
 
 
@@ -71,7 +72,7 @@ def test_currency_wars_old_config_requires_explicit_migration(open_currency, leg
     (HIGH_ANAXA, HIGH_ANAXA),
     (A820_ANAXA, A820_ANAXA),
     (HIGH_HERTA, HIGH_HERTA),
-    (HIGH_FIREFLY, None),
+    (HIGH_FIREFLY, HIGH_FIREFLY),
     (HIGH_SERVAL, None),
 ])
 def test_currency_wars_settings_lists_visible_strategies(open_currency, configured, displayed):
@@ -80,7 +81,7 @@ def test_currency_wars_settings_lists_visible_strategies(open_currency, configur
 
     assert page.notice.isHidden()
     combo = widget.currencywarsStrategySelectCard.comboBox
-    assert [combo.itemData(index) for index in range(combo.count())] == [DEFAULT_STRATEGY, HIGH_ANAXA, A820_ANAXA, HIGH_HERTA]
+    assert [combo.itemData(index) for index in range(combo.count())] == [DEFAULT_STRATEGY, HIGH_ANAXA, A820_ANAXA, HIGH_FIREFLY, HIGH_HERTA]
     assert combo.currentData() == displayed
     config._load_config()
     assert config.get_value("currencywars_strategy") == (configured or DEFAULT_STRATEGY)
@@ -160,3 +161,24 @@ def test_currency_wars_quick_presets(open_currency):
         assert config.get_value("currencywars_timestamp") == 123
         assert config.get_value("currencywars_investment_priority") == "catalog"
         assert config.get_value("currencywars_unfinished_match") == "resume"
+
+
+@pytest.mark.parametrize("removed", (HIGH_ANAXA, A820_ANAXA, HIGH_FIREFLY))
+def test_missing_strategy_disappears_from_settings(open_currency, tmp_path, monkeypatch, removed):
+    import shutil
+    from tasks.weekly import currency_wars_catalog as registry
+
+    installed = registry.catalog()
+    for key, info in installed.items():
+        if key != removed:
+            shutil.copyfile(info.path, tmp_path / info.path.name)
+    monkeypatch.setattr(registry, "strategy_directory", lambda: tmp_path)
+    registry.catalog.cache_clear()
+    try:
+        expected = [key for key, info in installed.items() if info.visible and key != removed]
+        _, page = open_currency(f"currencywars_strategy: {expected[-1]}\n")
+        combo = page.host.currencywarsStrategySelectCard.comboBox
+        assert [combo.itemData(i) for i in range(combo.count())] == expected
+        assert combo.currentData() == expected[-1]
+    finally:
+        registry.catalog.cache_clear()

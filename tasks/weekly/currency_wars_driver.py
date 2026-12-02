@@ -2,7 +2,7 @@
 
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal, Protocol
 
@@ -59,6 +59,7 @@ class Lineup:
     # 丹恒·饮月上阵时，「双龙吟」要加入的羁绊。
     dragon_bond: str | None = None
     a820: bool = False
+    strategy_id: str | None = field(default=None, compare=False)
 
     @property
     def core(self) -> str:
@@ -80,6 +81,13 @@ class Unit:
     equipment: int | None = None
     has_halo: bool = False
     cost: int | None = None
+
+    @property
+    def removable_equipment(self) -> int | None:
+        if self.equipment is None:
+            return None
+        # 赛飞儿的翻飞之币占一个装备格，扳手无法把它拆回背包。
+        return max(0, self.equipment - (self.name == "赛飞儿"))
 
     @property
     def is_output(self) -> bool:

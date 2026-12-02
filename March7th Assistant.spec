@@ -20,6 +20,10 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=[
+        'tasks.weekly.currency_wars_board',
+        'tasks.weekly.currency_wars_firefly_ui',
+        'tasks.weekly.currency_wars_herta',
+        'utils.currency_wars_logs',
         'selenium.webdriver.chrome.webdriver',
         'selenium.webdriver.chrome.service',
         'selenium.webdriver.chrome.options',
