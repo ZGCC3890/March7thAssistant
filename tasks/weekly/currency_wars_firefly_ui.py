@@ -570,6 +570,19 @@ class Frame(common.Frame):
         count = min(3, round(width / 41.5))
         if count == 3:
             return count
+        if slot.zone == "front" and self.blade_empowered(slot):
+            # 火焰和共舞连线会盖住顶边。卡片弹起时三格仍共享底边，各自两侧仍可见。
+            cx = round(x + (x - 960) * .04)
+            icons = self.crop((cx - 70, y + 58, cx + 71, y + 104)).astype(np.int16)
+            down = np.abs(np.diff(icons, axis=0)).max(axis=2) > 25
+            across = np.abs(np.diff(icons, axis=1)).max(axis=2) > 25
+            centers = (28, 70, 112)
+            for bottom in range(23, 43):
+                vertical = across[bottom - 18:bottom - 5].mean(axis=0)
+                if all(vertical[c + side - 5:c + side + 6].max() >= .85
+                       for c in centers for side in (-18, 18)) and all(
+                        down[bottom - 1:bottom + 2, c - 8:c + 12].mean(axis=1).max() >= .73 for c in centers):
+                    return 3
         # 特权装备的紫框和部分青框没有金边。每格两条竖边和同一高度的顶边
         # 必须同时成立，以免把角标数字或卡面背景算成额外装备。
         art = self.crop((x - 100, y + 50, x + 101, y + 96)).astype(np.int16)

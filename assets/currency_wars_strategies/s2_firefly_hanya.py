@@ -4590,12 +4590,25 @@ class FireflyExecutor(SharedExecutor):
             if delta.mean() <= 3:
                 continue
             # 火焰覆盖装备图标上边。限定已识别红框，中央图案仍需与原装一致。
-            if not flame or delta.mean() > 30:
+            if not flame or delta.mean() > 45:
                 return False
             cropped_a = a[3:, 2:-2].astype(np.float32)
             cropped_b = b[3:, 2:-2].astype(np.float32)
-            if (min(cropped_a.std(axis=(0, 1)).max(), cropped_b.std(axis=(0, 1)).max()) < 10
-                    or cv2.matchTemplate(cropped_a, cropped_b, cv2.TM_CCOEFF_NORMED)[0, 0] < .87):
+            if min(cropped_a.std(axis=(0, 1)).max(), cropped_b.std(axis=(0, 1)).max()) < 10:
+                return False
+            score = cv2.matchTemplate(cropped_a, cropped_b, cv2.TM_CCOEFF_NORMED)[0, 0]
+            if score >= .87:
+                continue
+            # 共舞光束横穿装备的一角。整体轮廓尚在且另一角有清晰相同的纹理才沿用读数。
+            if score < .60:
+                return False
+            for y, x in ((0, 0), (0, 6), (3, 0), (3, 6)):
+                lhs, rhs = cropped_a[y:y + 6, x:x + 6], cropped_b[y:y + 6, x:x + 6]
+                if (min(lhs.std(axis=(0, 1)).max(), rhs.std(axis=(0, 1)).max()) >= 20
+                        and np.abs(lhs - rhs).mean() <= 10
+                        and cv2.matchTemplate(lhs, rhs, cv2.TM_CCOEFF_NORMED)[0, 0] >= .95):
+                    break
+            else:
                 return False
         return True
 

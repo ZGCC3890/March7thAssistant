@@ -1,6 +1,7 @@
 """货币战争入画奇航的策略、画面判定与流程模拟。"""
 
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 import re
@@ -2896,6 +2897,34 @@ def test_confirmed_shop_refresh_tolerates_blade_flame_but_checks_changed_gear(wo
     w.equipment_economy_stage=b.stage
     w._firefly_assets(f,b)
     assert equip.call_count==2
+
+
+def test_blade_and_dance_beam_preserve_three_worn_icons(monkeypatch):
+    strip = Image.open(Path(__file__).parent / "fixtures" / "firefly_blade_gear.png")
+    fly = replace(slot("front", 0, replace(CORE, name="流萤", equipment=3)), point=(745, 405))
+    frames = []
+    for row in range(3):
+        canvas = CANVAS.copy()
+        canvas.paste(strip.crop((0, 64 * row, 160, 64 * (row + 1))), (655, 451))
+        frame = Frame(canvas, ())
+        monkeypatch.setattr(frame, "blade_empowered", lambda _: True)
+        assert frame.card_equipment(fly) == 3
+        frames.append(frame)
+    first, beam = [policy.FireflyExecutor._gear_icon_marks(f, fly, 3) for f in frames[:2]]
+    same = policy.FireflyExecutor._same_gear_marks
+    assert same(first, beam, flame=True)
+    assert not same(first, [beam[0], beam[2], beam[1]], flame=True)
+
+    # 真实图标移到一件、两件的居中位置，火焰不能补出缺少的装备。
+    for count in (0, 1, 2):
+        canvas = CANVAS.copy()
+        for i in range(count):
+            cx = 736 + 42 * i
+            tile = frames[0].image.crop((cx - 21, 464, cx + 21, 507))
+            canvas.paste(tile, (round(736 + (i - (count - 1) / 2) * 42) - 21, 464))
+        frame = Frame(canvas, ())
+        monkeypatch.setattr(frame, "blade_empowered", lambda _: True)
+        assert frame.card_equipment(fly) == count
 
 
 def test_retired_rappa_at_final_never_gets_bought_back():
