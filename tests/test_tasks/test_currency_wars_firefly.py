@@ -2203,6 +2203,24 @@ def test_supply_armor_buff_prefers_fielded_front_with_free_slot():
     assert ranks[0] == 0 < ranks[1] < ranks[2]
 
 
+def test_endangered_four_break_team_can_field_a_natural_vulnerability_support():
+    b = board(slot("front", 0, replace(CORE, name="流萤")), slot("front", 1, SPARKLE), slot("front", 2),
+              slot("back", 0, replace(CER, name="大丽花")), slot("back", 1, replace(CER, name="乱破")),
+              slot("back", 2, replace(CER, name="忘归人")), slot("back", 3, replace(BAILU, name="风堇")),
+              slot("bench", 0, BAILU), slot("bench", 1), slot("bench", 2), stage="2-5",
+              used=6, capacity=7, level=7, hp=20, gold=12, recent_loss=14, lineup=policy.LINEUP)
+    offer = policy.Offer("椒丘", 3, (0, 0), 0, front=True)
+    main = replace(offer, name="流萤", cost=2, column=1)
+    assert policy.shop_purchase(b, (offer, main)) == main
+    assert policy.shop_purchase(b, (offer,)) == offer
+    assert policy.shop_purchase(replace(b, hp=60), (offer,)) is None
+    assert policy.shop_purchase(replace(b, used=7), (offer,)) is None
+    recruited = replace(b, slots=tuple(slot("bench", 1, replace(CORE, name="椒丘", back=False))
+                                       if s.zone == "bench" and s.index == 1 else s for s in b.slots))
+    assert policy.deployment(recruited)[0][0].unit.name == "椒丘"
+    assert policy.shop_purchase(recruited, (offer,)) is None
+
+
 def test_new_population_keeps_backline_abilities_while_waiting_for_a_recruit():
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
     sparkle = slot("front", 1, SPARKLE)

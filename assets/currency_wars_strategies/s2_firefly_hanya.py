@@ -93,7 +93,7 @@ OPENING_CARRIES = frozenset(("瓦尔特", "那刻夏", "波提欧", "云璃", "�
 LINEUP = Lineup(("流萤",), ("流萤", "波提欧", "雪衣", "花火", "大丽花"),
                ("大丽花", "忘归人", "乱破", "翡翠", "千冶·刃", "寒鸦", "风堇", "藿藿", "白露", "灵砂", "缇宝"),
                (("流萤", 3), ("波提欧", 2), ("忘归人", 2), ("大丽花", 2), ("乱破", 2)),
-               frozenset(("波提欧", "雪衣", "花火", "大丽花")), level_from=(1, 2), three_star_level=6,
+               frozenset(("波提欧", "雪衣", "花火", "大丽花", "椒丘")), level_from=(1, 2), three_star_level=6,
                combo=FIREFLY_BREAK, combo_goal=2, key_supports=("波提欧", "忘归人", "大丽花", "雪衣", "乱破"),
                emblems=("击破星徽", "治疗星徽"), dancers=("流萤", "波提欧"))
 
@@ -2390,8 +2390,15 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             continue
         base_cost = SUPPLY_COST.get(name) if board.core == "流萤" and name in {"流萤", "雪衣"} else COSTS.get(name)
         expected = base_cost * 3 if base_cost is not None and offer.stars == 2 else base_cost
+        emergency_support = (name == "椒丘" and board.core == "流萤" and plane >= 2 and (board.level or 0) >= 7
+                             and board.hp is not None and 0 < board.hp < 2 * board.recent_loss
+                             and board.used < board.capacity and len(field & FIREFLY_BREAK) >= 4
+                             and bool(field & board.sustain) and board.core in field and open_bench
+                             and not _owned(board, name) and name not in board.sold_transition
+                             and any(s.zone == "front" and not s.blocked and not s.occupied for s in board.slots)
+                             and not _open_field_count(board))
         if (board.core == "流萤" and name not in board.sustain and name not in lineup.preferences
-                and (has_four_breakers(board) or name in board.sold_transition)):
+                and not emergency_support and (has_four_breakers(board) or name in board.sold_transition)):
             skip(offer, "四击破已齐或本节点已卖出这张过渡牌")
             continue
         if name in SPECIAL:
@@ -2404,6 +2411,9 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             skip(offer, "金币不足")
             continue
         copies = _owned(board, name)
+        if emergency_support:
+            choices.append((48, False, -offer.cost, -offer.column, offer))
+            continue
         if board.core == LINEUP.core:
             priority, reason = natural_offer(board, offer, copies, field, target_sustain, level_budget)
             if reason:
