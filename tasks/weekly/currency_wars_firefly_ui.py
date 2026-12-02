@@ -727,17 +727,17 @@ class Frame(common.Frame):
                 name = self._survival_icon(x, y)
             if name is None and self.advanced_item_tile((x, y)):
                 name = self._finished_icon(x, y)
-                if name is None:
-                    mark = self.crop((x-24, y-24, x+24, y+24))
-                    extended = common.equipment_name(mark, a820=True)
-                    if extended in ("动能激发剑", "永动机"):
-                        name = extended
             cache[x, y] = name
         return cache[x, y]
 
     def _finished_icon(self, x, y):
         tile = self.crop((x-35, y-35, x+35, y+35))
-        return _scaled_gear_name(tile, ITEMS, (28, 32, 36, 40, 48, 56, 64), 0.78, 0.10)
+        name = _scaled_gear_name(tile, ITEMS, (28, 32, 36, 40, 48, 56, 64), 0.78, 0.10)
+        if name is not None:
+            return name
+        mark = self.crop((x-24, y-24, x+24, y+24))
+        extended = common.equipment_name(mark, a820=True)
+        return extended if extended in ("动能激发剑", "永动机") else None
 
     def _survival_icon(self, x, y):
         tile = self.crop((x-35, y-35, x+35, y+35))

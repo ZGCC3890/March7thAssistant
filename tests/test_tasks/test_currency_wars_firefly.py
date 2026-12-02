@@ -3510,6 +3510,13 @@ def test_firefly_two_stars_survive_the_moving_purple_beam():
             assert Frame(image, ()).card_stars(fly, separate_glow=True) == 2
 
 
+def test_worn_sword_on_resumed_firefly_allows_budgeting_for_the_second_boot():
+    with Image.open(Path(__file__).with_name("fixtures") / "firefly_worn_kinetic_sword.png") as panel:
+        image = CANVAS.copy()
+        image.paste(panel, (1600, 770))
+    assert Frame(image, ()).equipped_names() == ("反重力皮靴", "光速螺旋桨", "动能激发剑")
+
+
 def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     tile = Path(__file__).with_name("fixtures") / "firefly_kinetic_sword.png"
     image = CANVAS.copy()
