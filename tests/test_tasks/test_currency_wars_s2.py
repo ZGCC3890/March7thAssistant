@@ -1853,7 +1853,7 @@ def test_saved_match_resumes_in_its_own_mode_using_configured_strategy(monkeypat
     def play(frame):
         assert frame is ready
         assert world.war.mode == "overclock"
-        assert world.war.lineup is policy.LINEUPS[policy.HIGH_ANAXA]
+        assert world.war.lineup == policy.LINEUPS[policy.HIGH_ANAXA]
         world.war.result = True
         return lobby
 
@@ -12051,7 +12051,7 @@ def test_a820_strategy_follows_the_new_or_saved_match_mode(monkeypatch, world, e
 
     def play(frame):
         assert frame is ready and world.war.mode == actual_mode
-        assert world.war.lineup is policy.LINEUPS[expected_strategy]
+        assert world.war.lineup == policy.LINEUPS[expected_strategy]
         assert world.war.equipment_focus == policy.EQUIPMENT_FOCUS.get(expected_strategy)
         assert not world.war.default_strategy
         captured = Frame(CANVAS, ())
@@ -12097,7 +12097,7 @@ def test_a820_weekly_run_restores_a820_after_finishing_an_overclock_save(monkeyp
         expected_mode, expected_strategy = (("normal", policy.A820_ANAXA) if played else
                                             ("overclock", policy.HIGH_ANAXA))
         assert frame is ready and world.war.mode == expected_mode
-        assert world.war.lineup is policy.LINEUPS[expected_strategy]
+        assert world.war.lineup == policy.LINEUPS[expected_strategy]
         played.append(expected_mode)
         world.war.result = True
         state.frame = lobby
@@ -12130,7 +12130,7 @@ def test_a820_live_takeover_checks_the_save_mode_before_using_the_strategy(monke
 
     def play(frame):
         assert frame is ready and world.war.mode == "overclock"
-        assert world.war.lineup is policy.LINEUPS[policy.HIGH_ANAXA]
+        assert world.war.lineup == policy.LINEUPS[policy.HIGH_ANAXA]
         world.war.result = True
         return lobby
 
@@ -12202,7 +12202,7 @@ def test_a820_overclock_fallback_keeps_existing_recovery_and_input_limits(
         return True
 
     def play(frame):
-        assert frame is ready and world.war.lineup is policy.LINEUPS[policy.HIGH_ANAXA]
+        assert frame is ready and world.war.lineup == policy.LINEUPS[policy.HIGH_ANAXA]
         assert world.war.equipment_focus == policy.EQUIPMENT_FOCUS[policy.HIGH_ANAXA]
         played.append(True)
         world.war.result, state.frame = True, lobby
