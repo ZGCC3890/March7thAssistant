@@ -1215,6 +1215,13 @@ def can_expand(board: Board, price: int | None) -> bool:
     return _open_field_count(board) > 0 or search_settled(board)
 
 
+def observed_shop_level(level, stage, capacity, exp, previous):
+    if (level is None and previous and previous.stage == stage and previous.capacity == capacity
+            and exp and previous.exp and exp[1] == previous.exp[1] and exp[0] >= previous.exp[0]):
+        return previous.level
+    return level
+
+
 def experience_reserve(board: Board) -> int | None:
 
     plane, _, _ = _progress(board)
@@ -3499,9 +3506,11 @@ class FireflyExecutor(SharedExecutor):
                 loss = previous.recent_loss
             elif previous.hp is not None and hp is not None:
                 loss = max(0, previous.hp - hp)
+        exp = frame.experience
+        level = observed_shop_level(frame.level, frame.stage, capacity, exp, previous)
         board = Board(
             frame.stage, frame.gold, hp, occupied, capacity,
-            frame.level, frame.experience, tuple(scanned), self.lineup,
+            level, exp, tuple(scanned), self.lineup,
             BOSS_STAGES[self.mode][-1] if self.lineup else None,
             first_boss=BOSS_STAGES[self.mode][0] if self.lineup else "1-9", recent_loss=loss, cheer_active="应援团" in self.firefly_investments,
             consecutive_losses=self.consecutive_losses, parked_sustains=frozenset(self.parked_sustains),

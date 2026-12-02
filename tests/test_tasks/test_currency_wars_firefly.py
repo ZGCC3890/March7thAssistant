@@ -2221,6 +2221,16 @@ def test_endangered_four_break_team_can_field_a_natural_vulnerability_support():
     assert policy.shop_purchase(recruited, (offer,)) is None
 
 
+@pytest.mark.parametrize("stage,capacity,exp,expected", [
+    ("2-7", 7, (26, 52), 7), ("2-7", 8, (0, 64), None),
+    ("3-1", 7, (26, 52), None), ("2-7", 7, (0, 52), None),
+])
+def test_experience_animation_preserves_only_a_verified_shop_level(stage, capacity, exp, expected):
+    previous = board(stage="2-7", capacity=7, level=7, exp=(22, 52))
+    assert policy.observed_shop_level(None, stage, capacity, exp, previous) == expected
+    assert policy.observed_shop_level(8, stage, capacity, exp, previous) == 8
+
+
 def test_firefly_encounter_waits_for_a_comparison_and_can_select_the_right_card(world):
     war = world.war
     title = "遭遇节点"
