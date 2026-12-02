@@ -1,0 +1,752 @@
+"""货币战争的共享实体、识别快照和原子操作接口。"""
+
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Literal, Protocol
+
+
+CORE = "那刻夏"
+BACK_LEAD = "刻律德菈"
+EVERNIGHT = "长夜月"
+HEALERS = frozenset(("白露", "藿藿", "风堇", "罗刹", "灵砂", "加拉赫", "娜塔莎", "玲可", EVERNIGHT))
+SUSTAIN = HEALERS | {"符玄", "砂金", "杰帕德"}
+HIGH_HEALERS = HEALERS | {"真珠"}
+HIGH_SUSTAIN = SUSTAIN | HIGH_HEALERS | {"丹恒·腾荒"}
+SPECIAL = frozenset(("白厄", "丹恒·饮月", "星神★阿哈", "星神☆阿哈", "佩佩", "姵姵", "叽米"))
+S2_EMPLOYEE_ALIASES = {
+    "瓦尔特杨": "瓦尔特",
+    "千冶刃": "千冶·刃",
+    "干冶·刃": "千冶·刃",
+    "丹恒饮月": "丹恒·饮月",
+}
+Zone = Literal["front", "back", "bench"]
+Point = tuple[int, int]
+INTEREST_CAP = 50
+NON_COMBAT_ADVANCE = ("开启宝库", "幕后茶歇", "开始茶歇", "前往茶歇", "前往补给")
+
+
+@dataclass(frozen=True)
+class Lineup:
+    # 核心角色（可能多个）：主C用 C 标志检测，辅助核心用「主角光环推荐」区块检测。
+    # core 属性返回第一个作为主核心，兼容旧调用；多核心判断用 Board.is_core()。
+    cores: tuple[str, ...]
+    front: tuple[str, ...]
+    back: tuple[str, ...]
+    stars: tuple[tuple[str, int], ...]
+    compatible_front: frozenset[str]
+    dot: frozenset[str] = frozenset()
+    # 遇到就选的主角光环，不为找它额外刷新。
+    halos: tuple[str, ...] = ()
+    # 最早开始买经验的节点（位面, 节点）。
+    level_from: tuple[int, int] = (1, 1)
+    # 人口等级到这里才为三星目标继续收同名卡。None 时按位面判断。
+    three_star_level: int | None = None
+    # 停搜条件：核心二星在场、settle_with 的角色都在场、combo 里至少 combo_goal 人在场。
+    # combo_goal 为 0 时不按停搜判断，刷新照旧按星级目标找牌。
+    settle_with: tuple[str, ...] = ()
+    combo: frozenset[str] = frozenset()
+    combo_goal: int = 0
+    # 关键辅助：还没有时见到就买，满编也不因候补多而暂缓；停搜后只为找它们刷新。
+    key_supports: tuple[str, ...] = ()
+    # 星徽秘典里先于通用顺序挑选的星徽。
+    emblems: tuple[str, ...] = ()
+    # 梦境交织共舞优先指定的角色。
+    dancers: tuple[str, ...] = ()
+    # 卡面的前后台标记是游戏推荐，多数角色照推荐站位；这里列出攻略要求不按推荐、也能站前台的角色。
+    guide_front: frozenset[str] = frozenset()
+    # 丹恒·饮月上阵时，「双龙吟」要加入的羁绊。
+    dragon_bond: str | None = None
+    a820: bool = False
+    strategy_id: str | None = field(default=None, compare=False)
+
+    @property
+    def core(self) -> str:
+        """主核心（第一个），兼容旧调用。"""
+        return self.cores[0] if self.cores else ""
+
+    @property
+    def preferences(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self.cores, *(name for name, _ in self.stars), *self.front, *self.back)))
+
+
+@dataclass(frozen=True)
+class Unit:
+    name: str
+    front: bool
+    back: bool
+    stars: int | None = None
+    output: bool = False
+    equipment: int | None = None
+    has_halo: bool = False
+    cost: int | None = None
+
+    @property
+    def removable_equipment(self) -> int | None:
+        if self.equipment is None:
+            return None
+        # 赛飞儿的翻飞之币占一个装备格，扳手无法把它拆回背包。
+        return max(0, self.equipment - (self.name == "赛飞儿"))
+
+    @property
+    def is_output(self) -> bool:
+        return self.name == CORE or self.output
+
+
+@dataclass(frozen=True)
+class Slot:
+    zone: Zone
+    index: int
+    point: Point
+    occupied: bool
+    unit: Unit | None = None
+    blocked: bool = False
+
+
+Move = tuple[Slot, Slot]
+
+
+@dataclass(frozen=True)
+class Offer:
+    name: str
+    cost: int
+    point: Point
+    column: int
+    front: bool = False
+    back: bool | None = None
+    stars: int = 1
+
+
+@dataclass(frozen=True)
+class Board:
+    stage: str
+    gold: int | None
+    hp: int | None
+    used: int
+    capacity: int
+    level: int | None
+    exp: tuple[int, int] | None
+    slots: tuple[Slot, ...]
+    lineup: Lineup | None = None
+    final_node: str | None = None
+    interest_bank: int = 0
+    recent_damage: int = 0
+    rejected_recruits: frozenset[str] = frozenset()
+    interest_cap: int = INTEREST_CAP
+    exp_per_purchase: int = 4
+    transition_interest_floor: int | None = None
+    replaced_transitions: frozenset[str] = frozenset()
+    cyrene_perpetual_ready: bool = False
+
+    @property
+    def core(self) -> str:
+        """主核心（第一个），兼容旧调用。"""
+        return self.lineup.core if self.lineup else CORE
+
+    @property
+    def cores(self) -> tuple[str, ...]:
+        """全部核心角色。"""
+        return self.lineup.cores if self.lineup else (CORE,)
+
+    def is_core(self, name: str | None) -> bool:
+        """多核心判断：名字命中任一核心即为真。"""
+        return name is not None and name in self.cores
+
+    @property
+    def healers(self):
+        return HIGH_HEALERS if self.lineup else HEALERS
+
+    @property
+    def sustain(self):
+        return HIGH_SUSTAIN if self.lineup else SUSTAIN
+
+    @property
+    def a820(self) -> bool:
+        return bool(self.lineup and self.lineup.a820)
+
+    @property
+    def units(self) -> tuple[Unit, ...]:
+        return tuple(slot.unit for slot in self.slots if slot.unit is not None)
+
+    @property
+    def field(self) -> tuple[Slot, ...]:
+        return tuple(slot for slot in self.slots if slot.zone != "bench" and slot.occupied)
+
+    @property
+    def core_ready(self) -> bool:
+        # 核心可站后台（动态攻略的后台 C 核心），成型判断也要算上它们。
+        return any(slot.unit and self.is_core(slot.unit.name)
+                   and (slot.unit.stars or 0) >= 2 for slot in self.field)
+
+    @property
+    def core_upgraded(self) -> bool:
+        return any(slot.unit and not slot.blocked and self.is_core(slot.unit.name)
+                   and (slot.unit.stars or 0) >= 2 for slot in self.slots)
+
+    def core_upgraded_for(self, name: str | None) -> bool:
+        """指定核心是否已升星。多核心时不能用全局 core_upgraded：
+        一个核心二星不代表另一个也二星。"""
+        return any(slot.unit and not slot.blocked and slot.unit.name == name
+                   and (slot.unit.stars or 0) >= 2 for slot in self.slots)
+
+    @property
+    def front_count(self) -> int:
+        return sum(slot.occupied for slot in self.slots if slot.zone == "front")
+
+    @property
+    def front_output_count(self) -> int:
+        return sum(slot.zone == "front" and slot.unit is not None and (slot.unit.is_output or self.is_core(slot.unit.name))
+                   for slot in self.field)
+
+    @property
+    def empty_bench(self) -> tuple[Slot, ...]:
+        return tuple(slot for slot in self.slots if slot.zone == "bench" and not slot.occupied and not slot.blocked)
+
+    @property
+    def has_bench_space(self) -> bool:
+        return bool(self.empty_bench)
+
+    @property
+    def purchases_to_level(self) -> int:
+        return experience_purchases(self.exp, self.exp_per_purchase)
+
+
+def experience_purchases(experience: tuple[int, int] | None, per_purchase: int = 4) -> int:
+    if experience is None:
+        return 0
+    current, required = experience
+    if not 0 <= current < required:
+        return 0
+    return (required - current + per_purchase - 1) // per_purchase
+
+
+ITEMS = (
+    "轮滑鞋", "折叠小刀", "和平手枪", "幸运星", "生命之花", "量产型装甲", "以太钻头", "光能电池",
+    "追逐星辰", "光速螺旋桨", "武器大师", "高周波电锯", "信心注入器", "反卫星狙击枪",
+    "掩体生成枪", "蓄能帆", "随便骰子", "热血沸腾拳", "胜利之旗", "生命之环", "痛觉阻断芯片",
+    "反重力皮靴", "火力风暴潮", "电磁弹射器", "反螺旋舞步", "流星飞翼", "星航履",
+)
+
+
+RED_DIAMOND = "红钻"
+
+
+BLUE_DIAMOND = "蓝钻"
+
+
+DREAM_EMBLEM = "梦境交织星徽"
+
+
+PRIVILEGED_PROPELLER = "光速螺旋桨·特权"
+
+
+ROASTED_SWEET_POTATO = "迷境烤红薯"
+
+
+SPEED = {"轮滑鞋", "反重力皮靴", "星航履", "光速螺旋桨", "追逐星辰", "胜利之旗"}
+
+
+OPENING = {"蓄能帆", "光能电池", "星航履", "反螺旋舞步"}
+
+
+DEFENSE = {"掩体生成枪", "生命之环", "痛觉阻断芯片", "反螺旋舞步", "流星飞翼", "量产型装甲", "生命之花"}
+
+
+DAMAGE = {"高周波电锯", "火力风暴潮", "光速螺旋桨", "追逐星辰", "反卫星狙击枪", "折叠小刀"}
+
+
+SUPPORT = {"信心注入器", "武器大师", "胜利之旗", "掩体生成枪", "电磁弹射器"}
+
+
+BASIC = frozenset(ITEMS[:8])
+
+
+# 保留两个材料的位置，同种散件也需要消耗两件。
+S2_RECIPES = {
+    ("轮滑鞋", "轮滑鞋"): "反重力皮靴",
+    ("折叠小刀", "轮滑鞋"): "火力风暴潮",
+    ("和平手枪", "轮滑鞋"): "电磁弹射器",
+    ("生命之花", "轮滑鞋"): "反螺旋舞步",
+    ("以太钻头", "轮滑鞋"): "光速螺旋桨",
+    ("光能电池", "轮滑鞋"): "星航履",
+    ("幸运星", "轮滑鞋"): "追逐星辰",
+    ("量产型装甲", "轮滑鞋"): "流星飞翼",
+    ("光能电池", "和平手枪"): "蓄能帆",
+    ("和平手枪", "生命之花"): "掩体生成枪",
+    ("生命之花", "生命之花"): "生命之环",
+    ("生命之花", "量产型装甲"): "痛觉阻断芯片",
+    ("折叠小刀", "量产型装甲"): "信心注入器",
+    ("幸运星", "折叠小刀"): "高周波电锯",
+    ("和平手枪", "折叠小刀"): "武器大师",
+    ("幸运星", "光能电池"): "冷笑话引擎",
+    ("光能电池", "光能电池"): "永动机",
+    ("以太钻头", "以太钻头"): "虫洞掘进钻头",
+    ("以太钻头", "光能电池"): "行星钻地弹",
+    ("以太钻头", "和平手枪"): "斩首行动",
+    ("以太钻头", "幸运星"): "胜利之旗",
+    ("以太钻头", "折叠小刀"): "动能激发剑",
+    ("以太钻头", "生命之花"): "物质分解液",
+    ("以太钻头", "量产型装甲"): "闪光手榴弹",
+    ("光能电池", "折叠小刀"): "战场进化手册",
+    ("光能电池", "生命之花"): "绝对热量",
+    ("光能电池", "量产型装甲"): "光能盾牌",
+    ("和平手枪", "和平手枪"): "天基轨道炮",
+    ("和平手枪", "幸运星"): "反卫星狙击枪",
+    ("和平手枪", "量产型装甲"): "未唱名面具",
+    ("幸运星", "幸运星"): "随便骰子",
+    ("幸运星", "生命之花"): "热血沸腾拳",
+    ("幸运星", "量产型装甲"): "幻造巨铠",
+    ("折叠小刀", "折叠小刀"): "碎星斩舰刀",
+    ("折叠小刀", "生命之花"): "杀红眼",
+    ("量产型装甲", "量产型装甲"): "很硬的甲",
+}
+
+
+_BASIC_PARTS = {product: parts for parts, product in S2_RECIPES.items()}
+
+
+def basic_equipment_counts(items: Iterable[str]) -> Counter[str]:
+    """将简易装备与 S2 成品换算为简易装备件数。"""
+    return Counter(part for item in items for part in ((item,) if item in BASIC else _BASIC_PARTS.get(item, ())))
+
+
+@dataclass(frozen=True)
+class Equipment:
+    name: str | None
+    ingredients: tuple[str | None, ...] = ()
+    cell: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class EquipmentOption:
+    slot: Slot
+    action: Equipment
+    worn: tuple[str | None, ...]
+
+
+class Page(Enum):
+    UNKNOWN = "未知页面"
+    CONFLICT = "识别冲突"
+    HOME = "入画奇航首页"
+    MODES = "模式选择"
+    RANK = "职级选择"
+    END_MATCH_CONFIRM = "结束旧对局确认"
+    WEEKLY = "积分奖励"
+    REWARD_RECEIPT = "奖励展示"
+    REWARD_LIMIT = "助燃券容量提示"
+    REWARD_CLEANUP_CONFIRM = "物品销毁确认"
+    BOARD = "备战"
+    EMPTY_FRONT = "前台未部署提示"
+    BENCH_FULL = "备战席溢出"
+    SHOP = "商店"
+    TIMED_SHOP = "限时商店"
+    RAIL_SHOP = "开拓商店"
+    BLACK_MARKET = "黑市商店"
+    DETAIL = "角色详情"
+    PARTNER_DETAIL = "奇遇伙伴详情"
+    EQUIPMENT = "装备推荐"
+    INVENTORY_CRAFT = "背包装备合成确认"
+    CHOICE = "节点选择"
+    TREASURY = "珠珠鱼宝库"
+    DANCE = "梦境交织共舞"
+    RANGER = "巡海游侠任命"
+    SVAROG_MODIFICATION = "机心巧匠改装"
+    DRAGON_CLEANSE = "苍龙濯世"
+    DRAGON_BOND = "双龙吟"
+    GARDEN = "奇兽花园"
+    PREP_COLLAPSED = "待选择弹层已收起"
+    HACK = "骇入效果"
+    HALO = "主角光环"
+    HALO_DETAIL = "主角光环角色详情"
+    HALO_REPLACE = "替换已有光环提示"
+    HALO_MENTOR = "从师"
+    HALO_TIP = "重选光环提示"
+    HALO_INFO = "主角光环与奇遇详情"
+    TEA = "幕后茶歇"
+    CONFIRM_FIGHT = "出战确认"
+    REVEAL = "节点说明"
+    BATTLE = "战斗"
+    NODE_RESULT = "节点结算"
+    MATCH_RESULT = "对局结算"
+    DISCONNECTED = "云游戏中断"
+
+
+
+@dataclass(frozen=True)
+class ShopCatalog:
+    stage: str
+    offers: tuple[Offer, ...]
+    refresh_price: int | None
+    refreshes: int
+
+
+@dataclass(frozen=True)
+class PrepSnapshot:
+    board: Board
+    mode: str = "normal"
+    experience_cost: int | None = None
+    refreshes_used: int = 0
+    advance_text: str | None = None
+    halo_preview: bool = False
+    inventory_items: tuple[str, ...] = ()
+    cached_shop: ShopCatalog | None = None
+    deferred_ops: frozenset[str] = frozenset()
+    has_uncollected_rewards: bool = False
+    disassembly_tool_ready: bool = False
+    equip_done: bool = False
+    fast_mode: bool = False
+    failed_moves: frozenset[tuple[Point, Point]] = frozenset()
+    blocked_sales: frozenset[Point] = frozenset()
+    pending_moves: tuple[Move, ...] = ()
+    mode_confirmed: bool = True
+    worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
+    reforge_charges: int = 0
+    equip_sync_needed: bool = False
+    unavailable_equip_actions: frozenset[tuple[str, ...]] = frozenset()
+    acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
+    inherited_gear: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    @property
+    def stage(self) -> str:
+        return self.board.stage
+
+
+@dataclass(frozen=True)
+class ShopSnapshot:
+    board: Board
+    refresh_price: int | None
+    offers: tuple[Offer, ...]
+    refreshes_used: int = 0
+    experience_cost: int | None = None
+    unavailable_columns: frozenset[int] = frozenset()
+    empty_columns: frozenset[int] = frozenset()
+    special_columns: tuple[tuple[int, str], ...] = ()
+
+    @property
+    def stage(self) -> str:
+        return self.board.stage
+
+    @property
+    def gold(self) -> int | None:
+        return self.board.gold
+
+
+@dataclass(frozen=True)
+class InventoryEquipSnapshot:
+    board: Board
+    inventory: tuple[str, ...]
+    worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
+    mode: str = "normal"
+    fast_mode: bool = False
+    is_boss_stage: bool = False
+    unavailable_actions: frozenset[tuple[str, ...]] = frozenset()
+    reforge_charges: int = 0
+    mode_confirmed: bool = True
+    acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
+    inherited_gear: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    @property
+    def stage(self) -> str:
+        return self.board.stage
+
+
+@dataclass(frozen=True)
+class DialogCard:
+    index: int
+    title: str = ""
+    effect_text: str = ""
+    point: Point | None = None
+    group_id: int | None = None
+    uncollected: bool = False
+    supply_item: str = ""
+    supply_front: bool = False
+    selected: bool = False
+    price: int | None = None
+
+
+@dataclass(frozen=True)
+class DialogSnapshot:
+    page: Page
+    title: str
+    stage: str
+    board: Board | None = None
+    cards: tuple[DialogCard, ...] = ()
+    groups: tuple[tuple[int, ...], ...] = ()
+    mode: str = "normal"
+    catalog_first: bool = False
+    refresh_available: bool = False
+    selection_count: int = 1
+    attempted_indices: frozenset[int] = frozenset()
+    claim_point: Point | None = None
+    confirm_point: Point | None = None
+    can_skip: bool = False
+    gold: int | None = None
+    fallback_point: Point | None = None
+    inventory_items: tuple[str, ...] = ()
+    worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
+    acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
+
+
+@dataclass(frozen=True)
+class HaloTargetSnapshot:
+    stage: str
+    board: Board
+    candidates: tuple[Slot, ...]
+    fallback_unidentified: tuple[Slot, ...] = ()
+    excluded: frozenset[Point] = frozenset()
+
+
+@dataclass(frozen=True)
+class HaloOptionCard:
+    index: int
+    title: str = ""
+    effect_text: str = ""
+    uses_extra_capacity: bool = False
+    point: Point | None = None
+
+
+@dataclass(frozen=True)
+class HaloSnapshot:
+    stage: str
+    board: Board | None
+    gold: int | None
+    target_slot: Slot | None
+    refresh_price: int | None
+    refresh_remaining: int | None
+    options: tuple[HaloOptionCard, ...]
+    can_skip: bool = False
+    attempt_round: int = 0
+    refresh_limit: int = 10
+
+
+@dataclass(frozen=True)
+class OverflowSnapshot:
+    stage: str
+    board: Board
+    visual_slots: tuple[Slot, ...] = ()
+    experience_cost: int | None = None
+    blocked_points: frozenset[Point] = frozenset()
+    optional: bool = False
+    deferred_ops: frozenset[str] = frozenset()
+    failed_moves: frozenset[tuple[Point, Point]] = frozenset()
+
+
+@dataclass(frozen=True)
+class CollectRewardsAction:
+    pass
+
+
+@dataclass(frozen=True)
+class MoveUnitAction:
+    source: Slot
+    target: Slot
+    replacing_same_name: bool = False
+    hold_step: bool = False
+    remaining: tuple[Move, ...] = ()
+    allow_core_withdrawal: bool = False
+
+
+@dataclass(frozen=True)
+class SellUnitAction:
+    slot: Slot
+    identified: bool = True
+    minimum_price: int | None = None
+    allow_equipped: bool = False
+    inherit_to: str | None = None
+
+
+@dataclass(frozen=True)
+class DisassembleAction:
+    slot: Slot
+    replacement: Slot | None = None
+
+
+@dataclass(frozen=True)
+class BuyExpAction:
+    times: int = 1
+    probe: bool = False
+
+
+@dataclass(frozen=True)
+class OpenShopAction:
+    pass
+
+
+@dataclass(frozen=True)
+class RunEquipAction:
+    sync_slot: Slot | None = None
+
+
+@dataclass(frozen=True)
+class EnterHaloAction:
+    pass
+
+
+@dataclass(frozen=True)
+class AdvanceBoardAction:
+    pass
+
+
+PrepAction = (
+    CollectRewardsAction | MoveUnitAction | SellUnitAction | DisassembleAction | BuyExpAction
+    | OpenShopAction | RunEquipAction | EnterHaloAction | AdvanceBoardAction
+)
+
+
+@dataclass(frozen=True)
+class BuyShopOfferAction:
+    offer: Offer
+    merges: bool = False
+
+
+@dataclass(frozen=True)
+class RefreshShopAction:
+    pass
+
+
+@dataclass(frozen=True)
+class CloseShopAction:
+    pass
+
+
+ShopAction = BuyShopOfferAction | RefreshShopAction | CloseShopAction
+
+
+@dataclass(frozen=True)
+class CraftEquipmentAction:
+    ingredients: tuple[str, str]
+    result: str
+
+    @property
+    def key(self) -> tuple[str, ...]:
+        return "craft", self.result
+
+
+@dataclass(frozen=True)
+class EquipInventoryItemAction:
+    slot: Slot
+    item: str
+
+    @property
+    def key(self) -> tuple[str, ...]:
+        return "equip", str(self.slot.point), self.slot.unit.name, str(self.slot.unit.stars), self.item
+
+
+@dataclass(frozen=True)
+class ReforgeItemAction:
+    item: str
+
+    @property
+    def key(self) -> tuple[str, ...]:
+        return "reforge", self.item
+
+
+@dataclass(frozen=True)
+class SkipEquipAction:
+    pass
+
+
+InventoryEquipAction = CraftEquipmentAction | EquipInventoryItemAction | ReforgeItemAction | SkipEquipAction
+
+
+@dataclass(frozen=True)
+class SelectDialogIndicesAction:
+    indices: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class RefreshDialogAction:
+    pass
+
+
+@dataclass(frozen=True)
+class SkipDialogAction:
+    pass
+
+
+@dataclass(frozen=True)
+class ClickDialogPointAction:
+    point: Point
+    description: str
+
+
+DialogAction = SelectDialogIndicesAction | RefreshDialogAction | SkipDialogAction | ClickDialogPointAction
+
+
+@dataclass(frozen=True)
+class SelectHaloTargetAction:
+    slot: Slot
+
+
+HaloTargetAction = SelectHaloTargetAction | None
+
+
+@dataclass(frozen=True)
+class SelectHaloOptionAction:
+    index: int
+
+
+@dataclass(frozen=True)
+class RefreshHaloAction:
+    index: int = 0
+
+
+@dataclass(frozen=True)
+class SkipHaloAction:
+    pass
+
+
+HaloOptionAction = SelectHaloOptionAction | RefreshHaloAction | SkipHaloAction
+
+
+@dataclass(frozen=True)
+class OverflowMoveAction:
+    source: Slot
+    target: Slot
+
+
+@dataclass(frozen=True)
+class OverflowBuyExpAction:
+    times: int = 1
+    probe: bool = False
+
+
+@dataclass(frozen=True)
+class OverflowSellAction:
+    slot: Slot
+    identified: bool = True
+    allow_equipped: bool = False
+    inherit_to: str | None = None
+
+
+@dataclass(frozen=True)
+class OverflowAbortAction:
+    reason: str
+
+
+OverflowAction = OverflowMoveAction | OverflowBuyExpAction | OverflowSellAction | OverflowAbortAction
+
+
+@dataclass(frozen=True)
+class DecisionTrace:
+    info: tuple[str, ...] = ()
+    debug: tuple[str, ...] = ()
+
+
+class AutonomousStrategy(Protocol):
+    strategy_id: str
+    display_name: str
+    cores: tuple[str, ...]
+    allow_dual_output: bool
+    equipment_targets: frozenset[str]
+
+    def reset_match(self) -> None: ...
+    def consume_decision_trace(self) -> DecisionTrace | None: ...
+    def decide_prep(self, state: PrepSnapshot) -> PrepAction: ...
+    def decide_shop(self, state: ShopSnapshot) -> ShopAction: ...
+    def decide_inventory_equip(self, state: InventoryEquipSnapshot) -> InventoryEquipAction: ...
+    def decide_dialog(self, state: DialogSnapshot) -> DialogAction: ...
+    def decide_halo_target(self, state: HaloTargetSnapshot) -> HaloTargetAction: ...
+    def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction: ...
+    def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction: ...

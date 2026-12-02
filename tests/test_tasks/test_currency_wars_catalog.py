@@ -30,6 +30,11 @@ def _probe(directory):
         decisions = []
         for mode in ("overclock", "normal"):
             runner._set_strategy_for_mode(mode)
+            factory = getattr(module, "AUTONOMOUS_STRATEGY", None)
+            if factory is not None:
+                assert runner.autonomous_strategy.strategy_id == key
+            else:
+                assert runner.autonomous_strategy is None
             lineup = runner.lineup
             core = lineup.core if lineup else "那刻夏"
             slots = (rules.Slot("front", 0, (740, 400), True, rules.Unit(core, True, False, 2, True, 0)),

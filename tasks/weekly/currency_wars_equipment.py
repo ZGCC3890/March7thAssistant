@@ -1,26 +1,17 @@
 """根据全队职责和可见配方分配货币战争装备。"""
 
 from collections import Counter
+from tasks.weekly.currency_wars_driver import (
+    BASIC, BLUE_DIAMOND, DAMAGE, DEFENSE, DREAM_EMBLEM, ITEMS, OPENING, PRIVILEGED_PROPELLER, RED_DIAMOND,
+    ROASTED_SWEET_POTATO, S2_RECIPES, SPEED, SUPPORT, Board, Equipment, EquipmentOption, Slot,
+)
+
 from tasks.weekly.currency_wars_catalog import load_strategy
-from dataclasses import dataclass
-
 from tasks.weekly.currency_wars_strategy import (
-    A820_CRITICAL_HP, A820_GARDEN, A820_GIANTS, COMBO_MEMBERS, Board, Slot, _zone_allowed, decision,
+    A820_CRITICAL_HP, A820_GARDEN, A820_GIANTS, COMBO_MEMBERS, _zone_allowed, decision,
 )
 
 
-# 顺序对应正式服图鉴和推荐面板的图标模板。
-ITEMS = (
-    "轮滑鞋", "折叠小刀", "和平手枪", "幸运星", "生命之花", "量产型装甲", "以太钻头", "光能电池",
-    "追逐星辰", "光速螺旋桨", "武器大师", "高周波电锯", "信心注入器", "反卫星狙击枪",
-    "掩体生成枪", "蓄能帆", "随便骰子", "热血沸腾拳", "胜利之旗", "生命之环", "痛觉阻断芯片",
-    "反重力皮靴", "火力风暴潮", "电磁弹射器", "反螺旋舞步", "流星飞翼", "星航履",
-)
-RED_DIAMOND = "红钻"
-BLUE_DIAMOND = "蓝钻"
-DREAM_EMBLEM = "梦境交织星徽"
-PRIVILEGED_PROPELLER = "光速螺旋桨·特权"
-ROASTED_SWEET_POTATO = "迷境烤红薯"
 A820_EMBLEMS = {
     "连击星徽": (COMBO_MEMBERS, (2, 4, 6, 8)),
     "奇兽花园星徽": (A820_GARDEN, (3,)),
@@ -43,28 +34,7 @@ RECIPES = {frozenset(parts): name for parts, name in {
     ("幸运星", "折叠小刀"): "高周波电锯",
     ("和平手枪", "折叠小刀"): "武器大师",
 }.items()}
-A820_RECIPES = RECIPES | {frozenset(parts): name for parts, name in {
-    ("幸运星", "光能电池"): "冷笑话引擎",
-    ("光能电池", "光能电池"): "永动机",
-    ("以太钻头", "以太钻头"): "虫洞掘进钻头",
-    ("以太钻头", "光能电池"): "行星钻地弹",
-    ("以太钻头", "和平手枪"): "斩首行动",
-    ("以太钻头", "幸运星"): "胜利之旗",
-    ("以太钻头", "折叠小刀"): "动能激发剑",
-    ("以太钻头", "生命之花"): "物质分解液",
-    ("以太钻头", "量产型装甲"): "闪光手榴弹",
-    ("光能电池", "折叠小刀"): "战场进化手册",
-    ("光能电池", "生命之花"): "绝对热量",
-    ("光能电池", "量产型装甲"): "光能盾牌",
-    ("和平手枪", "和平手枪"): "天基轨道炮",
-    ("和平手枪", "幸运星"): "反卫星狙击枪",
-    ("和平手枪", "量产型装甲"): "未唱名面具",
-    ("幸运星", "幸运星"): "随便骰子",
-    ("幸运星", "生命之花"): "热血沸腾拳",
-    ("幸运星", "量产型装甲"): "幻造巨铠",
-    ("折叠小刀", "折叠小刀"): "碎星斩舰刀",
-    ("折叠小刀", "生命之花"): "杀红眼",
-    ("量产型装甲", "量产型装甲"): "很硬的甲",
+A820_RECIPES = {frozenset(parts): name for parts, name in S2_RECIPES.items()} | {frozenset(parts): name for parts, name in {
     (RED_DIAMOND, "生命之花"): DREAM_EMBLEM,
     (RED_DIAMOND, "轮滑鞋"): "奇兽花园星徽",
     (RED_DIAMOND, "幸运星"): "小小巨人星徽",
@@ -72,12 +42,6 @@ A820_RECIPES = RECIPES | {frozenset(parts): name for parts, name in {
 }.items()}
 EXTRA_EQUIPMENT = tuple(sorted((set(A820_RECIPES.values()) - {*ITEMS, DREAM_EMBLEM, "永动机", "冷笑话引擎"})
                                | {*A820_EMBLEMS, "治疗星徽"}))
-SPEED = {"轮滑鞋", "反重力皮靴", "星航履", "光速螺旋桨", "追逐星辰", "胜利之旗"}
-OPENING = {"蓄能帆", "光能电池", "星航履", "反螺旋舞步"}
-DEFENSE = {"掩体生成枪", "生命之环", "痛觉阻断芯片", "反螺旋舞步", "流星飞翼", "量产型装甲", "生命之花"}
-DAMAGE = {"高周波电锯", "火力风暴潮", "光速螺旋桨", "追逐星辰", "反卫星狙击枪", "折叠小刀"}
-SUPPORT = {"信心注入器", "武器大师", "胜利之旗", "掩体生成枪", "电磁弹射器"}
-BASIC = frozenset(ITEMS[:8])
 A820_CORE_GEAR = ("火力风暴潮", "反螺旋舞步")
 A820_CORE_RECIPES = {item: Counter(parts) for parts, item in A820_RECIPES.items() if item in A820_CORE_GEAR}
 A820_GUIDE_LOADOUT = (
@@ -102,20 +66,6 @@ A820_UTILITY = {
     "知更鸟·晴歌": ("蓄能帆", "星航履", "胜利之旗"),
     "千冶·刃": ("胜利之旗", "蓄能帆", "星航履", "反重力皮靴"),
 }
-
-
-@dataclass(frozen=True)
-class Equipment:
-    name: str | None
-    ingredients: tuple[str | None, ...] = ()
-    cell: tuple[int, int] | None = None
-
-
-@dataclass(frozen=True)
-class EquipmentOption:
-    slot: Slot
-    action: Equipment
-    worn: tuple[str | None, ...]
 
 
 def equipment_score(board: Board, option: EquipmentOption) -> int:
