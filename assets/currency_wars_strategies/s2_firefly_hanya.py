@@ -9260,8 +9260,13 @@ class FireflyExecutor(SharedExecutor):
 
     @staticmethod
     def _rail_entry(frame):
-        if frame.page == Page.BOARD and frame.has("有商品可购买", area=(270, 314, 625, 394)):
-            return frame.find("打开商店", area=(300, 240, 630, 319))
+        if frame.page != Page.BOARD:
+            return None
+        title = frame.find("打开商店", area=(300, 240, 630, 309))
+        if title and (frame.has("有商品可购", "品可购买", area=(270, 320, 625, 394), contains=True)
+                      or frame.value(r"[×xX][1-9]\d*", (505, 295, 610, 328))):
+            return title
+        return None
 
     @staticmethod
     def _rail_purchase(frame):

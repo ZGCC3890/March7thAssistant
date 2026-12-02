@@ -222,6 +222,10 @@ def test_firefly_spends_rail_power_on_core_material_and_requires_a_receipt(monke
     war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
     entry = page(Page.BOARD, ("打开商店", 550, 282), ("有商品可购买", 452, 352), stage="1-2")
     assert war._rail_entry(entry).text == "打开商店"
+    faded = page(Page.BOARD, ("打开商店", 551, 286), ("×20", 558, 312), stage="1-2")
+    assert war._rail_entry(faded).text == "打开商店"
+    empty = page(Page.BOARD, ("打开商店", 551, 286), ("×0", 558, 312), stage="1-2")
+    assert war._rail_entry(empty) is None
     details = tuple(("详情", x, 442) for x in ui.RAIL_COLUMNS)
     def catalog(power, left):
         return page(Page.RAIL_SHOP, *details, ("累计消耗解锁", 1552, 333), (str(power), 637, 109),
