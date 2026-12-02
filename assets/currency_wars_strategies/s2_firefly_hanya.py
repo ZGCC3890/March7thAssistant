@@ -216,9 +216,9 @@ def equipped_support_copy(board, field_unit, reserve_unit):
             and field_unit.stars == reserve_unit.stars and bool(reserve_unit.equipment))
 
 
-def snow_final_core(board):
+def snow_break_core_ready(board):
     field = {s.unit.name for s in board.field if s.unit and not s.blocked}
-    return (board.core == "流萤" and board.stage == board.final_node and board.used == board.capacity
+    return (board.core == "流萤" and board.used == board.capacity
             and {"流萤", "雪衣", "大丽花", "忘归人"} <= field)
 
 
@@ -228,7 +228,7 @@ def retired_firefly_carries(board: Board) -> tuple[Slot, ...]:
              and any(s.zone == "front" and s.unit and s.unit.name == board.core for s in board.field)
              and len(field & FIREFLY_BREAK) >= 2)
     retired = {"波提欧"} if boothill_retired(board) and ("翡翠" in field or len(field & FIREFLY_BREAK) >= 4) else set()
-    if snow_final_core(board):
+    if snow_break_core_ready(board):
         retired.update(XUEYI_REPLACEMENTS - field)
     retired.update(s.unit.name for s in surplus_sustain_bench(board))
     if ready and not _transition(board):
@@ -1241,7 +1241,7 @@ def priority_deployment(board, front, rear, spare, candidates, field_names):
     required_sustain = firefly_sustain_count(board)
     at_sustain_limit = _sustain_limit_reached(board, field_names)
 
-    if snow_final_core(board):
+    if snow_break_core_ready(board):
         if field_names & XUEYI_REPLACEMENTS:
             need_sustain = len(field_sustain) < required_sustain
             replacement_names = board.sustain if need_sustain else {"寒鸦", "翡翠"}
@@ -2303,8 +2303,8 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
     choices = []
     for offer in offers:
         name = offer.name
-        if name in XUEYI_REPLACEMENTS and snow_final_core(board) and name not in field:
-            skip(offer, "终战四击破已成型，雪衣已接替该副输出")
+        if name in XUEYI_REPLACEMENTS and snow_break_core_ready(board) and name not in field:
+            skip(offer, "四击破已成型，雪衣已接替该副输出")
             continue
         if name == "波提欧" and boothill_retired(board):
             skip(offer, "波提欧已退场")

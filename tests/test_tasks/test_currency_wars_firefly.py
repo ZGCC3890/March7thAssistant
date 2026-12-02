@@ -2845,8 +2845,9 @@ def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,la
     assert war._check_blade_empowerment(f,b) is None
 
 
+@pytest.mark.parametrize("stage", ("3-4", "3-7"))
 @pytest.mark.parametrize("broken", (False, True))
-def test_final_nine_keeps_break_core_after_snow_replaces_two_star_rappa(broken):
+def test_final_nine_keeps_break_core_after_snow_replaces_two_star_rappa(broken, stage):
     ff = policy
     units = {n: policy.Unit(n, n not in {"风堇","寒鸦","千冶·刃","翡翠"}, n != "流萤" and n != "雪衣",
                             3 if n=="流萤" else 2 if n in {"大丽花","乱破","千冶·刃","寒鸦"} else 1,
@@ -2857,7 +2858,7 @@ def test_final_nine_keeps_break_core_after_snow_replaces_two_star_rappa(broken):
     bench=["白露","忘归人" if broken else "乱破",None,None]
     group=[slot(z,i,units.get(n)) for z,names in (("front",front),("back",rear),("bench",bench))
            for i,n in enumerate(names)]
-    b=board(*group,stage="3-7",final_node="3-7",level=9,hp=80,gold=46,used=9,capacity=9,lineup=ff.LINEUP)
+    b=board(*group,stage=stage,final_node="3-7",level=9,hp=80,gold=46,used=9,capacity=9,lineup=ff.LINEUP)
     if broken:
         assert not any(s.unit.name=="忘归人" for s in ff.retired_gear_holders(b))
     for _ in range(12):
@@ -2870,6 +2871,22 @@ def test_final_nine_keeps_break_core_after_snow_replaces_two_star_rappa(broken):
         pytest.fail("九人口反复换副输出")
     field={s.unit.name for s in b.field if s.unit}
     assert {"流萤","雪衣","大丽花","忘归人","风堇","花火","千冶·刃","翡翠","寒鸦"}==field
+
+
+def test_snow_four_breakers_restore_equipped_hanya_before_mid_plane_combat():
+    front = [slot("front", i, replace(CORE, name=name)) for i, name in enumerate(("流萤", "花火", "忘归人", "雪衣"))]
+    back = [slot("back", i, replace(BAILU, name=name, equipment=0, stars=2 if name == "乱破" else 1))
+            for i, name in enumerate(("风堇", "乱破", "千冶·刃", "翡翠", "大丽花"))]
+    hanya = slot("bench", 0, replace(BAILU, name="寒鸦", equipment=1))
+    state = board(*front, *back, hanya, slot("bench", 1), slot("bench", 2), stage="3-4",
+                  final_node="3-7", level=9, hp=33, used=10, capacity=10, lineup=policy.LINEUP)
+    moves = policy.deployment(state)
+    assert moves[0][0].unit.name == "乱破" and moves[0][1].zone == "bench"
+    assert moves[-1][0] == hanya and moves[-1][1].zone == "back"
+    for move in moves:
+        state = apply_deployment(state, move)
+    assert {s.unit.name for s in policy.retired_firefly_carries(state)} == {"乱破"}
+    assert policy.shop_purchase(state, (policy.Offer("乱破", 3, (1, 1), 0),)) is None
 
 
 def test_confirmed_shop_refresh_tolerates_blade_flame_but_checks_changed_gear(world, monkeypatch):
