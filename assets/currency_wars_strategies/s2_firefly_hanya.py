@@ -1553,6 +1553,10 @@ def natural_offer(board, offer, copies, field, target_sustain, level_budget):
         if open_bench or offer.stars == 1 and _merge_ready(copies):
             return (158 if name == board.core else 150), None
         return None, "备战席已满且买入无法立即合成"
+    if plane == 1 and open_bench and board.capacity >= 4 and first_firefly_member(board, name):
+        owned = {s.unit.name for s in board.slots if s.unit and s.occupied and not s.blocked}
+        if len(owned & FIREFLY_BREAK) == 3:
+            return 146, None
     if (name in {"千冶·刃", "寒鸦", "翡翠"} and first_high_cost(offer, copies) and _transition(board)):
         if open_bench:
             return 108, None

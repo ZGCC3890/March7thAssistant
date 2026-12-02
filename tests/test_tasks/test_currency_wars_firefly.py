@@ -798,6 +798,18 @@ def test_firefly_holds_support_equipment_while_filling_an_opening_slot(world, mo
     send.assert_not_called()
 
 
+def test_firefly_buys_the_fourth_break_member_before_a_temporary_welt():
+    field = (slot("front", 0, replace(CORE, name="波提欧")), slot("front", 1, replace(CER, name="灵砂")),
+             slot("front", 2, replace(CER, name="绯英")), slot("back", 0, replace(CER, name="忘归人")),
+             slot("back", 1, replace(CER, name="桂乃芬")))
+    reserves = (slot("bench", 0, BAILU), slot("bench", 1, replace(CER, name="大丽花")),
+                slot("bench", 2), slot("bench", 3), slot("bench", 4))
+    b = board(*field, *reserves, lineup=policy.LINEUP, used=5, capacity=5, level=5, hp=43, gold=27, stage="1-6")
+    welt = policy.Offer("瓦尔特", 1, (300, 460), 2, True, True)
+    rappa = policy.Offer("乱破", 3, (600, 460), 3, True, True)
+    assert policy.shop_purchase(b, (welt, rappa)) == rappa
+
+
 def test_firefly_adds_a_second_damage_bond_after_the_real_25_hp_loss():
     def member(zone, i, name, front, back, gear=0):
         return slot(zone, i, policy.Unit(name, front, back, 1, equipment=gear))
