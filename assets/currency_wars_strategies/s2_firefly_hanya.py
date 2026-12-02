@@ -187,8 +187,17 @@ def opening_bonds(names) -> tuple[str, ...]:
 
 def boothill_retired(board: Board) -> bool:
 
-    if board.core != "流萤" or _progress(board)[0] < 2:
+    if board.core != "流萤":
         return False
+    if _progress(board)[0] < 2:
+        if (board.stage != "1-7" or board.used != board.capacity or board.hp is None
+                or board.recent_loss <= 0 or board.hp > 2 * board.recent_loss):
+            return False
+        field = {s.unit.name for s in board.field if s.unit and not s.blocked}
+        reserves = {s.unit.name for s in board.slots if s.zone == "bench" and s.unit and not s.blocked}
+        return (board.core in field and bool(field & board.sustain)
+                and len(field & (FIREFLY_BREAK - {"波提欧"})) >= 4
+                and bool((reserves - field) & {"寒鸦", "花火", "千冶·刃", "翡翠"}))
     owned = {u.name for u in board.units}
     if "翡翠" in owned:
         return True

@@ -1538,6 +1538,23 @@ def test_firefly_only_pays_for_third_star_at_1_7_and_levels_in_plane_two():
     assert policy.should_buy_exp(replace(one, stage="2-1"), 4)
 
 
+@pytest.mark.parametrize("hp,reserve,four,retire", [(28, "花火", True, True), (40, "花火", True, False),
+                                                  (28, "白露", True, False), (28, "花火", False, False)])
+def test_endangered_plane_one_can_sell_idle_fifth_breaker(hp, reserve, four, retire):
+    def member(zone, index, name):
+        return slot(zone, index, replace(CORE, name=name, equipment=0))
+    cowboy = member("bench", 1, "波提欧")
+    b = board(member("front", 0, "流萤"), member("front", 1, "大丽花"), member("back", 0, "忘归人"),
+              member("back", 1, "乱破" if four else "星期日"), member("back", 2, "风堇"),
+              member("bench", 0, reserve), cowboy, member("bench", 2, "流萤"), stage="1-7",
+              hp=hp, recent_loss=15, used=5, capacity=5, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])
+    assert policy.boothill_retired(b) is retire
+    assert (cowboy in policy.retired_firefly_carries(b)) is retire
+    if retire:
+        sold = replace(b, slots=tuple(s for s in b.slots if s != cowboy))
+        assert policy.boothill_retired(sold)
+
+
 def test_five_break_benches_boothill_for_support_and_accepts_xueyi():
     fly, bh, dahlia, fugue, rappa = [replace(CORE, name=n, equipment=0) for n in
                                      ("流萤", "波提欧", "大丽花", "忘归人", "乱破")]
@@ -3379,6 +3396,16 @@ def test_lethal_roll_preserves_price_of_immediate_field_merge(gold, roll_price, 
     state = board(*slots, stage="3-2", final_node="3-7", lineup=policy.LINEUP, recent_loss=20,
                   consecutive_losses=2, hp=5, gold=gold, level=8, used=8, capacity=8, exp=(14, 72))
     assert policy.should_refresh(state, roll_price, 1, experience_price=4) is buy_roll
+
+
+def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
+    tile = Path(__file__).with_name("fixtures") / "firefly_kinetic_sword.png"
+    image = CANVAS.copy()
+    with Image.open(tile) as crop:
+        image.paste(crop, (1844 - 35, 248 - 35))
+    frame = Frame(image, ())
+    assert frame._bag_gear_name(1844, 248) == "动能激发剑"
+    assert frame._bag_gear_name(1844, 325) is None
 
 
 def test_live_second_row_pistol_is_a_named_basic_material():
