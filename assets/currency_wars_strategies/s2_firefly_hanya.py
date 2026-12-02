@@ -6779,8 +6779,29 @@ class FireflyExecutor(SharedExecutor):
         cards = (card for card in frame.supply_cards(self.supply_layout) if card[0].text not in SPECIAL)
         return [card[0] for card in sorted(cards, key=priority, reverse=True)]
 
+    def _settle_firefly_supply(self, frame, layout):
+        # 翻牌动画先显示角色，后显示携带装备。只比较同一排整帧读数。
+        best = frame
+        seen = sum(bool(item) for _, item, _ in frame.supply_cards(layout))
+        if seen == len(layout):
+            return frame
+
+        def ready(f):
+            nonlocal best, seen
+            if f.page != Page.CHOICE or f.choice != "补给阶段" or f.stage != frame.stage:
+                return True
+            count = sum(bool(item) for _, item, _ in f.supply_cards(layout))
+            if count > seen:
+                best, seen = f, count
+            return count == len(layout)
+
+        return self._wait(ready, 3) or best
+
     def _refresh_firefly_supply(self, frame, layout):
-        if self.supply_refresh_sent or self.supply_attempted:
+        if self.supply_attempted:
+            return frame
+        frame = self._settle_firefly_supply(frame, layout)
+        if self.supply_refresh_sent or frame.page != Page.CHOICE or frame.choice != "补给阶段":
             return frame
         cards = frame.supply_cards(layout)
         count = frame.supply_selection()
@@ -6813,7 +6834,9 @@ class FireflyExecutor(SharedExecutor):
         except CurrencyWarsRecoverable:
             updated = self.frame or frame
         if self.supply_refresh_sent and updated.page == Page.CHOICE and updated.choice == "补给阶段":
-            if signature(updated) != before and len(updated.supply_cards(layout)) == len(layout):
+            updated = self._settle_firefly_supply(updated, layout)
+            if (updated.page == Page.CHOICE and updated.choice == "补给阶段" and signature(updated) != before
+                    and len(updated.supply_cards(layout)) == len(layout)):
                 log.info("补给已刷新一次，按新货架重选")
         return updated
 

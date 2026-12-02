@@ -250,6 +250,19 @@ def settle_deployment(current):
     raise AssertionError("部署没有收敛")
 
 
+def test_supply_waits_for_equipment_after_characters_appear(world, monkeypatch):
+    layout = (250, 605)
+    frames = [page(Page.CHOICE, stage="2-3", choice="补给阶段") for _ in range(3)]
+    items = [("", ""), ("", "折叠小刀"), ("轮滑鞋", "折叠小刀")]
+    for frame, pair in zip(frames, items):
+        cards = [(Label(name, (x, 566)), item, True) for name, x, item in zip(("风堇","流萤"), layout, pair)]
+        monkeypatch.setattr(frame, "supply_cards", lambda _, cards=cards: cards)
+    def wait(ready, seconds):
+        return next((f for f in frames[1:] if ready(f)), None)
+    monkeypatch.setattr(world.war, "_wait", wait)
+    assert world.war._settle_firefly_supply(frames[0], layout) is frames[-1]
+
+
 def test_firefly_supply_reads_character_and_equipment_for_each_card(world):
     war = world.war
     war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
