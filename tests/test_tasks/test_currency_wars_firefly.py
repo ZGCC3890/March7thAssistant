@@ -3409,6 +3409,22 @@ def test_off_roster_cipher_can_sell_just_her_bound_coin(items, halo, sellable):
     assert (cipher in policy.off_roster_bench(b)) is sellable
 
 
+def test_privileged_perpetual_motion_reaches_a_deployed_ultimate_user():
+    tile = Path(__file__).with_name("fixtures") / "firefly_privileged_motion.png"
+    image = CANVAS.copy()
+    with Image.open(tile) as crop:
+        image.paste(crop, (1844 - 35, 402 - 35))
+    assert Frame(image, ())._bag_gear_name(1844, 402) == "永动机"
+    dahlia = slot("back", 0, replace(CORE, name="大丽花"))
+    sparkle = slot("front", 1, replace(CORE, name="花火"))
+    fugue = slot("back", 1, replace(CORE, name="忘归人"))
+    b = board(dahlia, sparkle, fugue, lineup=policy.LINEUP)
+    scores = [policy.equipment_score(b, task.EquipmentOption(s, ui.Equipment("永动机"), ()))
+              for s in (dahlia, sparkle, fugue)]
+    assert scores[0] > scores[1] > scores[2] == 0
+    assert policy.RECIPES[frozenset(("折叠小刀", "生命之花"))] == "杀红眼"
+
+
 def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     tile = Path(__file__).with_name("fixtures") / "firefly_kinetic_sword.png"
     image = CANVAS.copy()

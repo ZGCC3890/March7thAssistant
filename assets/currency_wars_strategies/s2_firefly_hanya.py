@@ -68,7 +68,9 @@ EQUIPMENT_FOCUS = frozenset(("流萤", "寒鸦"))
 XUEYI_STORM = "火力风暴潮"
 XUEYI_SAW = "高周波电锯"
 KINETIC_SWORD = "动能激发剑"
-RECIPES = {**BASE_RECIPES, frozenset(("折叠小刀", "以太钻头")): KINETIC_SWORD}
+RECIPES = {**BASE_RECIPES,
+           frozenset(("折叠小刀", "以太钻头")): KINETIC_SWORD,
+           frozenset(("折叠小刀", "生命之花")): "杀红眼"}
 XUEYI_REPLACEMENTS = frozenset(("乱破", "波提欧"))
 BREAK_SUPPORTS = frozenset(("大丽花", "忘归人"))
 
@@ -919,6 +921,17 @@ def equipment_override(board, option, *, core, imminent, sustain):
         if deployment(board):
             return 0
         return 78 if unit.is_output else 52
+    if item == "永动机":
+        if item in worn or option.slot.zone == "bench":
+            return 0
+        if unit.name == "大丽花" and option.slot.zone == "back":
+            return 155
+        return 143 if unit.name == "花火" else 0
+    if item == "杀红眼" and not core and unit.name in {"雪衣", "乱破", "波提欧"}:
+        if item in worn or any(s.unit and s.unit.name == board.core and s.unit.equipment in (0, 1, 2)
+                               for s in board.field):
+            return 0
+        return 108 if unit.name == "雪衣" else 94
     if item == KINETIC_SWORD:
         if option.slot.zone != "front" or item in worn:
             return 0
@@ -5366,6 +5379,8 @@ class FireflyExecutor(SharedExecutor):
                 for name, ingredients, pair in recipes:
                     if (slot == temporary_core and name not in temporary_items
                             or name == XUEYI_SAW and temporary_core and slot != temporary_core):
+                        continue
+                    if pair and name == "杀红眼" and board.needs_survival_gear:
                         continue
                     if (bag, name, slot.point) in rejected or name in SURVIVAL_GEAR and not survival_recipient(board, slot, name):
                         continue

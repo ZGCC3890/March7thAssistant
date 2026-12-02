@@ -715,8 +715,9 @@ class Frame(common.Frame):
                 name = self._finished_icon(x, y)
                 if name is None:
                     mark = self.crop((x-24, y-24, x+24, y+24))
-                    if common.equipment_name(mark, a820=True) == "动能激发剑":
-                        name = "动能激发剑"
+                    extended = common.equipment_name(mark, a820=True)
+                    if extended in ("动能激发剑", "永动机"):
+                        name = extended
             cache[x, y] = name
         return cache[x, y]
 
