@@ -2241,6 +2241,30 @@ def test_firefly_encounter_waits_for_a_comparison_and_can_select_the_right_card(
         assert war._choice_option(frame) == expected
 
 
+def test_rush_eight_can_keep_a_recruitable_support_instead_of_an_idle_damage_duplicate():
+    def member(zone, index, name):
+        return slot(zone, index, policy.Unit(name, front=name not in {"乱破", "白露"},
+                                             back=name not in {"流萤", "椒丘"}, stars=1,
+                                             output=name in {"流萤", "乱破", "椒丘"}, equipment=0))
+    jiaoqiu, extra = member("bench", 0, "椒丘"), member("bench", 1, "乱破")
+    b = board(member("front", 0, "流萤"), member("front", 1, "花火"), slot("front", 2),
+              member("back", 0, "大丽花"), member("back", 1, "乱破"), member("back", 2, "忘归人"),
+              member("back", 3, "风堇"), member("back", 4, "白露"), jiaoqiu, extra, slot("bench", 2),
+              stage="2-7", used=7, capacity=7, level=7, hp=21, gold=45, exp=(6, 52), lineup=policy.LINEUP)
+    assert policy.off_roster_bench(b, expansion_price=4) == (extra,)
+    paid = replace(b, gold=48, slots=tuple(s for s in b.slots if s != extra))
+    assert jiaoqiu not in policy.off_roster_bench(paid, expansion_price=4)
+    assert policy.should_buy_exp(paid, 4)
+    expanded = replace(paid, capacity=8, level=8, consecutive_losses=2)
+    for _ in range(4):
+        moves = policy.deployment(expanded)
+        if not moves:
+            break
+        expanded = policy._opening_after(expanded, moves)
+    assert any(s.unit and s.unit.name == "椒丘" for s in expanded.field) and expanded.used == 8
+    assert extra not in policy.off_roster_bench(replace(b, gold=30), expansion_price=4)
+
+
 def test_new_population_keeps_backline_abilities_while_waiting_for_a_recruit():
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
     sparkle = slot("front", 1, SPARKLE)

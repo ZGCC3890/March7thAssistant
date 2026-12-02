@@ -2392,6 +2392,9 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
         if name in XUEYI_REPLACEMENTS and snow_break_core_ready(board) and name not in field:
             skip(offer, "四击破已成型，雪衣已接替该副输出")
             continue
+        if name == "乱破" and name in field and name in board.sold_transition:
+            skip(offer, "本节点已出售这张副输出备份，为扩人口腾出资金")
+            continue
         if name == "波提欧" and boothill_retired(board):
             skip(offer, "波提欧已退场")
             continue
@@ -2724,6 +2727,19 @@ def off_roster_bench(board: Board, *, expansion_price: int | None = None) -> tup
                  and slot not in reserve_sustains and slot.unit.name not in SPECIAL and slot.unit.stars is not None
                  and (slot.unit.equipment == 0 or slot.unit.name == "赛飞儿" and not slot.unit.has_halo
                       and slot.unit.removable_equipment == 0 and has_four_breakers(board))]
+    # 只差一笔即可升本时，不要把唯一能填新席位的辅助卖掉，却留下无法上场的副输出重复牌。
+    if (len(outsiders) == 1 and outsiders[0].unit.name == "椒丘" and board.core == "流萤"
+            and board.stage.startswith(("2-", "3-")) and board.level in (7, 8) and board.hp is not None
+            and board.hp <= 25 and board.used == board.capacity and board.gold is not None
+            and expansion_price and _open_field_count(board) == 1
+            and any(s.zone == "front" and not s.occupied and not s.blocked for s in board.slots)):
+        cost = _upgrade_budget(board, expansion_price)
+        copies = _owned(board, "乱破")
+        spare = next((s for s in copies if s.zone == "bench" and not s.blocked and s.unit.stars == 1
+                      and s.unit.equipment == 0 and not s.unit.has_halo), None)
+        if (cost and 0 < cost - board.gold <= SUPPLY_COST["乱破"] and len(copies) == 2 and spare
+                and any(s.zone != "bench" and s.unit.stars == 1 for s in copies)):
+            return (spare,)
     if (outsiders and board.core == "流萤" and board.used == board.capacity and expansion_price
             and should_buy_exp(board, expansion_price)):
         # 本轮能买足经验。优先留不同名的可部署候补，升完补位后再清理。
