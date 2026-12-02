@@ -397,6 +397,7 @@ class PrepSnapshot:
     equip_sync_needed: bool = False
     unavailable_equip_actions: frozenset[tuple[str, ...]] = frozenset()
     acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
+    inherited_gear: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def stage(self) -> str:
@@ -435,6 +436,7 @@ class InventoryEquipSnapshot:
     reforge_charges: int = 0
     mode_confirmed: bool = True
     acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
+    inherited_gear: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def stage(self) -> str:
@@ -519,6 +521,7 @@ class OverflowSnapshot:
     blocked_points: frozenset[Point] = frozenset()
     optional: bool = False
     deferred_ops: frozenset[str] = frozenset()
+    failed_moves: frozenset[tuple[Point, Point]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -533,6 +536,7 @@ class MoveUnitAction:
     replacing_same_name: bool = False
     hold_step: bool = False
     remaining: tuple[Move, ...] = ()
+    allow_core_withdrawal: bool = False
 
 
 @dataclass(frozen=True)
@@ -540,6 +544,8 @@ class SellUnitAction:
     slot: Slot
     identified: bool = True
     minimum_price: int | None = None
+    allow_equipped: bool = False
+    inherit_to: str | None = None
 
 
 @dataclass(frozen=True)
@@ -561,7 +567,7 @@ class OpenShopAction:
 
 @dataclass(frozen=True)
 class RunEquipAction:
-    pass
+    sync_slot: Slot | None = None
 
 
 @dataclass(frozen=True)
@@ -702,6 +708,8 @@ class OverflowBuyExpAction:
 class OverflowSellAction:
     slot: Slot
     identified: bool = True
+    allow_equipped: bool = False
+    inherit_to: str | None = None
 
 
 @dataclass(frozen=True)

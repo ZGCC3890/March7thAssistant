@@ -821,7 +821,7 @@ class Frame:
         preparing = self.find("备战阶段", area=BOARD_STAGE)
         if (self.s2_features and not self.a820
                 and (preparing or self.find("商店", area=BOARD_SHOP) and self.board_advance and self._board_rows_visible())
-                and not self.shop_open and self.inventory_craft_prompt):
+                and not self.shop_open and self.inventory_craft_buttons):
             return Page.INVENTORY_CRAFT
         if preparing and (self.stage or self.s2_features and not self.a820):
             partner_equipment = (self.has("携带装备", area=(1390, 601, 1620, 666))
@@ -845,7 +845,7 @@ class Frame:
                 return Page.BENCH_FULL
             if self.shop_open:
                 return Page.SHOP
-            if self.s2_features and self.inventory_craft_prompt:
+            if self.s2_features and self.a820 and self.inventory_craft_prompt:
                 return Page.INVENTORY_CRAFT
             if self.find("商店", area=BOARD_SHOP) and self.board_advance and self._board_rows_visible():
                 return Page.BOARD
@@ -1159,6 +1159,9 @@ class Frame:
             stars = sorted(components(mask))
             if 1 <= len(stars) <= 4 and max(y for _, y in stars) - min(y for _, y in stars) <= 5:
                 if all(11 <= b[0] - a[0] <= 24 for a, b in zip(stars, stars[1:])):
+                    # 一颗偏在两侧的亮点也可能是被光环遮住的双星之一。
+                    if self.s2_features and not self.a820 and len(stars) == 1 and abs(stars[0][0] - radius) > 9:
+                        continue
                     groups.append(stars)
         if len(groups) == 1:
             return len(groups[0])
@@ -1552,8 +1555,8 @@ class Frame:
         return edges
 
     @cached_property
-    def inventory_craft_prompt(self) -> tuple[Point, Point, Equipment] | None:
-        # 拖放后的预览跟随装备格上下移动。定位同一行的红叉与绿勾，再读上方三件装备。
+    def inventory_craft_buttons(self) -> tuple[Point, Point] | None:
+        # 弹层跟随装备格上下移动。同一行的红叉与绿勾用于识别页面和取消。
         left, top = 1400, 268
         colors = self.crop((left, top, 1902, 887 if not self.a820 else 769)).astype(np.int16)
         red, green, blue = colors.transpose(2, 0, 1)
@@ -1575,9 +1578,13 @@ class Frame:
         confirms = buttons((green > 95) & (green - red > 20) & (green - blue > 15))
         pairs = [(cancel, confirm) for cancel in cancels for confirm in confirms
                  if 102 <= confirm[0] - cancel[0] <= 130 and abs(cancel[1] - confirm[1]) <= 8]
-        if len(pairs) != 1:
+        return pairs[0] if len(pairs) == 1 else None
+
+    @cached_property
+    def inventory_craft_prompt(self) -> tuple[Point, Point, Equipment] | None:
+        if not self.inventory_craft_buttons:
             return None
-        cancel, confirm = pairs[0]
+        cancel, confirm = self.inventory_craft_buttons
         x, y = confirm[0] + 16, (cancel[1] + confirm[1]) // 2 - 77
         parts = tuple(self._equipment_icon(x + dx, y) for dx in (-210, -105))
         result = self._equipment_icon(x, y)

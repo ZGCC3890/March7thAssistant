@@ -1,6 +1,7 @@
 """货币战争入画奇航的策略、画面判定与流程模拟。"""
 
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 import re
@@ -180,7 +181,7 @@ def drive(monkeypatch, world, initial, on_click=None, after_capture=None):
     return state
 
 
-@pytest.mark.parametrize("operation", ("confirm", "recover", "cancel_when_stage_unknown"))
+@pytest.mark.parametrize("operation", ("confirm", "recover", "cancel_when_stage_unknown", "cancel_a820"))
 def test_inventory_craft_controls_work_while_stage_and_pixels_flicker(monkeypatch, world, operation):
     confirm = operation == "confirm"
     stage = "1-9"
@@ -190,8 +191,9 @@ def test_inventory_craft_controls_work_while_stage_and_pixels_flicker(monkeypatc
     item = "闪光手榴弹"
     recipe = task.cw.Equipment(item, (parts[0], None) if confirm else parts)
     prompt = cancel, accept, recipe
-    shown = page(Page.INVENTORY_CRAFT, stage=stage, inventory_craft_prompt=prompt)
-    missing = page(Page.INVENTORY_CRAFT, stage=None, inventory_craft_prompt=prompt)
+    controls = dict(inventory_craft_buttons=prompt[:2], inventory_craft_prompt=prompt)
+    shown = page(Page.INVENTORY_CRAFT, stage=stage, **controls)
+    missing = page(Page.INVENTORY_CRAFT, stage=None, **controls)
     assert shown.action_context == missing.action_context == (Page.INVENTORY_CRAFT, None, None)
     before = page(Page.BOARD, stage=stage, capacity=(4, 6),
                   inventory_equipment=lambda: tuple(zip((source, target), parts)))
@@ -224,11 +226,85 @@ def test_inventory_craft_controls_work_while_stage_and_pixels_flicker(monkeypatc
     elif operation == "recover":
         assert world.war._recover_equipment_menu(stage) is result
         world.auto.drag_mouse.assert_not_called()
+    elif operation == "cancel_a820":
+        world.war.lineup = SimpleNamespace(a820=True)
+        assert world.war._close_inventory_craft(missing) is result
+        world.auto.drag_mouse.assert_not_called()
     else:
         assert world.war.frame is missing
         assert world.war._close_inventory_craft(missing) is result
         world.auto.drag_mouse.assert_not_called()
     assert state.clicks == [(Page.INVENTORY_CRAFT, accept if confirm else cancel)] * 2
+
+
+@pytest.mark.parametrize("operation", (
+    "confirm", "confirm_with_bad_stage", "cancel_with_bad_stage", "cancel_slow", "cancel_unreadable_icons",
+))
+def test_herta_live_perpetual_motion_prompt_dispatches_a_click(monkeypatch, world, operation):
+    stage = "2-7"
+    source, target = (1844, 402), (1844, 556)
+    battery = "光能电池"
+    stock = ((source, battery), (target, battery))
+    image = CANVAS.copy()
+    fixture = Path(__file__).with_name("fixtures") / "currency_wars_perpetual_motion_prompt.png"
+    with Image.open(fixture) as prompt:
+        image.paste(prompt, (1588, 514))
+
+    def modal(stage_text):
+        frame = Frame(image, labels(("备战阶段", 469, 45), (stage_text, 469, 77)))
+        frame.s2_features = True
+        assert frame.page == Page.INVENTORY_CRAFT
+        return frame
+
+    shown = modal(stage)
+    misread = modal("2-1")
+    cancel, accept = shown.inventory_craft_buttons
+    assert abs(cancel[0] - 1706) <= 2 and abs(accept[0] - 1821) <= 2
+    assert abs(cancel[1] - 634) <= 2 and abs(accept[1] - 634) <= 2
+    if operation == "cancel_unreadable_icons":
+        def unreadable_icon(*_):
+            pytest.fail("取消合成前不应读取装备图标")
+
+        monkeypatch.setattr(shown, "_equipment_icon", unreadable_icon)
+    else:
+        _, _, recipe = shown.inventory_craft_prompt
+        assert recipe.ingredients == (battery, battery)
+        assert recipe.name in (None, "永动机")
+    confirm = operation.startswith("confirm")
+    target_button = accept if confirm else cancel
+    before = page(Page.BOARD, stage=stage, capacity=(7, 7), inventory_equipment=lambda: stock)
+    result_stock = ((target, "永动机"),) if confirm else stock
+    result = page(Page.BOARD, stage=stage, capacity=(7, 7), inventory_equipment=lambda: result_stock)
+
+    def observe(state):
+        if operation == "cancel_slow" and state.frame is shown:
+            world.now[0] += 15
+        if operation == "confirm_with_bad_stage" and state.frame is misread:
+            world.now[0] += 8
+
+    def click(state, point):
+        assert point == target_button
+        state.frame = result
+
+    initial = before if confirm else shown
+    state = drive(monkeypatch, world, initial, click, observe)
+    if confirm:
+        def drag(*_args, **_kwargs):
+            state.frame = misread if operation == "confirm_with_bad_stage" else shown
+            return True
+
+        world.auto.drag_mouse.side_effect = drag
+        b = board(stage=stage, used=7, capacity=7)
+        assert world.war._inventory_equipment_action(
+            before, b, task.cw.Equipment("永动机", (battery, battery)), autonomous=True,
+        ) == (result, True, None)
+    elif operation == "cancel_with_bad_stage":
+        state.frame = misread
+        assert world.war._recover_equipment_menu(stage) is result
+    else:
+        assert world.war._close_inventory_craft(shown) is result
+
+    assert state.clicks == [(Page.INVENTORY_CRAFT, target_button)]
 
 
 @pytest.mark.parametrize(("zone", "name"), (("front", "火花"), ("back", "刻律德菈")))
@@ -9327,6 +9403,26 @@ def test_high_star_count_ignores_the_glow_joining_two_stars():
     frame = Frame(image, ())
     assert frame.card_stars(candidate, separate_glow=True) == 2
 
+
+
+def test_herta_star_read_does_not_treat_an_off_center_surviving_star_as_one_star():
+    x, y = 888, 405
+    image = CANVAS.copy()
+    draw = ImageDraw.Draw(image)
+    for position in (x - 12, x + 12):
+        draw.polygon([(position, y + 32), (position + 6, y + 38),
+                      (position, y + 44), (position - 6, y + 38)], fill=(150, 223, 255))
+    candidate = policy.Slot("front", 1, (x, y), True)
+    full = Frame(image, ())
+    full.s2_features = True
+    assert full.card_stars(candidate, separate_glow=True) == 2
+    covered = image.copy()
+    ImageDraw.Draw(covered).rectangle((x - 25, y + 26, x, y + 50), fill=(35, 30, 74))
+    frame = Frame(covered, ())
+    frame.s2_features = True
+    assert frame.card_stars(candidate, separate_glow=True) is None
+    frame.a820 = True
+    assert frame.card_stars(candidate, separate_glow=True) == 1
 
 
 def test_high_star_count_does_not_add_another_color_to_the_same_star_row():
