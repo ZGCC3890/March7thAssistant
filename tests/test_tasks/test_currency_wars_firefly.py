@@ -1661,6 +1661,20 @@ def test_healer_change_reuses_verified_defense_preserving_main_wrench(world,monk
     assert updated.needs_survival_gear == (not (has_spare or expect) and (stage == "3-1" or charges >= 2))
 
 
+def test_resume_reads_unidentified_fielded_healer_gear_before_reserving_materials(world, monkeypatch):
+    bailu = slot("back", 0, replace(BAILU, equipment=1))
+    board_state = board(bailu, stage="2-1", lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=board_state.stage)
+    monkeypatch.setattr(frame, "card_equipment", lambda s: 1)
+    monkeypatch.setattr(frame, "field_equipment", lambda s: (None,))
+    monkeypatch.setattr(frame, "final_inventory", lambda: (((1844, 248), "和平手枪"), ((1844, 325), "以太钻头")))
+    read = Mock(return_value=(frame, ("痛觉阻断芯片",)))
+    monkeypatch.setattr(world.war, "_read_priority_gear", read)
+    after, state = world.war._prepare_priority_gear(frame, board_state)
+    assert after is frame and world.war.survival_holder == "白露" and not state.needs_survival_gear
+    read.assert_called_once_with(frame, bailu)
+
+
 def test_interrupted_firefly_stash_replans_once_only_after_confirming_both_ends(monkeypatch, world):
     active = slot("front", 1, CORE)
     spare = slot("bench", 1)

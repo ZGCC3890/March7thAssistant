@@ -4878,7 +4878,8 @@ class FireflyExecutor(SharedExecutor):
                     continue
             if not (slot == snow or want_storm and slot.unit.name == board.core or slot.unit.name == self.survival_holder or
                     (want_storm and "火力风暴潮" in visible) or
-                    (want_survival and any(n in SURVIVAL_GEAR for n in visible))):
+                    (want_survival and (any(n in SURVIVAL_GEAR for n in visible)
+                                        or slot.unit.name in board.sustain and not all(visible)))):
                 continue
             # 这里只读装备。商店刚收起时卡面动画会变化，进入详情后用姓名核实持有者。
             frame, names = self._read_priority_gear(frame, slot)
