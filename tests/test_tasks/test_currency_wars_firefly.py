@@ -3052,6 +3052,13 @@ def test_plane_two_searches_fourth_breaker_after_large_loss_only_when_level_unaf
             consecutive_losses=1,gold=36,used=7,capacity=7,exp=(8,52),level=7,lineup=ff.LINEUP)
     assert policy.should_refresh(b,2,0,experience_price=4)
     assert policy.should_refresh(replace(b,gold=25),2,2,experience_price=4)
+    boss = replace(b, stage="2-7", final_node="3-7", level=8, exp=(5, 72),
+                   hp=70, recent_loss=0, consecutive_losses=0, gold=53)
+    assert policy.should_refresh(boss, 2, 0, experience_price=4)
+    assert not policy.should_refresh(boss, 2, 1, experience_price=4)
+    fourth = replace(spare, occupied=True, unit=replace(BAILU, name="大丽花"))
+    for changes in ({"gold": 51}, {"gold": 72}, {"stage": "2-6"}, {"slots": (*boss.slots[:-1], fourth)}):
+        assert not policy.should_refresh(replace(boss, **changes), 2, 0, experience_price=4)
     for changes in ({"gold":24},{"gold":44},{"recent_loss":8},{"hp":45},
                     {"slots":(*b.slots[:-1],replace(spare,occupied=True,unit=replace(BAILU,name="大丽花")))}):
         assert not policy.should_refresh(replace(b,**changes),2,0,experience_price=4)

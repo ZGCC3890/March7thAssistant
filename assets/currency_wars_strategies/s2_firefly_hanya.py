@@ -1374,13 +1374,18 @@ def refresh_override(board, price, refreshes, experience_price):
     if (plane >= 2 and (board.level or 0) < 9 and price > 0
             and not danger and not lacks_sustain):
         # 严重战损时可为第四名击破短搜。能升整级、队内已有第四人或预算不足时继续速本。
-        if (plane != 2 or board.hp is None or board.recent_loss < 10 or board.hp >= 3 * board.recent_loss
-                or refreshes >= 3 or not board.empty_bench or experience_price != 4 or not board.exp):
+        if (plane != 2 or board.hp is None or refreshes >= 3 or not board.empty_bench
+                or experience_price != 4 or not board.exp):
             return False
         upgrade = experience_purchases(board.exp) * experience_price
         field = {s.unit.name for s in board.field if s.unit and not s.blocked} & FIREFLY_BREAK
         owned = {u.name for u in board.units} & FIREFLY_BREAK
         if board.core not in field or len(field) != 3 or field != owned or upgrade <= board.gold:
+            return False
+        if (board.stage == BOSS_STAGES["normal"][1] and board.final_node == BOSS_STAGES["normal"][-1]
+                and board.level == 8 and board.used == board.capacity and refreshes == 0 and board.gold >= 50 + price):
+            return True
+        if board.recent_loss < 10 or board.hp >= 3 * board.recent_loss:
             return False
         fourth_cost = min(SUPPLY_COST[name] for name in FIREFLY_BREAK - owned)
         return board.gold >= 20 + price + fourth_cost
