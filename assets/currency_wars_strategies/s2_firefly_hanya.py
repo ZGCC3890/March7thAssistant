@@ -35,6 +35,7 @@ from module.config.platform import get_ui_profile
 from module.logger import log
 from time import perf_counter
 from utils.currency_wars_logs import prune_match_logs
+from utils.paths import logs_dir
 from module.screen import screen
 from module.automation.automation import screenshot_retry_timeout
 from secrets import token_hex
@@ -2542,8 +2543,12 @@ def _high_refresh(board: Board, price: int, refreshes: int, experience_price: in
         return False
     if danger and not final:
         # 不能再承受上一场的伤害。已经先看过本页、人口和免费刷新，只为有位置的有效牌留出买价。
-        cheapest = min(SUPPLY_COST.get(name, 5) for name, _ in needed)
-        return refreshes < 32 and (price == 0 or board.gold >= price + cheapest)
+        budget = min(SUPPLY_COST.get(name, 5) for name, _ in needed)
+        field = {s.unit.name for s in board.field if s.unit}
+        if plane == 3 and board.used >= board.capacity and len(field & FIREFLY_BREAK) >= 4 and field & board.sustain:
+            budget = min((SUPPLY_COST.get(name, 5) for name, copies in needed
+                          if name in field and _merge_ready(copies)), default=budget)
+        return refreshes < 32 and (price == 0 or board.gold >= price + budget)
     core_missing_quality = any(name == board.core for name, _ in needed)
     late_critical = plane == 3 and urgent and pressure >= 2 or lost_health
     limit = 4 if plane >= 2 or node >= 5 else 3
@@ -3066,7 +3071,7 @@ class FireflyExecutor(SharedExecutor):
             tier = frame.rank_tier
             log.info(f"已核对当前可选最高职级{f' A{tier}' if tier is not None else ''}")
             try:
-                folder = Path("logs") / "currencywars-results"
+                folder = Path(logs_dir()) / "currencywars-results"
                 folder.mkdir(parents=True, exist_ok=True)
                 frame.image.save(folder / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-rank.png"))
             except OSError as error:
@@ -3237,7 +3242,7 @@ class FireflyExecutor(SharedExecutor):
     @staticmethod
     def _prune_match_logs():
         try:
-            prune_match_logs()
+            prune_match_logs(logs_dir())
         except OSError as error:
             log.warning(f"本局日志清理延后：{error}")
 
@@ -5268,17 +5273,18 @@ class FireflyExecutor(SharedExecutor):
 
     def _equip_last_material(self, frame, board):
         bag = frame.final_inventory()
-        if len(bag) != 1 or bag[0][1] not in ui.ITEMS[:8]:
+        materials = [name for _, name in bag if name in ui.ITEMS[:8]]
+        if len(materials) != 1:
             return frame, False
         frame, board = self._check_firefly_materials(frame, board)
         if frame.page != Page.BOARD or frame.stage != board.stage or not board.firefly_full_set:
             return frame, False
-        item = bag[0][1]
+        item = materials[0]
         if frame.final_inventory() != bag:
             return frame, True
         energy = ("雪衣", "寒鸦", "翡翠", "花火", "忘归人", "藿藿", "大丽花", "白露")
         candidates = [s for s in board.field if s.unit and not s.blocked and s.unit.name not in SPECIAL
-                      and s.unit.name != board.core and frame.card_equipment(s) == 0
+                      and s.unit.name not in (board.core, "雪衣") and frame.card_equipment(s) in (0, 1, 2)
                       and (item != "光能电池" or s.unit.name in energy)]
         if not candidates:
             return frame, False
@@ -5286,7 +5292,7 @@ class FireflyExecutor(SharedExecutor):
             if item == "光能电池":
                 return -energy.index(slot.unit.name)
             return equipment_score(board, EquipmentOption(slot, ui.Equipment(item), ()))
-        target = max(candidates, key=preference)
+        target = max(candidates, key=lambda s: (preference(s), -frame.card_equipment(s)))
         updated = self._distribute_equipment(frame, board, recipient=target, only_items=(item,))
         return updated, updated.page == Page.BOARD and updated.final_inventory() != bag
 
@@ -8184,7 +8190,7 @@ class FireflyExecutor(SharedExecutor):
             if heading and heading not in self.saved_result_pages:
                 # 评级可能使用图形字，留存完整结算帧供核对。
                 try:
-                    folder = Path("logs") / "currencywars-results"
+                    folder = Path(logs_dir()) / "currencywars-results"
                     folder.mkdir(parents=True, exist_ok=True)
                     filename = folder / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".png")
                     frame.image.save(filename)

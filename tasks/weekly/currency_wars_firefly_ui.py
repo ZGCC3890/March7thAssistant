@@ -683,6 +683,9 @@ class Frame(common.Frame):
         cache = self.__dict__.setdefault("_bag_gear_names", {})
         if (x, y) not in cache:
             name = equipment_name(self.crop((x-24, y-24, x+24, y+24)))
+            if name is None and not self.advanced_item_tile((x, y)):
+                tile = self.crop((x-35, y-35, x+35, y+35))
+                name = _scaled_gear_name(tile, ITEMS[:8], (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
             if name is None:
                 name = self._survival_icon(x, y)
             if name is None and self.advanced_item_tile((x, y)):

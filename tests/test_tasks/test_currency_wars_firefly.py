@@ -146,7 +146,10 @@ def battle(auto_on):
 
 
 def test_firefly_highest_waits_for_the_complete_difficulty_and_keeps_rank_evidence(monkeypatch, world, tmp_path):
+    from utils import paths
+
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "_layout", paths.select(tmp_path, tmp_path / "userdata"))
     world.cfg.currencywars_rank_difficulty = "highest"
     world.war.lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
     mode = ("标准博弈", 154, 884)
@@ -155,7 +158,7 @@ def test_firefly_highest_waits_for_the_complete_difficulty_and_keeps_rank_eviden
     stable = page(Page.RANK, mode, start, enemy_rank=67)
     drive(monkeypatch, world, flicker, after_capture=lambda s: setattr(s, "frame", stable))
     assert world.war._select_rank(flicker) is stable
-    assert len(list((tmp_path / "logs/currencywars-results").glob("*-rank.png"))) == 1
+    assert len(list((tmp_path / "userdata/logs/currencywars-results").glob("*-rank.png"))) == 1
 
 
 def test_firefly_highest_refuses_fallback_when_adjustment_fails(monkeypatch, world):
@@ -2985,3 +2988,53 @@ def test_firefly_reserves_only_missing_parts_from_all_columns(worn, packed, free
 def test_synthesis_drops_on_actual_expanded_material_column(rest, held):
     from tasks.weekly.currency_wars_firefly_ui import synthesis_drop_point
     assert synthesis_drop_point(rest) == held
+
+
+@pytest.mark.parametrize(("extra", "count", "give"), [
+    ((None, None), 1, True), ((None,), 2, True), ((), 3, False),
+    (("生命之花",), 1, False), ((None,), None, False),
+])
+def test_late_armor_reaches_an_equipped_ally(world, monkeypatch, extra, count, give):
+    healer = slot("back", 0, replace(BAILU, equipment=count))
+    snow = slot("front", 1, replace(FILLER, name="雪衣", equipment=0))
+    state = board(healer, snow, stage="3-4", hp=1, lineup=policy.LINEUP, firefly_full_set=True)
+    current = page(Page.BOARD, stage=state.stage)
+    items = tuple(((1844, 249 + i * 78), name) for i, name in enumerate(("量产型装甲", *extra)))
+    monkeypatch.setattr(current, "final_inventory", lambda: items)
+    monkeypatch.setattr(current, "card_equipment", lambda s: s.unit.equipment)
+    monkeypatch.setattr(world.war, "_check_firefly_materials", lambda f, b: (f, b))
+    after = page(Page.BOARD, stage=state.stage)
+    monkeypatch.setattr(after, "final_inventory", lambda: items[1:])
+    equip = Mock(return_value=after)
+    monkeypatch.setattr(world.war, "_distribute_equipment", equip)
+    assert world.war._equip_last_material(current, state) == ((after, True) if give else (current, False))
+    if give:
+        equip.assert_called_once_with(current, state, recipient=healer, only_items=("量产型装甲",))
+    else:
+        equip.assert_not_called()
+
+
+@pytest.mark.parametrize(("gold", "roll_price", "buy_roll"), [(5, 3, False), (6, 3, True), (5, 0, True)])
+def test_lethal_roll_preserves_price_of_immediate_field_merge(gold, roll_price, buy_roll):
+    front = ("流萤", "花火")
+    rear = ("白露", "乱破", "忘归人", "灵砂", "千冶·刃", "大丽花")
+    bench = ("流萤", "大丽花", "寒鸦")
+    slots = [slot(zone, i, replace(FILLER, name=name, stars=2 if zone != "bench" and name in
+             {"流萤", "乱破", "忘归人"} else 1))
+             for zone, names in (("front", front), ("back", rear), ("bench", bench)) for i, name in enumerate(names)]
+    slots.extend(slot("bench", i) for i in range(len(bench), 9))
+    state = board(*slots, stage="3-2", final_node="3-7", lineup=policy.LINEUP, recent_loss=20,
+                  consecutive_losses=2, hp=5, gold=gold, level=8, used=8, capacity=8, exp=(14, 72))
+    assert policy.should_refresh(state, roll_price, 1, experience_price=4) is buy_roll
+
+
+def test_live_second_row_pistol_is_a_named_basic_material():
+    from pathlib import Path
+
+    tile = Path(__file__).with_name("fixtures") / "currency_wars_firefly_pistol.png"
+    image = CANVAS.copy()
+    with Image.open(tile) as crop:
+        image.paste(crop, (1844 - 35, 325 - 35))
+    frame = Frame(image, ())
+    assert frame._bag_gear_name(1844, 325) == "和平手枪"
+    assert frame._bag_gear_name(1844, 402) is None
