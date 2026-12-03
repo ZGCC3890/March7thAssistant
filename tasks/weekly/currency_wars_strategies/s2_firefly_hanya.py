@@ -3401,14 +3401,14 @@ class Frame(ui.Frame):
                     cost = self.number((x + 208, 286, x + 240, 327), 5, local=True)
             elif stars == 1 and (cost := self.offer_border_cost(x)) is not None:
                 # 全屏 OCR 偶尔只读到“爻光”的“光”。只从该格子已经确认的彩色底栏重读名字。
-                name = self.read_local((x + 3, 289, x + 159, 318))
+                name = ui._employee_name(self.read_local((x + 3, 289, x + 159, 318)))
                 if name not in SUPPLY_COST:
                     continue
             else:
                 continue
             # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
             # 角色名没有以汉字加单个字母或数字结尾的（银狼LV.999 末尾的数字前面也是数字）。
-            name = re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name)
+            name = ui._employee_name(re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name))
             if cost is not None and 1 <= cost <= ceiling:
                 # 卡面右上角上下两枚方块，实心表示能上前台、后台，空心表示不能。只取方块内部，
                 # 避开空心方块的边框和下方的「试用」角标。
@@ -3604,7 +3604,7 @@ class Frame(ui.Frame):
                 return None
         else:
             return None
-        return "千冶·刃" if name == "干冶·刃" else name
+        return ui._employee_name(name)
 
     def field_equipment(self, slot):
         count = self.card_equipment(slot)

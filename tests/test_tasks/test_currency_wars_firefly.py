@@ -1765,6 +1765,15 @@ def test_shop_recovers_missing_purple_price_and_clipped_blue_name(monkeypatch):
     read.assert_called_once_with((blue + 3, 289, blue + 159, 318))
 
 
+@pytest.mark.parametrize("reading", ("干冶·刃", "千冶刃"))
+def test_shop_and_character_detail_use_the_same_blade_name(monkeypatch, reading):
+    frame = Frame(CANVAS, labels((reading + "4", 420, 302)))
+    monkeypatch.setattr(frame, "match", lambda *args, **kwargs: None)
+    assert [(o.name, o.cost) for o in frame.offers] == [("千冶·刃", 4)]
+    detail = Frame(CANVAS, labels((reading, 1590, policy.DETAIL_NAME[1] + 12)))
+    assert detail.employee_name() == "千冶·刃"
+
+
 @pytest.mark.parametrize("buttons, expected", [(None, Page.UNKNOWN), (((1706, 711), (1821, 711)), Page.BOARD)])
 def test_synthesis_preview_can_cover_board_advance(buttons, expected):
     frame = Frame(CANVAS, labels(("备战阶段", 402, 48), ("2-7", 401, 83),
