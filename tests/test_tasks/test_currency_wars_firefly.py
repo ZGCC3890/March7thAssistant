@@ -3555,6 +3555,19 @@ def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     assert frame._bag_gear_name(1844, 325) is None
 
 
+def test_magenta_bag_item_is_a_finished_rifle_only_with_its_icon():
+    image = CANVAS.copy()
+    with Image.open(Path(__file__).with_name("fixtures") / "firefly_bag_rifle.png") as tile:
+        image.paste(tile, (1809, 213))
+    frame = Frame(image, ())
+    assert frame.advanced_item_tile((1844, 248))
+    assert ((1844, 248), "反卫星狙击枪") in frame.final_inventory()
+    ImageDraw.Draw(image).rectangle((1820, 224, 1868, 272), fill=(74, 40, 64))
+    other = Frame(image, ())
+    assert not other.advanced_item_tile((1844, 248))
+    assert other._bag_gear_name(1844, 248) is None
+
+
 def test_live_second_row_pistol_is_a_named_basic_material():
     from pathlib import Path
 

@@ -792,12 +792,21 @@ class Frame(common.Frame):
 
     def advanced_item_tile(self, point):
         x, y = point
-        # 成装有明亮的金色或特权底板。简易材料是黑底，红色货币格也不计入。
-        bright = 0
+        if self.inventory_item_mark(point) is None:
+            return False
+        bright = magenta = 0
         for dx, dy in ((-27, -26), (27, -26), (-27, 26), (27, 26)):
             corner = np.median(self.crop((x + dx - 2, y + dy - 2, x + dx + 3, y + dy + 3)), axis=(0, 1))
-            bright += int(corner.max() >= 118 and corner[1] >= 85)
-        return bright >= 2 and self.inventory_item_mark(point) is not None
+            red, green, blue = corner
+            bright += int(corner.max() >= 118 and green >= 85)
+            magenta += int(red > 150 and blue - green > 45 and red - blue > 35)
+        if bright >= 2:
+            return True
+        # 玫红成装另验图标，避免把红色货币、货架或场景纹理当成装备。
+        if magenta >= 2:
+            tile = self.crop((x - 35, y - 35, x + 35, y + 35))
+            return _scaled_gear_name(tile, ITEMS[8:], (28, 32, 36, 40, 48, 56, 64), 0.86, 0.13) is not None
+        return False
 
     def equipment_option(self, button: Label) -> Equipment:
         x, y = button.point
