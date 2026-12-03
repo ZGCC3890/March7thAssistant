@@ -2952,6 +2952,7 @@ class FireflyExecutor(SharedExecutor):
         self.supply_for_sale = set()
         self.last_combat_health = None
         self.consecutive_losses = 0
+        self.last_combat_damage = None
         self.last_result_stage = None
         self.firefly_investments = set()
         self.saved_result_pages = set()
@@ -3536,6 +3537,8 @@ class FireflyExecutor(SharedExecutor):
                 loss = previous.recent_loss
             elif previous.hp is not None and hp is not None:
                 loss = max(0, previous.hp - hp)
+        if self.last_combat_damage is not None:
+            loss = self.last_combat_damage
         exp = frame.experience
         level = observed_shop_level(frame.level, frame.stage, capacity, exp, previous)
         board = Board(
@@ -3976,6 +3979,24 @@ class FireflyExecutor(SharedExecutor):
                 return frame
         raise CurrencyWarsReadTimeout("棋盘奖励收集达到操作上限")
 
+    @staticmethod
+    def _same_review_position(saved, current):
+        if saved == current:
+            return True
+        if not isinstance(saved, list) or len(saved) != 7 or saved[:5] != current[:5]:
+            return False
+        # 暂停可能落在买牌/卖牌的回执和下一次完整读盘之间。
+        def roster(rows):
+            if not isinstance(rows, list):
+                return Counter()
+            return Counter((row[1], row[2]) for row in rows if isinstance(row, list) and len(row) == 3
+                           and isinstance(row[1], str) and type(row[2]) is int)
+
+        before, after = roster(saved[6]), roster(current[6])
+        common = before & after
+        return (any(name == "流萤" for name, _ in common) and len(common) >= 3
+                and max((before - after).total(), (after - before).total()) <= 2)
+
     def _review_refresh_budget(self, board):
         """续局时核对人口、生命、金币与成员，再沿用本节点的刷新支出。"""
         if not self.review_budget_path or not board or None in (board.level, board.exp, board.hp, board.gold):
@@ -3991,7 +4012,7 @@ class FireflyExecutor(SharedExecutor):
             if path.is_file():
                 try:
                     previous = json.loads(path.read_text("utf-8"))
-                    if isinstance(previous, dict) and previous.get("position") == position:
+                    if isinstance(previous, dict) and self._same_review_position(previous.get("position"), position):
                         parked = previous.get("parked_sustains")
                         if isinstance(parked, list):
                             self.parked_sustains.update(n for n in parked if isinstance(n, str) and n in board.sustain)
@@ -4009,6 +4030,7 @@ class FireflyExecutor(SharedExecutor):
                             damage = previous.get("recent_loss", board.recent_loss)
                             if type(damage) is not int or damage < 0:
                                 damage = board.recent_loss
+                            self.last_combat_damage = damage
                             board = replace(board, consecutive_losses=losses, recent_loss=damage)
                             self.last_board = board
                             log.info(f"{board.stage} 续局保留连续净掉血 {losses} 场，上场净掉血 {damage} 点")
@@ -6729,7 +6751,8 @@ class FireflyExecutor(SharedExecutor):
             return
         self.last_combat_health = None
         opening_finished = stage.startswith("1-") and not frame.stage.startswith("1-")
-        self.consecutive_losses = self.consecutive_losses + 1 if hp < before and not opening_finished else 0
+        self.last_combat_damage = max(0, before - hp) if not opening_finished else 0
+        self.consecutive_losses = self.consecutive_losses + 1 if self.last_combat_damage else 0
         log.info(f"{stage} 战后生命 {before} → {hp}，连续净掉血 {self.consecutive_losses} 场")
 
     def _mark_battle_entry(self):
@@ -8637,6 +8660,9 @@ class FireflyExecutor(SharedExecutor):
             self.unidentified_since = None
 
     def _reset_match_state(self):
+        if self.review_budget_path and not self.restore_review_budget:
+            self.review_budget_path.unlink(missing_ok=True)
+            self.last_review_budget = None
         self.slot_cache.clear()
         self.firefly_worn_check = None
         self.moved_identities.clear()
@@ -8690,6 +8716,7 @@ class FireflyExecutor(SharedExecutor):
         self.supply_for_sale = set()
         self.last_combat_health = None
         self.consecutive_losses = 0
+        self.last_combat_damage = None
         self.last_result_stage = None
         self.firefly_investments = set()
         self.saved_result_pages = set()

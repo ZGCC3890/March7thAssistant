@@ -2408,6 +2408,41 @@ def test_transient_unknown_star_never_erases_confirmed_halo_or_wipes_budget(tmp_
     assert war.stage_refreshes[state.stage] == 3 and not war.restore_review_budget
 
 
+def test_resume_after_hanya_purchase_keeps_damage_across_supply(tmp_path):
+    war = policy.RUNNER()
+    war.review_budget_path = tmp_path / "resume.json"
+    war.last_combat_health = ("3-2", 100)
+    war._record_combat_health(SimpleNamespace(stage="3-3", squad_health=85))
+    assert war.last_combat_damage == 15 and war.consecutive_losses == 1
+    team = tuple(slot("front", i, replace(CORE, name=name, stars=stars)) for i, (name, stars) in
+                 enumerate((("流萤", 3), ("风堇", 2), ("大丽花", 2), ("雪衣", 1))))
+    state = board(*team, stage="3-4", hp=85, gold=25, exp=(6, 84), level=9, recent_loss=15)
+    war.stage_refreshes["3-4"] = 2
+    war._review_refresh_budget(state)
+    resumed = policy.RUNNER()
+    resumed.review_budget_path = war.review_budget_path
+    resumed.restore_review_budget = True
+    new = replace(state, slots=(*team, slot("bench", 0, replace(CORE, name="寒鸦", stars=1))),
+                  gold=21, recent_loss=0)
+    assert resumed._review_refresh_budget(new).recent_loss == 15
+    assert resumed.consecutive_losses == 1 and resumed.stage_refreshes["3-4"] == 2
+    assert resumed.last_combat_damage == 15
+    resumed.last_combat_health = ("3-4", 85)
+    resumed._record_combat_health(SimpleNamespace(stage="3-5", squad_health=87))
+    assert resumed.last_combat_damage == resumed.consecutive_losses == 0
+    resumed._reset_match_state()
+    assert not resumed.review_budget_path.exists() and resumed.last_combat_damage is None
+
+
+def test_same_node_and_health_without_matching_team_do_not_restore_budget():
+    roster = [[False, "流萤", 3], [False, "风堇", 2], [False, "大丽花", 2]]
+    position = ["normal", "3-4", 9, [6, 84], 85, 25, roster]
+    same = policy.RUNNER._same_review_position
+    assert not same(position, [*position[:4], 84, 21, roster])
+    assert not same(position, [*position[:5], 21, [[False, "流萤", 2], *roster[1:]]])
+    assert not same(position, [*position[:5], 21, roster[:1]])
+
+
 @pytest.mark.parametrize("owner", ("流萤", "花火"))
 def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypatch, owner):
     war = world.war
