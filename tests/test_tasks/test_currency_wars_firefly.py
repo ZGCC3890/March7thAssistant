@@ -1876,6 +1876,18 @@ def test_firefly_preserves_matching_two_cost_halo_only_when_extra_difficulty_is_
     assert f.halo_effect(**circumstances)[2].text == "五冕之王"
 
 
+def test_firefly_soul_striker_is_best_without_the_five_rank_penalty():
+    fly = replace(CORE, name="流萤", cost=2, stars=2)
+    cards = (("普攻精英", 420, 430), ("该角色获得30%伤害增幅和50%普攻伤害增幅", 420, 520),
+             ("灵魂打击者", 1500, 430), ("额外造成1次等同于原伤害50%的真实伤害", 1500, 520))
+    options = dict(break_dps=True, firefly_holder=fly, safe_break_field=True, allow_support=True)
+    normal = page(Page.HALO, *cards)
+    penalized = page(Page.HALO, *cards, ("敌人难度+5", 1500, 640))
+    assert normal.halo_effect(**options)[2].text == "灵魂打击者"
+    assert penalized.halo_effect(**options)[2].text == "普攻精英"
+    assert penalized.halo_effect(allowed=(1,), **options) is None
+
+
 def test_firefly_injector_goes_to_an_ally_targeting_support():
     Equipment, EquipmentOption, equipment_score = policy.Equipment, policy.EquipmentOption, policy.equipment_score
     state = board(lineup=rules.LINEUPS[rules.HIGH_FIREFLY])

@@ -8020,6 +8020,12 @@ class FireflyExecutor(SharedExecutor):
             effect = effect or choose_halo(frame, allow_support=True)
         refresh_limit = DEFAULT_HALO_REFRESHES if self.default_strategy else (10 if self.lineup else 6)
         for attempt in range(refresh_limit):
+            if firefly_team and target.unit:
+                for column, lines in enumerate(frame.halo_effect_texts()):
+                    candidate = choose_halo(frame, allowed=(column,), allow_support=True)
+                    rating = f"常规初选 {candidate[0]} 分" if candidate else "常规初选排除"
+                    log.info(f"{selection.stage} {target.unit.name}光环第 {column + 1} 栏："
+                             f"{' / '.join(lines) or '词条未识别'}（{rating}）")
             index = attempt % 2
             if not retry_refresh:
                 break
