@@ -402,14 +402,14 @@ def test_firefly_spends_on_a_playable_level_before_paid_searches():
                   lineup=lineup, stage="1-2", used=2, capacity=2, gold=16, exp=(2, 6), final_node="3-7")
     assert policy.should_buy_exp(state, 4)
     assert not policy.should_refresh(state, 2, 0, experience_price=4)
-    assert policy.should_refresh(state, 0, 0, experience_price=4)
+    assert not policy.should_refresh(state, 0, 0, experience_price=4)
     waiting = replace(state, stage="1-8", level=5, exp=(0, 40), hp=54, gold=14)
     assert not policy.should_refresh(waiting, 2, 0, experience_price=4)
-    assert policy.should_refresh(replace(waiting, gold=26), 2, 2, experience_price=4)
+    assert not policy.should_refresh(replace(waiting, gold=26), 2, 2, experience_price=4)
     assert not policy.should_refresh(replace(waiting, gold=3), 2, 0, experience_price=4)
     no_pair = replace(waiting, slots=tuple(s for s in waiting.slots if s.zone != "bench" or s.index != 1))
     assert not policy.should_refresh(no_pair, 2, 0, experience_price=4)
-    assert policy.should_refresh(replace(no_pair, hp=26, recent_loss=28), 2, 0, experience_price=4)
+    assert not policy.should_refresh(replace(no_pair, hp=26, recent_loss=28), 2, 0, experience_price=4)
 
 
 def test_firefly_healthy_opening_spends_rolls_at_first_boss_or_after_a_loss():
@@ -549,13 +549,13 @@ def test_firefly_final_can_start_a_two_card_upgrade_on_field():
     assert policy.shop_purchase(state, (fly_offer,)) == fly_offer
 
 
-def test_firefly_full_team_keeps_fugue_in_the_back():
+def test_firefly_full_team_fills_front_with_dual_role_fugue():
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     firefly = slot("front", 0, policy.Unit("流萤", True, False, 2, True))
     fugue = slot("back", 0, policy.Unit("忘归人", True, True, 1))
     state = board(firefly, slot("front", 1), fugue, slot("back", 1), slot("bench", 0),
                   lineup=lineup, used=2, capacity=2, stage="1-9")
-    assert not policy.deployment(state)
+    assert policy.deployment(state) == ((fugue, state.slots[1]),)
 
 
 def test_firefly_free_market_precedes_generic_equipment_environment(world):
@@ -1325,15 +1325,16 @@ def test_retired_carries_sell_only_after_firefly_transition():
     assert not policy.retired_firefly_carries(replace(b, lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP))
 
 
-def test_firefly_rushes_level_seven_from_2_1_regardless_of_filler():
+def test_firefly_holds_interest_for_seven_until_2_5_or_low_health():
     fly = slot("front", 0, replace(CORE, name="流萤"))
     boothill = slot("front", 1, replace(CORE, name="波提欧"))
     old = slot("bench", 0, CORE)
     b = board(fly, boothill, slot("front", 2), old, used=6, capacity=6, level=6, stage="2-1",
               hp=52, gold=41, exp=(18, 40), lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
-    assert policy.should_buy_exp(b, 4)
+    assert not policy.should_buy_exp(b, 4)
+    assert policy.should_buy_exp(replace(b, stage="2-5"), 4)
     new = slot("bench", 0, replace(CORE, name="雪衣"))
-    assert policy.should_buy_exp(replace(b, slots=(fly, boothill, slot("front", 2), new)), 4)
+    assert not policy.should_buy_exp(replace(b, slots=(fly, boothill, slot("front", 2), new)), 4)
     third = slot("back", 0, replace(CORE, name="忘归人"))
     critical = replace(b, hp=32, slots=(fly, boothill, third, slot("front", 2), new))
     assert policy.should_buy_exp(critical, 4)
@@ -1498,9 +1499,10 @@ def test_firefly_prefers_level_nine_and_skips_retired_six_break_search():
     spare = (slot("front", 1), slot("bench", 0), slot("bench", 1), slot("bench", 2))
     b = board(fly, *other, *spare, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP,
               used=9, capacity=9, stage="3-2", level=8, hp=100, gold=71, exp=(4,72), final_node="3-7")
-    assert policy.should_buy_exp(b, 4)
-    assert not policy.should_buy_exp(replace(b, gold=67), 4)
-    assert policy.should_buy_exp(replace(b, gold=77), 4)
+    assert not policy.should_buy_exp(replace(b, gold=130), 4)
+    ready = replace(b, slots=(*b.slots, slot("bench", 3, replace(BAILU, name="寒鸦"))))
+    assert not policy.should_buy_exp(replace(ready, gold=117), 4)
+    assert policy.should_buy_exp(replace(ready, gold=118), 4)
     encounter = replace(b, level=9, stage="3-5", gold=14)
     assert policy.should_refresh(encounter, 2, 0, experience_price=4)
     assert policy.should_refresh(replace(encounter, gold=12), 2, 1, experience_price=4)
@@ -1562,11 +1564,11 @@ def test_firefly_only_pays_for_third_star_at_1_7_and_levels_in_plane_two():
     assert not policy.should_buy_exp(b, 4)
     assert not policy.should_refresh(replace(b, gold=13), 2, 2, experience_price=4)
     assert not policy.should_refresh(replace(b, stage="2-3"), 2, 2, experience_price=4)
-    assert policy.should_buy_exp(replace(b, stage="2-3"), 4)
+    assert not policy.should_buy_exp(replace(b, stage="2-3"), 4)
     one = replace(b, slots=(slot("front", 0, replace(fly, stars=1)), *field[1:2], *field[-2:]))
     assert not policy.should_refresh(replace(one, stage="1-8", gold=4), 2, 0, experience_price=4)
-    assert policy.should_refresh(replace(one, stage="1-8", gold=24), 2, 0, experience_price=4)
-    assert policy.should_buy_exp(replace(one, stage="2-1"), 4)
+    assert not policy.should_refresh(replace(one, stage="1-8", gold=24), 2, 0, experience_price=4)
+    assert not policy.should_buy_exp(replace(one, stage="2-1"), 4)
 
 
 @pytest.mark.parametrize("hp,reserve,four,retire", [(28, "花火", True, True), (40, "花火", True, False),
@@ -1783,7 +1785,9 @@ def test_last_two_skates_wait_for_fireflys_empty_third_slot(world,monkeypatch,co
 ])
 def test_firefly_level_nine_recognizes_an_exact_four_xp_extra_charge(world, monkeypatch,
                                                                      ending_gold, ending_exp, accepted):
-    state = board(slot("front", 0, replace(CORE, name="流萤", stars=2)), stage="3-4", hp=1,
+    field = tuple(slot("front" if i == 0 else "back", i, replace(CORE, name=name))
+                  for i, name in enumerate(("流萤", "大丽花", "乱破", "忘归人", "寒鸦", "白露")))
+    state = board(*field, stage="3-4", hp=1,
                   used=9, capacity=9, level=8, exp=(26, 72), gold=68, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     def view(gold, exp):
         return page(Page.BOARD, ("购买经验", 296, 866), stage="3-4", gold=gold, level=8,
@@ -1807,7 +1811,9 @@ def test_firefly_level_nine_recognizes_an_exact_four_xp_extra_charge(world, monk
 def test_firefly_can_recover_one_missed_level_nine_press(world, monkeypatch, outcome):
     war = world.war
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
-    state = board(slot("front", 0, replace(CORE, name="流萤", stars=2)), stage="3-2", hp=25,
+    field = tuple(slot("front" if i == 0 else "back", i, replace(CORE, name=name))
+                  for i, name in enumerate(("流萤", "大丽花", "乱破", "忘归人", "寒鸦", "白露")))
+    state = board(*field, stage="3-2", hp=25,
                   used=9, capacity=9, level=8, exp=(20, 72), gold=57, lineup=lineup)
     def ready(gold, exp):
         return page(Page.BOARD, ("购买经验", 296, 866), stage=state.stage, gold=gold, level=8,
@@ -2031,7 +2037,7 @@ def test_firefly_refuses_fight_without_fielded_sustain(world, monkeypatch, stage
 
 
 @pytest.mark.parametrize("stage", ("2-5", "3-1", "3-4", "3-5", "3-6"))
-def test_firefly_banks_until_shop_nine_even_with_bonus_population(stage):
+def test_firefly_searches_for_eight_person_core_before_level_nine(stage):
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     state = board(slot("front", 0, replace(CORE, name="流萤", stars=2)),
                   slot("back", 0, BAILU), slot("bench", 0), stage=stage,
@@ -2040,8 +2046,9 @@ def test_firefly_banks_until_shop_nine_even_with_bonus_population(stage):
     assert policy.should_refresh(state, 2, 0, experience_price=4) == (stage == "3-5")
     assert not policy.should_buy_exp(state, 4)
     affordable = replace(state, gold=56)
-    assert policy.should_buy_exp(affordable, 4)
-    assert not policy.should_refresh(affordable, 2, 0, experience_price=4)
+    assert not policy.should_buy_exp(affordable, 4)
+    assert policy.should_refresh(affordable, 2, 0, experience_price=4) == (stage == "3-5")
+    assert policy.should_refresh(replace(state, gold=57), 2, 0, experience_price=4) == (stage != "3-6")
 
 
 @pytest.mark.parametrize(("name", "cost"), (("流萤", 2), ("雪衣", 5)))
@@ -2240,7 +2247,7 @@ def test_first_high_cost_support_before_eight_to_nine_budget():
     b = board(*fields,lineup=lineup,stage="3-2",hp=46,gold=58,used=9,capacity=9,level=8,exp=(18,72),
               recent_loss=23,consecutive_losses=1,final_node="3-7")
     cold = policy.Offer("寒鸦",4,(0,0),1)
-    assert policy.should_buy_exp(b,4)
+    assert not policy.should_buy_exp(b,4)
     assert policy.shop_purchase(b,(cold,),experience_price=4) == cold
     assert policy.shop_purchase(replace(b,gold=49),(cold,),experience_price=4) == cold
     assert policy.shop_purchase(replace(b,gold=60),(cold,),experience_price=4) == cold
@@ -2324,21 +2331,17 @@ def test_rush_eight_can_keep_a_recruitable_support_instead_of_an_idle_damage_dup
     assert extra not in policy.off_roster_bench(replace(b, gold=30), expansion_price=4)
 
 
-def test_new_population_keeps_backline_abilities_while_waiting_for_a_recruit():
+def test_new_population_keeps_full_front_while_waiting_for_a_recruit():
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
     sparkle = slot("front", 1, SPARKLE)
     dahlia = slot("front", 2, replace(CORE, name="大丽花", back=True))
     fugue = slot("front", 3, replace(CER, name="忘归人", front=True, back=True))
     b = board(fly, sparkle, dahlia, fugue, slot("back", 0, BAILU), slot("back", 1), slot("back", 2),
               slot("bench", 0), stage="2-2", used=5, capacity=6, lineup=policy.LINEUP)
-    for holder in (dahlia, fugue):
-        moves = policy.deployment(b)
-        assert len(moves) == 1 and moves[0][0] == holder and moves[0][1].zone == "back"
-        b = apply_deployment(b, moves[0])
     assert policy.deployment(b) == ()
 
 
-def test_dahlia_uses_spare_rear_for_immediate_domain_without_shuffling():
+def test_dahlia_holds_front_when_a_rear_seat_opens():
     fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
     flower = slot("front", 1, replace(CORE, name="大丽花", back=True))
     sparkle = slot("front", 2, SPARKLE)
@@ -2346,9 +2349,9 @@ def test_dahlia_uses_spare_rear_for_immediate_domain_without_shuffling():
     state = board(fly, flower, sparkle, slot("front", 3), slot("back", 0, BAILU), rear,
                   slot("bench", 0), stage="3-2", used=4, capacity=4,
                   lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
-    assert policy.deployment(state) == ((flower, rear),)
+    assert policy.deployment(state) == ()
     after = apply_deployment(state, (flower, rear))
-    assert policy.deployment(after) == ()
+    assert policy.deployment(after) == ((after.slots[5], after.slots[1]),)
     packed = replace(state, slots=tuple(s for s in state.slots if s != rear))
     assert policy.deployment(packed) == ()
 
@@ -2556,7 +2559,7 @@ def test_unknown_old_halo_is_read_before_comparing_in_plane_two(world, monkeypat
 
 
 @pytest.mark.parametrize("stars", [None, 1, 2])
-def test_dahlia_stays_back_when_firefly_star_mark_changes(stars):
+def test_dahlia_fills_front_when_firefly_star_mark_changes(stars):
     fly = replace(CORE, name="流萤", stars=stars)
     dahlia = replace(CER, name="大丽花", front=True)
     slots = (slot("front", 0, fly), slot("front", 1, replace(CORE, name="大黑塔")),
@@ -2566,14 +2569,14 @@ def test_dahlia_stays_back_when_firefly_star_mark_changes(stars):
              slot("bench", 0, replace(fly, stars=1)), slot("bench", 1))
     team = board(*slots, stage="2-2", used=7, capacity=7, level=7, hp=1, gold=3,
                  recent_loss=11, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
-    assert not policy.deployment(team)
-    # 换掉波提欧时直接利用后台空位。
+    assert policy.deployment(team) == ((slots[6], slots[2]),)
+    # 换掉波提欧时直接补上前台空位。
     incoming = replace(team, slots=tuple(
         slot("front", 2, replace(CORE, name="波提欧")) if (s.zone, s.index) == ("front", 2)
         else slot("back", 2) if (s.zone, s.index) == ("back", 2)
         else slot("bench", 0, dahlia) if (s.zone, s.index) == ("bench", 0) else s for s in team.slots))
     assert [(src.unit.name, dst.zone) for src, dst in policy.deployment(incoming)] == [
-        ("波提欧", "bench"), ("大丽花", "back")]
+        ("波提欧", "bench"), ("大丽花", "front")]
 
 
 def test_first_boss_has_bounded_extra_search_for_unarmed_two_star_firefly():
@@ -2990,13 +2993,12 @@ def test_2_7_saw_waits_for_the_last_ally_and_dahlia_to_settle():
     def saw_score(state, name):
         s = next(s for s in state.field if s.unit and s.unit.name == name)
         return policy.equipment_score(state, task.EquipmentOption(s, policy.Equipment("高周波电锯"), ()))
-    for name, zone in (("寒鸦", "back"), ("大丽花", "back")):
-        assert saw_score(b, "大丽花") == saw_score(b, "花火") == 0
-        moves = policy.deployment(b)
-        assert moves and (moves[-1][0].unit.name, moves[-1][1].zone) == (name, zone)
-        b = firefly._opening_after(b, moves)
+    assert saw_score(b, "大丽花") == saw_score(b, "花火") == 0
+    moves = policy.deployment(b)
+    assert [(src.unit.name, dst.zone) for src, dst in moves] == [("寒鸦", "back")]
+    b = firefly._opening_after(b, moves)
     assert not policy.deployment(b)
-    assert saw_score(b, "大丽花") == 0 < saw_score(b, "花火")
+    assert saw_score(b, "大丽花") > 0 and saw_score(b, "花火") > 0
 
 
 @pytest.mark.parametrize("name, fee", [("寒鸦", 4), ("翡翠", 5), ("雪衣", 5), ("白厄", 5)])
@@ -3010,7 +3012,7 @@ def test_3_1_high_cost_before_exp_and_healthy_single_sustain(name, fee):
     b = board(*front, *back, *reserve, lineup=firefly.LINEUP, stage="3-1", level=8, exp=(42, 72),
               used=8, capacity=8, hp=70, gold=32)
     offer = policy.Offer(name, fee, (0, 0), 0, front=name == "雪衣", back=name != "雪衣")
-    assert policy.should_buy_exp(b, 4)
+    assert not policy.should_buy_exp(b, 4)
     assert policy.shop_purchase(b, (offer,), experience_price=4) == (None if name == "白厄" else offer)
     if name != "寒鸦":
         return
@@ -3388,6 +3390,32 @@ def test_blade_and_dance_beam_preserve_three_worn_icons(monkeypatch):
         assert frame.card_equipment(fly) == count
 
 
+def test_fight_checks_each_rear_to_front_move_and_stops_on_missing_receipt(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    dahlia = slot("back", 0, replace(CER, name="大丽花", front=True))
+    rear_only = slot("back", 1, BAILU)
+    roster = board(slot("front", 0, replace(CORE, name="流萤")), slot("front", 1), dahlia,
+                   rear_only, replace(slot("front", 2), blocked=True), stage="2-2", lineup=policy.LINEUP)
+    ready = page(Page.BOARD, stage="2-2", large_gold_orbs=())
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, roster))
+    move = Mock(return_value=ready)
+    monkeypatch.setattr(war, "_move", move)
+    with pytest.raises(policy.CurrencyWarsReadTimeout, match="补前台未确认"):
+        war._advance_board(ready, Label("出战", (1800, 750)))
+    move.assert_called_once_with(ready, roster, dahlia, roster.slots[1])
+    settled = apply_deployment(roster, (dahlia, roster.slots[1]))
+    assert not policy.deployment(settled)
+
+
+def test_opening_stays_established_after_field_read_changes():
+    state = board(slot("front", 0, replace(CORE, name="流萤")), stage="1-4", lineup=policy.LINEUP)
+    assert policy._transition(state)
+    assert not policy._transition(replace(state, break_formation_established=True))
+    assert not policy._transition(replace(state, stage=state.first_boss))
+    assert "开拓银轨" in policy.opening_bonds({"瓦尔特", "星期日"})
+
+
 @pytest.mark.parametrize(("stage", "healer"), (("1-6", None), ("1-7", BAILU)))
 def test_firefly_enters_and_confirms_battle_automatically(world, monkeypatch, stage, healer):
     monkeypatch.setenv("M7A_FIREFLY_REVIEW", "1")
@@ -3625,11 +3653,9 @@ def test_plane_two_searches_fourth_breaker_after_large_loss_only_when_level_unaf
     assert policy.should_refresh(replace(b,gold=25),2,2,experience_price=4)
     boss = replace(b, stage="2-7", final_node="3-7", level=8, exp=(5, 72),
                    hp=70, recent_loss=0, consecutive_losses=0, gold=53)
-    assert policy.should_refresh(boss, 2, 0, experience_price=4)
-    assert not policy.should_refresh(boss, 2, 1, experience_price=4)
-    fourth = replace(spare, occupied=True, unit=replace(BAILU, name="大丽花"))
-    for changes in ({"gold": 51}, {"gold": 72}, {"stage": "2-6"}, {"slots": (*boss.slots[:-1], fourth)}):
-        assert not policy.should_refresh(replace(boss, **changes), 2, 0, experience_price=4)
+    assert not policy.should_refresh(boss, 2, 0, experience_price=4)
+    assert policy.should_refresh(replace(boss, gold=57), 2, 0, experience_price=4)
+    assert not policy.should_refresh(replace(boss, gold=72, stage="2-6"), 2, 0, experience_price=4)
     for changes in ({"gold":24},{"gold":44},{"recent_loss":8},{"hp":45},
                     {"slots":(*b.slots[:-1],replace(spare,occupied=True,unit=replace(BAILU,name="大丽花")))}):
         assert not policy.should_refresh(replace(b,**changes),2,0,experience_price=4)
