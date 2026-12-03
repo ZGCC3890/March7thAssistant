@@ -22,7 +22,6 @@ a = Analysis(
     datas=datas,
     hiddenimports=[
         'tasks.weekly.currency_wars_strategies._workflow',
-        'tasks.weekly.currency_wars_firefly_ui',
         'selenium.webdriver.chrome.webdriver',
         'selenium.webdriver.chrome.service',
         'selenium.webdriver.chrome.options',
