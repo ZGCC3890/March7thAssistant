@@ -6782,6 +6782,17 @@ class FireflyExecutor(SharedExecutor):
             if hp is not None:
                 self.last_combat_health = self._battle_entry_stage, hp
 
+    @staticmethod
+    def _only_unreadable_review_stars(before, after):
+        if not before or not after or before == after or len(before.slots) != len(after.slots):
+            return False
+        slots = []
+        for first, last in zip(before.slots, after.slots):
+            if first.unit and last.unit and None in (first.unit.stars, last.unit.stars):
+                last = replace(last, unit=replace(last.unit, stars=first.unit.stars))
+            slots.append(last)
+        return replace(after, slots=tuple(slots)) == before
+
     def _wait_manual_combat(self, frame, board):
         stage = frame.stage or (board.stage if board else self.last_result_stage)
         if frame.page == Page.BOARD and board:
@@ -6825,6 +6836,16 @@ class FireflyExecutor(SharedExecutor):
                         return current
                     if current.page == Page.BOARD:
                         current, checked = self._read_board(current)
+                        for _ in range(3):
+                            if (current.page != Page.BOARD or not self._only_unreadable_review_stars(board, checked)
+                                    or current.final_inventory() != frame.final_inventory()
+                                    or current.firefly_consumables != frame.firefly_consumables):
+                                break
+                            time.sleep(.25)
+                            current = self._observe()
+                            if current.page != Page.BOARD or current.stage != stage:
+                                return current
+                            current, checked = self._read_board(current)
                         if (current.page != Page.BOARD or not checked or not board or checked != board
                                 or current.final_inventory() != frame.final_inventory()
                                 or current.firefly_consumables != frame.firefly_consumables):

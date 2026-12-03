@@ -3337,6 +3337,19 @@ def test_blade_and_dance_beam_preserve_three_worn_icons(monkeypatch):
         assert frame.card_equipment(fly) == count
 
 
+def test_manual_review_only_reobserves_an_unknown_star_on_an_unchanged_board():
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=3, equipment=3))
+    state = board(fly, stage="3-7", hp=91, gold=1, lineup=policy.LINEUP)
+    def reading(**changes):
+        return replace(state, slots=(replace(fly, unit=replace(fly.unit, **changes)),))
+    retry = policy.RUNNER._only_unreadable_review_stars
+    assert retry(state, reading(stars=None)) and retry(reading(stars=None), state)
+    assert not retry(state, state) and not retry(state, reading(stars=2))
+    assert not retry(state, reading(stars=None, name="雪衣"))
+    assert not retry(state, reading(stars=None, equipment=2))
+    assert not retry(state, replace(reading(stars=None), gold=2))
+
+
 def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world, monkeypatch):
     war = world.war
     fly = replace(slot("front", 0, replace(CORE, name="流萤", stars=3, equipment=3)), point=(745, 405))
