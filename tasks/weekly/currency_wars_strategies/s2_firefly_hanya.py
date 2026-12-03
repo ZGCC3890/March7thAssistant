@@ -2237,8 +2237,17 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                         moves = ((victim, spare), (source, empty or _empty(victim)))
                     else:
                         moves = ((victim, spare), (shifted, _empty(victim)), (source, _empty(shifted)))
-                    if gain + (shift_value(shifted) if shifted else 0) > 0:
-                        replacements.append((incoming_priority, gain + (shift_value(shifted) if shifted else 0), moves))
+                    net_gain = gain + (shift_value(shifted) if shifted else 0)
+                    if board.core == "流萤" and not overflow and victim.zone == "front" and zone == "back":
+                        # 换下前台后要有人补位。按补位后的真实站位比较两套阵容。
+                        after = _opening_after(board, moves)
+                        refill = _front_vacancy_move(after, (_empty(victim),),
+                                                     tuple(s for s in after.field if s.zone == "back"))
+                        if refill:
+                            net_gain -= shift_value(refill[0][0])
+                            moves += refill
+                    if net_gain > 0:
+                        replacements.append((incoming_priority, net_gain, moves))
     if replacements:
         return max(replacements, key=lambda option: option[:2])[2]
     return positioning or _front_vacancy_move(board, front, rear, overflow)
