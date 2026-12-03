@@ -82,6 +82,7 @@ FIREFLY_SUSTAIN = HIGH_SUSTAIN - {EVERNIGHT}
 @dataclass(frozen=True)
 class Board(UpstreamBoard):
     first_boss: str = "1-9"
+    break_formation_established: bool = False
     recent_loss: int = 0
     firefly_core_gear_ready: bool = False
     firefly_full_set: bool = False
@@ -90,7 +91,6 @@ class Board(UpstreamBoard):
     needs_survival_gear: bool = False
     consecutive_losses: int = 0
     sold_transition: frozenset[str] = frozenset()
-    parked_sustains: frozenset[str] = frozenset()
     xueyi_storm_count: int = 0
     firefly_worn_goals: tuple[str, ...] = ()
 
@@ -179,6 +179,8 @@ def can_move(board: Board, source: Slot, target: Slot, *, replacing_same_name=Fa
             or target.occupied or target.blocked):
         return False
     if target.zone == "bench":
+        if board.core == "流萤" and unit.name == "波提欧" and not replacing_same_name:
+            return False
         return source.zone != "bench" and (not unit.has_halo or replacing_same_name or allow_halo_retirement)
     if not _zone_allowed(board, unit, target.zone):
         return False
@@ -261,7 +263,7 @@ RECIPES = {**BASE_RECIPES,
            frozenset(("折叠小刀", "生命之花")): "杀红眼",
            frozenset(("以太钻头", "和平手枪")): "斩首行动",
            frozenset(("量产型装甲",)): "很硬的甲"}
-XUEYI_REPLACEMENTS = frozenset(("乱破", "波提欧"))
+XUEYI_REPLACEMENTS = frozenset(("乱破",))
 BREAK_SUPPORTS = frozenset(("大丽花", "忘归人"))
 
 
@@ -272,6 +274,7 @@ OPENING_BONDS = (
     ("幻月游戏", 3, frozenset(("真珠", "火花", "绯英", "星期日", "银狼LV.999", "千冶·刃", "不死途"))),
     ("群攻", 2, frozenset(("瓦尔特", "灵砂", "大黑塔", "赛飞儿", "黄泉", "千冶·刃", "翡翠"))),
     ("连击", 2, frozenset(("那刻夏", "刻律德菈", "白露", "星期日", "镜流", "寒鸦", "阿格莱雅"))),
+    ("开拓银轨", 2, frozenset(("瓦尔特", "三月七", "星期日", "开拓者", "姬子", "丹恒·饮月"))),
     ("持续伤害", 3, frozenset(("桂乃芬", "黑天鹅", "海瑟音", "娜塔莎", "椒丘", "希露瓦", "卡芙卡"))),
     ("仙舟舰队", 2, frozenset(("雪衣", "寒鸦", "椒丘", "飞霄", "云璃", "桂乃芬", "灵砂"))),
     ("奇兽花园", 3, frozenset(("阿格莱雅", "风堇", "赛飞儿", "万敌", "海瑟音", "那刻夏", "长夜月"))),
@@ -281,7 +284,7 @@ OPENING_CARRIES = frozenset(("瓦尔特", "那刻夏", "波提欧", "云璃", "�
                            "希露瓦", "镜流", "黄泉", "乱破", "飞霄", "阿格莱雅", "卡芙卡"))
 
 LINEUP = Lineup(("流萤",), ("流萤", "波提欧", "雪衣", "花火", "大丽花"),
-               ("大丽花", "忘归人", "乱破", "翡翠", "千冶·刃", "寒鸦", "风堇", "藿藿", "白露", "灵砂", "缇宝"),
+               ("大丽花", "忘归人", "乱破", "翡翠", "千冶·刃", "寒鸦", "风堇", "白露", "藿藿", "灵砂", "缇宝"),
                (("流萤", 3), ("波提欧", 2), ("忘归人", 2), ("大丽花", 2), ("乱破", 2)),
                frozenset(("波提欧", "雪衣", "花火", "大丽花", "椒丘")), level_from=(1, 2), three_star_level=6,
                combo=FIREFLY_BREAK, combo_goal=2, key_supports=("波提欧", "忘归人", "大丽花", "雪衣", "乱破"),
@@ -292,58 +295,25 @@ def firefly_sustain_optional(stage: str | None) -> bool:
     return stage in {"1-1", "1-2", "1-3", "1-4", "1-5", "1-6"}
 
 
-def firefly_reserve_sustain(board: Board) -> Slot | None:
-    if board.core != "流萤" or not firefly_sustain_optional(board.stage):
-        return None
-    if any(s.unit and not s.blocked and s.unit.name in board.sustain for s in board.field):
-        return None
-    reserves = (s for s in board.slots if s.zone == "bench" and s.unit and not s.blocked
-                and s.unit.name in board.sustain and (s.unit.front or s.unit.back))
-    return max(reserves, key=lambda s: (s.unit.name == "风堇", s.unit.name == "白露",
-               s.unit.name in board.lineup.preferences, s.unit.stars or 0, -s.index), default=None)
+def best_sustain(board: Board) -> Slot | None:
+    candidates = (s for s in board.slots if s.occupied and not s.blocked and s.unit
+                  and s.unit.name in board.sustain and (s.unit.front or s.unit.back))
+    return max(candidates, key=lambda s: (sustain_priority(s.unit.name), s.zone != "bench",
+               s.unit.stars or 0, s.unit.removable_equipment or 0, -s.index), default=None)
 
 
-def sustain_pair(board):
-    if board.core != "流萤":
+def surplus_sustain_bench(board: Board) -> tuple[Slot, ...]:
+    active = {s.unit.name for s in board.field if s.unit and not s.blocked} & board.sustain
+    if not active:
         return ()
-    candidates = [s for s in board.slots if s.occupied and not s.blocked and s.unit
-                  and s.unit.name in board.sustain and (s.unit.front or s.unit.back)]
-    candidates.sort(key=lambda s: (sustain_priority(s.unit.name), s.zone != "bench",
-                                   s.unit.name in board.parked_sustains, s.unit.stars or 0,
-                                   s.unit.removable_equipment or 0, -s.index), reverse=True)
-    names = {}
-    for s in candidates:
-        names.setdefault(s.unit.name, s)
-        if len(names) == 2:
-            break
-    return tuple(names.values())
-
-
-def protected_sustain_bench(board):
-    return tuple(s for s in sustain_pair(board) if s.zone == "bench")
-
-
-def surplus_sustain_bench(board):
-    pair = sustain_pair(board)
-    if len(pair) < 2:
-        return ()
-    keep = {s.unit.name for s in pair}
-    field = {s.unit.name for s in board.field if s.unit}
-    return tuple(s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit
-                 and s.unit.name in board.sustain - keep - field and s.unit.stars and not s.unit.has_halo)
+    rank = max(map(sustain_priority, active))
+    return tuple(s for s in board.slots if s.zone == "bench" and s.occupied and not s.blocked and s.unit
+                 and s.unit.name in board.sustain - active and sustain_priority(s.unit.name) <= rank
+                 and s.unit.stars and not s.unit.has_halo)
 
 
 def firefly_needs_sustain(board: Board) -> bool:
     return board.core == "流萤"
-
-
-def firefly_sustain_count(board: Board) -> int:
-    field = {s.unit.name for s in board.field if s.unit}
-    if (board.core == "流萤" and _progress(board)[0] >= 2 and board.consecutive_losses >= 2
-            and any(s.zone == "front" and s.unit and s.unit.name == board.core for s in board.field)
-            and len(field & FIREFLY_BREAK) >= 4):
-        return 2
-    return int(firefly_needs_sustain(board))
 
 
 def sustain_priority(name):
@@ -351,13 +321,7 @@ def sustain_priority(name):
 
 
 def _sustain_limit_reached(board: Board, field_names: set[str]) -> bool:
-    return (board.core == "流萤" and len(field_names & board.sustain) >= max(1, firefly_sustain_count(board)))
-
-
-def firefly_sustain_target(board: Board | None) -> str | None:
-    if board is None or board.core != "流萤" or board.level is None:
-        return None
-    return "风堇" if board.level >= 8 or any(u.name == "风堇" for u in board.units) else "白露"
+    return (board.core == "流萤" and bool(field_names & board.sustain))
 
 
 def _first_plane(board: Board) -> bool:
@@ -377,38 +341,8 @@ def opening_bonds(names) -> tuple[str, ...]:
                  and (label != "连击" or bool(names & members & OPENING_CARRIES)))
 
 
-def boothill_retired(board: Board) -> bool:
-
-    if board.core != "流萤":
-        return False
-    if _progress(board)[0] < 2:
-        if (board.stage != "1-7" or board.used != board.capacity or board.hp is None
-                or board.recent_loss <= 0 or board.hp > 2 * board.recent_loss):
-            return False
-        field = {s.unit.name for s in board.field if s.unit and not s.blocked}
-        reserves = {s.unit.name for s in board.slots if s.zone == "bench" and s.unit and not s.blocked}
-        return (board.core in field and bool(field & board.sustain)
-                and len(field & (FIREFLY_BREAK - {"波提欧"})) >= 4
-                and bool((reserves - field) & {"寒鸦", "花火", "千冶·刃", "翡翠"}))
-    owned = {u.name for u in board.units}
-    if "翡翠" in owned:
-        return True
-    if (len(owned & (FIREFLY_BREAK - {"波提欧"})) < 4
-            or not owned & ({"寒鸦", "花火", "千冶·刃"} | board.sustain)):
-        return False
-    if "波提欧" not in owned:
-        return True
-    # 同名备份、已上场的辅助和超额治疗不能再次填位。只比较可上场的长期成员。
-    eligible = set(board.lineup.preferences) | board.sustain | FIREFLY_BREAK
-    slots = tuple(_empty(s) if s.unit and (s.unit.name == "波提欧" or
-                  s.zone == "bench" and s.unit.name not in eligible) else s for s in board.slots)
-    used = board.used - sum(s.unit is not None and s.unit.name == "波提欧" for s in board.field)
-    remaining = replace(board, slots=slots, used=used)
-    return used + _open_field_count(remaining) >= board.capacity
-
-
 def first_firefly_member(board: Board, name: str) -> bool:
-    return (board.core == "流萤" and name in FIREFLY_BREAK and not (name == "波提欧" and boothill_retired(board))
+    return (board.core == "流萤" and name in FIREFLY_BREAK
             and all(u.name != name for u in board.units))
 
 
@@ -438,19 +372,12 @@ def retired_firefly_carries(board: Board) -> tuple[Slot, ...]:
     ready = (board.core == "流萤" and board.used == board.capacity
              and any(s.zone == "front" and s.unit and s.unit.name == board.core for s in board.field)
              and len(field & FIREFLY_BREAK) >= 2)
-    retired = {"波提欧"} if boothill_retired(board) and ("翡翠" in field or len(field & FIREFLY_BREAK) >= 4) else set()
+    retired = set()
     if snow_break_core_ready(board):
         retired.update(XUEYI_REPLACEMENTS - field)
     retired.update(s.unit.name for s in surplus_sustain_bench(board))
     if ready and not _transition(board):
         retired.update(("那刻夏", "大黑塔", EVERNIGHT))
-        if (board.stage.startswith("3-") and one_loss_from_exit(board) and (board.level or 0) >= 9
-                and board.gold is not None and board.gold < 5 and "翡翠" in field
-                and firefly_sustain_count(board) == 2 and len(field & board.sustain) >= 2):
-            copies = _owned(board, "缇宝")
-            if (len(copies) == 1 and copies[0].zone == "bench" and copies[0].unit.stars == 1
-                    and copies[0].unit.equipment == 0):
-                retired.add("缇宝")
     return tuple(s for s in board.slots if final_reserve_aha(board, s) or (
         s.zone == "bench" and not s.blocked and s.unit and s.unit.name in retired
         and s.unit.stars and not s.unit.has_halo and s.unit.equipment is not None))
@@ -461,30 +388,28 @@ def has_four_breakers(board: Board) -> bool:
 
 
 def _transition(board: Board) -> bool:
-    if not _first_plane(board) or has_four_breakers(board):
-        return False
-    if board.stage != board.first_boss:
-        return True
-    owned = {s.unit.name for s in board.slots if s.unit and not s.blocked}
-    return len(owned & FIREFLY_BREAK) < 4 and bool(set(opening_bonds(owned)) - {"击破"})
+    return (_first_plane(board) and board.stage != board.first_boss
+            and not board.break_formation_established and not has_four_breakers(board))
 
 
 def firefly_supply_need(board: Board | None, name: str) -> int:
     if board is None:
         return 3 if name == "流萤" else 2 if name in FIREFLY_BREAK else int(name in LINEUP.preferences)
-    if name == "波提欧" and boothill_retired(board):
-        return 0
     copies = _owned(board, name)
     field = {s.unit.name for s in board.field if s.unit}
     owned = {u.name for u in board.units}
     if name == board.core and not any(u.unit.stars == 3 for u in copies):
         return 9 if not board.core_upgraded else 6
-    if not copies and name in board.sustain and len(owned & board.sustain) < firefly_sustain_count(board):
-        return 8 + sustain_priority(name)
+    if name in board.sustain:
+        own = owned & board.sustain
+        if not own:
+            return 8 + sustain_priority(name)
+        if sustain_priority(name) > max(map(sustain_priority, own)):
+            return 7 + sustain_priority(name)
+        best = best_sustain(board)
+        return 5 if copies and _merge_ready(copies) and best and best.unit.name == name else 0
     if not copies and name in FIREFLY_BREAK:
         return 8
-    if not copies and name == firefly_sustain_target(board):
-        return 6
     if copies:
         return 5 if name in board.lineup.preferences and _merge_ready(copies) else 0
     if _transition(board):
@@ -508,6 +433,13 @@ def _opening_strength(board: Board, field) -> int:
     bond_score = 42 * bool(other_bonds) + 16 * max(0, len(other_bonds)-1)
     if other_bonds & {"仙舟舰队", "奇兽花园", "持续伤害", "云上五骁"}:
         bond_score += 15
+    if "持续伤害" in other_bonds:
+        bond_score += 30
+    if {"仙舟舰队", "开拓银轨"} <= other_bonds:
+        bond_score += 20
+    if board.recent_loss > 0 and other_bonds == {"开拓银轨"}:
+        # 单开银轨提供商店。上一战掉血后，有现成的战斗羁绊时先补战力。
+        bond_score -= 30
     # 五骁连携在三人档提高速度、群攻倍率及每次全队增伤。保住可直接上场的第三名。
     if len(names & CLOUD_QUINTET) >= 3:
         bond_score += 42
@@ -529,7 +461,7 @@ def _opening_strength(board: Board, field) -> int:
             + bond_score + 23 * has_firefly
             - missing_sustain_cost * (not sustain) + (5 if optional else 120) * ("风堇" in names)
             - 180 * max(0, sustain-1) + 3 * len(carries)
-            + 3 * (firefly_sustain_target(board) in names)
+            + 3 * ("风堇" in names)
             + sum(4 * (u.stars or 1) + 2 * (u.removable_equipment or 0) for u, _ in field))
 
 
@@ -581,9 +513,8 @@ def _opening_deployment(board: Board, candidates) -> tuple[Move, ...]:
 
     def strength(b):
         healers = {s.unit.name for s in b.field if s.unit and s.unit.name in b.sustain}
-        single = not firefly_sustain_optional(b.stage)
         rank = max(map(sustain_priority, healers), default=-1)
-        return (single and len(healers) == 1, rank if single else 0,
+        return (len(healers) <= 1, len(healers) == 1, rank,
                 _opening_strength(b, ((s.unit, s.zone) for s in b.field if s.unit)))
 
     current = {s.unit.name for s in board.field if s.unit}
@@ -631,15 +562,6 @@ def _cipher_transition(board: Board) -> bool:
         return False
     names = {s.unit.name for s in board.field if s.unit}
     return "灵砂" in names and names.isdisjoint({"翡翠", "千冶·刃"})
-
-
-def _dahlia_prefers_back(board: Board, *, filling_last_seat: bool = False) -> bool:
-    if board.core != "流萤" or not board.stage.startswith(("2-", "3-")):
-        return False
-    front = {s.unit.name for s in board.field if s.zone == "front" and s.unit and not s.blocked}
-    other_front = front - SPECIAL - {board.core, "大丽花"}
-    full = board.used + int(filling_last_seat) == board.capacity
-    return board.core in front and bool(other_front if full else other_front - {"忘归人"})
 
 
 def _firefly_weak_opening(board: Board) -> bool:
@@ -697,8 +619,6 @@ def firefly_tool_target(board: Board, kind: str) -> Slot | None:
     for s in board.field:
         u = s.unit
         if s.blocked or not u or u.name in SPECIAL or u.stars not in (1, 2, 3):
-            continue
-        if u.name == "波提欧" and boothill_retired(board):
             continue
         core = u.name == board.core
         if kind == "好运令牌":
@@ -873,29 +793,6 @@ def retired_gear_holders(board: Board) -> tuple[Slot, ...]:
         if unit.name not in roster or stronger_on_field:
             candidates.append(slot)
     return tuple(sorted(candidates, key=lambda s: (-s.unit.removable_equipment, s.index)))
-
-
-def spare_sustain_for_deployment(board: Board) -> tuple[Slot, ...]:
-    """满席且急需第二生存时，验证卖出闲置重复卡确实能完成换人。"""
-
-    if board.has_bench_space or firefly_sustain_count(board) != 2:
-        return ()
-    field = {s.unit.name for s in board.field if s.unit}
-    if len(field & board.sustain) != 1 or any(s.unit is None for s in board.field):
-        return ()
-    protected = field | FIREFLY_BREAK | {"风堇", firefly_sustain_target(board)}
-    reserves = [s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit]
-    for slot in reserves:
-        unit = slot.unit
-        if (unit.name not in board.sustain or unit.name in protected or unit.stars != 1
-                or unit.equipment != 0 or unit.has_halo
-                or not any(other != slot and other.unit.name == unit.name for other in reserves)):
-            continue
-        freed = replace(board, slots=tuple(_empty(s) if s == slot else s for s in board.slots))
-        if any(source.zone == "bench" and target.zone != "bench" and source.unit
-               and source.unit.name in board.sustain - field for source, target in deployment(freed)):
-            return (slot,)
-    return ()
 
 
 def surplus_support_copies(board: Board) -> tuple[Slot, ...]:
@@ -1367,8 +1264,19 @@ ITEM_PRIORITIES = ("反重力皮靴", "光速螺旋桨", "火力风暴潮", "轮
                  "光能电池", "折叠小刀", "生命之花")
 
 
+def _eight_ready(board: Board) -> bool:
+    names = {s.unit.name for s in board.slots if s.occupied and not s.blocked and s.unit}
+    return (board.core in names and len(names & FIREFLY_BREAK) >= 4 and bool(names & board.sustain)
+            and bool(names & {"寒鸦", "翡翠", "千冶·刃"})
+            and (board.used >= 8 or board.used + _open_field_count(board) >= 8))
+
+
 def can_expand(board: Board, price: int | None) -> bool:
 
+    if board.level is None or board.level >= 9:
+        return False
+    if board.level == 8 and not _eight_ready(board):
+        return False
     if board.lineup and _progress(board)[:2] < board.lineup.level_from:
         return False
     if firefly_holds_level(board):
@@ -1420,8 +1328,16 @@ def observed_shop_level(level, stage, capacity, exp, previous):
 
 def experience_reserve(board: Board) -> int | None:
 
-    plane, _, _ = _progress(board)
-    if plane >= 2 and (board.level or 0) < 9:
+    plane, node, _ = _progress(board)
+    if (plane == 1 and 3 <= node <= 6 and board.level == 4 and board.recent_loss > 0
+            and board.used == board.capacity and _open_field_count(board)):
+        return COSTS[board.core]
+    if plane >= 2 and board.level in (6, 7, 8):
+        if (board.hp is not None and board.hp <= 35 or one_loss_from_exit(board)
+                or board.level == 6 and _progress(board)[:2] >= (2, 5)):
+            return 0
+        return 50
+    if plane >= 2 and (board.level or 0) < 6:
         return 0
     if board.level == 5 and board.stage == "1-7":
         return _firefly_six_reserve(board)
@@ -1462,7 +1378,7 @@ def xueyi_deployment(board, candidates, field_names):
         return ()
     donors = sorted((s for s in board.field if s.unit and s.unit.name in XUEYI_REPLACEMENTS
                      and can_move(board, s, spare, allow_halo_retirement=True)),
-                   key=lambda s: (s.unit.has_halo, s.unit.name != "波提欧"))
+                   key=lambda s: s.unit.has_halo)
     for donor in donors:
         first = (donor, spare)
         after = _opening_after(board, (first,))
@@ -1483,14 +1399,11 @@ def xueyi_deployment(board, candidates, field_names):
 
 def priority_deployment(board, front, rear, spare, candidates, field_names):
 
-    target_sustain = firefly_sustain_target(board)
     field_sustain = field_names & board.sustain
-    required_sustain = firefly_sustain_count(board)
-    at_sustain_limit = _sustain_limit_reached(board, field_names)
 
     if snow_break_core_ready(board):
         if field_names & XUEYI_REPLACEMENTS:
-            need_sustain = len(field_sustain) < required_sustain
+            need_sustain = not field_sustain
             replacement_names = board.sustain if need_sustain else {"寒鸦", "翡翠"}
             incoming = [s for s in candidates if s.unit.name in replacement_names]
             swaps = (moves for moves in _opening_exchanges(board, incoming)
@@ -1499,15 +1412,8 @@ def priority_deployment(board, front, rear, spare, candidates, field_names):
                        slot_priority(board, moves[-1][0].unit, moves[-1][1].zone)), default=None)
             if swap:
                 return swap
-        support = next((s for s in front if s.unit and s.unit.name == "忘归人"), None)
-        if support:
-            seat = next((s for s in rear if can_move(board, support, s)), None)
-            if seat:
-                return ((support, seat),)
-
     active_rank = min((sustain_priority(n) for n in field_sustain), default=-1)
-    can_upgrade_healer = len(field_sustain) == required_sustain
-    if not firefly_sustain_optional(board.stage) and (not field_sustain or can_upgrade_healer):
+    if len(field_sustain) <= 1 and (field_sustain or not _transition(board)):
         healers = [s for s in candidates if s.unit.name in board.sustain
                    and sustain_priority(s.unit.name) > active_rank]
         options = []
@@ -1529,13 +1435,12 @@ def priority_deployment(board, front, rear, spare, candidates, field_names):
             if not after.front_count:
                 continue
             names = {s.unit.name for s in after.field if s.unit}
-            options.append(((sustain_priority(incoming.name), incoming.name == target_sustain,
-                             len(moves) > 1 and moves[0][0].unit.name == "波提欧" and boothill_retired(board),
+            options.append(((sustain_priority(incoming.name),
                              len(names & FIREFLY_BREAK) >= 4, len(names & {"大丽花", "忘归人"}),
                              sum(slot_priority(board, s.unit, s.zone) for s in after.field if s.unit)), moves))
         if options:
             return max(options, key=lambda option: option[0])[1]
-    if spare and _progress(board)[0] >= 2 and required_sustain == 1 and len(field_sustain) > 1:
+    if spare and len(field_sustain) > 1 and not _transition(board):
         healers = [s for s in board.field if s.unit and s.unit.name in board.sustain]
         keep = max(healers, key=lambda s: (sustain_priority(s.unit.name), s.unit.stars or 0,
                                            s.unit.equipment or 0, -s.index))
@@ -1544,44 +1449,24 @@ def priority_deployment(board, front, rear, spare, candidates, field_names):
         if retired:
             old = min(retired, key=lambda s: (sustain_priority(s.unit.name), s.unit.stars or 0, s.index))
             return ((old, spare),)
-    if moves := xueyi_deployment(board, candidates, field_names):
-        return moves
-    if spare and boothill_retired(board):
-        old = next((s for s in board.field if s.unit and s.unit.name == "波提欧"), None)
-        if old and board.core in field_names and can_move(board, old, spare):
-            first = (old, spare)
-            intermediate = _opening_after(board, (first,))
-            reserves = sorted(candidates, key=lambda s: (s.unit.name == "翡翠", s.unit.name in FIREFLY_BREAK,
-                              slot_priority(board, s.unit, "back")), reverse=True)
-            for incoming in reserves:
-                name = incoming.unit.name
-                if (name not in set(board.lineup.preferences) | board.sustain or
-                        name in board.sustain and at_sustain_limit):
-                    continue
-                if ("翡翠" not in {u.name for u in board.units}
-                        and len((field_names - {"波提欧"} | {name}) & FIREFLY_BREAK) < 4):
-                    continue
-                empty_seats = [s for s in intermediate.slots if s.zone != "bench" and not s.occupied and not s.blocked]
-                if name == "大丽花" and _dahlia_prefers_back(intermediate, filling_last_seat=True):
-                    empty_seats.sort(key=lambda seat: seat.zone != "back")
-                for seat in empty_seats:
-                    if can_move(intermediate, incoming, seat):
-                        return first, (incoming, seat)
-                for seat in empty_seats:
-                    for shift in intermediate.field:
-                        if shift.zone == seat.zone or not can_move(intermediate, shift, seat):
-                            continue
-                        shifted = _opening_after(intermediate, ((shift, seat),))
-                        if can_move(shifted, incoming, _empty(shift)):
-                            return first, (shift, seat), (incoming, _empty(shift))
-            if "翡翠" in field_names:
-                return (first,)
-    return ()
+    boothill = next((s for s in candidates if s.unit.name == "波提欧"), None)
+    if boothill:
+        protected = {board.core, "雪衣"} | field_sustain | BREAK_SUPPORTS
+        moves = (m for m in _opening_exchanges(board, (boothill,)) if m[-1][1].zone == "front"
+                 and (len(m) == 1 or m[0][0].unit.name not in protected))
+        plan = min(moves, key=lambda m: (len(m), slot_priority(board, m[0][0].unit, m[0][0].zone)),
+                   default=None)
+        if plan:
+            return plan
+    return xueyi_deployment(board, candidates, field_names)
 
 
 def refresh_override(board, price, refreshes, experience_price):
 
     plane, node, final = _progress(board)
+    if board.stage in ("1-1", "1-2") or (
+            board.first_boss == "1-9" and board.stage in ("1-8", "2-6", "3-6")):
+        return False
     if price > 0 and _buy_firefly_shop_six(board, experience_price):
         return False
     if final:
@@ -1593,7 +1478,7 @@ def refresh_override(board, price, refreshes, experience_price):
             return False
         return board.gold >= price
     if board.stage == "3-5" and board.final_node in (None, "3-7"):
-        # 遭遇前集中搜主队，不为第二张备用生存发起刷新。
+        # 遭遇前集中搜主队。
         if (board.level or 0) < 9 and should_buy_exp(board, experience_price):
             return False
         if not board.has_bench_space and not has_merge_pair(board):
@@ -1614,7 +1499,10 @@ def refresh_override(board, price, refreshes, experience_price):
             return False
     urgent = board.hp is not None and board.hp <= 55
     lacks_sustain = (firefly_needs_sustain(board) and (plane >= 2 and node >= 4 or board.consecutive_losses >= 2)
-                     and len({u.name for u in board.units} & board.sustain) < firefly_sustain_count(board))
+                     and not any(u.name in board.sustain for u in board.units))
+    if plane >= 2 and board.level == 8 and not _eight_ready(board):
+        reserve = 0 if danger else 50
+        return refreshes < 32 and board.gold >= reserve + price + 5
     if (plane >= 2 and (board.level or 0) < 9
             and should_buy_exp(board, experience_price)):
         return False
@@ -1629,9 +1517,6 @@ def refresh_override(board, price, refreshes, experience_price):
         owned = {u.name for u in board.units} & FIREFLY_BREAK
         if board.core not in field or len(field) != 3 or field != owned or upgrade <= board.gold:
             return False
-        if (board.stage == BOSS_STAGES["normal"][1] and board.final_node == BOSS_STAGES["normal"][-1]
-                and board.level == 8 and board.used == board.capacity and refreshes == 0 and board.gold >= 50 + price):
-            return True
         if board.recent_loss < 10 or board.hp >= 3 * board.recent_loss:
             return False
         fourth_cost = min(SUPPLY_COST[name] for name in FIREFLY_BREAK - owned)
@@ -1765,7 +1650,7 @@ def first_high_cost(offer, copies):
     return not copies and fee in (4, 5)
 
 
-def natural_offer(board, offer, copies, field, target_sustain, experience_price):
+def natural_offer(board, offer, copies, field, experience_price):
     """给自然货架上的核心牌定价，也可返回这张牌应跳过的原因。"""
     plane, _, _ = _progress(board)
     name = offer.name
@@ -1802,25 +1687,19 @@ def natural_offer(board, offer, copies, field, target_sustain, experience_price)
         if open_bench:
             return 108, None
         return None, "备战席已满，无法保留首张高费辅助"
-    if name in board.sustain and not copies:
-        pair = sustain_pair(board)
+    if name in board.sustain:
+        best = best_sustain(board)
         rank = sustain_priority(name)
-        if len(pair) == 2 and rank <= min(sustain_priority(s.unit.name) for s in pair):
-            return None, "两个不同名生存已齐，保留现有较高顺位"
-        if open_bench:
-            if not pair:
-                return 161 + rank, None
-            if not field & board.sustain or rank > max(sustain_priority(n) for n in field & board.sustain):
-                return 145 + rank, None
-            return 104 + rank, None
+        if best and name != best.unit.name and rank <= sustain_priority(best.unit.name):
+            return None, "只保留一名生存，已有同顺位或更高顺位角色"
+        if not copies:
+            if not open_bench:
+                return None, "备战席已满，无法买入新的生存"
+            return (161 if best is None else 145) + rank, None
     if (board.stage == "3-5" and board.final_node in (None, "3-7") and name in field and name in LINEUP.preferences
             and copies and all(s.unit.stars == 1 for s in copies) and len(copies) == 1
             and len(board.empty_bench) >= 2 and board.gold >= 2 * offer.cost + 2):
         return 91, None
-    if (name in board.sustain and name not in field and name != target_sustain
-            and _sustain_limit_reached(board, field)):
-        # 白露换风堇时只买新主生存。低人口不为第二名治疗挤占核心的找牌预算。
-        return None, "当前已有所需生存，保留金币给主输出和人口"
     if _first_plane(board) and name != board.core and any(u.name == name for u in board.units):
         return None, "第一位面只买流萤的重复牌，保留利息"
     return None, None
@@ -1831,7 +1710,7 @@ def upgrade_budget_skip_reason(board, offer, copies, field, visible_pair, level_
     name = offer.name
     deployed_healer = bool(field & board.healers)
     open_bench = len(board.empty_bench)
-    target_sustain = firefly_sustain_target(board)
+    target_sustain = "风堇"
     expand = level_budget is not None and board.gold >= level_budget
     best_star = max((s.unit.stars or 0 for s in copies), default=0)
     merging = offer.stars == 1 and _merge_ready(copies)
@@ -1852,7 +1731,7 @@ def upgrade_budget_skip_reason(board, offer, copies, field, visible_pair, level_
             and not (merging or visible_pair or first_firefly_member(board, name)
                      or offer.stars > 1 and offer.stars > best_star
                      or name in board.sustain and (not deployed_healer
-                         or name == target_sustain or len(field & board.sustain) < firefly_sustain_count(board)))):
+                         or name == target_sustain or not field & board.sustain))):
         return "先保整级升九，升级后重新检查这张自然货架"
     return None
 
@@ -1887,11 +1766,9 @@ def _front_rank(board: Board, unit: Unit) -> tuple[int, int]:
 
 
 def _front_vacancy_source(board: Board, rear: tuple[Slot, ...]) -> Slot | None:
-    """前台有空位时最该从后台挪上去的角色：只挑卡面推荐（或攻略要求）可站前台的角色。"""
-    rear_sustain = sum(1 for slot in rear if slot.unit and slot.unit.name in board.sustain)
-    options = (slot for slot in rear if slot.unit and not slot.blocked and _front_fill_candidate(board, slot.unit)
-               # 后台只剩这一名生存角色时，部署会把前台的生存角色挪回后台，不能把她挪走。
-               and not (slot.unit.name in board.sustain and rear_sustain == 1))
+    """按卡面前台标记与站位优先级选择补位角色。"""
+    options = (slot for slot in rear if slot.occupied and slot.unit and not slot.blocked
+               and _front_fill_candidate(slot.unit))
     return max(options, key=lambda slot: (_front_rank(board, slot.unit), slot.unit.stars or 0), default=None)
 
 
@@ -1950,8 +1827,6 @@ def slot_priority(board: Board, unit: Unit, zone: Zone) -> int:
     if lineup is None:
         # 默认策略的棋盘按卡位命名，只比较星级。
         return 10 + 5 * (unit.stars or 1)
-    if unit.name == "波提欧" and boothill_retired(board):
-        return 12
     if unit.name == lineup.core:
         if lineup.core == "希露瓦" and (unit.stars or 0) < 2:
             return 124 if zone == "front" else 0
@@ -1971,7 +1846,7 @@ def slot_priority(board: Board, unit: Unit, zone: Zone) -> int:
         base += 23 if _firefly_late_support(board) else -30
     if zone == "back" and unit.name == "赛飞儿" and _cipher_transition(board):
         base = 60
-    if zone == "back" and unit.name == firefly_sustain_target(board):
+    if zone == "back" and unit.name == "风堇":
         base += 10
     if zone == "back" and unit.name in lineup.dot and unit.name in preferred:
         base += 12
@@ -1980,28 +1855,15 @@ def slot_priority(board: Board, unit: Unit, zone: Zone) -> int:
     return base + quality + 4 * (unit.equipment or 0)
 
 
-def _front_fill_candidate(board: Board, unit: Unit) -> bool:
-    if unit.name in {"大丽花", "忘归人"} and _dahlia_prefers_back(board):
-        return False
-    # 忘归人等后台辅助在满编时挪到前排不会增加出战人数，还会与知更鸟反复互换。
-    if (board.lineup and board.core == "流萤" and board.used >= board.capacity
-            and unit.name in board.lineup.back and unit.name not in board.lineup.front):
-        return False
-    return (unit.name not in SPECIAL and unit.name != board.core and _can_deploy_to(board, unit, "front")
-            and not _front_competitor(board, unit) and (unit.name != BACK_LEAD or _lead_holds_front(board)))
+def _front_fill_candidate(unit: Unit) -> bool:
+    return unit.name not in SPECIAL and unit.front
 
 
 def _front_vacancy_move(board: Board, front: tuple[Slot, ...], rear: tuple[Slot, ...],
                         overflow=False) -> tuple[Move, ...]:
-    """前台有空位、备战席也补不上时，把后台里可站前台的角色挪上去：前台少一人，出战就少一人。"""
+    """把后台能站前台的角色移到可用空格，满人口时同样补位。"""
     if overflow or board.lineup is None:
         return ()
-    if _dahlia_prefers_back(board):
-        supports = ("大丽花", "忘归人") if board.used < board.capacity else ("大丽花",)
-        for name in supports:
-            support = next((s for s in front if s.unit and s.unit.name == name and not s.blocked), None)
-            if support and (seat := next((s for s in rear if can_move(board, support, s)), None)):
-                return ((support, seat),)
     target = next((slot for slot in front if not slot.occupied and not slot.blocked), None)
     source = _front_vacancy_source(board, rear) if target is not None else None
     return ((source, target),) if source is not None and can_move(board, source, target) else ()
@@ -2022,7 +1884,7 @@ def _bench_candidates(board: Board) -> tuple[Slot, ...]:
     for slot in board.slots:
         unit = slot.unit
         if (slot.zone != "bench" or not slot.occupied or slot.blocked or not unit
-                or unit.name in SPECIAL or unit.name in deployed or (unit.name == "波提欧" and boothill_retired(board))
+                or unit.name in SPECIAL or unit.name in deployed
                 or not (_can_deploy_to(board, unit, "front") or _can_deploy_to(board, unit, "back"))):
             continue
         if (board.core == "流萤" and "雪衣" in deployed and unit.name in XUEYI_REPLACEMENTS
@@ -2205,11 +2067,9 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
         is_competitor(s.unit) or not overflow and _prefers_back(board, s.unit.name)
     ))
     preserve_sustain = firefly_needs_sustain(board)
-    target_sustain = firefly_sustain_target(board)
+    target_sustain = "风堇"
     field_sustain = len(field_names & board.sustain)
-    required_sustain = firefly_sustain_count(board)
     at_sustain_limit = _sustain_limit_reached(board, field_names)
-    has_rear_sustain = any(s.unit and s.unit.name in board.sustain for s in rear)
 
     if not overflow and board.core == LINEUP.core:
         priority = priority_deployment(board, front, rear, spare, candidates, field_names)
@@ -2222,7 +2082,7 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                 if can_move(board, deployed, spare, replacing_same_name=True):
                     return ((deployed, spare), (incoming, _empty(deployed)))
     if not overflow and (_transition(board) or _first_plane(board) and has_four_breakers(board) and board.stage != board.first_boss):
-        return _opening_deployment(board, candidates)
+        return _opening_deployment(board, candidates) or _front_vacancy_move(board, front, rear)
     if not overflow and (positioning := _front_lead_moves(board, front, spare)):
         return positioning
     if board.lineup and not overflow and board.used == board.capacity and spare is not None and front:
@@ -2234,15 +2094,6 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                 and (first.unit.equipment == 0 or not board.front_output_count)):
             # 用核心直接替换前台首位，避免先腾后台再转移两个前台角色。
             return ((first, spare), (main, _empty(first)))
-    for source in competitors:
-        target = next((s for s in rear if can_move(board, source, s)), None)
-        if target is not None:
-            return ((source, target),)
-    if board.lineup and not overflow and not has_rear_sustain:
-        reserve = next((s for s in front if s.unit and s.unit.name in board.sustain and s.unit.back
-                        and s.unit.name != board.core), None)
-        if reserve is not None and (target := next((s for s in rear if can_move(board, reserve, s)), None)):
-            return ((reserve, target),)
     if not overflow and not front_output and not need_output:
         target = next((slot for slot in front if not slot.occupied and not slot.blocked), None)
         if target is not None:
@@ -2264,7 +2115,7 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
         if (board.core == "流萤" and unit.name == "大丽花"
                 and any(not s.occupied and not s.blocked for s in rear)):
             return False
-        return front_open and _front_fill_candidate(board, unit) and (
+        return front_open and _front_fill_candidate(unit) and (
             vacancy_pick is None or _front_rank(board, unit) > _front_rank(board, vacancy_pick.unit))
 
     def shift_value(shifted):
@@ -2288,7 +2139,7 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                 if (_first_plane(board) and not overflow and source.unit.name not in board.lineup.preferences
                         and improves_opening_bonds(field_names, source.unit.name)):
                     score += 12
-                if field_sustain < required_sustain and source.unit.name in board.sustain:
+                if preserve_sustain and not field_sustain and source.unit.name in board.sustain:
                     score += 100
                 if zone == "front":
                     score += 100 if board.front_count == 0 else 18 if board.front_count == 1 and board.capacity >= 4 else 0
@@ -2314,7 +2165,7 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
     replacements = []
     for source in candidates:
         fills_output = need_output and source in bench_outputs
-        fills_sustain = field_sustain < required_sustain and source.unit.name in board.sustain
+        fills_sustain = preserve_sustain and not field_sustain and source.unit.name in board.sustain
         if not fills_output and not fills_sustain and source.unit.name not in preferred:
             continue
         for zone, row in rows:
@@ -2334,19 +2185,17 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                 if board.core == "流萤" and not allowed_xueyi_exchange(source.unit.name, unit.name, field_names):
                     continue
                 if at_sustain_limit and source.unit.name in board.sustain and (
-                        unit.name not in board.sustain or required_sustain == 1
-                        and sustain_priority(source.unit.name) < sustain_priority(unit.name)):
+                        unit.name not in board.sustain or sustain_priority(source.unit.name) <= sustain_priority(unit.name)):
                     continue
                 if (board.core == "流萤" and source.unit.name in {"翡翠", "千冶·刃"} and zone == "back"
-                        and combo_count >= 4 and unit.name != "波提欧" and victim.zone == "front" and unit.name in board.lineup.front[:4]):
+                        and combo_count >= 4 and victim.zone == "front" and unit.name in board.lineup.front[:4]):
                     continue
-                if (preserve_sustain and field_sustain <= required_sustain and unit.name in board.sustain
+                if (preserve_sustain and field_sustain <= 1 and unit.name in board.sustain
                         and source.unit.name not in board.sustain):
                     continue
-                if (source.unit.name == target_sustain and field_sustain >= max(1, required_sustain) and unit.name not in board.sustain
-                        and not (board.core == "流萤" and unit.name == "波提欧" and combo_count == 5)):
+                if (source.unit.name == target_sustain and field_sustain >= 1 and unit.name not in board.sustain):
                     continue
-                if unit.name == target_sustain and (target_sustain == "风堇" or source.unit.name in board.sustain):
+                if unit.name == target_sustain:
                     continue
                 if source.unit.name == "灵砂" and target_sustain in field_names and unit.name not in board.sustain and not fills_sustain:
                     continue
@@ -2366,9 +2215,6 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                         if len(field_names & board.lineup.dot) <= 3:
                             continue
                     after_combo = combo_count + (source.unit.name in combo_members) - (unit.name in combo_members)
-                    if (board.core == "流萤" and source.unit.name == "波提欧" and unit.name not in combo_members
-                            and combo_count == 4 and after_combo == 5):
-                        continue
                     if after_combo // 2 < combo_count // 2:
                         continue
                     combo_delta = 42 * (after_combo // 2 > combo_count // 2)
@@ -2382,17 +2228,8 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                 equipped_loss = 16 * (unit.equipment or 0) if board.lineup else 0
                 gain = (incoming - slot_priority(board, unit, victim.zone) + combo_delta
                         + 35 * (victim in competitors) - equipped_loss)
-                if (board.core == "流萤" and unit.name == "波提欧" and after_combo >= 4
-                        and combo_count in (4, 5) and slot_priority(board, unit, victim.zone) == 12
-                        and source.unit.name in (board.sustain | set(board.lineup.preferences))):
-                    incoming_priority = 500 + incoming
-                    gain = max(1, gain)
-                else:
-                    incoming_priority = incoming
-                if fills_sustain and required_sustain == 2 and unit.name not in board.sustain:
-                    incoming_priority += 800
-                    gain = max(1, gain)
-                if source.unit.name == target_sustain == "风堇" and unit.name in board.sustain:
+                incoming_priority = incoming
+                if source.unit.name == target_sustain and unit.name in board.sustain:
                     # 已经能合法接替生存位时，一星风堇也可换下带装的过渡治疗。
                     gain = max(1, gain)
                 for shifted in shifts:
@@ -2500,8 +2337,6 @@ def _high_target(board: Board, name: str, stars: int, copies: tuple[Slot, ...]) 
 
 
 def _copy_block_reason(board: Board, name: str, target: int, copies: tuple[Slot, ...]) -> str | None:
-    if name == "波提欧" and boothill_retired(board):
-        return "已有替代成员，波提欧退场"
     if any(slot.blocked and slot.unit and slot.unit.name == name for slot in board.slots):
         return "已有同名卡锁定"
     if not copies:
@@ -2564,7 +2399,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
     plane, _, final = _progress(board)
     field = {slot.unit.name for slot in board.field if slot.unit}
     deployed_healer = bool(field & board.healers)
-    target_sustain = firefly_sustain_target(board)
+    target_sustain = "风堇"
     urgent = board.hp is not None and board.hp <= 55
     open_bench = len(board.empty_bench)
     can_deploy = board.used < board.capacity or open_bench >= 2
@@ -2585,18 +2420,16 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
         if name == "乱破" and name in field and name in board.sold_transition:
             skip(offer, "本节点已出售这张副输出备份，为扩人口腾出资金")
             continue
-        if name == "波提欧" and boothill_retired(board):
-            skip(offer, "波提欧已退场")
-            continue
         base_cost = SUPPLY_COST.get(name) if board.core == "流萤" and name in {"流萤", "雪衣"} else COSTS.get(name)
         expected = base_cost * 3 if base_cost is not None and offer.stars == 2 else base_cost
-        emergency_support = (name == "椒丘" and board.core == "流萤" and plane >= 2 and (board.level or 0) >= 7
-                             and board.hp is not None and 0 < board.hp < 2 * board.recent_loss
-                             and board.used < board.capacity and len(field & FIREFLY_BREAK) >= 4
-                             and bool(field & board.sustain) and board.core in field and open_bench
-                             and not _owned(board, name) and name not in board.sold_transition
-                             and any(s.zone == "front" and not s.blocked and not s.occupied for s in board.slots)
-                             and not _open_field_count(board))
+        front_support = (name == "椒丘" and board.core == "流萤" and plane >= 2 and (board.level or 0) >= 7
+                         and (board.hp is not None and 0 < board.hp < 2 * board.recent_loss
+                              or board.level >= 8 and board.gold - offer.cost >= 50)
+                         and board.used < board.capacity and len(field & FIREFLY_BREAK) >= 4
+                         and bool(field & board.sustain) and board.core in field and open_bench
+                         and not _owned(board, name) and name not in board.sold_transition
+                         and any(s.zone == "front" and not s.blocked and not s.occupied for s in board.slots)
+                         and not _open_field_count(board))
         dance_support = (name == "黑天鹅" and offer.cost == 1 and board.core == "流萤" and plane >= 2
                          and board.used < board.capacity and {"花火", "大丽花", "流萤"} <= field
                          and bool(field & board.sustain) and len(field & FIREFLY_BREAK) >= 4
@@ -2604,7 +2437,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
                          and name not in board.sold_transition and open_bench and not _open_field_count(board)
                          and any(s.zone == "back" and not s.occupied and not s.blocked for s in board.slots))
         if (board.core == "流萤" and name not in board.sustain and name not in lineup.preferences
-                and not (emergency_support or dance_support) and (has_four_breakers(board) or name in board.sold_transition)):
+                and not (front_support or dance_support) and (has_four_breakers(board) or name in board.sold_transition)):
             skip(offer, "四击破已齐或本节点已卖出这张过渡牌")
             continue
         if name in SPECIAL:
@@ -2617,11 +2450,11 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             skip(offer, "金币不足")
             continue
         copies = _owned(board, name)
-        if emergency_support or dance_support:
+        if front_support or dance_support:
             choices.append((48, False, -offer.cost, -offer.column, offer))
             continue
         if board.core == LINEUP.core:
-            priority, reason = natural_offer(board, offer, copies, field, target_sustain, experience_price)
+            priority, reason = natural_offer(board, offer, copies, field, experience_price)
             if reason:
                 skip(offer, reason)
                 continue
@@ -2681,23 +2514,12 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             else:
                 value = 110 if chase_six else 94 if core_two else 80 if name == board.core else 58 if name in field else 43
         else:
-            need_second = (firefly_sustain_count(board) == 2 and name in board.sustain
-                           and len({u.name for u in board.units} & board.sustain) < 2)
-            if not can_deploy and not ((name == target_sustain or need_second) and open_bench == 1 and _spare_to_sell(board)):
+            if not can_deploy and not (name == target_sustain and open_bench == 1 and _spare_to_sell(board)):
                 skip(offer, "已满编，留一格供调位")
                 continue
             first_output = (not board.front_output_count and _can_deploy_to(board, unit, "front")
                             and (offer.front or name == board.core))
-            if (final and board.core == "流萤" and board.used == board.capacity and offer.stars == 1
-                    and name in board.healers and name != target_sustain and len(field & board.healers) >= 2):
-                skip(offer, "终战已有两名上阵治疗，保留金币给上场角色和击破档位")
-                continue
-            if name == "白露" and name != target_sustain and _cipher_transition(board) and _owned(board, "赛飞儿"):
-                skip(offer, "已有灵砂和赛飞儿组成群攻，跳过备用治疗")
-                continue
-            if need_second:
-                value = 152 if name == target_sustain else 148
-            elif name == "赛飞儿" and _cipher_transition(board):
+            if name == "赛飞儿" and _cipher_transition(board):
                 value = 62
             elif _transition(board) and name != board.core:
                 value, reason = opening_offer(board, offer, offers, unit, field, open_bench, target_sustain)
@@ -2708,7 +2530,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
                 value = 145 if name == board.core else 111
                 if name == "希露瓦" and plane == 1 and deployed_healer and board.front_output_count:
                     value = 89
-            elif name == target_sustain and (name == "风堇" or firefly_needs_sustain(board)):
+            elif name == target_sustain:
                 value = 110
             elif firefly_needs_sustain(board) and name in board.sustain and not any(
                     u.name in board.sustain for u in board.units):
@@ -2917,10 +2739,10 @@ def off_roster_bench(board: Board, *, expansion_price: int | None = None) -> tup
     if board.lineup is None:
         return ()
     roster = set(board.lineup.preferences)
-    reserve_sustains = protected_sustain_bench(board)
+    selected_sustain = best_sustain(board)
     outsiders = [slot for slot in board.slots
                  if slot.zone == "bench" and not slot.blocked and slot.unit and slot.unit.name not in roster
-                 and slot not in reserve_sustains and slot.unit.name not in SPECIAL and slot.unit.stars is not None
+                 and slot != selected_sustain and slot.unit.name not in SPECIAL and slot.unit.stars is not None
                  and (slot.unit.equipment == 0 or slot.unit.name == "赛飞儿" and not slot.unit.has_halo
                       and slot.unit.removable_equipment == 0 and has_four_breakers(board))]
     # 只差一笔即可升本时，不要把唯一能填新席位的辅助卖掉，却留下无法上场的副输出重复牌。
@@ -2961,7 +2783,7 @@ def disposable_bench(board: Board, *, kept: dict[Slot, str] | None = None) -> tu
         return ()
     preferred = set(board.lineup.preferences)
     special = SPECIAL | {"昔涟", "砂金·戏浪"}
-    reserve_sustains = protected_sustain_bench(board)
+    selected_sustain = best_sustain(board)
     reserve = []
     for slot in board.slots:
         if slot.zone != "bench":
@@ -2975,8 +2797,8 @@ def disposable_bench(board: Board, *, kept: dict[Slot, str] | None = None) -> tu
             reason = "占用对象未确认"
         elif unit.stars != 1:
             reason = "星级未确认" if unit.stars is None else "常规清理仅考虑一星卡"
-        elif slot in reserve_sustains:
-            reason = "为 1-7 保留候补生存" if _first_plane(board) else "保留候补生存，供连续掉血后上场"
+        elif slot == selected_sustain:
+            reason = "保留将上场的唯一生存"
         elif unit.name in preferred:
             reason = "阵容偏好保护"
         elif unit.name in special:
@@ -2990,7 +2812,7 @@ def disposable_bench(board: Board, *, kept: dict[Slot, str] | None = None) -> tu
 
 
 def overflow_reserves(board: Board) -> tuple[Slot, ...]:
-    reserve_sustains = protected_sustain_bench(board)
+    selected_sustain = best_sustain(board)
     deployed = {slot.unit.name for slot in board.slots if slot.zone != "bench" and slot.unit}
     protected = SPECIAL | {board.core, "昔涟", "砂金·戏浪"}
     if board.lineup:
@@ -2999,7 +2821,7 @@ def overflow_reserves(board: Board) -> tuple[Slot, ...]:
     choices = [
         slot for slot in board.slots
         if (slot.zone == "bench" and not slot.blocked and slot.unit
-            and slot not in reserve_sustains and slot.unit.stars in (1, 2) and slot.unit.name not in protected)
+            and slot != selected_sustain and slot.unit.stars in (1, 2) and slot.unit.name not in protected)
     ]
     return tuple(sorted(choices, key=lambda slot: (
         slot.unit.name not in deployed, slot_priority(board, slot.unit, "back"), slot.unit.stars, slot.index
@@ -3162,6 +2984,11 @@ def _scaled_gear_name(tile, names, sizes, threshold, margin):
 
 
 class Frame(ui.Frame):
+    @cached_property
+    def encounter_levels(self):
+        return tuple((stars, ui.Label(f"{stars} 星遭遇", (x, 390))) for x in ui.ENCOUNTER_CENTERS
+                     if (stars := self.encounter_stars(x)) is not None)
+
     @classmethod
     def from_ocr(cls, image: Image.Image, results):
         sx, sy = 1920 / image.width, 1080 / image.height
@@ -3409,14 +3236,14 @@ class Frame(ui.Frame):
                     cost = self.number((x + 208, 286, x + 240, 327), 5, local=True)
             elif stars == 1 and (cost := self.offer_border_cost(x)) is not None:
                 # 全屏 OCR 偶尔只读到“爻光”的“光”。只从该格子已经确认的彩色底栏重读名字。
-                name = self.read_local((x + 3, 289, x + 159, 318))
+                name = ui._employee_name(self.read_local((x + 3, 289, x + 159, 318)))
                 if name not in SUPPLY_COST:
                     continue
             else:
                 continue
             # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
             # 角色名没有以汉字加单个字母或数字结尾的（银狼LV.999 末尾的数字前面也是数字）。
-            name = re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name)
+            name = ui._employee_name(re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name))
             if cost is not None and 1 <= cost <= ceiling:
                 # 卡面右上角上下两枚方块，实心表示能上前台、后台，空心表示不能。只取方块内部，
                 # 避开空心方块的边框和下方的「试用」角标。
@@ -3612,7 +3439,7 @@ class Frame(ui.Frame):
                 return None
         else:
             return None
-        return "千冶·刃" if name == "干冶·刃" else name
+        return ui._employee_name(name)
 
     def field_equipment(self, slot):
         count = self.card_equipment(slot)
@@ -4129,6 +3956,7 @@ class FireflyExecutor(SharedExecutor):
         self.supply_for_sale = set()
         self.last_combat_health = None
         self.combat_losses: list[int] = []
+        self.break_formation_established = False
         self.last_result_stage = None
         self.firefly_investments = set()
         self.slot_cache = {}
@@ -4179,7 +4007,6 @@ class FireflyExecutor(SharedExecutor):
         self.overflow_moves = set()
         self.reserve_sales = {}
         self.sold_transition = set()
-        self.parked_sustains = set()
         self.battle_auto_attempts = 0
         self.battle_auto_retry_at = None
         self.deferred_operations = set()
@@ -4647,12 +4474,17 @@ class FireflyExecutor(SharedExecutor):
         previous = self.last_board
         exp = frame.experience
         level = observed_shop_level(frame.level, frame.stage, capacity, exp, previous)
+        if not front_only and not bench_only:
+            field = {s.unit.name for s in scanned if s.zone != "bench" and s.occupied and not s.blocked and s.unit}
+            if "流萤" in field and len(field & FIREFLY_BREAK) >= 4:
+                self.break_formation_established = True
         board = Board(
             frame.stage, frame.gold, hp, occupied, capacity,
             level, exp, tuple(scanned), self.lineup,
             BOSS_STAGES[self.mode][-1] if self.lineup else None,
+            break_formation_established=self.break_formation_established,
             first_boss=BOSS_STAGES[self.mode][0] if self.lineup else "1-9", recent_loss=self.combat_losses[-1] if self.combat_losses else 0, cheer_active="应援团" in self.firefly_investments,
-            consecutive_losses=len(self.combat_losses), parked_sustains=frozenset(self.parked_sustains),
+            consecutive_losses=len(self.combat_losses),
             sold_transition=frozenset(n for stage, n in self.sold_transition if stage == frame.stage),
         )
         if not front_only and not bench_only:
@@ -4812,12 +4644,6 @@ class FireflyExecutor(SharedExecutor):
                                      updated.slot_mark(destination.point).copy())
                 self.slot_cache[key] = entry
                 self.moved_identities[key] = board.stage, entry
-        if board.core == "流萤" and source.unit.name in board.sustain and updated.page in BOARD_PAGES:
-            if destination.zone == "bench":
-                self.parked_sustains.add(source.unit.name)
-                self.supply_for_sale.discard(source.unit.name)
-            elif source.zone == "bench":
-                self.parked_sustains.discard(source.unit.name)
         if overflow_deploy:
             self.preparation_progress += 1
         log.info(f"{source.unit.name}已移动到{destination.zone}第 {destination.index + 1} 格")
@@ -4895,9 +4721,9 @@ class FireflyExecutor(SharedExecutor):
         if board.lineup and board.stage == board.final_node and board.front_count > 0:
             # 终局已满编时，不能上阵的无装候补可以释放格子给强制安放。
             if board.used == board.capacity:
-                keep = protected_sustain_bench(board)
+                keep = best_sustain(board)
                 leftovers = tuple(slot for slot in board.slots if slot.zone == "bench" and not slot.blocked
-                                  and slot not in keep and slot.unit and slot.unit.stars == 1 and slot.unit.equipment == 0
+                                  and slot != keep and slot.unit and slot.unit.stars == 1 and slot.unit.equipment == 0
                                   and slot.unit.name not in SPECIAL | {board.core, "昔涟", "砂金·戏浪"})
                 usual = (*usual, *(slot for slot in leftovers if slot not in usual))
         reserves = overflow_reserves(board) if overflow else ()
@@ -5574,7 +5400,7 @@ class FireflyExecutor(SharedExecutor):
         tool = frame.disassembly_tool()
         if tool and (frame.wrench_charges(tool) or 0) == float("inf") and board.lineup:
             field = {s.unit.name for s in board.field if s.unit}
-            if len(field & board.sustain) >= max(1, firefly_sustain_count(board)):
+            if field & board.sustain:
                 holders += tuple(s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit
                                  and s.unit.name in board.sustain and s.unit.name not in board.lineup.preferences
                                  and s.unit.stars == 1 and not s.unit.has_halo and s.unit.removable_equipment
@@ -5583,7 +5409,7 @@ class FireflyExecutor(SharedExecutor):
         if not tool:
             return frame
         if source is None:
-            return self._recover_reserve_support_gear(frame, board, tool)
+            return frame
         if self._keep_core_wrench(frame, board, tool):
             return frame
         receivers = [s for s in board.field if s.unit and s.unit.stars and not s.blocked and s.unit.name not in SPECIAL
@@ -5594,32 +5420,6 @@ class FireflyExecutor(SharedExecutor):
             return frame
         target = max(receivers, key=lambda s: (s.unit.name == board.core, slot_priority(board, s.unit, s.zone)))
         return self._remove_worn_equipment(frame, board, source, target, tool)
-
-    def _recover_reserve_support_gear(self, frame, board, tool):
-        if (not board.stage.startswith("3-") or board.used != board.capacity
-                or firefly_sustain_count(board) != 1 or (frame.wrench_charges(tool) or 0) < 2):
-            return frame
-        active = {s.unit.name for s in board.field if s.unit}
-        receivers = [s for s in board.field if s.unit and not s.blocked and s.unit.name not in SPECIAL
-                     and s.unit.name not in {board.core, "雪衣"} and s.unit.equipment == 0]
-        if not active & board.sustain or not receivers:
-            return frame
-        for donor in protected_sustain_bench(board):
-            unit = donor.unit
-            if (unit.name in active or unit.has_halo or not unit.removable_equipment
-                    or unit.removable_equipment != unit.equipment or (board.stage, unit.name) in self.disassembly_attempted):
-                continue
-            frame, worn = self._read_priority_gear(frame, donor, check_portrait=True)
-            if frame.page != Page.BOARD or frame.stage != board.stage:
-                return frame
-            if not worn or len(worn) != unit.equipment or not set(worn) <= SUPPORT:
-                continue
-            ranked = [(min(equipment_score(board, EquipmentOption(s, Equipment(item), ())) for item in worn), s)
-                      for s in receivers]
-            score, target = max(ranked, key=lambda entry: entry[0])
-            if score >= 48 and frame.disassembly_tool() == tool and (frame.wrench_charges(tool) or 0) >= 2:
-                return self._remove_worn_equipment(frame, board, donor, target, tool)
-        return frame
 
     def _remove_worn_equipment(self, frame, board, source, target, tool_origin, *, refit=False, storm=False, snow_refit=False):
         unit = source.unit
@@ -6116,9 +5916,8 @@ class FireflyExecutor(SharedExecutor):
         return frame, board
 
     def _recover_benched_survival(self, frame, board, recipients):
-        for_sale = retired_firefly_carries(board)
         candidates = [s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit and s.unit.stars
-                      and s not in for_sale and s.unit.name in board.sustain and not s.unit.has_halo and s.unit.removable_equipment
+                      and s.unit.name in board.sustain and not s.unit.has_halo and s.unit.removable_equipment
                       and s.unit.removable_equipment == s.unit.equipment
                       and (board.stage, s.unit.name) not in self.disassembly_attempted]
         if not candidates or not (tool := frame.disassembly_tool()) or (frame.wrench_charges(tool) or 0) < 2:
@@ -6129,7 +5928,7 @@ class FireflyExecutor(SharedExecutor):
             if frame.page != Page.BOARD or frame.stage != board.stage:
                 return frame
             if (not worn or len(worn) != donor.unit.equipment or not all(worn)
-                    or donor.unit.name not in board.parked_sustains and any(n not in SURVIVAL_GEAR for n in worn)):
+                    or donor not in surplus_sustain_bench(board) and any(n not in SURVIVAL_GEAR for n in worn)):
                 continue
             for recipient in recipients:
                 rank = min((SURVIVAL_GEAR.index(n) for n in worn if survival_recipient(board, recipient, n)), default=None)
@@ -6799,7 +6598,7 @@ class FireflyExecutor(SharedExecutor):
         return self._close_detail(detail) if detail.page in (Page.DETAIL, Page.PARTNER_DETAIL) else detail
 
     def _enter_halo(self, frame, board):
-        durable = {"大丽花", "雪衣", "乱破", "忘归人", "花火", "风堇", "寒鸦"}
+        durable = {"波提欧", "大丽花", "雪衣", "乱破", "忘归人", "花火", "风堇", "寒鸦"}
         if board.core == "流萤" and self.firefly_worn_check:
             fly = next((s for s in board.field if s.unit and s.unit.name == "流萤"), None)
             if fly and fly.unit.equipment:
@@ -6857,7 +6656,7 @@ class FireflyExecutor(SharedExecutor):
                 name = slot.unit.name
                 regular = board.core == "流萤" and name in durable
                 return (second_firefly and name == "雪衣", name == board.core, regular,
-                        board.core != "流萤" or name != "波提欧", slot.unit.is_output,
+                        slot.unit.is_output,
                         slot_priority(board, slot.unit, slot.zone))
             if second_firefly:
                 stable = [s for s in fronts if s.unit.name not in XUEYI_REPLACEMENTS]
@@ -6964,18 +6763,6 @@ class FireflyExecutor(SharedExecutor):
                 self.deferred_operations.discard((board.stage, "部署"))
                 log.info(f"{board.stage} 暂存未落位，原角色与空候补位已核对，重新部署一次")
             return frame
-        if (actual.core == "流萤" and firefly_sustain_count(actual) == 2
-                and actual.used < actual.capacity and self.deployment_replan_stage != board.stage):
-            deployed = {s.unit.name for s in actual.field if s.unit}
-            plan = deployment(actual)
-            if (plan and plan[0][0].zone == "bench" and plan[0][1].zone != "bench"
-                    and plan[0][0].unit.name in actual.sustain - deployed):
-                self.held_deployment = held
-                self.deployment_moves = plan
-                self.deployment_replan_stage = board.stage
-                self.deferred_operations.discard((board.stage, "部署"))
-                log.info(f"{board.stage} 已核对暂存和空人口，补上{plan[0][0].unit.name}")
-                return frame
         targets = [s for s in actual.slots if s.zone == original.zone and can_move(actual, stored, s)]
         if not targets:
             self.held_deployment = None
@@ -7027,7 +6814,7 @@ class FireflyExecutor(SharedExecutor):
 
         # 退场输出只在详情姓名、候补位置及本轮阵容均已核实后出售。其他出售路径仍保护带装角色。
         reclaim = (retire_carry and identified and self.lineup and self.lineup.core == "流萤"
-                   and slot.zone == "bench" and (name in {"那刻夏", "大黑塔", "波提欧", EVERNIGHT} or name in self.supply_for_sale
+                   and slot.zone == "bench" and (name in {"那刻夏", "大黑塔", EVERNIGHT} or name in self.supply_for_sale
                    or self.last_board and self.last_board.stage == before.stage
                    and (slot in surplus_sustain_bench(self.last_board)
                         or name == "乱破" and {"流萤", "雪衣", "大丽花", "忘归人"} <= {
@@ -7039,11 +6826,6 @@ class FireflyExecutor(SharedExecutor):
 
         def sell(f):
             current = f.employee_name(local=identified)
-            if current and current in self.parked_sustains:
-                state = self.last_board
-                if (not state or state.stage != before.stage or state.lineup is None
-                        or any(s.point == slot.point for s in protected_sustain_bench(state))):
-                    return None
             if (f.preparation_banner or f.shop_open or f.employee_deployment_locked()
                     or (current or name) in SPECIAL and not (final_aha and current == name and f.sell_price == 4)
                     or (name and current and current != name)
@@ -7117,7 +6899,7 @@ class FireflyExecutor(SharedExecutor):
         # 金币和经验仍由商店、升本逻辑读取。仅濒死时低于五金会改变候补的退场与回装选择。
         low_gold = one_loss_from_exit(board) and board.gold is not None and board.gold < 5
         inputs = (board.stage, board.slots, board.used, board.capacity, board.level, board.hp,
-                  board.consecutive_losses, board.parked_sustains, low_gold, bag, tool, frame.smelting_furnace)
+                  board.consecutive_losses, low_gold, bag, tool, frame.smelting_furnace)
         marks = []
         flame_icons = set()
         for slot in board.slots:
@@ -7200,13 +6982,14 @@ class FireflyExecutor(SharedExecutor):
                 return frame
         if not reward_node:
             frame, ready = self._collect_preparation_rewards(frame)
-            if not ready:
+            if not ready or frame.page != Page.BOARD or frame.stage != stage:
                 return frame
         if self.lineup and self.lineup.core == "流萤" and (stage, "开拓商店查看") not in self.deferred_operations:
             if self._rail_entry(frame):
                 key = stage, "开拓商店查看"
                 return self._click_to(frame, lambda f: ui.point(self._rail_entry(f)) if f.stage == stage else None,
-                                      lambda f: f.page == Page.RAIL_SHOP and f.stage == stage,
+                                      lambda f: (f.page == Page.RAIL_SHOP and f.stage == stage
+                                                 or f.page == Page.CHOICE and key not in self.deferred_operations),
                                       "未打开开拓商店", seconds=5, attempts=1,
                                       before_click=lambda: self.deferred_operations.add(key))
         refreshes = self.stage_refreshes.get(stage, 0)
@@ -7225,7 +7008,7 @@ class FireflyExecutor(SharedExecutor):
                     shop_needed = True
                     continue
             if board.core == "流萤" and self.supply_for_sale:
-                reserve_sustain = firefly_reserve_sustain(board)
+                reserve_sustain = best_sustain(board)
                 if reserve_sustain:
                     self.supply_for_sale.discard(reserve_sustain.unit.name)
                 # 补给后的首个完整货架前清理未到账的候选，避免以后误卖同名新购角色。
@@ -7250,11 +7033,12 @@ class FireflyExecutor(SharedExecutor):
             if self.held_deployment is not None and not self.deployment_moves:
                 raise CurrencyWarsUnavailable(f"{stage} 暂存角色的部署计划缺少后续步骤，已停止备战")
             move = None
-            if (not reward or opening_reward or self.held_deployment or boothill_retired(board)
+            preferred_healer = best_sustain(board)
+            active_healers = {s.unit.name for s in board.field if s.unit and s.unit.name in board.sustain}
+            if (not reward or opening_reward or self.held_deployment
                     or self._ready_star_swap(board)
-                    or not any(s.unit and s.unit.name in board.sustain for s in board.field)
-                    or firefly_sustain_count(board) == 1 and any(u.name == "风堇" for u in board.units)
-                       and not any(s.unit and s.unit.name == "风堇" for s in board.field)
+                    or not active_healers or len(active_healers) > 1
+                    or preferred_healer and preferred_healer.unit.name not in active_healers
                ) and (stage, "部署") not in self.deferred_operations:
                 move = self._next_deployment(board)
             if self.held_deployment is not None and not self.deployment_moves:
@@ -7327,15 +7111,8 @@ class FireflyExecutor(SharedExecutor):
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 log.info(f"{stage} 奖励战出战：{board.used}/{board.capacity}，阵容{'、'.join(sorted(names))}，"
-                         f"伤害羁绊{'、'.join(bonds) or '未成档'}，保留 {board.gold} 金")
+                         f"已激活羁绊{'、'.join(bonds) or '无'}，保留 {board.gold} 金")
                 return self._advance_reward_node(frame)
-            if (stage, "部署") not in self.deferred_operations and (stage, "备战腾位") not in self.deferred_operations:
-                spare_healer = self._reserve_sale_candidates(frame, spare_sustain_for_deployment(board))
-                if spare_healer:
-                    frame = self._sell_for_space(frame, spare_healer[0], identified=True)
-                    if frame.page != Page.BOARD or frame.stage != stage:
-                        return frame
-                    continue
             # 阵容外的卡不占备战席：部署已先用它们补满空位，其余立即出售（第一位面留一张过渡卡）。
             expansion_price = (frame.experience_cost if board.core == "流萤"
                                and (stage, "经验") not in self.deferred_operations
@@ -7407,15 +7184,6 @@ class FireflyExecutor(SharedExecutor):
         if board.lineup and board.core == "流萤":
             names = "、".join(f"{slot.unit.name}{slot.unit.stars or '?'}星" for slot in board.field if slot.unit)
             break_count = len({s.unit.name for s in board.field if s.unit} & FIREFLY_BREAK)
-            if firefly_sustain_count(board) == 2:
-                sustain = "、".join(s.unit.name for s in board.field if s.unit and s.unit.name in board.sustain)
-                if len({s.unit.name for s in board.field if s.unit} & board.sustain) >= 2:
-                    log.info(f"{stage} 连续掉血，双生存出战核对：{sustain}")
-                else:
-                    backup = "、".join(sorted({s.unit.name for s in board.slots if s.zone == "bench" and s.unit
-                                              and not s.blocked and s.unit.name in board.sustain}))
-                    log.warning(f"{stage} 双生存未补齐，现役 {sustain or '无'}，可用候补 {backup or '无'}，"
-                                f"候补空格 {len(board.empty_bench)}，部署暂缓 {(stage, '部署') in self.deferred_operations}")
             log.info(f"{stage} 流萤出战前：生命 {board.hp}，金币 {board.gold}，商店等级 {board.level}，"
                      f"上阵 {board.used}/{board.capacity}，已识别原生击破 {break_count} 人，阵容 {names}")
         return self._finish_preparation(frame, board)
@@ -7542,6 +7310,21 @@ class FireflyExecutor(SharedExecutor):
                 return frame
             if checked is None:
                 raise CurrencyWarsReadTimeout("未读到开战前的生存位")
+            while True:
+                front = tuple(s for s in checked.slots if s.zone == "front")
+                rear = tuple(s for s in checked.slots if s.zone == "back")
+                moves = _front_vacancy_move(checked, front, rear)
+                if not moves:
+                    break
+                count = checked.front_count
+                frame = self._move(frame, checked, *moves[0])
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                frame, checked = self._read_board(frame)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                if checked is None or checked.front_count <= count:
+                    raise CurrencyWarsReadTimeout(f"{stage} 出战前补前台未确认，已保留棋盘")
             healers = {s.unit.name for s in checked.field if not s.blocked and s.unit and s.unit.name in checked.sustain}
             early_node = firefly_sustain_optional(stage)
             if not healers and not early_node:
@@ -7563,15 +7346,16 @@ class FireflyExecutor(SharedExecutor):
                             self.deferred_operations.discard(retry)
                     return frame
                 raise CurrencyWarsUnavailable(f"{stage} 已复核候补、自然商店及可用预算，仍无生存上场，已停在备战页")
-            if (healers and firefly_sustain_count(checked) == 1 and "风堇" not in healers
-                    and any(u.name == "风堇" for u in checked.units) and deployment(checked)):
-                retry = (stage, "风堇上场复核")
+            selected = best_sustain(checked)
+            if selected and healers != {selected.unit.name}:
+                retry = (stage, "单生存上场复核")
                 if retry not in self.deferred_operations:
                     self.deferred_operations.add(retry)
                     self.deferred_operations.discard((stage, "部署"))
                     self.deployment_history.clear()
                     return frame
-                raise CurrencyWarsUnavailable(f"{stage} 风堇仍未成功上阵，保留备战页")
+                raise CurrencyWarsUnavailable(f"{stage} 单生存布阵未完成，目标{selected.unit.name}，"
+                                              f"当前上阵{'、'.join(sorted(healers))}，已停止出战")
             if updated := self._check_blade_empowerment(frame, checked):
                 return updated
             if healers:
@@ -7769,20 +7553,17 @@ class FireflyExecutor(SharedExecutor):
                 if label := frame.find(name, area=(350, 235, 1615, 795)):
                     return label
         if title == "遭遇节点":
-            area = (215, 250, 1720, 1005)
             levels = frame.encounter_levels
             if len(levels) == len(ui.ENCOUNTER_CENTERS) or any(level == 1 for level, _ in levels):
-                return min(levels, key=lambda option: (option[0], option[1].point))[1]
-            return (frame.find("普通遭遇", "普通挑战", "稳妥迎战", area=area)
-                    or frame.find("离开", "跳过", area=area))
+                return min(levels, key=lambda option: (option[0], option[1].point[0]))[1]
+            return None
         if title in ui.RECRUIT_CHOICES or title and title == frame.priced_recruitment:
-            target = firefly_sustain_target(self.last_board)
-            if self.lineup and self.lineup.core == "流萤" and target in priorities:
-                first_healer = next(i for i, name in enumerate(priorities) if name in self.last_board.sustain)
-                priorities = (*priorities[:first_healer], target, *(n for n in priorities[first_healer:] if n != target))
             sustain = FIREFLY_SUSTAIN if self.lineup and self.lineup.core == "流萤" else SUSTAIN
+            best = best_sustain(self.last_board) if self.last_board else None
             return min(frame.recruitment_cards, key=lambda label: (
                 label.text in SPECIAL,
+                bool(best and label.text in sustain and label.text != best.unit.name
+                     and sustain_priority(label.text) <= sustain_priority(best.unit.name)),
                 priorities.index(label.text) if label.text in priorities else len(priorities),
                 label.text not in sustain, label.point[0],
             ), default=None)
@@ -8221,10 +8002,35 @@ class FireflyExecutor(SharedExecutor):
                 raise CurrencyWarsPageBlocked(self.frame, f"「{title}」多次尝试后仍无法提交，已保留当前现场") from error
             raise
 
+    def _prepare_encounter(self, frame):
+        def ready(f):
+            return (f.page == Page.CHOICE and f.choice == "遭遇节点"
+                    and (any(stars == 1 for stars, _ in f.encounter_levels)
+                         or len(f.encounter_levels) == len(ui.ENCOUNTER_CENTERS)
+                         and f.encounter_refresh_count is not None))
+
+        if not ready(frame):
+            frame = self._expect(ready, 6, "遭遇节点未确认难度星标或刷新次数")
+        key = frame.stage or self.last_result_stage, "遭遇刷新"
+        if (any(stars == 1 for stars, _ in frame.encounter_levels) or frame.encounter_refresh_count == 0
+                or key in self.deferred_operations):
+            return frame
+        count = frame.encounter_refresh_count
+        original = frame.encounter_levels
+        refreshed = self._click_to(
+            frame, lambda f: (671, 900) if f.choice == "遭遇节点" and f.encounter_levels == original
+            and f.encounter_refresh_count == count else None,
+            lambda f: f.page == Page.CHOICE and f.choice == "遭遇节点" and f.encounter_refresh_count == count - 1,
+            "遭遇刷新未确认扣次", attempts=1, seconds=8,
+        )
+        self.deferred_operations.add(key)
+        log.info(f"遭遇两张均非 1 星，已刷新一次，剩余次数 {count} → {count - 1}")
+        return refreshed if ready(refreshed) else self._expect(ready, 6, "刷新后未确认新的遭遇难度星标")
+
     def _choose(self, frame, *, token_loadout=None):
         title = frame.choice
         if title == "遭遇节点":
-            frame = self._prepare_a820_encounter(frame)
+            frame = self._prepare_encounter(frame)
             if frame.page != Page.CHOICE or frame.choice != title:
                 return frame
         supply_preferred = None
@@ -9053,7 +8859,6 @@ class FireflyExecutor(SharedExecutor):
         self.overflow_moves.clear()
         self.reserve_sales.clear()
         self.sold_transition.clear()
-        self.parked_sustains.clear()
         self.battle_auto_attempts = 0
         self.battle_auto_retry_at = None
         self._reset_supply()
@@ -9067,6 +8872,7 @@ class FireflyExecutor(SharedExecutor):
         self.last_board = None
         self.supply_for_sale = set()
         self.last_combat_health = None
+        self.break_formation_established = False
         self.combat_losses.clear()
         self.last_result_stage = None
         self.firefly_investments = set()

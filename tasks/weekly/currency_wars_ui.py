@@ -420,14 +420,18 @@ class Frame:
                 number = title[-1]
                 levels.append((digits.index(number) + 1 if number in digits else int(number), Label(title, (x, 390))))
                 continue
-            patch = self.crop((x - 130, 457, x + 130, 514)).astype(np.int16)
-            red, green, blue = np.moveaxis(patch, -1, 0)
-            badges = ((blue >= 155) & (blue - red >= 24) & (blue - green >= 34)).sum(axis=0) >= 5
-            spans = np.flatnonzero(np.diff(np.r_[False, badges, False])).reshape(-1, 2)
-            if 1 <= len(spans) <= 4 and all(32 <= end - start <= 58 for start, end in spans):
-                number = len(spans)
+            if number := self.encounter_stars(x):
                 levels.append((number, Label(f"遭遇其{digits[number - 1]}（难度标记）", (x, 390))))
         return tuple(levels)
+
+    def encounter_stars(self, x: int) -> int | None:
+        patch = self.crop((x - 130, 457, x + 130, 514)).astype(np.int16)
+        red, green, blue = np.moveaxis(patch, -1, 0)
+        badges = ((blue >= 155) & (blue - red >= 24) & (blue - green >= 34)).sum(axis=0) >= 5
+        spans = np.flatnonzero(np.diff(np.r_[False, badges, False])).reshape(-1, 2)
+        if 1 <= len(spans) <= 4 and all(32 <= end - start <= 58 for start, end in spans):
+            return len(spans)
+        return None
 
     @cached_property
     def encounter_refresh_count(self) -> int | None:
