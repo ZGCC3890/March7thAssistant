@@ -4,12 +4,14 @@ import glob
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
+from utils.paths import windows_local_low_dir
 from module.gacha.pools import POOLS
 from module.localization import tr
 
@@ -44,29 +46,20 @@ class WarpClient:
                 self.gacha_data[type].append(item)
 
     def detect_game_locale(self):
-        list = []
-        strs = ['/miHoYo/崩坏：星穹铁道/', '/Cognosphere/Star Rail/']
-        for str in strs:
-            log_file_path = os.path.join(os.path.expanduser('~'), f"AppData/LocalLow{str}Player.log")
-            if not os.path.exists(log_file_path):
-                continue
-
-            try:
-                with open(log_file_path, 'r', encoding='utf-8') as file:
-                    log_content = file.read()
-                regex_pattern = r'\w:\/.*?\/StarRail_Data\/'
-                matches = re.findall(regex_pattern, log_content)
-
-                for match in matches:
-                    if match not in list:
-                        list.append(match)
-            except Exception:
-                pass
-
-        if len(list) > 0:
-            return list
-        else:
+        if sys.platform != "win32":
             return None
+        directories = []
+        root = windows_local_low_dir()
+        for publisher, game in (("miHoYo", "崩坏：星穹铁道"), ("Cognosphere", "Star Rail")):
+            log_path = root / publisher / game / "Player.log"
+            try:
+                content = log_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
+            for match in re.findall(r"\w:/.*?/StarRail_Data/", content):
+                if match not in directories:
+                    directories.append(match)
+        return directories or None
 
     def get_url_from_cache_text(self, game_path):
         try:
