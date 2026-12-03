@@ -555,6 +555,24 @@ def test_level_seven_spends_interest_at_second_boss_only_for_an_actual_eighth(fi
     assert not policy.should_buy_exp(replace(team, slots=tuple(s for s in team.slots if s != hanya)), 4)
 
 
+def test_boothill_can_buy_a_natural_pair_without_spending_interest_or_the_eighth_seat():
+    cowboy = slot("front", 1, replace(CORE, name="波提欧", stars=1))
+    field = [slot("front", 0, replace(CORE, name="流萤")), cowboy, slot("front", 2, replace(CORE, name="大丽花")),
+             slot("front", 3, replace(CORE, name="花火"))]
+    field.extend(slot("back", i, replace(BAILU, name=n)) for i,n in enumerate(("风堇","忘归人","乱破")))
+    field.append(slot("back", 3))
+    team = board(*field, slot("bench", 0, replace(BAILU, name="寒鸦")), slot("bench", 1), slot("bench", 2),
+                 stage="2-7", first_boss="1-9", used=7, capacity=7, level=7, exp=(8,52),
+                 gold=46, hp=81, lineup=policy.LINEUP)
+    offer = policy.Offer("波提欧", 1, (0, 0), 0, front=True)
+    assert policy.shop_purchase(team, (offer,), experience_price=4) == offer
+    for gold in (44, 50):
+        assert policy.shop_purchase(replace(team, gold=gold), (offer,), experience_price=4) is None
+    promoted = replace(cowboy, unit=replace(cowboy.unit, stars=2))
+    assert policy.shop_purchase(replace(team, slots=tuple(promoted if s==cowboy else s for s in team.slots)),
+                                (offer,), experience_price=4) is None
+
+
 def test_firefly_final_levels_before_paid_rerolls_then_uses_remaining_gold():
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     fly = policy.Unit("流萤", True, False, 2, True)

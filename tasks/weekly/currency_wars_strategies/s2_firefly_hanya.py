@@ -1721,14 +1721,16 @@ def upgrade_budget_skip_reason(board, offer, copies, field, visible_pair, level_
     best_star = max((s.unit.stars or 0 for s in copies), default=0)
     merging = offer.stars == 1 and _merge_ready(copies)
     one_on_hand = sum(s.unit.stars == 1 for s in copies) == 1
-    core_support_pair = (plane == 2 and name in {"大丽花", "忘归人"}
-                         and name in field and best_star == 1 and one_on_hand and open_bench >= 2)
+    buy_boothill_pair = (plane >= 2 and name == "波提欧" and offer.cost == 1
+                         and (board.gold > 50 or board.gold % 10 != 0))
+    keep_pair = ((buy_boothill_pair or plane == 2 and name in {"大丽花", "忘归人"})
+                 and name in field and best_star == 1 and one_on_hand and open_bench >= 2)
     if first_high_cost(offer, copies):
         return None
-    if core_support_pair and expand and board.gold - offer.cost < level_budget and not (merging or visible_pair):
-        return "购入核心辅助对子会用掉本轮整级经验预算"
+    if keep_pair and expand and board.gold - offer.cost < level_budget and not (merging or visible_pair):
+        return "购入对子会用掉本轮整级经验预算"
     if (plane >= 2 and (board.level or 0) < 9 and not final
-            and not one_loss_from_exit(board) and copies and not core_support_pair
+            and not one_loss_from_exit(board) and copies and not keep_pair
             and not (merging or visible_pair or offer.stars > best_star)
             and name not in ({"流萤", "雪衣"} | (board.sustain if not deployed_healer else set()))):
         return "升九前保留人口资金，等待货架能直接合星"
