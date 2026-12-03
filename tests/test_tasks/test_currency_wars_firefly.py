@@ -3692,6 +3692,18 @@ def test_final_fugue_keeps_the_fourth_front_slot_occupied():
     assert not policy.deployment(b)
 
 
+def test_three_mixed_frames_keep_a_rear_dice_holder_full_under_perspective():
+    shot = CANVAS.copy()
+    draw = ImageDraw.Draw(shot)
+    for cx, color in zip((550, 592, 634), ((180, 120, 230), (208, 209, 215), (98, 215, 162))):
+        draw.polygon(((cx-17, 728), (cx+19, 728), (cx+16, 764), (cx-20, 764)),
+                     outline=color, fill=(42, 51, 64))
+    f = Frame(shot, ())
+    fugue = policy.Slot("back", 0, (605, 667), True, replace(FILLER, name="忘归人"))
+    assert f.card_equipment(fugue) == 3
+    assert f.card_equipment(replace(fugue, index=1, point=(747, 667))) == 0
+
+
 def test_gray_equipment_on_right_bench_card_uses_bench_perspective():
     f=page(Page.BOARD)
     f.image=f.image.copy()
