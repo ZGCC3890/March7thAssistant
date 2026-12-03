@@ -6416,7 +6416,9 @@ class FireflyExecutor(SharedExecutor):
                 if not same_card(f):
                     return False
                 current = f.card_equipment(slot)
-                if current != count + 1:
+                # 随便骰子穿在空装备栏时会同时生成两件装备。
+                expected = 3 if name == "随便骰子" and count == 0 else count + 1
+                if current != expected:
                     return False
                 remaining = f.final_inventory()
                 return ((name is not None or len(remaining) < len(inventory))
