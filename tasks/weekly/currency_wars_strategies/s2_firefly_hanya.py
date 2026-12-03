@@ -3503,7 +3503,11 @@ class Frame(ui.Frame):
         # 特权装备的紫框和部分青框没有金边。每格两条竖边和同一高度的顶边
         # 必须同时成立，以免把角标数字或卡面背景算成额外装备。
         art = self.crop((x - 100, y + 50, x + 101, y + 96)).astype(np.int16)
-        vertical = (np.abs(np.diff(art, axis=1)).max(axis=2)[15:30] > 24).mean(axis=0)
+        sides = (np.abs(np.diff(art, axis=1)).max(axis=2)[15:30] > 24).astype(np.uint8)
+        if slot.zone != "bench":
+            # 在场卡片有透视，装备竖边在这 15 行间会横向偏移一个像素。
+            sides = cv2.dilate(sides, np.ones((1, 3), np.uint8))
+        vertical = sides.mean(axis=0)
         if np.count_nonzero(vertical >= 0.85) < 2:
             return count
         horizontal = np.abs(np.diff(art, axis=0)).max(axis=2)[6:20] > 25
