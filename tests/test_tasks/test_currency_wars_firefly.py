@@ -2180,6 +2180,22 @@ def test_first_plane_natural_late_support_during_transition(name, cost):
         assert held not in policy.off_roster_bench(state)
 
 
+def test_first_boss_banks_tribbie_for_an_affordable_empty_next_seat():
+    front = [slot("front", i, replace(CORE, name=name, stars=2 if name == "流萤" else 1))
+             for i, name in enumerate(("流萤", "波提欧", "忘归人", "大丽花"))]
+    back = [slot("back", 0, BAILU), slot("back", 1, replace(BAILU, name="乱破")), slot("back", 2)]
+    bench = [slot("bench", 0, replace(BAILU, name="灵砂")), slot("bench", 1, front[0].unit),
+             slot("bench", 2), slot("bench", 3)]
+    team = board(*front, *back, *bench, stage="1-9", lineup=policy.LINEUP, level=6, used=6,
+                 capacity=6, exp=(4, 40), gold=63, hp=94)
+    offer = policy.Offer("缇宝", 4, (0, 0), 3, back=True)
+    assert policy.shop_purchase(team, (offer,), experience_price=4) == offer
+    assert policy.shop_purchase(replace(team, gold=53), (offer,), experience_price=4) is None
+    helper = replace(bench[-1], occupied=True, unit=replace(BAILU, name="寒鸦"))
+    filled = replace(team, slots=(*front, *back, *bench[:-1], helper))
+    assert policy.shop_purchase(filled, (offer,), experience_price=4) is None
+
+
 def test_first_high_cost_support_before_eight_to_nine_budget():
     lineup = rules.LINEUPS[rules.HIGH_FIREFLY]
     fly = replace(CORE, name="流萤", stars=2, cost=2)

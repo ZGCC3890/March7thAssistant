@@ -1569,16 +1569,25 @@ def first_high_cost(offer, copies):
     return not copies and fee in (4, 5)
 
 
-def natural_offer(board, offer, copies, field, target_sustain, level_budget):
+def natural_offer(board, offer, copies, field, target_sustain, experience_price):
     """给自然货架上的核心牌定价，也可返回这张牌应跳过的原因。"""
     plane, _, _ = _progress(board)
     name = offer.name
     open_bench = bool(board.empty_bench)
     if name == "缇宝" and not copies:
         seats = [s for s in board.slots if s.zone == "back" and not s.occupied and not s.blocked]
+        purchases = experience_purchases(board.exp)
+        xp_price = 4 if experience_price is None else experience_price
+        next_seat = (board.stage == board.first_boss and board.used == board.capacity
+                     and board.core_ready and field & board.sustain and open_bench and purchases
+                     and (board.level or 0) in (5, 6, 7, 8)
+                     and board.gold - offer.cost >= max(50, purchases * xp_price))
+        expanded = replace(board, capacity=board.capacity + 1) if next_seat else board
         bench_fills = any(s.zone == "bench" and s.unit and s.unit.name not in field
                           and not (s.unit.name in board.sustain and _sustain_limit_reached(board, field))
-                          and any(can_move(board, s, seat) for seat in seats) for s in board.slots)
+                          and any(can_move(expanded, s, seat) for seat in seats) for s in board.slots)
+        if next_seat and len(field & FIREFLY_BREAK) >= 4 and seats and not bench_fills:
+            return 103, None
         if (plane < 2 or len(field & FIREFLY_BREAK) < 4 or board.used >= board.capacity or not seats
                 or bench_fills):
             return None, "后台无需自然补位或本轮优先升级"
@@ -2425,7 +2434,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             choices.append((48, False, -offer.cost, -offer.column, offer))
             continue
         if board.core == LINEUP.core:
-            priority, reason = natural_offer(board, offer, copies, field, target_sustain, level_budget)
+            priority, reason = natural_offer(board, offer, copies, field, target_sustain, experience_price)
             if reason:
                 skip(offer, reason)
                 continue
