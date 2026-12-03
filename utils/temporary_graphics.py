@@ -13,6 +13,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from utils.paths import windows_data_directory
 
 import psutil
 
@@ -113,7 +114,7 @@ def backup_exists(path):
 
 def backup_path():
     # 同一 Windows 用户的多个助手安装共用备份，避免 --force/不同目录互相覆盖。
-    return Path(os.environ.get("LOCALAPPDATA", "settings")) / "March7thAssistant" / "temporary-graphics.json"
+    return windows_data_directory("LOCALAPPDATA") / "March7thAssistant" / "temporary-graphics.json"
 
 
 @contextmanager

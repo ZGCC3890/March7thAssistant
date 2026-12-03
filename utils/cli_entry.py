@@ -454,9 +454,7 @@ def control_command(spec: str, action: str, json_output=False, out=None, wait_se
     """向运行中的任务发送 pause / resume / stop，并等待任务回执。"""
     out = out or sys.stdout
     command = _CONTROL_COMMANDS.get(action)
-    token = action.removeprefix("fight-")
-    review = action.startswith("fight-") and len(token) == 16 and all(c in "0123456789abcdef" for c in token)
-    if command is None and not review:
+    if command is None:
         _say(out, f"不支持的操作：{action}（可选 pause / resume / stop / skip）")
         return EXIT_FAILED
     record, error = resolve_run(spec)
@@ -471,17 +469,6 @@ def control_command(spec: str, action: str, json_output=False, out=None, wait_se
     if not control_path:
         _say(out, f"运行 {run_id} 不支持暂停 / 停止控制")
         return EXIT_FAILED
-    if review:
-        ready = f"{control_path}.fight.{token}"
-        try:
-            os.rename(ready, ready + ".approved")
-        except (FileNotFoundError, FileExistsError):
-            _say(out, "当前节点没有这条待复核指令，未发送出战操作")
-            return EXIT_FAILED
-        _say(out, f"已提交本节点的手动放行，等待游戏回执。运行编号 {run_id}")
-        if json_output:
-            _print_json(out, {"run_id": run_id, "action": "fight", "submitted": True})
-        return EXIT_OK
     if command == "skip":
         from utils.pause import _atomic_write_json
         rotation = record.get("rotation") or {}

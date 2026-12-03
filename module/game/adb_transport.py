@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from utils.paths import windows_data_directory
 import re
 import secrets
 import shutil
@@ -142,8 +143,7 @@ class AdbEnvironment:
 
 
 def managed_adb_directory() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
-    return Path(base) / "March7thAssistant" / "PlatformTools"
+    return windows_data_directory("LOCALAPPDATA") / "March7thAssistant" / "PlatformTools"
 
 
 def find_managed_adb() -> Path | None:

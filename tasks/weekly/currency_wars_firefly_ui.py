@@ -3,7 +3,7 @@
 from __future__ import annotations
 from tasks.weekly import currency_wars_ui as common
 from tasks.weekly.currency_wars_catalog import load_strategy
-from tasks.weekly.currency_wars_board import Equipment, ITEMS, RECIPES, SUPPLY_COST
+from tasks.weekly.currency_wars_strategies._equipment import Equipment
 from PIL import Image
 from functools import cached_property, lru_cache
 import cv2
@@ -62,7 +62,7 @@ def equipment_name(mark: np.ndarray) -> str | None:
     atlas = template("screen/currency_wars/s2_firefly_equipment.png")
     sample = cv2.resize(mark, (40, 40), interpolation=cv2.INTER_AREA)
     scores = []
-    for index, name in enumerate(ITEMS):
+    for index, name in enumerate(load_strategy("s2_firefly_hanya").ITEMS):
         x = index * 40
         score = max(cv2.matchTemplate(sample, atlas[y:y + 40, x:x + 40], cv2.TM_CCOEFF_NORMED).item()
                     for y in range(0, atlas.shape[0], 40))
@@ -76,7 +76,7 @@ def _scaled_gear_templates(names, sizes):
     atlas = template("screen/currency_wars/s2_firefly_equipment.png")
     return tuple((name, tuple(cv2.resize(atlas[row:row+40, index*40:(index+1)*40], (size,size))
                               for row in range(0, atlas.shape[0], 40) for size in sizes))
-                 for name in names for index in (ITEMS.index(name),))
+                 for name in names for index in (load_strategy("s2_firefly_hanya").ITEMS.index(name),))
 
 
 def _scaled_gear_name(tile, names, sizes, threshold, margin):
@@ -340,7 +340,7 @@ class Frame(common.Frame):
             elif stars == 1 and (cost := self.offer_border_cost(x)) is not None:
                 # 全屏 OCR 偶尔只读到“爻光”的“光”。只从该格子已经确认的彩色底栏重读名字。
                 name = self.read_local((x + 3, 289, x + 159, 318))
-                if name not in SUPPLY_COST:
+                if name not in load_strategy("s2_firefly_hanya").SUPPLY_COST:
                     continue
             else:
                 continue
@@ -689,7 +689,7 @@ class Frame(common.Frame):
         materials = []
         for dx in (-195, -90):
             tile = self.crop((x+dx-40, y-119, x+dx+40, y-39))
-            name = _scaled_gear_name(tile, ITEMS[:8], (34,42,50,58,66), 0.72, 0.08)
+            name = _scaled_gear_name(tile, load_strategy("s2_firefly_hanya").ITEMS[:8], (34,42,50,58,66), 0.72, 0.08)
             if not name:
                 return ()
             materials.append(name)
@@ -711,7 +711,7 @@ class Frame(common.Frame):
             name = equipment_name(self.crop((x-24, y-24, x+24, y+24)))
             if name is None and not self.advanced_item_tile((x, y)):
                 tile = self.crop((x-35, y-35, x+35, y+35))
-                name = _scaled_gear_name(tile, ITEMS[:8], (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
+                name = _scaled_gear_name(tile, load_strategy("s2_firefly_hanya").ITEMS[:8], (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
             if name is None:
                 name = self._survival_icon(x, y)
             if name is None and self.advanced_item_tile((x, y)):
@@ -721,7 +721,7 @@ class Frame(common.Frame):
 
     def _finished_icon(self, x, y):
         tile = self.crop((x-35, y-35, x+35, y+35))
-        name = _scaled_gear_name(tile, ITEMS, (28, 32, 36, 40, 48, 56, 64), 0.78, 0.10)
+        name = _scaled_gear_name(tile, load_strategy("s2_firefly_hanya").ITEMS, (28, 32, 36, 40, 48, 56, 64), 0.78, 0.10)
         if name is not None:
             return name
         mark = self.crop((x-24, y-24, x+24, y+24))
@@ -733,7 +733,7 @@ class Frame(common.Frame):
         if tile.std(axis=(0,1)).max() < 24:
             return None
         survival = load_strategy("s2_firefly_hanya").SURVIVAL_GEAR
-        name = _scaled_gear_name(tile, tuple(n for n in survival if n in ITEMS), (32,40,48,56,64), 0.80, 0.12)
+        name = _scaled_gear_name(tile, tuple(n for n in survival if n in load_strategy("s2_firefly_hanya").ITEMS), (32,40,48,56,64), 0.80, 0.12)
         if name is None and common.equipment_name(self.crop((x-24, y-24, x+24, y+24)), a820=True) == "很硬的甲":
             return "很硬的甲"
         return name
@@ -798,7 +798,7 @@ class Frame(common.Frame):
         # 玫红成装另验图标，避免把红色货币、货架或场景纹理当成装备。
         if magenta >= 2:
             tile = self.crop((x - 35, y - 35, x + 35, y + 35))
-            return _scaled_gear_name(tile, ITEMS[8:], (28, 32, 36, 40, 48, 56, 64), 0.86, 0.13) is not None
+            return _scaled_gear_name(tile, load_strategy("s2_firefly_hanya").ITEMS[8:], (28, 32, 36, 40, 48, 56, 64), 0.86, 0.13) is not None
         return False
 
     def equipment_option(self, button: Label) -> Equipment:
@@ -812,7 +812,7 @@ class Frame(common.Frame):
             ingredients = tuple(equipment_name(self.crop((column + 48, row + dy - 11,
                                                            column + 70, row + dy + 11))) for dy in (-19, 18))
             if name is None and all(ingredients):
-                name = RECIPES.get(frozenset(ingredients))
+                name = load_strategy("s2_firefly_hanya").BASE_RECIPES.get(frozenset(ingredients))
         return Equipment(name, ingredients, (column, row))
 
     def _worn_firefly_goal(self, center: int) -> str | None:
@@ -820,7 +820,7 @@ class Frame(common.Frame):
         tile = self.crop((center - 35, 781, center + 35, 851))
         scores = []
         for name in load_strategy("s2_firefly_hanya").FIREFLY_GOAL_GEAR:
-            column = ITEMS.index(name) * 40
+            column = load_strategy("s2_firefly_hanya").ITEMS.index(name) * 40
             best = 0
             for row in range(0, atlas.shape[0], 40):
                 art = atlas[row:row + 40, column:column + 40]
@@ -896,7 +896,7 @@ class Frame(common.Frame):
             tile = self.crop((x-141, 605, x+141, 820))
             found = False
             if tile.std() > 16:
-                templates = _scaled_gear_templates(ITEMS[:8], (32, 40, 48, 56, 64))
+                templates = _scaled_gear_templates(load_strategy("s2_firefly_hanya").ITEMS[:8], (32, 40, 48, 56, 64))
                 for idx, shoe in enumerate(templates[0][1]):
                     _, confidence, _, (sx, sy) = cv2.minMaxLoc(cv2.matchTemplate(tile, shoe, cv2.TM_CCOEFF_NORMED))
                     if confidence < 0.77:
@@ -914,16 +914,16 @@ class Frame(common.Frame):
         cards = []
         for x in centers or self.supply_layout or SUPPLY_CENTERS:
             labels = self.texts((x - 150, 380, x + 150, 843))
-            names = list(dict.fromkeys(l.text for l in labels if l.text in SUPPLY_COST))
+            names = list(dict.fromkeys(l.text for l in labels if l.text in load_strategy("s2_firefly_hanya").SUPPLY_COST))
             if not names:
                 names = [label.text for label in self.texts((x - 129, 545, x + 129, 586))
                          if re.fullmatch(EMPLOYEE_NAME, label.text)]
             equipment = []
             for label in sorted(labels, key=lambda l: (l.point[1], l.point[0])):
-                if label.text in ITEMS:
+                if label.text in load_strategy("s2_firefly_hanya").ITEMS:
                     equipment.append(label.text)
                 elif label.point[1] >= 595:
-                    equipment.extend(n for n in ITEMS if n in label.text)
+                    equipment.extend(n for n in load_strategy("s2_firefly_hanya").ITEMS if n in label.text)
             if not equipment:
                 equipment = [l.text for l in self.texts((x-137, 674, x+137, 724))
                              if re.fullmatch(EMPLOYEE_NAME, l.text) and l.text not in names]
@@ -988,14 +988,14 @@ class Frame(common.Frame):
             if firefly_holder:
                 if title.text == "三项冠军":
                     count = sum((firefly_holder.stars == 3, firefly_holder.equipment == 3,
-                                 (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 3))
+                                 (firefly_holder.cost or load_strategy("s2_firefly_hanya").SUPPLY_COST.get(firefly_holder.name)) == 3))
                     if not count:
                         continue
                     score = 3 * count * (2 if count == 3 else 1)
                 if title.text == "双数成阵":
-                    two_cost_holder = (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 2
+                    two_cost_holder = (firefly_holder.cost or load_strategy("s2_firefly_hanya").SUPPLY_COST.get(firefly_holder.name)) == 2
                     score = 5 * two_cost_holder + min(12, 2 * two_cost_stars)
-                if title.text == "五冕之王" and (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 5:
+                if title.text == "五冕之王" and (firefly_holder.cost or load_strategy("s2_firefly_hanya").SUPPLY_COST.get(firefly_holder.name)) != 5:
                     score = 2
                 if title.text == "蚁群效应" and one_cost_stacks is not None:
                     if not one_cost_stacks:

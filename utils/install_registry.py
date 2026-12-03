@@ -19,7 +19,7 @@ MAX_INSTALLS = 10
 
 def registry_path() -> str:
     if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        base = paths.windows_data_directory("LOCALAPPDATA")
     else:
         base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
     return os.path.join(base, "March7thAssistant", "installs.json")

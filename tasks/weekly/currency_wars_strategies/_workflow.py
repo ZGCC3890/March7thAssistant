@@ -1282,7 +1282,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 slot = replace(slot, unit=unit)
             scanned.append(slot)
         board = cw.Board(frame.stage, None, None, *frame.capacity, None, None, tuple(scanned))
-        if not bench_only:
+        if self.default_strategy and not bench_only:
             self.last_board = board
         return frame, board
 
@@ -6661,36 +6661,22 @@ class StrategyRunner(io.CurrencyWarsIO):
         return bool(cfg.get_value("currencywars_inmatch_guide", False))
 
     def _apply_inmatch_guide(self, frame):
-        """对局内点书本读「推荐攻略」第一条，覆盖阵容。返回刷新后 frame；失败沿用旧阵容。"""
+        """读取明确选中的局内攻略，确认返回棋盘后再切换阵容。"""
+        from dynamic_guide import read_and_build_lineup
         try:
-            from dynamic_guide import read_and_build_lineup
             fresh, info = read_and_build_lineup(self, log)
-            if fresh is not None:
-                self.autonomous_strategy = None
-                self.lineup = fresh
-                self.default_strategy = False
-                # 阵容变了，之前按旧阵容认的卡位/配装缓存要清掉。
-                # equipment_focus 也必须清：它来自旧策略的固定角色集合，留着会让新阵容
-                # 的核心在非终局、血量高于阈值时被 _equipment_waiting 拒绝配装。
-                self.slot_cache.clear()
-                self.equipment_checks.clear()
-                self.equipment_focus = None
-                log.info(f"对局内已选推荐攻略第一条：{info.get('title') if info else '?'} 核心={fresh.cores}")
-            else:
-                log.warning("对局内推荐攻略读取失败，沿用启动时的阵容")
-            frame = self._observe()
         except CurrencyWarsTerminalError:
-            # 任务时限/OCR 耗尽等终止异常必须上抛：否则会把可能仍停在攻略面板的
-            # 画面当棋盘继续操作，绕过原有退出条件。
             raise
         except Exception as error:
-            log.warning(f"对局内推荐攻略读取异常，沿用旧阵容：{type(error).__name__}: {error}")
-            try:
-                frame = self._observe()
-            except CurrencyWarsTerminalError:
-                raise
-            except Exception:
-                pass
+            raise CurrencyWarsUnavailable(f"对局内推荐攻略读取失败：{error}") from error
+        frame = self._observe()
+        self.autonomous_strategy = None
+        self.lineup = fresh
+        self.default_strategy = False
+        self.slot_cache.clear()
+        self.equipment_checks.clear()
+        self.equipment_focus = None
+        log.info(f"对局内已选推荐攻略第一条：{info['title']} 核心={fresh.cores}")
         return frame
 
     def _play(self, frame, *, resume_current=False):

@@ -1,8 +1,7 @@
 """Epic 本地安装清单，读取时无需加载游戏或 Windows 窗口组件。"""
 import json
 import ntpath
-import os
-from pathlib import Path
+from utils.paths import windows_data_directory
 
 
 class EpicLaunchError(RuntimeError):
@@ -26,7 +25,7 @@ def _launch_id(item):
 
 
 def installation_records():
-    manifest_dir = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Epic/EpicGamesLauncher/Data/Manifests"
+    manifest_dir = windows_data_directory("PROGRAMDATA") / "Epic/EpicGamesLauncher/Data/Manifests"
     for manifest in manifest_dir.glob("*.item"):
         try:
             with manifest.open(encoding="utf-8-sig") as stream:

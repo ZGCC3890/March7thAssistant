@@ -141,6 +141,18 @@ def child_arguments():
     return ["--data-session", snapshot] if snapshot else []
 
 
+def windows_data_directory(variable):
+    location = os.environ.get(variable)
+    if not location or not Path(location).is_absolute():
+        raise OSError(f"Windows 环境变量 {variable} 未指定绝对目录")
+    return Path(location)
+
+
+def windows_local_low_dir():
+    from win32com.shell import shell, shellcon
+    return Path(shell.SHGetKnownFolderPath(shellcon.FOLDERID_LocalAppDataLow, 0, None))
+
+
 def data_dir():
     return str(layout().root)
 

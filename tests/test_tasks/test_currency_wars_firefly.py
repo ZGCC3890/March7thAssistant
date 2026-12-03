@@ -163,7 +163,7 @@ def test_firefly_highest_waits_for_the_complete_difficulty_and_keeps_rank_eviden
     stable = page(Page.RANK, mode, start, enemy_rank=67)
     drive(monkeypatch, world, flicker, after_capture=lambda s: setattr(s, "frame", stable))
     assert world.war._select_rank(flicker) is stable
-    assert len(list((tmp_path / "userdata/logs/currencywars-results").glob("*-rank.png"))) == 1
+    assert not list(tmp_path.rglob("*-rank.png"))
 
 
 def test_firefly_highest_refuses_fallback_when_adjustment_fails(monkeypatch, world):
@@ -214,11 +214,13 @@ def test_firefly_opens_many_boxes_before_normal_preparation(monkeypatch, world, 
     monkeypatch.setattr(war, "_box_count", lambda f: remaining[id(f)])
     next_frame = iter([f for board_frame in boxes[1:] for f in (choice, board_frame)] + [lobby])
     monkeypatch.setattr(war, "_play_step", lambda f: next(next_frame))
-    fallback = Mock(return_value=lobby)
-    monkeypatch.setattr(war, "_advance_existing_team", fallback)
-    assert war._play(boxes[0]) is lobby
-    assert war.preparation_progress == (10 if boxes_decrease else 0)
-    assert fallback.call_count == (0 if boxes_decrease else 1)
+    if boxes_decrease:
+        assert war._play(boxes[0]) is lobby
+        assert war.preparation_progress == 10
+    else:
+        with pytest.raises(policy.CurrencyWarsUnavailable, match="1-3.*未确认进展"):
+            war._play(boxes[0])
+        assert war.preparation_progress == 0
 
 
 def test_firefly_prefers_real_enemy_execute_over_the_weapon_master_buff(world):
@@ -587,20 +589,16 @@ def test_firefly_halo_checks_which_employee_can_trigger_action_advance():
     assert stars.halo_effect(firefly_holder=replace(fly, stars=3), break_dps=True)[2].text == "前台专家"
 
 
-@pytest.mark.parametrize("failure,retry", [(task.CurrencyWarsReadTimeout, True), (task.CurrencyWarsReceiptTimeout, False)])
-def test_firefly_rechecks_equipment_navigation_once_after_read_failure(world, monkeypatch, failure, retry):
+@pytest.mark.parametrize("failure", [task.CurrencyWarsReadTimeout, task.CurrencyWarsReceiptTimeout])
+def test_firefly_reports_equipment_navigation_failure(world, monkeypatch, failure):
     war = world.war
-    team = board(lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP, stage="3-2")
-    current = page(Page.BOARD, stage=team.stage)
+    team = board(lineup=policy.LINEUP, stage="3-2")
+    frame = page(Page.BOARD, stage=team.stage)
     attempt = Mock(side_effect=failure("装备推荐层未就绪"))
     monkeypatch.setattr(war, "_equip_board", attempt)
-    monkeypatch.setattr(war, "_recover_equipment_menu", lambda stage: current)
-    if retry:
-        with pytest.raises(task.CurrencyWarsEquipmentReplan):
-            war._equip(current, team)
-    assert war._equip(current, team) is current
-    assert war._equip(current, team) is current
-    assert attempt.call_count == 1 + int(retry)
+    with pytest.raises(failure, match="装备推荐层未就绪"):
+        war._equip(frame, team)
+    attempt.assert_called_once_with(frame, team)
 
 
 def test_firefly_last_copy_with_one_hp_and_a_full_bench():
@@ -690,13 +688,13 @@ def test_firefly_reward_advances_before_shop_exp_or_equipment(world, monkeypatch
     monkeypatch.setattr(f, "halo_preview", lambda: False)
     final = page(Page.BATTLE, stage="2-6")
     advance = Mock(return_value=final)
-    monkeypatch.setattr(war, "_advance_ready_team", advance)
+    monkeypatch.setattr(war, "_advance_reward_node", advance)
     for method in ("_collect_preparation_rewards", "_shop", "_buy_exp", "_equip", "_reclaim_bench_gear"):
         monkeypatch.setattr(war, method, Mock(side_effect=AssertionError(method)))
     checked = board(slot("front", 0, CORE), slot("back", 0, BAILU), stage="2-6", lineup=war.lineup)
     monkeypatch.setattr(war, "_read_board", lambda f: (f, checked))
     assert war._prepare(f) is final
-    advance.assert_called_once_with(f, reward=True)
+    advance.assert_called_once_with(f)
 
 
 def test_xueyi_handoff_checks_one_bag_icon_and_waits_for_her_own_gear_slot(monkeypatch, world):
@@ -1305,10 +1303,10 @@ def test_firefly_reward_buys_missing_breaks_with_one_seat_and_keeps_all_rerolls(
     buy = Mock(return_value=(f, 0, True))
     monkeypatch.setattr(war, "_shop", buy)
     advance = Mock(return_value=f)
-    monkeypatch.setattr(war, "_advance_ready_team", advance)
+    monkeypatch.setattr(war, "_advance_reward_node", advance)
     assert war._prepare(f) is f
     buy.assert_called_once_with(f, b, 0, natural_only=True)
-    advance.assert_called_once_with(f, reward=True)
+    advance.assert_called_once_with(f)
 
 
 def test_retired_carries_sell_only_after_firefly_transition():
@@ -1662,7 +1660,7 @@ def test_firefly_first_reward_picks_up_blue_and_silver_before_combat(world, monk
     take=Mock(return_value=(popup,False))
     monkeypatch.setattr(war,"_collect_preparation_rewards",take)
     monkeypatch.setattr(war,"_advance_board",Mock(side_effect=AssertionError("出战前还有奖励球")))
-    fn = war._prepare if phase=="prepare" else war._advance_ready_team
+    fn = war._prepare if phase=="prepare" else war._advance_reward_node
     assert fn(before) is popup
     take.assert_called_once_with(before)
 
@@ -1932,7 +1930,7 @@ def test_firefly_injector_goes_to_an_ally_targeting_support():
 
 def test_gear_emblems_are_identifiable_and_do_not_fill_the_firefly_damage_slot():
     atlas = ui.template("screen/currency_wars/s2_firefly_equipment.png")
-    x = ui.ITEMS.index("追击星徽") * 40
+    x = policy.ITEMS.index("追击星徽") * 40
     assert ui.equipment_name(atlas[:40, x:x + 40]) == "追击星徽"
     assert not policy.RUNNER._spare_finished_item(None, None, "追击星徽")
     assert policy.RUNNER._spare_finished_item(None, None, "杀红眼")
@@ -2389,53 +2387,64 @@ def test_critical_funded_shop_can_sell_one_displaced_filler_without_rebuy():
     assert policy.shop_purchase(after,(policy.Offer("缇宝",4,(300,500),0),)) is None
 
 
-def test_transient_unknown_star_never_erases_confirmed_halo_or_wipes_budget(tmp_path):
-    path = tmp_path / "review.json"
-    fly = slot("front", 0, replace(CORE, name="流萤", stars=2))
-    state = board(fly, hp=1, gold=0, exp=(2,84), level=9, stage="3-5", recent_loss=25)
-    old = policy.RUNNER()
-    old.review_budget_path = path
-    old.firefly_halo = "五冕之王"
-    old.consecutive_losses = 3
-    old.stage_refreshes[state.stage] = 3
-    old._review_refresh_budget(state)
-    saved = path.read_bytes()
-    war = policy.RUNNER()
-    war.review_budget_path = path
-    war.restore_review_budget = True
-    incomplete = replace(state, slots=(replace(fly,unit=replace(fly.unit,stars=None)),))
-    war._review_refresh_budget(incomplete)
-    assert path.read_bytes() == saved and war.restore_review_budget
-    recovered = war._review_refresh_budget(replace(state, recent_loss=0))
-    assert recovered.recent_loss == 25
-    assert war.firefly_halo == "五冕之王" and war.consecutive_losses == 3
-    assert war.stage_refreshes[state.stage] == 3 and not war.restore_review_budget
+@pytest.mark.parametrize("losses, expected", [([], 0), ([10, 14], 14)])
+def test_visual_board_scan_preserves_firefly_combat_history(world, monkeypatch, losses, expected):
+    war = world.war
+    war.lineup = policy.LINEUP
+    previous = board(slot("front", 0, CORE), stage="1-1", recent_loss=14)
+    war.last_board = previous
+    war.combat_losses.extend(losses)
+    current = page(Page.BOARD, stage="1-1", capacity=(0, 3), gold=5, squad_health=60,
+                   experience=(0, 4), level=3)
+    slots = (slot("front", 0),)
+    monkeypatch.setattr(war, "_board_layout", lambda frame, **kwargs: (frame, slots))
+    monkeypatch.setattr(war, "_settle_identities", lambda frame, slots, **kwargs: (frame, slots))
+    monkeypatch.setattr(war, "_purchased_slot", lambda *args: None)
+    war._read_default_board(current)
+    _, observed = war._read_board(current)
+    assert observed is war.last_board and observed.recent_loss == expected
+    assert observed.consecutive_losses == len(losses)
 
 
-def test_resume_after_hanya_purchase_keeps_damage_across_supply(tmp_path):
-    war = policy.RUNNER()
-    war.review_budget_path = tmp_path / "resume.json"
-    war.last_combat_health = ("3-2", 100)
-    war._record_combat_health(SimpleNamespace(stage="3-3", squad_health=85))
-    assert war.last_combat_damage == 15 and war.consecutive_losses == 1
-    team = tuple(slot("front", i, replace(CORE, name=name, stars=stars)) for i, (name, stars) in
-                 enumerate((("流萤", 3), ("风堇", 2), ("大丽花", 2), ("雪衣", 1))))
-    state = board(*team, stage="3-4", hp=85, gold=25, exp=(6, 84), level=9, recent_loss=15)
-    war.stage_refreshes["3-4"] = 2
-    war._review_refresh_budget(state)
-    resumed = policy.RUNNER()
-    resumed.review_budget_path = war.review_budget_path
-    resumed.restore_review_budget = True
-    new = replace(state, slots=(*team, slot("bench", 0, replace(CORE, name="寒鸦", stars=1))),
-                  gold=21, recent_loss=0)
-    assert resumed._review_refresh_budget(new).recent_loss == 15
-    assert resumed.consecutive_losses == 1 and resumed.stage_refreshes["3-4"] == 2
-    assert resumed.last_combat_damage == 15
-    resumed.last_combat_health = ("3-4", 85)
-    resumed._record_combat_health(SimpleNamespace(stage="3-5", squad_health=87))
-    assert resumed.last_combat_damage == resumed.consecutive_losses == 0
-    resumed._reset_match_state()
-    assert not resumed.review_budget_path.exists() and resumed.last_combat_damage is None
+def test_takeover_tracks_observed_losses_only_in_memory(world, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MARCH7TH_CONTROL_FILE", str(tmp_path / "control"))
+    war = world.war
+
+    def observe():
+        assert war.combat_losses == []
+        war.last_combat_health = ("3-2", 100)
+        war._record_combat_health(SimpleNamespace(stage="3-3", squad_health=85))
+        war.last_combat_health = ("3-3", 85)
+        war._record_combat_health(SimpleNamespace(stage="3-4", squad_health=78))
+        assert war.combat_losses == [15, 7]
+        assert policy.RUNNER().combat_losses == []
+        war.last_combat_health = ("3-4", 78)
+        war._record_combat_health(SimpleNamespace(stage="3-5", squad_health=78))
+        assert war.combat_losses == []
+        war.combat_losses.append(9)
+        war._reset_match_state()
+        assert war.combat_losses == []
+        raise RunStopRequested()
+
+    monkeypatch.setattr(war, "_observe", observe)
+    with pytest.raises(RunStopRequested):
+        war.start(resume=True)
+    assert not list(tmp_path.iterdir())
+
+
+def test_firefly_preparation_error_stops_on_first_attempt(world, monkeypatch):
+    war = world.war
+    frame = page(Page.BOARD, stage="1-1")
+    failure = OSError("写入续局记录失败")
+    attempt = Mock(side_effect=failure)
+    monkeypatch.setattr(war, "_play_step", attempt)
+    for method in ("_recover_play_step", "_advance_existing_team", "_restart_match"):
+        monkeypatch.setattr(war, method, Mock(side_effect=AssertionError(method)))
+    with pytest.raises(policy.CurrencyWarsUnavailable, match="1-1.*写入续局记录失败") as error:
+        war._play(frame)
+    assert error.value.__cause__ is failure
+    attempt.assert_called_once_with(frame)
 
 
 def test_large_gold_orb_below_route_counts_once(monkeypatch):
@@ -2492,15 +2501,6 @@ def test_final_board_retries_deferred_gold_once_when_bench_has_room(world, monke
     collect.assert_called_once_with(frame)
     assert ("3-7", "晶矿") not in war.deferred_operations
     assert ("3-7", "金球复查") in war.deferred_operations
-
-
-def test_same_node_and_health_without_matching_team_do_not_restore_budget():
-    roster = [[False, "流萤", 3], [False, "风堇", 2], [False, "大丽花", 2]]
-    position = ["normal", "3-4", 9, [6, 84], 85, 25, roster]
-    same = policy.RUNNER._same_review_position
-    assert not same(position, [*position[:4], 84, 21, roster])
-    assert not same(position, [*position[:5], 21, [[False, "流萤", 2], *roster[1:]]])
-    assert not same(position, [*position[:5], 21, roster[:1]])
 
 
 @pytest.mark.parametrize("owner", ("流萤", "花火"))
@@ -2932,9 +2932,11 @@ def test_hacker_chip_targets_deployed_silver_wolf_and_verifies_inventory(
     dispatch = Mock(side_effect=action)
     monkeypatch.setattr(world.war, "_action", dispatch)
     world.war.frame = before
-    assert world.war._equip_firefly_allies(before, b) is (accepted if receipt else before)
-    if not receipt:
-        assert world.war._equip_firefly_allies(before, b) is before
+    if not receipt and zone != "bench":
+        with pytest.raises(task.CurrencyWarsReceiptTimeout, match="未确认银狼接收破解芯片"):
+            world.war._equip_firefly_allies(before, b)
+    else:
+        assert world.war._equip_firefly_allies(before, b) is (accepted if receipt else before)
     assert dispatch.call_count == (0 if zone == "bench" else 1)
     assert not world.war._spare_finished_item(before, chip[0], chip[1])
 
@@ -3371,17 +3373,41 @@ def test_blade_and_dance_beam_preserve_three_worn_icons(monkeypatch):
         assert frame.card_equipment(fly) == count
 
 
-def test_manual_review_only_reobserves_an_unknown_star_on_an_unchanged_board():
-    fly = slot("front", 0, replace(CORE, name="流萤", stars=3, equipment=3))
-    state = board(fly, stage="3-7", hp=91, gold=1, lineup=policy.LINEUP)
-    def reading(**changes):
-        return replace(state, slots=(replace(fly, unit=replace(fly.unit, **changes)),))
-    retry = policy.RUNNER._only_unreadable_review_stars
-    assert retry(state, reading(stars=None)) and retry(reading(stars=None), state)
-    assert not retry(state, state) and not retry(state, reading(stars=2))
-    assert not retry(state, reading(stars=None, name="雪衣"))
-    assert not retry(state, reading(stars=None, equipment=2))
-    assert not retry(state, replace(reading(stars=None), gold=2))
+@pytest.mark.parametrize(("stage", "healer"), (("1-6", None), ("1-7", BAILU)))
+def test_firefly_enters_and_confirms_battle_automatically(world, monkeypatch, stage, healer):
+    monkeypatch.setenv("M7A_FIREFLY_REVIEW", "1")
+    war = world.war = policy.RUNNER()
+    war.deadline = 90
+    war.lineup = policy.LINEUP
+    roster = board(slot("front", 0, CORE), slot("back", 0, healer), stage=stage, lineup=war.lineup)
+    fight = Label("出战", (1800, 750))
+    ready = page(Page.BOARD, stage=stage, board_advance=fight, active_reward_node=False, squad_health=75)
+    confirm = page(Page.CONFIRM_FIGHT, ("确认", 1000, 760), stage=None)
+    battle = page(Page.BATTLE, stage=stage)
+    def read_board(frame):
+        war.last_board = roster
+        return frame, roster
+    def clicked(state, point):
+        state.frame = confirm if state.frame is ready else battle
+    monkeypatch.setattr(war, "_read_board", read_board)
+    state = drive(monkeypatch, world, ready, clicked)
+    assert war._advance_board(ready, fight) is confirm
+    assert war._play_step(confirm) is battle
+    assert [screen for screen, _ in state.clicks] == [Page.BOARD, Page.CONFIRM_FIGHT]
+    assert war.last_combat_health == (stage, 75)
+
+
+def test_unverified_confirmation_returns_to_board(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    war._battle_entry_stage = "1-7"
+    war.last_board = board(slot("front", 0, CORE), slot("bench", 0, BAILU), stage="1-7", lineup=war.lineup)
+    confirm = page(Page.CONFIRM_FIGHT, ("确认", 1000, 760), stage="1-7")
+    ready = page(Page.BOARD, stage="1-7")
+    state = drive(monkeypatch, world, confirm)
+    world.auto.press_key.side_effect = lambda key: setattr(state, "frame", ready) if key == "esc" else None
+    assert war._play_step(confirm) is ready
+    assert not state.clicks
 
 
 def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world, monkeypatch):

@@ -192,3 +192,15 @@ def test_runtime_uses_central_paths():
         source = (ROOT / relative).read_text(encoding='utf-8-sig')
         errors.extend(_unmanaged_paths(source, relative))
     assert not errors, '\n' + '\n'.join(errors)
+
+@pytest.mark.parametrize("variable", ["LOCALAPPDATA", "PROGRAMDATA"])
+def test_windows_data_directory_requires_system_location(variable, monkeypatch, tmp_path):
+    monkeypatch.setenv(variable, str(tmp_path))
+    assert paths.windows_data_directory(variable) == tmp_path
+    for value in (None, "", "relative"):
+        if value is None:
+            monkeypatch.delenv(variable)
+        else:
+            monkeypatch.setenv(variable, value)
+        with pytest.raises(OSError, match=variable):
+            paths.windows_data_directory(variable)
