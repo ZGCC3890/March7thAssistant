@@ -4511,7 +4511,14 @@ class FireflyExecutor(SharedExecutor):
 
         landed = self.moved_identities.get((source.zone, source.index))
         if named and not self.default_strategy and landed is not None and landed[0] == board.stage:
-            frame = self._landed_card(frame, source)
+            settled = self._landed_card(frame, source)
+            if settled.page != frame.page and settled.page in PREP_OVERLAYS:
+                # 共舞等节点可能在落位动画结束时弹出。第一步尚未拖动，回棋盘后按实况重排。
+                if self.held_deployment == (source, destination):
+                    self.held_deployment = None
+                    self.deployment_moves = ()
+                return settled
+            frame = settled
         upgrade = stronger_bench_copy(board, source) if sends_to_bench and not self.default_strategy else None
         next_move = self.deployment_moves[1:2]
         replacing_same_name = bool(upgrade and next_move and next_move[0][0] == upgrade

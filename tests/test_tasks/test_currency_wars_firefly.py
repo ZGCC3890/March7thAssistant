@@ -511,6 +511,23 @@ def test_boothill_returns_from_reserve_and_stays_through_the_boss(stage):
     assert any(s.zone == "front" and s.unit.name == "波提欧" for s in final.field)
 
 
+def test_dance_after_landing_returns_to_choice_before_drag_and_replans(world, monkeypatch):
+    war = world.war
+    source = slot("front", 3, replace(FILLER, name="花火"))
+    spare = slot("bench", 2)
+    incoming = slot("bench", 0, replace(FILLER, name="忘归人"))
+    state = board(source, spare, incoming, stage="1-9", used=6, capacity=6, lineup=policy.LINEUP)
+    before = page(Page.BOARD, stage=state.stage, capacity=(6, 6))
+    dance = page(Page.DANCE, stage=state.stage)
+    war.moved_identities[(source.zone, source.index)] = (state.stage, None)
+    war.held_deployment = (source, spare)
+    war.deployment_moves = ((source, spare), (incoming, policy._empty(source)))
+    monkeypatch.setattr(war, "_landed_card", lambda f, s: dance)
+    assert war._move(before, state, source, spare) is dance
+    assert war.held_deployment is None and not war.deployment_moves
+    world.auto.drag_element_with_pos.assert_not_called()
+
+
 def test_firefly_final_levels_before_paid_rerolls_then_uses_remaining_gold():
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     fly = policy.Unit("流萤", True, False, 2, True)
