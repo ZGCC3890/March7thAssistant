@@ -624,10 +624,10 @@ def test_firefly_final_places_last_component_before_unknown_in_last_slot(monkeyp
     world.auto.drag_mouse.assert_called_once()
 
 
-@pytest.mark.parametrize(("name", "worn", "has_icon", "accepted"),
-                         ((None, 1, True, True), (None, 0, False, False),
-                          ("随便骰子", 0, True, True), ("随便骰子", 1, True, False)))
-def test_firefly_final_verifies_unknown_icons_and_dice_slots(monkeypatch, world, name, worn, has_icon, accepted):
+@pytest.mark.parametrize(("name", "worn", "after_count", "has_icon", "accepted"),
+                         ((None, 1, 2, True, True), (None, 0, 1, False, False),
+                          ("随便骰子", 0, 3, True, True), ("随便骰子", 1, 2, True, False)))
+def test_firefly_final_verifies_unknown_icons_and_dice_slots(monkeypatch, world, name, worn, after_count, has_icon, accepted):
     fly = slot("front", 0, replace(CORE, name="流萤", equipment=worn))
     b = board(fly, stage="3-7", final_node="3-7", used=1, capacity=1, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     before, after = (page(Page.BOARD, stage=b.stage, capacity=(1, 1), gold=0) for _ in range(2))
@@ -639,7 +639,7 @@ def test_firefly_final_verifies_unknown_icons_and_dice_slots(monkeypatch, world,
         monkeypatch.setattr(frame, "slot_occupied", lambda _: True)
         monkeypatch.setattr(frame, "slot_portrait_matches", lambda *_: True)
     monkeypatch.setattr(before, "card_equipment", lambda _: worn)
-    monkeypatch.setattr(after, "card_equipment", lambda _: worn + 1)
+    monkeypatch.setattr(after, "card_equipment", lambda _: after_count)
     monkeypatch.setattr(before, "final_inventory", lambda: ((point, name),))
     monkeypatch.setattr(after, "final_inventory", lambda: ())
     state = drive(monkeypatch, world, before)
