@@ -427,10 +427,13 @@ class Frame:
     def encounter_stars(self, x: int) -> int | None:
         patch = self.crop((x - 130, 457, x + 130, 514)).astype(np.int16)
         red, green, blue = np.moveaxis(patch, -1, 0)
-        badges = ((blue >= 155) & (blue - red >= 24) & (blue - green >= 34)).sum(axis=0) >= 5
-        spans = np.flatnonzero(np.diff(np.r_[False, badges, False])).reshape(-1, 2)
-        if 1 <= len(spans) <= 4 and all(32 <= end - start <= 58 for start, end in spans):
-            return len(spans)
+        blue_badges = (blue >= 155) & (blue - red >= 24) & (blue - green >= 34)
+        red_badges = (red >= 155) & (red - green >= 65) & (red - blue >= 35)
+        for mask, allowed in ((blue_badges, range(1, 5)), (red_badges, (4,))):
+            columns = mask.sum(axis=0) >= 5
+            spans = np.flatnonzero(np.diff(np.r_[False, columns, False])).reshape(-1, 2)
+            if len(spans) in allowed and all(32 <= end - start <= 58 for start, end in spans):
+                return len(spans)
         return None
 
     @cached_property

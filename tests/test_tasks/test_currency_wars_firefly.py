@@ -2450,7 +2450,7 @@ def test_encounter_uses_visible_stars_over_card_titles_and_prefers_left_on_a_tie
         for x, stars in zip(ui.ENCOUNTER_CENTERS, (left, right)):
             for i in range(stars):
                 start = x - (stars * 48 - 8) // 2 + i * 48
-                draw.rectangle((start, 476, start + 39, 494), fill=(84, 93, 210))
+                draw.rectangle((start, 476, start + 39, 494), fill=(235, 38, 81) if stars == 4 else (84, 93, 210))
         f = Frame(shot, labels(("遭遇其一", 667, 390), ("遭遇其二", 1252, 390)))
         f.__dict__.update(page=Page.CHOICE, choice="遭遇节点", stage="1-7", encounter_refresh_count=count)
         return f
@@ -2468,6 +2468,9 @@ def test_encounter_uses_visible_stars_over_card_titles_and_prefers_left_on_a_tie
     assert war._choice_option(tied).point[0] == ui.ENCOUNTER_CENTERS[0]
     exhausted = encounter(3, 2, 0)
     assert war._choice_option(war._prepare_encounter(exhausted)).point[0] == ui.ENCOUNTER_CENTERS[1]
+    red_four = encounter(4, 2, 0)
+    assert [stars for stars, _ in red_four.encounter_levels] == [4, 2]
+    assert war._choice_option(war._prepare_encounter(red_four)).point[0] == ui.ENCOUNTER_CENTERS[1]
     assert len(actions.clicks) == 1
 
 
