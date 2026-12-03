@@ -2445,6 +2445,19 @@ def test_large_gold_orb_below_route_counts_once(monkeypatch):
     assert frame.reward_orbs() == (*frame.large_gold_orbs, (1320, 310))
 
 
+def test_spare_armor_pair_can_shield_bailu_after_her_first_defensive_item():
+    fly = slot("front", 0, replace(CORE, name="流萤", equipment=1))
+    bailu = slot("back", 0, replace(BAILU, name="白露", equipment=1))
+    b = board(fly, bailu, stage="1-7", hp=52, lineup=policy.LINEUP)
+    pair = (((1650, 300), "量产型装甲"), ((1650, 378), "量产型装甲"))
+    assert policy.survival_recipe((((1650, 456), "轮滑鞋"), *pair), b, (fly, bailu)) == ("很硬的甲", *pair)
+    assert policy.survival_recipe(pair[:1], b, (bailu,)) is None
+    assert not policy.survival_recipient(b, fly, "很硬的甲")
+    choice = policy.EquipmentOption(bailu, ui.Equipment("很硬的甲"), ("痛觉阻断芯片",))
+    assert policy.equipment_score(b, choice) > 48
+    assert policy.equipment_score(b, replace(choice, worn=("很硬的甲",))) == 0
+
+
 def test_final_board_retries_deferred_gold_once_when_bench_has_room(world, monkeypatch):
     war = world.war
     war.lineup = policy.LINEUP

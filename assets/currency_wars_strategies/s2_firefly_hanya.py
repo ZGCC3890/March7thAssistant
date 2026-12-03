@@ -71,7 +71,8 @@ KINETIC_SWORD = "动能激发剑"
 RECIPES = {**BASE_RECIPES,
            frozenset(("折叠小刀", "以太钻头")): KINETIC_SWORD,
            frozenset(("折叠小刀", "生命之花")): "杀红眼",
-           frozenset(("以太钻头", "和平手枪")): "斩首行动"}
+           frozenset(("以太钻头", "和平手枪")): "斩首行动",
+           frozenset(("量产型装甲",)): "很硬的甲"}
 XUEYI_REPLACEMENTS = frozenset(("乱破", "波提欧"))
 BREAK_SUPPORTS = frozenset(("大丽花", "忘归人"))
 
@@ -729,7 +730,7 @@ def hacker_chip_holder(board):
 FIREFLY_GOAL_GEAR = ("反重力皮靴", "光速螺旋桨", "火力风暴潮", "反螺旋舞步", "星航履", "杀红眼")
 FIREFLY_CORE_GEAR = frozenset(("反重力皮靴", "光速螺旋桨"))
 FIREFLY_MATERIALS = frozenset(("轮滑鞋", "以太钻头"))
-SURVIVAL_GEAR = ("绝对热量", "闪光手榴弹", "痛觉阻断芯片", "掩体生成枪", "生命之环")
+SURVIVAL_GEAR = ("绝对热量", "闪光手榴弹", "痛觉阻断芯片", "很硬的甲", "掩体生成枪", "生命之环")
 SURVIVAL_PARTS = frozenset(("生命之花", "和平手枪", "量产型装甲", "光能电池"))
 
 
@@ -836,7 +837,7 @@ def surplus_for_reforge(inventory, *, needs_survival, seek_drill=False, seek_sec
 def survival_recipient(board, slot, name):
     if not slot.unit or slot.zone == "bench" or slot.unit.name == board.core:
         return False
-    if name == "痛觉阻断芯片":
+    if name in ("痛觉阻断芯片", "很硬的甲"):
         return slot.unit.name in board.sustain
     return name in SURVIVAL_GEAR
 
@@ -899,6 +900,8 @@ def equipment_override(board, option, *, core, imminent, sustain):
             return 242 - 8 * SURVIVAL_GEAR.index(item) + (4 if sustain else 0)
         if item in SURVIVAL_PARTS or SURVIVAL_PARTS.intersection(option.action.ingredients):
             return 0
+    if item == "很硬的甲":
+        return 135 if sustain and not core and item not in worn else 0
     if (item in SURVIVAL_GEAR and unit.name == "风堇" and not option.action.ingredients
             and item not in worn):
         return 174 - SURVIVAL_GEAR.index(item)

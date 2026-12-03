@@ -747,7 +747,11 @@ class Frame(common.Frame):
         tile = self.crop((x-35, y-35, x+35, y+35))
         if tile.std(axis=(0,1)).max() < 24:
             return None
-        return _scaled_gear_name(tile, load_strategy("s2_firefly_hanya").SURVIVAL_GEAR, (32,40,48,56,64), 0.80, 0.12)
+        survival = load_strategy("s2_firefly_hanya").SURVIVAL_GEAR
+        name = _scaled_gear_name(tile, tuple(n for n in survival if n in ITEMS), (32,40,48,56,64), 0.80, 0.12)
+        if name is None and common.equipment_name(self.crop((x-24, y-24, x+24, y+24)), a820=True) == "很硬的甲":
+            return "很硬的甲"
+        return name
 
     def inventory_equipment(self) -> tuple[tuple[Point, str | None], ...]:
         result = []
