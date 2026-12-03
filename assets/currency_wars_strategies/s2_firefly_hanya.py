@@ -70,7 +70,8 @@ XUEYI_SAW = "高周波电锯"
 KINETIC_SWORD = "动能激发剑"
 RECIPES = {**BASE_RECIPES,
            frozenset(("折叠小刀", "以太钻头")): KINETIC_SWORD,
-           frozenset(("折叠小刀", "生命之花")): "杀红眼"}
+           frozenset(("折叠小刀", "生命之花")): "杀红眼",
+           frozenset(("以太钻头", "和平手枪")): "斩首行动"}
 XUEYI_REPLACEMENTS = frozenset(("乱破", "波提欧"))
 BREAK_SUPPORTS = frozenset(("大丽花", "忘归人"))
 
@@ -866,7 +867,7 @@ def uses_second_boot_material(action: Equipment, spare_skates: int | None) -> bo
 
 def xueyi_handoff_items(board, snow, worn, offered):
     # 只接有输出收益的成装，普通材料、生存装和其他岗位的专用装留给原来的分配规则。
-    order = (XUEYI_STORM, XUEYI_SAW, "虫洞掘进钻头", "行星钻地弹", "杀红眼",
+    order = (XUEYI_STORM, XUEYI_SAW, "斩首行动", "虫洞掘进钻头", "行星钻地弹", "杀红眼",
              "追逐星辰", "反卫星狙击枪", "光速螺旋桨", "反重力皮靴", "星航履")
     return tuple(n for n in order if n in offered and worn.count(n) < (2 if n == XUEYI_STORM else 1)
                  and (n != XUEYI_SAW or snow.zone == "front")
@@ -933,6 +934,10 @@ def equipment_override(board, option, *, core, imminent, sustain):
                                for s in board.field):
             return 0
         return 108 if unit.name == "雪衣" else 94
+    if item == "斩首行动":
+        if item in worn:
+            return 0
+        return {board.core: 136, "雪衣": 144, "乱破": 133, "波提欧": 121}.get(unit.name, 0)
     if item == KINETIC_SWORD:
         if option.slot.zone != "front" or item in worn:
             return 0
@@ -5427,7 +5432,7 @@ class FireflyExecutor(SharedExecutor):
                     if (slot == temporary_core and name not in temporary_items
                             or name == XUEYI_SAW and temporary_core and slot != temporary_core):
                         continue
-                    if pair and name == "杀红眼" and board.needs_survival_gear:
+                    if pair and name in ("杀红眼", "斩首行动") and board.needs_survival_gear:
                         continue
                     if (bag, name, slot.point) in rejected or name in SURVIVAL_GEAR and not survival_recipient(board, slot, name):
                         continue

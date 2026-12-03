@@ -3582,6 +3582,18 @@ def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     assert frame._bag_gear_name(1844, 325) is None
 
 
+def test_supply_beheading_operation_fits_snow_before_the_next_elite():
+    image = CANVAS.copy()
+    with Image.open(Path(__file__).with_name("fixtures") / "firefly_bag_beheading_operation.png") as icon:
+        image.paste(icon, (1844 - 35, 325 - 35))
+    frame = Frame(image, ())
+    assert frame._bag_gear_name(1844, 325) == "斩首行动"
+    snow = slot("front", 1, replace(CORE, name="雪衣", stars=1, equipment=1))
+    team = board(snow, stage="3-4", used=1, capacity=1, lineup=policy.LINEUP, firefly_full_set=True)
+    assert policy.xueyi_handoff_items(team, snow, ("杀红眼",), ("斩首行动", "火力风暴潮")) == ("火力风暴潮", "斩首行动")
+    assert policy.RECIPES[frozenset(("以太钻头", "和平手枪"))] == "斩首行动"
+
+
 def test_magenta_bag_item_is_a_finished_rifle_only_with_its_icon():
     image = CANVAS.copy()
     with Image.open(Path(__file__).with_name("fixtures") / "firefly_bag_rifle.png") as tile:

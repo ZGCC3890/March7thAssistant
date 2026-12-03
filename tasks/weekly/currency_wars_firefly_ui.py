@@ -737,7 +737,7 @@ class Frame(common.Frame):
             return name
         mark = self.crop((x-24, y-24, x+24, y+24))
         extended = common.equipment_name(mark, a820=True)
-        return extended if extended in ("动能激发剑", "永动机") else None
+        return extended if extended in ("动能激发剑", "永动机", "斩首行动") else None
 
     def _survival_icon(self, x, y):
         tile = self.crop((x-35, y-35, x+35, y+35))
