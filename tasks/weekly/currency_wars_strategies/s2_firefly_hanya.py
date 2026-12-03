@@ -1365,8 +1365,9 @@ ITEM_PRIORITIES = ("反重力皮靴", "光速螺旋桨", "火力风暴潮", "轮
 
 def _eight_ready(board: Board) -> bool:
     names = {s.unit.name for s in board.slots if s.occupied and not s.blocked and s.unit}
-    return (board.core in names and len(names & FIREFLY_BREAK) >= 4
-            and bool(names & board.sustain) and bool(names & {"寒鸦", "翡翠", "千冶·刃"}))
+    return (board.core in names and len(names & FIREFLY_BREAK) >= 4 and bool(names & board.sustain)
+            and bool(names & {"寒鸦", "翡翠", "千冶·刃"})
+            and (board.used >= 8 or board.used + _open_field_count(board) >= 8))
 
 
 def can_expand(board: Board, price: int | None) -> bool:
@@ -2580,13 +2581,14 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             continue
         base_cost = SUPPLY_COST.get(name) if board.core == "流萤" and name in {"流萤", "雪衣"} else COSTS.get(name)
         expected = base_cost * 3 if base_cost is not None and offer.stars == 2 else base_cost
-        emergency_support = (name == "椒丘" and board.core == "流萤" and plane >= 2 and (board.level or 0) >= 7
-                             and board.hp is not None and 0 < board.hp < 2 * board.recent_loss
-                             and board.used < board.capacity and len(field & FIREFLY_BREAK) >= 4
-                             and bool(field & board.sustain) and board.core in field and open_bench
-                             and not _owned(board, name) and name not in board.sold_transition
-                             and any(s.zone == "front" and not s.blocked and not s.occupied for s in board.slots)
-                             and not _open_field_count(board))
+        front_support = (name == "椒丘" and board.core == "流萤" and plane >= 2 and (board.level or 0) >= 7
+                         and (board.hp is not None and 0 < board.hp < 2 * board.recent_loss
+                              or board.level >= 8 and board.gold - offer.cost >= 50)
+                         and board.used < board.capacity and len(field & FIREFLY_BREAK) >= 4
+                         and bool(field & board.sustain) and board.core in field and open_bench
+                         and not _owned(board, name) and name not in board.sold_transition
+                         and any(s.zone == "front" and not s.blocked and not s.occupied for s in board.slots)
+                         and not _open_field_count(board))
         dance_support = (name == "黑天鹅" and offer.cost == 1 and board.core == "流萤" and plane >= 2
                          and board.used < board.capacity and {"花火", "大丽花", "流萤"} <= field
                          and bool(field & board.sustain) and len(field & FIREFLY_BREAK) >= 4
@@ -2594,7 +2596,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
                          and name not in board.sold_transition and open_bench and not _open_field_count(board)
                          and any(s.zone == "back" and not s.occupied and not s.blocked for s in board.slots))
         if (board.core == "流萤" and name not in board.sustain and name not in lineup.preferences
-                and not (emergency_support or dance_support) and (has_four_breakers(board) or name in board.sold_transition)):
+                and not (front_support or dance_support) and (has_four_breakers(board) or name in board.sold_transition)):
             skip(offer, "四击破已齐或本节点已卖出这张过渡牌")
             continue
         if name in SPECIAL:
@@ -2607,7 +2609,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             skip(offer, "金币不足")
             continue
         copies = _owned(board, name)
-        if emergency_support or dance_support:
+        if front_support or dance_support:
             choices.append((48, False, -offer.cost, -offer.column, offer))
             continue
         if board.core == LINEUP.core:

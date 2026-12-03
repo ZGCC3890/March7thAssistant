@@ -2323,6 +2323,24 @@ def test_endangered_four_break_team_can_field_a_natural_vulnerability_support():
     assert policy.shop_purchase(recruited, (offer,)) is None
 
 
+def test_seven_out_of_eight_fields_a_front_support_before_saving_for_nine():
+    field = (slot("front", 0, replace(CORE, name="流萤")), slot("front", 1, SPARKLE),
+             slot("front", 2, replace(CER, name="大丽花", front=True)), slot("front", 3),
+             *(slot("back", i, replace(BAILU, name=n)) for i, n in enumerate(("风堇", "乱破", "忘归人", "寒鸦"))))
+    seats = (slot("bench", 0), slot("bench", 1), slot("back", 4))
+    b = board(*field, *seats, stage="3-1", level=8, used=7, capacity=8, hp=64,
+              exp=(4, 72), gold=120, lineup=policy.LINEUP)
+    offer = policy.Offer("椒丘", 3, (0, 0), 0, front=True)
+    assert not policy.should_buy_exp(b, 4)
+    assert policy.should_refresh(b, 2, 0, experience_price=4)
+    assert policy.shop_purchase(replace(b, gold=53), (offer,)) == offer
+    assert policy.shop_purchase(replace(b, gold=52), (offer,)) is None
+    helper = slot("bench", 2, replace(CORE, name="椒丘", output=True))
+    with_eight = replace(b, slots=b.slots + (helper,))
+    assert policy.shop_purchase(with_eight, (offer,)) is None
+    assert policy.should_buy_exp(with_eight, 4)
+
+
 @pytest.mark.parametrize("stage,capacity,exp,expected", [
     ("2-7", 7, (26, 52), 7), ("2-7", 8, (0, 64), None),
     ("3-1", 7, (26, 52), None), ("2-7", 7, (0, 52), None),
