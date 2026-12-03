@@ -2434,6 +2434,32 @@ def test_resume_after_hanya_purchase_keeps_damage_across_supply(tmp_path):
     assert not resumed.review_budget_path.exists() and resumed.last_combat_damage is None
 
 
+def test_large_gold_orb_below_route_counts_once(monkeypatch):
+    image = CANVAS.copy()
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((1482, 215, 1570, 301), fill=(249, 187, 43))
+    frame = Frame(image, ())
+    monkeypatch.setattr(frame, "_reward_orbs_in", lambda _: ((1517, 261), (1537, 252), (1320, 310)))
+    assert frame.top_gold_orbs() == ()
+    assert len(frame.large_gold_orbs) == 1
+    assert frame.reward_orbs() == (*frame.large_gold_orbs, (1320, 310))
+
+
+def test_final_board_retries_deferred_gold_once_when_bench_has_room(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    frame = page(Page.BOARD, stage="3-7", large_gold_orbs=((1526, 260),))
+    monkeypatch.setattr(frame, "bench_slots", lambda: (slot("bench", 0),))
+    war.deferred_operations.add(("3-7", "晶矿"))
+    after = page(Page.BOARD, stage="3-7")
+    collect = Mock(return_value=(after, True))
+    monkeypatch.setattr(war, "_collect_preparation_rewards", collect)
+    assert war._advance_board(frame, Label("出战", (1800, 750))) is after
+    collect.assert_called_once_with(frame)
+    assert ("3-7", "晶矿") not in war.deferred_operations
+    assert ("3-7", "金球复查") in war.deferred_operations
+
+
 def test_same_node_and_health_without_matching_team_do_not_restore_budget():
     roster = [[False, "流萤", 3], [False, "风堇", 2], [False, "大丽花", 2]]
     position = ["normal", "3-4", 9, [6, 84], 85, 25, roster]

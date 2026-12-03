@@ -374,14 +374,18 @@ class Frame(common.Frame):
         return tuple(offers)
 
     def reward_orbs(self) -> tuple[Point, ...]:
-        top = self.top_gold_orbs()
+        gold = self.large_gold_orbs
         lower = self._reward_orbs_in((1275, 202, 1624, 465))
-        return top + tuple(p for p in lower if all((p[0]-x)**2 + (p[1]-y)**2 > 42**2 for x, y in top))
+        return gold + tuple(p for p in lower if all((p[0]-x)**2 + (p[1]-y)**2 > 54**2 for x, y in gold))
 
     def top_gold_orbs(self) -> tuple[Point, ...]:
+        return tuple(p for p in self.large_gold_orbs if p[1] < 230)
+
+    @cached_property
+    def large_gold_orbs(self) -> tuple[Point, ...]:
         # 顶部金矿直径约 80 像素，常有一部分被路线栏盖住。普通的找圆会漏掉被遮的圆弧，
         # 也会把右侧小道具误当奖励。只在棋盘内识别金色实心球及其可见下半部。
-        left, top, right, bottom = 1250, 105, 1570, 278
+        left, top, right, bottom = 1250, 105, 1640, 482
         hsv = cv2.cvtColor(self.crop((left, top, right, bottom)), cv2.COLOR_RGB2HSV)
         mask = cv2.inRange(hsv, (12, 95, 128), (37, 255, 255))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))

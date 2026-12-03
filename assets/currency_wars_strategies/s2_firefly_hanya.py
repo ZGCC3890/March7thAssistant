@@ -3936,7 +3936,8 @@ class FireflyExecutor(SharedExecutor):
                 if found := collectable(f):
                     # 球体会漂移，每次横扫都使用最新的坐标。
                     swept = x, y = found[0]
-                    return (max(1275, x - 86), y), (min(1638, x + 88), y)
+                    start_x = x if swept in f.large_gold_orbs else max(1275, x - 86)
+                    return (start_x, y), (min(1638, x + 88), y)
                 return None
 
             def blocked(f):
@@ -6892,6 +6893,14 @@ class FireflyExecutor(SharedExecutor):
 
     def _advance_board(self, frame, fight):
         stage = frame.stage
+        if (self.lineup and self.lineup.core == "流萤" and (stage, "晶矿") in self.deferred_operations
+                and (stage, "金球复查") not in self.deferred_operations and frame.large_gold_orbs
+                and any(not slot.occupied and not slot.blocked for slot in frame.bench_slots())):
+            self.deferred_operations.add((stage, "金球复查"))
+            self.deferred_operations.discard((stage, "晶矿"))
+            log.info(f"{stage} 出战前仍有大金球且备战席有空，按球心重新收取 {frame.large_gold_orbs}")
+            updated, _ = self._collect_preparation_rewards(frame)
+            return updated
         if self.lineup and self.lineup.core == "流萤" and fight.text == "出战":
             frame, checked = self._read_board(frame)
             if frame.page != Page.BOARD or frame.stage != stage:
