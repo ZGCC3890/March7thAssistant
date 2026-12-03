@@ -1333,6 +1333,12 @@ def experience_reserve(board: Board) -> int | None:
             and board.used == board.capacity and _open_field_count(board)):
         return COSTS[board.core]
     if plane >= 2 and board.level in (6, 7, 8):
+        if (board.level == board.used == board.capacity == 7
+                and (plane >= 3 or any((board.first_boss, board.stage) == bosses[:2]
+                                       for bosses in BOSS_STAGES.values()))
+                and _eight_ready(board)):
+            # 第八人已经到手，首领前把整级预算用于实际出战人数。
+            return 0
         if (board.hp is not None and board.hp <= 35 or one_loss_from_exit(board)
                 or board.level == 6 and _progress(board)[:2] >= (2, 5)):
             return 0
