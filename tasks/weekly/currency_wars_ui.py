@@ -12,11 +12,13 @@ from PIL import Image
 from module.logger import log
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import NON_COMBAT_ADVANCE, S2_EMPLOYEE_ALIASES, Page
-from tasks.weekly.currency_wars_equipment import (
+from tasks.weekly.currency_wars_strategies._equipment import (
     BLUE_DIAMOND, DREAM_EMBLEM, EXTRA_EQUIPMENT, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
     A820_RECIPES, Equipment, ITEMS, RECIPES,
 )
-from tasks.weekly.currency_wars_strategy import A820_COSTS, A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, Offer, Point, Slot
+from tasks.weekly.currency_wars_driver import (
+    A820_COSTS, A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, Offer, Point, Slot,
+)
 
 Area = tuple[int, int, int, int]
 WHOLE = (0, 0, 1920, 1080)

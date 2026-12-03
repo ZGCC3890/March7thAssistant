@@ -26,8 +26,8 @@ from module.ocr import ocr
 from tasks.base import task_steps
 from tasks.daily import daily
 from tasks.game import GameStartupUnavailable
-from tasks.weekly import currency_wars
-from tasks.weekly.currency_wars_strategy import Slot
+from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
+from tasks.weekly.currency_wars_driver import Slot
 from tasks.weekly.currency_wars_ui import BENCH_POINTS, FRONT_Y, Frame, Label, Page
 from utils.pause import RunStopRequested
 from utils.runs import EXIT_FAILED, EXIT_OK, EXIT_STOPPED, STATUS_BLOCKED, STATUS_STOPPED, RunSession, exit_code_of
@@ -402,22 +402,24 @@ def currency_wars_game(runner, monkeypatch):
     )
     cfg.get_value = lambda key, default=None: getattr(cfg, key, default)
     monkeypatch.setattr(currency_wars, "cfg", cfg)
-    monkeypatch.setattr(currency_wars, "auto", auto)
+    monkeypatch.setattr(currency_wars.io, "auto", auto)
     monkeypatch.setattr(currency_wars, "time", clock)
+    monkeypatch.setattr(currency_wars.io, "time", currency_wars.time)
     monkeypatch.setattr(currency_wars, "pause_ctl", SimpleNamespace(checkpoint=checkpoint))
+    monkeypatch.setattr(currency_wars.io, "pause_ctl", currency_wars.pause_ctl)
     monkeypatch.setattr(currency_wars, "get_ui_profile", lambda _: SimpleNamespace(name="pc_1080"))
     monkeypatch.setattr(currency_wars, "Base", MagicMock())
     monkeypatch.setattr(currency_wars, "save_error_screenshot", MagicMock(return_value="currencywars.png"))
     monkeypatch.setattr(currency_wars, "TASK_SECONDS", 90)
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_capture", staticmethod(capture))
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_capture", staticmethod(capture))
     def create_task():
-        war = currency_wars.CurrencyWars()
+        war = currency_wars.load_strategy(cfg.currencywars_strategy).RUNNER()
         war._recover_transit = MagicMock(wraps=war._recover_transit)
         state.recover_transit = war._recover_transit
         return war
 
     factory = MagicMock(side_effect=create_task)
-    factory.game_screen_ready = currency_wars.CurrencyWars.game_screen_ready
+    factory.game_screen_ready = currency_wars.StrategyRunner.game_screen_ready
     runner.main.__globals__["CurrencyWars"] = factory
     runner.game.stop.side_effect = lambda detect_loop, *, success=True: (
         sys.exit(EXIT_OK if success else EXIT_FAILED) if detect_loop or not success else None
@@ -593,7 +595,7 @@ def test_currency_wars_entry_recovers_svarog_modification_before_preparation(
     wrong_prices = Frame(episode.image, tuple(
         Label("1", label.point) if label.text == "0" else label for label in episode.labels
     ))
-    task_auto = currency_wars.auto
+    task_auto = currency_wars.io.auto
     click_preparation = task_auto.click_element_with_pos.side_effect
     card_clicks = []
     confirmed = []
@@ -648,7 +650,7 @@ def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
         runner, currency_wars_game, action):
     state = currency_wars_game
     preparation = state.capture_board
-    task_auto = currency_wars.auto
+    task_auto = currency_wars.io.auto
     click_preparation = task_auto.click_element_with_pos.side_effect
     centers = (428, 783, 1137, 1492)
     confirm = (1692, 984)
@@ -731,7 +733,7 @@ def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
 def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recovers(
         runner, currency_wars_game, monkeypatch, action, restores_picture):
     state = currency_wars_game
-    task_auto = currency_wars.auto
+    task_auto = currency_wars.io.auto
     game_click = task_auto.click_element_with_pos.side_effect
     bench = BENCH_POINTS[0]
     front = (745, FRONT_Y)
@@ -774,7 +776,7 @@ def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recov
     recovered = set()
     unattempted = set()
     deployed = []
-    recover_default_board = currency_wars.CurrencyWars._recover_default_board
+    recover_default_board = currency_wars.StrategyRunner._recover_default_board
 
     def recover_board(war, stage, operation, error):
         if operation == "上阵" and isinstance(error, currency_wars.CurrencyWarsActionUnready):
@@ -812,7 +814,7 @@ def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recov
         deployed.append(state.completed)
         return True
 
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_recover_default_board", recover_board)
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_recover_default_board", recover_board)
     monkeypatch.setattr(currency_wars, "TASK_SECONDS", 150)
     state.capture_board = capture_board
     task_auto.click_element_with_pos.side_effect = click
@@ -866,7 +868,7 @@ def test_currency_wars_entry_switches_from_shaking_tea_to_chat(
         Label("回复20小队生命值", (1534, 782)), Label("摇一摇", shake),
     ))
     reward = Frame(image, (Label("领取茶歇奖励", (960, 195)), Label("开启", open_reward)))
-    task_auto = currency_wars.auto
+    task_auto = currency_wars.io.auto
     game_click = task_auto.click_element_with_pos.side_effect
     tea_clicks = []
     chats_finished = set()
@@ -1019,11 +1021,11 @@ def test_currency_wars_entry_stops_when_clear_frames_remain_unidentified(
     state = currency_wars_game
     unknown = Frame(Image.new("RGB", (1920, 1080)), ())
     capture = MagicMock(return_value=unknown)
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_capture", staticmethod(capture))
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_capture", staticmethod(capture))
     screen_module = import_module("module.screen.screen")
     navigation = object.__new__(screen_module.Screen)
     navigation.__init__(Path("assets/config/screens.json"), MagicMock())
-    auto = currency_wars.auto
+    auto = currency_wars.io.auto
     auto.find_element.side_effect = None
     auto.find_element.return_value = None
     monkeypatch.setattr(screen_module, "auto", auto)
@@ -1177,14 +1179,14 @@ def test_currency_wars_records_cloud_paid_time_exhaustion(runner, currency_wars_
     controller.logger = None
     controller.stop_game = MagicMock()
     monkeypatch.setattr(notif, "notify", MagicMock())
-    normal_capture = currency_wars.CurrencyWars._capture
+    normal_capture = currency_wars.StrategyRunner._capture
 
     def capture():
         if state.page == "delayed":
             return controller.take_screenshot()
         return normal_capture()
 
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_capture", staticmethod(capture))
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_capture", staticmethod(capture))
     record = run_currency_wars_cli(runner, action)
 
     assert (record["status"], record["reason"], record["exit_code"]) == (
@@ -1907,7 +1909,7 @@ def test_currency_wars_startup_keeps_the_cloud_session(runner, currency_wars_gam
             monkeypatch.setattr(currency_wars, "TASK_SECONDS", 34)
     if fault == "unavailable_frames":
         capture = MagicMock(side_effect=OSError("截图持续不可用"))
-        monkeypatch.setattr(currency_wars.CurrencyWars, "_capture", staticmethod(capture))
+        monkeypatch.setattr(currency_wars.StrategyRunner, "_capture", staticmethod(capture))
         screen.get_current_screen.side_effect = OSError("截图持续不可用")
     recovered = (*existing_board_faults, "transient_disconnect", "stale_dom", "probe_timeout", "cold_start")
     if action == "currencywarsloop" and fault in recovered:
@@ -2282,12 +2284,12 @@ def test_currency_wars_enters_from_an_existing_game_title(
     state.page = title_page
     clock = currency_wars.time
     screen_module = import_module("module.screen.screen")
-    auto = currency_wars.auto
+    auto = currency_wars.io.auto
     navigator = object.__new__(screen_module.Screen)
     screen_module.Screen.__init__(navigator, Path("assets/config/screens.json"), MagicMock())
     navigator.current_screen = title_page
     navigator.recover_current_screen = MagicMock()
-    capture = currency_wars.CurrencyWars._capture
+    capture = currency_wars.StrategyRunner._capture
     unknown = Frame(Image.new("RGB", (1920, 1080)), ())
 
     def capture_title():
@@ -2324,7 +2326,7 @@ def test_currency_wars_enters_from_an_existing_game_title(
         None if isinstance(target, str) else find_point(target, *args, **kwargs)
     )
     monkeypatch.setattr(navigator, "_find_image", find_image)
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_capture", staticmethod(capture_title))
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_capture", staticmethod(capture_title))
     monkeypatch.setattr(currency_wars, "screen", navigator)
     monkeypatch.setattr(game, "screen", navigator)
     monkeypatch.setattr(screen_module, "auto", auto)
@@ -2399,7 +2401,7 @@ def test_currency_wars_background_waits_for_the_existing_game_window(
     handler._pause = control
     handler.window_problem = lambda: None if window_ready() else background_input.WINDOW_MISSING
     handler.wait_for_window = MagicMock(wraps=handler.wait_for_window)
-    auto = currency_wars.auto
+    auto = currency_wars.io.auto
     auto.input_handler = handler
     monkeypatch.setattr(game, "auto", auto)
     runner.game.start.side_effect = game.start
@@ -2453,7 +2455,7 @@ def bind_currency_wars_local_startup(runner, state, monkeypatch, action):
     control = SimpleNamespace(checkpoint=checkpoint, check_stop=checkpoint)
     monkeypatch.setattr(game, "pause_ctl", control)
     monkeypatch.setattr(local, "pause_ctl", control, raising=False)
-    monkeypatch.setattr(game, "auto", currency_wars.auto)
+    monkeypatch.setattr(game, "auto", currency_wars.io.auto)
     controller = MagicMock(launch_method="direct", launched_new_process=True)
     controller.is_game_running.return_value = True
     controller.switch_to_game.return_value = True
@@ -2550,7 +2552,7 @@ def test_currency_wars_startup_uses_local_restart_to_apply_resolution(
     state = currency_wars_game
     game, controller = bind_currency_wars_local_startup(runner, state, monkeypatch, action)
     game.cfg.start_game_timeout = 2
-    currency_wars.auto.input_handler.is_background = action == "currencywarsloop"
+    currency_wars.io.auto.input_handler.is_background = action == "currencywarsloop"
     game_path = tmp_path / "StarRail.exe"
     if outcome != "missing_path":
         game_path.touch()
@@ -2620,15 +2622,15 @@ def test_currency_wars_startup_uses_local_restart_to_apply_resolution(
     if applied:
         assert record["status"] == (STATUS_STOPPED if action == "currencywarsloop" else "success"), record
         assert state.completed == 1
-        currency_wars.auto.click_element.assert_called_once_with("./assets/images/screen/click_enter.png", "image", 0.9)
+        currency_wars.io.auto.click_element.assert_called_once_with("./assets/images/screen/click_enter.png", "image", 0.9)
         if outcome == "detected_path":
             process.assert_called_once_with(123)
             game.cfg.set_value.assert_called_once_with("game_path", str(game_path))
     else:
         assert state.clicks == []
         state.factory.assert_not_called()
-        currency_wars.auto.click_element.assert_not_called()
-        currency_wars.auto.press_mouse.assert_not_called()
+        currency_wars.io.auto.click_element.assert_not_called()
+        currency_wars.io.auto.press_mouse.assert_not_called()
         assert (record["status"], record["reason"]) == ("failed", "game_startup_unavailable")
         assert {
             "still_wrong": "2560x1440",
@@ -2654,8 +2656,8 @@ def test_currency_wars_startup_recovers_from_confirmed_outdated_client(
     game, controller = bind_currency_wars_local_startup(runner, state, monkeypatch, action)
     game.cfg.start_game_timeout = 1
     game.cfg.update_via_launcher = outcome != "disabled"
-    auto = currency_wars.auto
-    capture = currency_wars.CurrencyWars._capture
+    auto = currency_wars.io.auto
+    capture = currency_wars.StrategyRunner._capture
     empty = Frame(Image.new("RGB", (1920, 1080)), ())
 
     def capture_startup():
@@ -2663,7 +2665,7 @@ def test_currency_wars_startup_recovers_from_confirmed_outdated_client(
             return capture()
         return empty
 
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_capture", staticmethod(capture_startup))
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_capture", staticmethod(capture_startup))
     title_visible = outcome == "title_template_visible"
     screen = MagicMock()
 
@@ -2752,7 +2754,7 @@ def test_currency_wars_startup_uses_saved_credentials_only_on_a_confirmed_login_
     state.page = "native_login"
     game, controller = bind_currency_wars_local_startup(runner, state, monkeypatch, action)
     game.cfg.start_game_timeout = .5
-    auto = currency_wars.auto
+    auto = currency_wars.io.auto
     clock = currency_wars.time
     screen_module = import_module("module.screen.screen")
     monkeypatch.setattr(screen_module, "auto", auto)
@@ -2760,9 +2762,9 @@ def test_currency_wars_startup_uses_saved_credentials_only_on_a_confirmed_login_
     navigator = object.__new__(screen_module.Screen)
     screen_module.Screen.__init__(navigator, Path("assets/config/screens.json"), MagicMock())
     monkeypatch.setattr(game, "screen", navigator)
-    original_capture = currency_wars.CurrencyWars._capture
+    original_capture = currency_wars.StrategyRunner._capture
     unrecognized_page = Frame(Image.new("RGB", (1920, 1080)), ())
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_capture", staticmethod(
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_capture", staticmethod(
         lambda: unrecognized_page if state.page == "native_login" else original_capture()
     ))
     templates = {
@@ -3045,6 +3047,7 @@ def test_currency_wars_stop_during_cdp_drag_releases_at_the_current_position(
     stop_control._enabled = True
     stop_control._resume_event.set()
     monkeypatch.setattr(currency_wars, "pause_ctl", stop_control)
+    monkeypatch.setattr(currency_wars.io, "pause_ctl", currency_wars.pause_ctl)
     monkeypatch.setattr(cdp_input, "pause_ctl", stop_control)
     if action == "currencywarstemp":
         state.page = "board"
@@ -3064,8 +3067,8 @@ def test_currency_wars_stop_during_cdp_drag_releases_at_the_current_position(
     automation.screenshot_scale_factor = 1
     automation.take_screenshot = MagicMock(return_value=True)
     automation.mouse_drag = backend.mouse_drag
-    currency_wars.auto.drag_mouse.side_effect = automation.drag_mouse
-    monkeypatch.setattr(currency_wars.CurrencyWars, "_prepare", lambda self, frame: self._drag(frame, (750, 400), (900, 400)))
+    currency_wars.io.auto.drag_mouse.side_effect = automation.drag_mouse
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_prepare", lambda self, frame: self._drag(frame, (750, 400), (900, 400)))
 
     record = run_currency_wars_cli(runner, action)
 

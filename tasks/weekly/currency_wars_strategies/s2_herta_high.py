@@ -8,6 +8,7 @@ from itertools import count
 import re
 from typing import NamedTuple, TypeVar
 
+from tasks.weekly.currency_wars_strategies._workflow import AUTONOMOUS_DIALOGS, StrategyRunner
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, BASIC, INTEREST_CAP, NON_COMBAT_ADVANCE, S2_EMPLOYEE_ALIASES, S2_RECIPES, SPECIAL,
     AdvanceBoardAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
@@ -24,6 +25,8 @@ from tasks.weekly.currency_wars_driver import (
 )
 
 
+DISPLAY_NAME = "连击大黑塔"
+ORDER = 35
 HIGH_HERTA = "s2_herta_high"
 CORE = "大黑塔"
 OPENING_FRONT = (CORE, "花火", "星期日", BACK_LEAD)
@@ -2405,3 +2408,26 @@ class HertaAutonomousStrategy:
                                 f"出售{_slot_text(sale)}", "为上位成员腾位并继承装备" if successor else "卖出最低保留顺位候补")
         reason = "备战席已满，未确认可以安全出售的候补角色"
         return trace.choose(OverflowAbortAction(reason), "中止腾位", reason)
+
+
+
+
+class HertaRunner(StrategyRunner):
+    def _play_step(self, frame):
+        if self.autonomous_strategy is not None:
+            page = frame.page
+            if page in AUTONOMOUS_DIALOGS or page in (Page.BOARD, Page.BENCH_FULL, Page.HALO):
+                self.tea_menu_fallback = None
+            if page == Page.BOARD:
+                return self._run_autonomous_prepare(frame)
+            if page == Page.BENCH_FULL:
+                return self._run_autonomous_overflow(frame)
+            if page == Page.HALO:
+                return self._run_autonomous_halo(frame)
+            if page in AUTONOMOUS_DIALOGS:
+                return self._run_autonomous_dialog(frame)
+        return super()._play_step(frame)
+
+
+RUNNER = HertaRunner
+AUTONOMOUS_STRATEGY = HertaAutonomousStrategy

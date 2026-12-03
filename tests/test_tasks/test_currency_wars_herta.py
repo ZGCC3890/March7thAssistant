@@ -10,13 +10,16 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from tasks.weekly import currency_wars as runtime
+from tasks.weekly.currency_wars_strategies import _workflow as runtime
 from tasks.weekly import currency_wars_driver as cw
-from tasks.weekly import currency_wars_herta as herta
 from tasks.weekly import currency_wars_ui as ui
-from tasks.weekly.currency_wars import CurrencyWars, CurrencyWarsActionUnready, CurrencyWarsPageBlocked
+from tasks.weekly.currency_wars_io import CurrencyWarsActionUnready
+from tasks.weekly.currency_wars_strategies._workflow import CurrencyWarsPageBlocked
 from tasks.weekly.currency_wars_catalog import load_strategy
-from tasks.weekly.currency_wars_herta import HIGH_HERTA
+
+HIGH_HERTA = "s2_herta_high"
+herta = load_strategy(HIGH_HERTA)
+CurrencyWars = herta.RUNNER
 
 POLICY = herta.HertaAutonomousStrategy()
 
@@ -106,7 +109,7 @@ def test_herta_strategy_keeps_pure_driver_boundary():
     imported = {n.module for n in ast.walk(source) if isinstance(n, ast.ImportFrom)}
     imported |= {alias.name for n in ast.walk(source) if isinstance(n, ast.Import) for alias in n.names}
     assert "tasks.weekly.currency_wars_driver" in imported
-    assert imported - {"tasks.weekly.currency_wars_driver"} <= sys.stdlib_module_names
+    assert imported - {"tasks.weekly.currency_wars_driver", "tasks.weekly.currency_wars_strategies._workflow"} <= sys.stdlib_module_names
     assert load_strategy(HIGH_HERTA).AUTONOMOUS_STRATEGY().cores == ("大黑塔",)
 
 
@@ -188,7 +191,7 @@ def test_capture_sets_s2_features_independently_of_a820(strategy_id, mode, s2_fe
     task = CurrencyWars()
     task.configured_strategy = strategy_id
     selected = task._set_strategy_for_mode(mode)
-    monkeypatch.setattr(runtime, "auto", SimpleNamespace(
+    monkeypatch.setattr(runtime.io, "auto", SimpleNamespace(
         take_screenshot=lambda: True, perform_ocr=lambda **_: None, screenshot=Image.new("RGB", (1920, 1080)),
         ocr_result=(),
     ))
@@ -1619,6 +1622,7 @@ def _slow_observations(monkeypatch, task, delay):
         return task.frame
 
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=lambda _: None))
+    monkeypatch.setattr(runtime.io, "time", runtime.time)
     monkeypatch.setattr(task, "_observe", observe)
 
 

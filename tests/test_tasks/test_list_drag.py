@@ -180,7 +180,7 @@ def test_memory_first_level_interruption_does_not_open_a_stage(monkeypatch):
 
 @pytest.mark.parametrize("target_on_last_page", [True, False])
 def test_quick_ornament_checks_page_after_final_drag(monkeypatch, target_on_last_page):
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
 
     drag = Mock(return_value=True)
     auto = Mock()
@@ -188,15 +188,16 @@ def test_quick_ornament_checks_page_after_final_drag(monkeypatch, target_on_last
         find_type != "min_distance_text" or (target_on_last_page and drag.call_count == 5)
     )
     auto.find_element.return_value = ((0, 0), (1, 1))
-    monkeypatch.setattr(currency_wars, "auto", auto)
-    monkeypatch.setattr(currency_wars, "drag_list", drag)
+    monkeypatch.setattr(currency_wars.io, "auto", auto)
+    monkeypatch.setattr(currency_wars.io, "drag_list", drag)
     monkeypatch.setattr(currency_wars, "screen", SimpleNamespace(change_to=Mock(), check_screen=Mock(return_value=True)))
     monkeypatch.setattr(currency_wars, "time", SimpleNamespace(sleep=Mock()))
+    monkeypatch.setattr(currency_wars.io, "time", currency_wars.time)
     monkeypatch.setattr(currency_wars, "cfg", SimpleNamespace(
         instance_names={"饰品提取": "坚城不倒"}, build_target_enable=False,
     ))
 
-    task = object.__new__(currency_wars.CurrencyWars)
+    task = object.__new__(currency_wars.StrategyRunner)
     assert task.process_ornament() is target_on_last_page
     assert drag.call_count == 5
     assert sum(call.args[1] == "min_distance_text" for call in auto.click_element.call_args_list) == 6
@@ -206,7 +207,7 @@ def test_quick_ornament_releases_a_held_button_on_stop(monkeypatch):
     from types import MethodType
 
     from module.automation.automation import Automation
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
     from utils.pause import PauseController, RunStopRequested
 
     controller = PauseController()
@@ -225,15 +226,16 @@ def test_quick_ornament_releases_a_held_button_on_stop(monkeypatch):
         return True
 
     auto.mouse_down.side_effect = down
-    monkeypatch.setattr(currency_wars, "auto", auto)
+    monkeypatch.setattr(currency_wars.io, "auto", auto)
     monkeypatch.setattr(currency_wars, "screen", Mock())
     monkeypatch.setattr(currency_wars, "time", SimpleNamespace(sleep=Mock()))
+    monkeypatch.setattr(currency_wars.io, "time", currency_wars.time)
     monkeypatch.setattr(currency_wars, "cfg", SimpleNamespace(
         instance_names={"饰品提取": "坚城不倒"}, build_target_enable=False,
     ))
 
     with pytest.raises(RunStopRequested):
-        currency_wars.CurrencyWars().process_ornament()
+        currency_wars.StrategyRunner().process_ornament()
 
     auto.mouse_down.assert_called_once_with(100, 200)
     auto.input_handler.mouse_up.assert_called_once_with()

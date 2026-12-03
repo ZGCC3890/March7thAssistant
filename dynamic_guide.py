@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """任务内动态攻略读取：打开游戏内攻略面板第一条，识别阵容，构造 Lineup。
 
-供 currency_wars.py 在"进入对局后、开始打之前"调用，实现每局自动选第一条攻略。
-只用传入的 Automation 对象（已提权、已初始化），不新建进程、不冲突。
+由策略在备战时调用，通过货币战争输入和 OCR 接口读取本局攻略。
 """
 import json
 import os
@@ -40,48 +39,40 @@ MIN_MATCHES = 10   # 实测 front_0 瓦尔特=13分/top2=7分，旧阈值15+2倍
 RATIO = 1.5
 
 
-def _click(auto, box, retries=3):
-    # 截图可能被缩放到 1920 宽（4K 下 screenshot_scale_factor < 1），
-    # 点击前须乘回缩放系数，否则点在约一半位置。
-    ox, oy = auto.screenshot_pos[0], auto.screenshot_pos[1]
-    scale = getattr(auto, "screenshot_scale_factor", 1) or 1
-    sb = ((ox + box[0] * scale, oy + box[1] * scale),
-          (ox + box[2] * scale, oy + box[3] * scale))
+def _click(controls, box, retries=3):
     for _ in range(retries):
-        if auto.click_element_with_pos(sb):
+        if controls.click_region(box):
             return True
         time.sleep(0.6)
     return False
 
 
-def _texts(auto):
-    import numpy as np
-    from module.ocr import ocr
-    return [(t, b) for b, (t, c) in (ocr.recognize_multi_lines(np.array(auto.screenshot)) or [])]
+def _texts(observation):
+    return [(text, box) for box, (text, _) in observation.labels]
 
 
-def _dismiss_overlays(auto, logger):
+def _dismiss_overlays(controls, logger):
     """关掉挡在备战页上的一次性弹窗（本局奇遇/节点说明等），否则书本图标点不到。"""
     for _ in range(4):
-        auto.take_screenshot()
-        words = [t for t, _ in _texts(auto)]
+        observation = controls.read_screen()
+        words = [t for t, _ in _texts(observation)]
         if not any("点击空白处继续" in t or "本局奇遇" in t or "节点说明" in t for t in words):
             return True
         # 点画面中央空白处关弹窗（避开按钮/卡片），_click 已处理 4K 缩放
-        _click(auto, (700, 560, 760, 620), retries=1)
+        _click(controls, (700, 560, 760, 620), retries=1)
         import time as _t
         _t.sleep(0.7)
     return False
 
 
-def _read_detail(auto, logger):
+def _read_detail(controls, logger):
     """从当前对局打开攻略面板→第一条详情，返回 (texts, image)。失败返回 (None, None)。"""
-    if not _dismiss_overlays(auto, logger):
+    if not _dismiss_overlays(controls, logger):
         logger.warning("动态攻略：备战页弹窗未关掉，跳过")
         return None, None
     # 先在游戏截图里识别书本图标再点（找不到就不点，避免盲点误操作）。
     # 项目标准做法：click_element 内部 find_element 定位后走统一输入通道，前后台一致。
-    if not auto.click_element("./assets/images/screen/currency_wars/s2_guide_book.png", "image", 0.9,
+    if not controls.click_control("./assets/images/screen/currency_wars/s2_guide_book.png", "image", 0.9,
                               max_retries=3, crop=(1550 / 1920, 20 / 1080, 390 / 1920, 100 / 1080)):
         logger.warning("动态攻略：未找到攻略面板入口（书本图标），跳过")
         return None, None
@@ -89,26 +80,26 @@ def _read_detail(auto, logger):
     texts = []
     for _ in range(5):
         time.sleep(0.6)
-        auto.take_screenshot()
-        texts = _texts(auto)
+        observation = controls.read_screen()
+        texts = _texts(observation)
         if any("热门攻略" in t or "推荐攻略" in t or "攻略" in t for t, _ in texts):
             break
     if not any("热门攻略" in t or "推荐攻略" in t for t, _ in texts):
         logger.warning(f"动态攻略：未识别到攻略列表，跳过。当前文字={[t for t, _ in texts][:12]}")
-        auto.screenshot.save(OUT_DIR / "reread_fail.png")
-        _back_to_battle(auto)
+        observation.image.save(OUT_DIR / "reread_fail.png")
+        _back_to_battle(controls)
         return None, None
     # 对局内面板第二层有「推荐攻略|热门攻略|收藏」，推荐攻略才是按当前阵容动态推荐的列表。
     # 默认通常已选中推荐攻略，但显式点一次以防游戏记住了别的 tab（上层"热门攻略"也含同名，取 y<170 的下层）。
     rec = next((b for t, b in texts if "推荐攻略" in t), None)
     if rec:
-        _click(auto, (rec[0][0] - 5, rec[0][1] - 5, rec[2][0] + 5, rec[2][1] + 5))
+        _click(controls, (rec[0][0] - 5, rec[0][1] - 5, rec[2][0] + 5, rec[2][1] + 5))
         # 等列表真正切换：轮询到带【】的攻略标题出现（推荐条目都带【】）。
         # 只 sleep 固定时间是竞态——切 tab 慢时会点到旧热门攻略的第一条。
         for _ in range(6):
             time.sleep(0.4)
-            auto.take_screenshot()
-            texts = _texts(auto)
+            observation = controls.read_screen()
+            texts = _texts(observation)
             if any(t.startswith("【") and "】" in t for t, _ in texts):
                 break
         logger.debug("动态攻略：已点选下层「推荐攻略」tab")
@@ -120,32 +111,32 @@ def _read_detail(auto, logger):
     if first_box:
         # recognize_multi_lines 的 box 是四个 [x,y] 顶点，不是 (x1,y1,x2,y2)，
         # 必须像 rec 那样逐点解包，否则 first_box[0]-5 会 TypeError。
-        opened = _click(auto, (max(first_box[0][0] - 5, 0), max(first_box[0][1] - 5, 0),
+        opened = _click(controls, (max(first_box[0][0] - 5, 0), max(first_box[0][1] - 5, 0),
                                first_box[2][0] + 5, first_box[2][1] + 5))
     else:
-        opened = _click(auto, FIRST_TITLE)
+        opened = _click(controls, FIRST_TITLE)
     if not opened:
         logger.warning("动态攻略：无法打开第一条攻略，跳过")
-        _back_to_battle(auto)
+        _back_to_battle(controls)
         return None, None
     # 轮询等详情页出现（"攻略详情"或"运营思路"），确保截图是完整详情页
     for _ in range(5):
         time.sleep(0.6)
-        auto.take_screenshot()
-        detail_texts = _texts(auto)
+        observation = controls.read_screen()
+        detail_texts = _texts(observation)
         if any("攻略详情" in t or "运营思路" in t or "阵容详情" in t for t, _ in detail_texts):
-            return detail_texts, auto.screenshot.copy()
+            return detail_texts, observation.image.copy()
     logger.warning("动态攻略：详情页未加载完成，跳过")
-    auto.screenshot.save(OUT_DIR / "reread_detail_fail.png")
-    _back_to_battle(auto)
+    observation.image.save(OUT_DIR / "reread_detail_fail.png")
+    _back_to_battle(controls)
     return None, None
 
 
-def _back_to_battle(auto, texts=None):
+def _back_to_battle(controls, texts=None):
     """从详情/列表返回对局。用「看到备战标志」做成功判据，不靠「面板文字消失」（OCR 单帧会漏字）。"""
     for _ in range(8):
-        auto.take_screenshot()  # 关键：必须重读当前页，不能用调用方的旧截图
-        texts = _texts(auto)
+        observation = controls.read_screen()  # 关键：必须重读当前页，不能用调用方的旧截图
+        texts = _texts(observation)
         words = [t for t, _ in texts]
         # 注意：详情页也有"前台区域/后台区域"（展示阵容），不能用它判对局！
         # 对局专属标志：备战阶段 / 商店 / 购买经验 / 出战，且绝不能有"攻略详情"。
@@ -155,7 +146,7 @@ def _back_to_battle(auto, texts=None):
             return True
         # 详情页和列表页的返回箭头都在右上角同一位置（实测），统一用 BACK_LIST。
         # BACK_DETAIL（左上）是错的——那里只有"货币战争 攻略详情"标题，没有返回键。
-        _click(auto, BACK_LIST, retries=2)
+        _click(controls, BACK_LIST, retries=2)
         time.sleep(0.8)
     return False
 
@@ -225,9 +216,9 @@ def _parse_operation(text):
     return result
 
 
-def read_and_build_lineup(auto, logger, save=True):
+def read_and_build_lineup(controls, logger, save=True):
     """主入口：读第一条攻略→构造 Lineup。返回 (Lineup, info) 或 (None, None)。"""
-    texts, image = _read_detail(auto, logger)
+    texts, image = _read_detail(controls, logger)
     if texts is None:
         return None, None
     try:
@@ -240,8 +231,7 @@ def read_and_build_lineup(auto, logger, save=True):
                 break
             logger.debug(f"动态攻略：头像未加载完(第{attempt+1}次) front={front} back={back}，等待重截")
             time.sleep(0.8)
-            auto.take_screenshot()
-            image = auto.screenshot.copy()
+            image = controls.read_image().copy()
             front, back, details, c_cards = _match_avatars(image)
         title = next((t for t, _ in texts if t.startswith("【") and "】" in t), "")
         title_targets = dict(re.findall(r"(\d+)\s*([\u4e00-\u9fa5]{2,6})", title))
@@ -264,7 +254,7 @@ def read_and_build_lineup(auto, logger, save=True):
             tops = {k: (v[0]["cn"], v[0]["score"]) for k, v in details.items()}
             logger.warning(f"动态攻略：头像配对不完整 front={front} back={back} top1={tops} 图尺寸={image.size}")
             image.save(OUT_DIR / "reread_match_fail.png")
-            _back_to_battle(auto)
+            _back_to_battle(controls)
             return None, None
         op = _parse_operation(operation)
         late_c = front[0]
@@ -278,7 +268,7 @@ def read_and_build_lineup(auto, logger, save=True):
         key_supports = tuple(dict.fromkeys([*op["key_supports"], late_c]))
         stars = tuple((n, 3) for n in dict.fromkeys([*cores, late_c]) if n)
 
-        from tasks.weekly.currency_wars_strategy import Lineup
+        from tasks.weekly.currency_wars_driver import Lineup
         lineup = Lineup(
             cores=cores, front=tuple(front), back=tuple(back), stars=stars,
             compatible_front=frozenset(front),
@@ -303,5 +293,5 @@ def read_and_build_lineup(auto, logger, save=True):
         logger.warning(f"动态攻略读取失败：{type(e).__name__}: {e}")
         lineup = info = None
     finally:
-        _back_to_battle(auto)
+        _back_to_battle(controls)
     return lineup, info

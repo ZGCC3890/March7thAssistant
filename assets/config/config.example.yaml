@@ -246,7 +246,7 @@ currencywars_timestamp: 0 # 上次检测到完成货币战争积分奖励的时�
 currencywars_bonus_enable: false # 在领取积分奖励后自动执行位面饰品快速提取消耗深度沉浸器。true 开启，false 关闭。
 currencywars_fast_mode: false # 是否启用货币战争速通模式，仅在首领节点尝试装备武器。true 开启，false 关闭。
 currencywars_inmatch_guide: false # 启用局内自动推荐攻略阵容。读取游戏内推荐攻略第一条并应用其阵容；读取失败时回退到上方所选的货币战争策略阵容。true 开启，false 关闭。
-currencywars_strategy: default # 策略文件位于 assets/currency_wars_strategies。可在助手设置中选择；配置值为文件名（不含 .py）。
+currencywars_strategy: default # 策略文件位于 tasks/weekly/currency_wars_strategies。可在助手设置中选择；配置值为文件名（不含 .py）。
 currencywars_investment_priority: strategy # 投资环境和投资策略的选择优先级。默认阵容固定图鉴优先。其余阵容的 "strategy" 按阵容策略选，"catalog" 优先未收录项。
 currencywars_remembrance_trailblazer_name: "" # 开拓者在游戏内的实际显示名字，由玩家自定义
 

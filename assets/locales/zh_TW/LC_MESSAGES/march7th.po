@@ -7510,17 +7510,17 @@ msgstr "請更新貨幣戰爭策略"
 msgid "仅在首领节点处理装备"
 msgstr "僅在首領節點處理裝備"
 
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_strategies/s2_anaxa_high.py:47
 msgid "连击那刻夏"
 msgstr "連擊那刻夏"
 
-#: tasks/weekly/currency_wars_strategy.py:62
-msgid "寒鸦流萤（高难）"
-msgstr "寒鴉流螢（高難）"
-
-#: tasks/weekly/currency_wars_strategy.py:62
+#: tasks/weekly/currency_wars_strategies/s2_serval_hanya.py:47
 msgid "寒鸦希露瓦（高难）"
 msgstr "寒鴉希露瓦（高難）"
+
+#: tasks/weekly/currency_wars_strategies/s2_firefly_hanya.py:63
+msgid "流萤击破（高难）"
+msgstr "流螢擊破（高難）"
 
 #: module/game/adb_transport.py:155
 msgid "未找到 adb"
@@ -12918,7 +12918,7 @@ msgstr "功能與設定詳解"
 msgid "按界面位置查找每个页面和设置的说明。"
 msgstr "按介面位置查詢每個頁面和設定的說明。"
 
-#: module/search/setting_text.py:190 tasks/weekly/currency_wars_strategy.py:152
+#: module/search/setting_text.py:190 tasks/weekly/currency_wars_strategies/s2_anaxa_a820.py:18
 msgid "那刻夏（A820）"
 msgstr "那刻夏（A820）"
 
@@ -13408,6 +13408,6 @@ msgstr "雲 App 啟動超時，本次任務已中斷，請在裝置上檢查登�
 msgid "adb_game_client 必须为 cn（国服原生 App）或 cloud（国服云·星穹铁道 App）"
 msgstr "adb_game_client 必須為 cn（國服原生 App）或 cloud（國服雲·星穹鐵道 App）"
 
-#: assets/currency_wars_strategies/s2_herta_high.py:3
+#: tasks/weekly/currency_wars_strategies/s2_herta_high.py:28
 msgid "连击大黑塔"
 msgstr "連擊大黑塔"

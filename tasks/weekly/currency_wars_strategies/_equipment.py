@@ -7,9 +7,11 @@ from tasks.weekly.currency_wars_driver import (
 )
 
 from tasks.weekly.currency_wars_catalog import load_strategy
-from tasks.weekly.currency_wars_strategy import (
-    A820_CRITICAL_HP, A820_GARDEN, A820_GIANTS, COMBO_MEMBERS, _zone_allowed, decision,
+from tasks.weekly.currency_wars_driver import (
+    A820_CRITICAL_HP, A820_GARDEN, A820_GIANTS, COMBO_MEMBERS,
 )
+from tasks.weekly.currency_wars_strategies._formation import _zone_allowed
+from tasks.weekly.currency_wars_catalog import decision
 
 
 A820_EMBLEMS = {
@@ -145,10 +147,3 @@ def equipment_order(board: Board, options: tuple[EquipmentOption, ...], *, inven
         choices.append((marginal, score, option))
     choices.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return tuple(option for _, _, option in choices)
-
-
-
-def __getattr__(name):
-    if name.lstrip("_").startswith("a820_"):
-        return getattr(load_strategy("s2_anaxa_a820"), name)
-    raise AttributeError(name)

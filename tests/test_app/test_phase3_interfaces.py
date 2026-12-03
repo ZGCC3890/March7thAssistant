@@ -207,7 +207,7 @@ def test_task_list_and_header_refresh_repeat_status(window, monkeypatch):
 def test_task_switch_reward_strategy_and_default_control(editable, qtbot):
     from app.content.settings_state import defaults_for
     from module.settings_registry import find_setting
-    from tasks.weekly.currency_wars_strategy import HIGH_ANAXA
+    from tasks.weekly.currency_wars_catalog import HIGH_ANAXA
     window = editable
     tasks = window.taskInterface
     window.stackedWidget.setAnimationEnabled(False)

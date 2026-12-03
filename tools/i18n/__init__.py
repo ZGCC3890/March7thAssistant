@@ -265,10 +265,9 @@ TABLE_SOURCES = [
     ("module/update/version_check.py", (("_CDK_ERROR_MESSAGES", None),)),
     # 任务名常量存中文原文（msgid），显示时才 tr()
     ("utils/tasks.py", (("AVAILABLE_TASKS", None), ("CLI_ONLY_TASKS", None), ("UNSUPPORTED_TASK", None))),
-    (
-        "assets/currency_wars_strategies/s2_herta_high.py",
-        (("DISPLAY_NAME", None),),
-    ),
+    *((f"tasks/weekly/currency_wars_strategies/{key}.py", (("DISPLAY_NAME", None),))
+      for key in ("default", "s2_anaxa_high", "s2_anaxa_a820", "s2_firefly_hanya", "s2_herta_high",
+                  "s2_serval_hanya")),
 ]
 
 # 取值会经 tr() 传入的数据文件（display_name 等展示字段即 msgid）

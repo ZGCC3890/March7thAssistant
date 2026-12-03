@@ -22,7 +22,7 @@ from tasks.weekly.currency_wars_ui import (
     RESULT_BUTTON, RESULT_TITLE, SHOP_ROW, SUPPLY_CENTERS, TEA_RETURN, TREASURY_PROMPT,
     TREASURY_REFRESH, TREASURY_TITLE, WEAPON_BOXES, template,
 )
-from tasks.weekly.currency_wars_strategy import Offer, Point, Slot
+from tasks.weekly.currency_wars_driver import Offer, Point, Slot
 
 
 WEEKLY_TITLE = (55, 302, 260, 364)

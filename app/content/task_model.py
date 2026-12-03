@@ -7,7 +7,9 @@ from module.overview.shortcuts import available_actions
 from module.task_catalog import BY_ID, PAGE_ACTIONS, TASKS, estimate, status
 from module.settings_registry import SETTINGS
 from tasks.weekly.currency_wars_catalog import available_choice
-from tasks.weekly.currency_wars_strategy import DEFAULT_STRATEGY, HIGH_ANAXA, PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES
+from tasks.weekly.currency_wars_catalog import (
+    DEFAULT_STRATEGY, HIGH_ANAXA, PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES,
+)
 from .settings_state import config_events
 from .visibility import setting_visible
 

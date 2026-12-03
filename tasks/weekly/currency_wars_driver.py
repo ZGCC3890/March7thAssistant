@@ -750,3 +750,73 @@ class AutonomousStrategy(Protocol):
     def decide_halo_target(self, state: HaloTargetSnapshot) -> HaloTargetAction: ...
     def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction: ...
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction: ...
+
+
+A820_LOW_HP = 50
+A820_CRITICAL_HP = 35
+INTEREST_STEP = 10
+A820_INTEREST_CAPS = {"利息上调": 100, "开源节流": 90}
+A820_ENVIRONMENT_SCORES = {
+    "梦境交织邀请": 78, "连击概念股": 73, "红钻贵族": 70, "火药味": 66,
+    "蓝钻贵族": 58, "进化算法": 64, "人身意外险": 62, "增发货币": 57,
+    "光环采购": 60, "提前登场": 49, "策略大师": 52,
+}
+A820_UNSAFE_HALOS = frozenset(("闭关", "意志传承", "替罪羊", "风眼骑士", "共生战衣",
+                             "薪火相传", "炼金术", "枯海行者", "乱披风拳法", "救世主"))
+COSTS = {CORE: 1, "刻律德菈": 1, "火花": 1, "瓦尔特": 1, "灵砂": 1,
+         "花火": 2, "星期日": 2, "白露": 2, "知更鸟": 2, "飞霄": 3,
+         "寒鸦": 4, "流萤": 2, "希露瓦": 4}
+A820_COSTS = COSTS | {"景元": 1, "万敌": 2, "赛飞儿": 3, "风堇": 4, "昔涟": 4, "千冶·刃": 4}
+COMBO_SUPPORT = ("刻律德菈", "白露", "寒鸦", "星期日")
+COMBO_MEMBERS = frozenset((*COMBO_SUPPORT, "镜流", "阿格莱雅", CORE))
+A820_GIANTS = frozenset((BACK_LEAD, "花火", "藿藿", "符玄", "缇宝"))
+A820_GARDEN = frozenset((CORE, EVERNIGHT, "海瑟音", "万敌", "赛飞儿", "风堇", "阿格莱雅"))
+A820_GARDEN_GAIN = 34
+A820_GARDEN_RESERVES = frozenset(("万敌", "赛飞儿"))
+A820_GARDEN_COMPANIONS = {
+    "努努斯": CORE, "车厘比斯": "风堇", "胶糖卷": EVERNIGHT, "咕噜鱼儿": "海瑟音",
+    "蜜果羹": "万敌", "猫咪神偷": "赛飞儿", "燕麦粥": "阿格莱雅",
+}
+A820_LATE_RECRUITS = {"风堇": (True, True), "寒鸦": (False, True),
+                      "昔涟": (True, False), "千冶·刃": (True, True)}
+A820_ENDGAME = frozenset((CORE, BACK_LEAD, "花火", "星期日", "知更鸟", *A820_LATE_RECRUITS))
+A820_GUIDE_COMBO = frozenset((CORE, BACK_LEAD, "星期日", "白露", "寒鸦"))
+A820_LATE_TRANSITIONS = {"风堇": ("万敌", "长夜月"), "寒鸦": ("白露",),
+                         "昔涟": ("知更鸟·晴歌", "赛飞儿"), "千冶·刃": ("知更鸟·晴歌", "赛飞儿")}
+A820_EARLY_FRONT_DAMAGE = frozenset({
+    "火花", "长夜月", CORE, "波提欧", "桂乃芬", "景元", "托帕&账账", "瓦尔特",
+    "绯英", "海瑟音", "万敌", "大黑塔", "流萤", "云璃", "银狼LV.999", "遐蝶", "飞霄", "椒丘", "镜流",
+})
+A820_SEATING = (
+    ((CORE, BACK_LEAD, "星期日", "花火"), ("白露",)),
+    ((CORE, "知更鸟", "花火", "星期日"), (BACK_LEAD, "白露", "知更鸟·晴歌")),
+    ((CORE, "花火", "知更鸟", "昔涟"), (BACK_LEAD, "寒鸦", "星期日", "风堇", "千冶·刃")),
+)
+FRONT_SUPPORT = ("星期日", "花火", "知更鸟")
+REAR_SUPPORT = (*COMBO_SUPPORT, "缇宝", "符玄", "藿藿", "镜流", "砂金", "千冶·刃")
+EQUIPMENT_SPREAD_HP = 80
+
+
+def _progress(board: Board) -> tuple[int, int, bool]:
+    plane, _, node = (board.stage or "1-1").partition("-")
+    return int(plane), int(node), board.stage is not None and board.stage == board.final_node
+
+
+def interest_tier(gold: int, cap: int = INTEREST_CAP) -> int:
+    return min(gold // INTEREST_STEP * INTEREST_STEP, cap)
+
+
+def _owned(board: Board, name: str) -> tuple[Slot, ...]:
+    return tuple(slot for slot in board.slots if slot.occupied and not slot.blocked
+                 and slot.unit and slot.unit.name == name)
+
+
+def _merge_ready(copies: tuple[Slot, ...]) -> bool:
+    # 游戏在收到第三张一星牌时自动合成，也会连锁合成已有的二星牌。
+    return sum(slot.unit.stars == 1 for slot in copies) >= 2
+
+
+def _copies_short(board: Board, name: str, stars: int) -> int:
+    """离目标星级还差几张一星卡：二星要三张，三星要九张。"""
+    owned = sum(3 ** ((slot.unit.stars or 1) - 1) for slot in _owned(board, name))
+    return max(0, 3 ** (stars - 1) - owned)

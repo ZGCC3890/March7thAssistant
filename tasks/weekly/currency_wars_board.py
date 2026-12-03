@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 from dataclasses import dataclass, replace
-from tasks.weekly.currency_wars_strategy import (
-    Board as UpstreamBoard, _copies_short, _empty, _guards_front, _merge_ready, _owned, _progress,
-    BACK_LEAD, COMBO_SUPPORT, CORE, COSTS, EVERNIGHT, FRONT_SUPPORT, HEALERS, HIGH_HEALERS,
-    HIGH_SUSTAIN, Lineup, Move, Offer, Point, REAR_SUPPORT, SPECIAL, SUSTAIN, Slot, Unit, Zone,
+from tasks.weekly.currency_wars_driver import (
+    BACK_LEAD, Board as UpstreamBoard, COMBO_SUPPORT, CORE, COSTS, EVERNIGHT, FRONT_SUPPORT, HEALERS,
+    HIGH_HEALERS, HIGH_SUSTAIN, Lineup, Move, Offer, Point, REAR_SUPPORT, SPECIAL, SUSTAIN, Slot, Unit,
+    Zone, _copies_short, _merge_ready, _owned, _progress,
 )
-from tasks.weekly.currency_wars_equipment import DEFENSE, Equipment, EquipmentOption, OPENING, SPEED
+from tasks.weekly.currency_wars_strategies._formation import _empty, _guards_front
+from tasks.weekly.currency_wars_strategies._equipment import DEFENSE, Equipment, EquipmentOption, OPENING, SPEED
 
 
 # 只校验已核对的固定价格。其它角色和可变价格以当前商店的显示为准。
