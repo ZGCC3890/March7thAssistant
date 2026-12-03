@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from module.logger import log
+from tasks.weekly.currency_wars_io import CurrencyWarsIO
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import NON_COMBAT_ADVANCE, S2_EMPLOYEE_ALIASES, Page
 from tasks.weekly.currency_wars_strategies._equipment import (
@@ -377,19 +378,12 @@ class Frame:
         matches = {label.text for label in self.texts(area) if re.fullmatch(pattern, label.text, re.IGNORECASE)}
         return next(iter(matches)) if len(matches) == 1 else None
 
-    def read_local(self, area: Area, *, recognition_only=False) -> str | None:
-        from module.ocr import ocr
+    normalize_local_text = staticmethod(normalized)
 
+    def read_local(self, area: Area, *, recognition_only=False) -> str | None:
         try:
-            crop = cv2.resize(self.crop(area), None, fx=2, fy=2)
-            if recognition_only:
-                rows = ocr.recognize_multi_lines(crop, recognition_only=True)
-                if not rows or len(rows) != 1:
-                    return None
-                value, confidence = rows[0][1]
-                return normalized(value) if confidence >= 0.72 else None
-            result = ocr.recognize_single_line(crop)
-            return normalized(result[0]) if result and result[1] >= 0.55 else None
+            value = CurrencyWarsIO.read_region_text(self.crop(area), recognition_only=recognition_only)
+            return self.normalize_local_text(value) if value is not None else None
         except Exception as error:
             log.debug(f"货币战争局部文字暂未识别（{area}）：{error}")
             return None
