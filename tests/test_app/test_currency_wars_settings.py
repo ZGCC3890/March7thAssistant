@@ -6,8 +6,8 @@ from module.localization import tr
 import pytest
 from PySide6.QtCore import Qt
 
-from tasks.weekly.currency_wars_herta import HIGH_HERTA
-from tasks.weekly.currency_wars_strategy import (
+from tasks.weekly.currency_wars_catalog import HIGH_HERTA
+from tasks.weekly.currency_wars_catalog import (
     A820_ANAXA, DEFAULT_STRATEGY, HIGH_ANAXA, HIGH_FIREFLY, HIGH_SERVAL, PROMOTION_CAP_DIFFICULTY,
 )
 

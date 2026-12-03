@@ -120,7 +120,7 @@ def test_task_readiness_falls_back_after_an_unavailable_frame(startup, monkeypat
 
 @pytest.mark.parametrize("template_ready", (False, True))
 def test_task_recognition_error_allows_a_confirmed_generic_page(startup, monkeypatch, template_ready):
-    from tasks.weekly.currency_wars import CurrencyWarsUnavailable
+    from tasks.weekly.currency_wars_strategies._workflow import CurrencyWarsUnavailable
 
     game, controller, _ = startup
     controller.switch_to_game.return_value = True
@@ -147,7 +147,7 @@ def test_task_recognition_error_allows_a_confirmed_generic_page(startup, monkeyp
 def test_currency_wars_startup_checks_the_process_after_its_first_frame_fails(startup, monkeypatch, outcome):
     from module.automation import automation, screenshot as screenshot_module
     from module.automation.screenshot import Screenshot
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
     from utils import wait
 
     game, controller, cfg = startup
@@ -195,21 +195,21 @@ def test_currency_wars_startup_checks_the_process_after_its_first_frame_fails(st
     auto.take_screenshot = MethodType(automation.Automation.take_screenshot, auto)
     auto._is_debug_enabled.return_value = False
     monkeypatch.setattr(game, "auto", auto)
-    monkeypatch.setattr(currency_wars, "auto", auto)
+    monkeypatch.setattr(currency_wars.io, "auto", auto)
 
     if outcome == "recovers":
-        game.start_game(screen_ready=currency_wars.CurrencyWars.game_screen_ready)
+        game.start_game(screen_ready=currency_wars.StrategyRunner.game_screen_ready)
         controller.start_game_process.assert_called_once_with()
         auto.perform_ocr.assert_called_once_with(raise_on_error=True)
     elif outcome == "repeated_exit":
         with pytest.raises(game.GameStartupUnavailable, match="游戏进程多次退出") as error:
-            game.start_game(screen_ready=currency_wars.CurrencyWars.game_screen_ready)
+            game.start_game(screen_ready=currency_wars.StrategyRunner.game_screen_ready)
         assert error.value.reason == "game_startup_unavailable"
         assert controller.start_game_process.call_count == 2
         auto.perform_ocr.assert_not_called()
     else:
         with pytest.raises(currency_wars.CurrencyWarsUnavailable, match="截图超时"):
-            game.start_game(screen_ready=currency_wars.CurrencyWars.game_screen_ready)
+            game.start_game(screen_ready=currency_wars.StrategyRunner.game_screen_ready)
         controller.start_game_process.assert_not_called()
         auto.perform_ocr.assert_not_called()
         game.screen.get_current_screen.assert_called_once_with(autotry=False, max_retries=1)
@@ -758,7 +758,8 @@ def test_stop_game_restores_after_process_termination(monkeypatch):
 def test_all_runtime_battle_reads_use_master_gate():
     # 防止之后增加分支时绕过总开关；自动对话的独立配置不属于这里的三项优化。
     paths = ["app/main_window.py", "module/game/cloud.py", "tasks/challenge/__init__.py",
-             "tasks/power/instance.py", "tasks/weekly/currency_wars.py",
+             "tasks/power/instance.py", "tasks/weekly/currency_wars_strategies/_workflow.py",
+             "tasks/weekly/currency_wars_strategies/s2_firefly_hanya.py",
              "tasks/weekly/divergent_universe.py", "tasks/game/__init__.py"]
     for path in paths:
         tree = ast.parse(Path(path).read_text(encoding="utf-8"))

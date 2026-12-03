@@ -470,13 +470,15 @@ def test_user_mouse_motion_retries_before_click_and_carries_motion_back(backend)
 
 
 def test_currency_wars_records_only_gameplay_input_attempted_by_background_backend(backend, monkeypatch):
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
 
     b = backend
-    war = currency_wars.CurrencyWars()
-    monkeypatch.setattr(currency_wars, "auto", SimpleNamespace(input_handler=b.input))
+    war = currency_wars.StrategyRunner()
+    monkeypatch.setattr(currency_wars.io, "auto", SimpleNamespace(input_handler=b.input))
     monkeypatch.setattr(currency_wars, "time", SimpleNamespace(monotonic=lambda: b.clock.now))
+    monkeypatch.setattr(currency_wars.io, "time", currency_wars.time)
     monkeypatch.setattr(currency_wars, "pause_ctl", Mock())
+    monkeypatch.setattr(currency_wars.io, "pause_ctl", currency_wars.pause_ctl)
     mark_sent, mark_operation = Mock(), Mock()
 
     def moved(_point):
@@ -533,13 +535,15 @@ def test_currency_wars_records_only_gameplay_input_attempted_by_background_backe
 
 @pytest.mark.parametrize("rejected", [True, False])
 def test_currency_wars_background_key_records_only_posted_or_uncertain_input(backend, monkeypatch, rejected):
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
 
     b = backend
-    war = currency_wars.CurrencyWars()
-    monkeypatch.setattr(currency_wars, "auto", SimpleNamespace(input_handler=b.input))
+    war = currency_wars.StrategyRunner()
+    monkeypatch.setattr(currency_wars.io, "auto", SimpleNamespace(input_handler=b.input))
     monkeypatch.setattr(currency_wars, "time", SimpleNamespace(monotonic=lambda: b.clock.now))
+    monkeypatch.setattr(currency_wars.io, "time", currency_wars.time)
     monkeypatch.setattr(currency_wars, "pause_ctl", Mock())
+    monkeypatch.setattr(currency_wars.io, "pause_ctl", currency_wars.pause_ctl)
     original_post = b.api.post
     mark_sent, mark_operation = Mock(), Mock()
 

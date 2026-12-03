@@ -22,7 +22,7 @@ from tasks.weekly.currency_wars_ui import (
     RESULT_BUTTON, RESULT_TITLE, SHOP_ROW, SUPPLY_CENTERS, TEA_RETURN, TREASURY_PROMPT,
     TREASURY_REFRESH, TREASURY_TITLE, WEAPON_BOXES, template,
 )
-from tasks.weekly.currency_wars_strategy import Offer, Point, Slot
+from tasks.weekly.currency_wars_driver import Offer, Point, Slot
 
 
 WEEKLY_TITLE = (55, 302, 260, 364)
@@ -101,22 +101,7 @@ class Frame(common.Frame):
             for box, (value, confidence) in results if box is not None and len(box) and confidence >= 0.52
         ))
 
-    def read_local(self, area: Area, *, recognition_only=False) -> str | None:
-        from module.ocr import ocr
-
-        try:
-            crop = cv2.resize(self.crop(area), None, fx=2, fy=2)
-            if recognition_only:
-                rows = ocr.recognize_multi_lines(crop, recognition_only=True)
-                if not rows or len(rows) != 1:
-                    return None
-                value, confidence = rows[0][1]
-                return normalized(value) if confidence >= 0.72 else None
-            result = ocr.recognize_single_line(crop)
-            return normalized(result[0]) if result and result[1] >= 0.55 else None
-        except Exception as error:
-            log.debug(f"货币战争局部文字暂未识别（{area}）：{error}")
-            return None
+    normalize_local_text = staticmethod(normalized)
 
     def number(self, area: Area, upper: int, *, local=False, badge=False) -> int | None:
         pattern = r"\d{1,7}"

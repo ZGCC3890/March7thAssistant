@@ -16,17 +16,18 @@ from tasks.weekly.currency_wars_board import (
     CORE, FIREFLY_SUSTAIN, HIGH_SUSTAIN, Offer, Point, SUSTAIN, Zone, _front_competitor, _guards_front,
     _prefers_back, DEFENSE, OPENING, SPEED, EquipmentOption,
 )
-from tasks.weekly import currency_wars_strategy as upstream_rules, currency_wars_firefly_ui as ui
-from tasks.weekly.currency_wars_strategy import (
-    DEFAULT_STRATEGY, EQUIPMENT_SPREAD_HP, HIGH_FIREFLY, LEGACY_STRATEGIES, PROMOTION_CAP_DIFFICULTY,
-    STRATEGY_NAMES, resolve_strategy,
+from tasks.weekly import currency_wars_firefly_ui as ui
+from tasks.weekly.currency_wars_catalog import (
+    DEFAULT_STRATEGY, HIGH_FIREFLY, LEGACY_STRATEGIES, PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES,
+    resolve_strategy,
 )
+from tasks.weekly.currency_wars_driver import EQUIPMENT_SPREAD_HP
 from logging import DEBUG
 from utils.date import Date
 from module.automation.background_input import GameWindowLost
 from module.notification.notification import NotificationLevel
 from pathlib import Path
-from module.automation import auto
+from secrets import token_hex
 from module.config import cfg
 from datetime import datetime
 from os import environ
@@ -38,10 +39,9 @@ from utils.currency_wars_logs import prune_match_logs
 from utils.paths import logs_dir
 from module.screen import screen
 from module.automation.automation import screenshot_retry_timeout
-from secrets import token_hex
 from tasks.weekly.currency_wars_ui import Page
-from tasks.weekly.currency_wars import (
-    CurrencyWars as SharedExecutor, ACTION_POLL, AUTO_RETRY_SECONDS, BATTLE_RESULT_PAGES,
+from tasks.weekly.currency_wars_strategies._workflow import (
+    StrategyRunner as SharedExecutor, ACTION_POLL, AUTO_RETRY_SECONDS, BATTLE_RESULT_PAGES,
     BATTLE_SECONDS, BOARD_PAGES, BOSS_STAGES, BOX_HOLD, CAPTURE_SECONDS, CurrencyWarsActionUnready,
     CurrencyWarsBenchBlocked, CurrencyWarsDuplicateUnit, CurrencyWarsEquipmentReplan,
     CurrencyWarsError, CurrencyWarsLayoutStalled, CurrencyWarsOpeningBlocked, CurrencyWarsPageBlocked,
@@ -3038,20 +3038,7 @@ class FireflyExecutor(SharedExecutor):
 
     @staticmethod
     def _capture():
-        started = perf_counter()
-        if not auto.take_screenshot():
-            raise CurrencyWarsError("无法获取货币战争的新画面")
-        captured = perf_counter()
-        try:
-            auto.perform_ocr(raise_on_error=True)
-        except Exception as error:
-            raise CurrencyWarsReadTimeout(f"OCR 识别失败：{error}") from error
-        recognized = perf_counter()
-        frame = ui.Frame.from_ocr(auto.screenshot, auto.ocr_result)
-        if frame.dance_overlay:
-            frame.dance_observation = f"截图 {captured - started:.2f} 秒，OCR {recognized - captured:.2f} 秒"
-            log.debug(f"梦境交织共舞{frame.dance_observation}")
-        return frame
+        return SharedExecutor._capture_frame(ui.Frame)
 
     def _observe(self, *, startup=False, until=None):
         def check_time():
@@ -3129,7 +3116,7 @@ class FireflyExecutor(SharedExecutor):
         rest = POINTER_REST[0] / 1920, POINTER_REST[1] / 1080
         try:
             with self._recovery_input_wait():
-                moved = self._dispatch_input(auto.park_mouse, rest)
+                moved = self._move_pointer(rest)
         except CurrencyWarsTerminalError:
             raise
         except Exception as error:
@@ -4299,7 +4286,7 @@ class FireflyExecutor(SharedExecutor):
             nonlocal notice_cleared
             notice_cleared = not f.experience_gain
             for _ in range(purchases):
-                if self._dispatch_input(auto.press_key, "f", mark_sent=mark_sent, before_input=mark_purchase) is False:
+                if self._press_key("f", mark_sent=mark_sent, before_input=mark_purchase) is False:
                     return False
             return True
 
@@ -9018,7 +9005,7 @@ class FireflyExecutor(SharedExecutor):
                             and any(s.unit and s.unit.name in board.sustain for s in board.field))
                 if not verified:
                     def cancel(_, *, mark_sent):
-                        return self._dispatch_input(auto.press_key, "esc", mark_sent=mark_sent)
+                        return self._press_key("esc", mark_sent=mark_sent)
                     return self._action(frame, lambda f: () if f.page == Page.CONFIRM_FIGHT else None,
                                         cancel, lambda f: f.page == Page.BOARD,
                                         "返回棋盘核对生存位", seconds=6, attempts=1)
@@ -9561,7 +9548,7 @@ class FireflyExecutor(SharedExecutor):
 
         def close(f, *target, mark_sent):
             if not target:
-                return self._dispatch_input(auto.press_key, "esc", mark_sent=mark_sent)
+                return self._press_key("esc", mark_sent=mark_sent)
 
             def remember_click():
                 nonlocal closes

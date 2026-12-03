@@ -4,6 +4,7 @@ import sys
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
 sys.path.append(SPECPATH)
+from tools.package_currency_wars import stage_strategies
 from tools.pyinstaller_openssl import OPENSSL_RUNTIME_HOOKS, python_openssl_binaries
 
 binaries = python_openssl_binaries()
@@ -20,9 +21,9 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=[
+        'tasks.weekly.currency_wars_strategies._workflow',
         'tasks.weekly.currency_wars_board',
         'tasks.weekly.currency_wars_firefly_ui',
-        'tasks.weekly.currency_wars_herta',
         'utils.currency_wars_logs',
         'selenium.webdriver.chrome.webdriver',
         'selenium.webdriver.chrome.service',
@@ -123,3 +124,5 @@ coll = COLLECT(
     upx_exclude=[],
     name='March7th Assistant',
 )
+
+stage_strategies(SPECPATH, coll.name)

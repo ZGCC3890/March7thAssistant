@@ -188,7 +188,7 @@ def test_cdp_key_press_reports_dispatch_failure(monkeypatch):
 def test_currency_wars_local_recovery_input_marks_actual_dispatch(monkeypatch, expired):
     from module.automation import local_input
     from module.automation.background_input import input_wait_limit
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
 
     now = [2.0 if expired else 0.0]
     pressed = Mock(side_effect=TimeoutError("输入回执超时"))
@@ -206,8 +206,8 @@ def test_currency_wars_local_recovery_input_marks_actual_dispatch(monkeypatch, e
     monkeypatch.setattr(local_input.pyautogui, "mouseUp", released)
     monkeypatch.setattr(local_input, "time", SimpleNamespace(monotonic=lambda: now[0]))
     backend = local_input.LocalInput(Mock())
-    monkeypatch.setattr(currency_wars, "auto", SimpleNamespace(input_handler=backend))
-    war = currency_wars.CurrencyWars()
+    monkeypatch.setattr(currency_wars.io, "auto", SimpleNamespace(input_handler=backend))
+    war = currency_wars.StrategyRunner()
     mark_sent, mark_operation = Mock(), Mock()
 
     with input_wait_limit(1, deadline=1.0):
@@ -238,7 +238,7 @@ def test_currency_wars_local_recovery_input_marks_actual_dispatch(monkeypatch, e
 def test_currency_wars_cdp_recovery_input_marks_actual_dispatch_after_focus(monkeypatch, expired):
     from module.automation import cdp_input
     from module.automation.background_input import input_wait_limit
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
 
     now = [0.0]
     events = []
@@ -252,8 +252,8 @@ def test_currency_wars_cdp_recovery_input_marks_actual_dispatch_after_focus(monk
 
     monkeypatch.setattr(cdp_input, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
     backend = cdp_input.CdpInput(SimpleNamespace(execute_cdp_cmd=dispatch), Mock())
-    monkeypatch.setattr(currency_wars, "auto", SimpleNamespace(input_handler=backend))
-    war = currency_wars.CurrencyWars()
+    monkeypatch.setattr(currency_wars.io, "auto", SimpleNamespace(input_handler=backend))
+    war = currency_wars.StrategyRunner()
     mark_sent, mark_operation = Mock(), Mock()
     with input_wait_limit(1, deadline=1.0):
         assert war._dispatch_input(backend.press_key, "esc", wait_time=0, mark_sent=mark_sent,
@@ -284,7 +284,7 @@ def test_currency_wars_cdp_click_releases_only_after_mouse_press_attempt(monkeyp
     from module.automation import cdp_input
     from module.automation.background_input import input_wait_limit
     from module.game.cloud import CloudGameController
-    from tasks.weekly import currency_wars
+    from tasks.weekly.currency_wars_strategies import _workflow as currency_wars
 
     events = []
 
@@ -301,8 +301,8 @@ def test_currency_wars_cdp_click_releases_only_after_mouse_press_attempt(monkeyp
     backend = cdp_input.CdpInput(cloud_game, Mock())
     now = 2.0 if failure == "expired" else 0.0
     monkeypatch.setattr(cdp_input, "time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(currency_wars, "auto", SimpleNamespace(input_handler=backend))
-    war = currency_wars.CurrencyWars()
+    monkeypatch.setattr(currency_wars.io, "auto", SimpleNamespace(input_handler=backend))
+    war = currency_wars.StrategyRunner()
     mark_sent, mark_operation = Mock(), Mock()
     attempted = failure in ("lost_receipt", "lost_release_receipt")
     with input_wait_limit(1, deadline=1.0):
