@@ -528,6 +528,19 @@ def test_dance_after_landing_returns_to_choice_before_drag_and_replans(world, mo
     world.auto.drag_element_with_pos.assert_not_called()
 
 
+def test_first_boss_considers_fugues_final_position_when_comparing_sparkle_and_rappa():
+    def card(zone, index, name, front, back):
+        return slot(zone, index, policy.Unit(name, front, back, 1, name in {"流萤", "波提欧", "乱破"}, 0))
+    state = board(card("front", 0, "流萤", True, False), card("front", 1, "波提欧", True, False),
+                  card("front", 2, "大丽花", True, True), card("front", 3, "花火", True, True),
+                  card("back", 0, "白露", False, True), card("back", 1, "忘归人", True, True),
+                  slot("back", 2), card("bench", 0, "乱破", False, True), slot("bench", 1),
+                  stage="1-9", used=6, capacity=6, lineup=policy.LINEUP)
+    final = settle_deployment(state)
+    assert final.front_count == 4
+    assert {"波提欧", "流萤", "大丽花", "忘归人", "白露"} <= {s.unit.name for s in final.field}
+
+
 def test_firefly_final_levels_before_paid_rerolls_then_uses_remaining_gold():
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     fly = policy.Unit("流萤", True, False, 2, True)
