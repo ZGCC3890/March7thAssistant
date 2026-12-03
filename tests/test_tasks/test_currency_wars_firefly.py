@@ -19,8 +19,10 @@ from tasks.weekly import currency_wars_catalog as registry
 from tasks.weekly.currency_wars_catalog import load_strategy
 
 policy = load_strategy("s2_firefly_hanya")
-from tasks.weekly import currency_wars_firefly_ui as ui
-from tasks.weekly.currency_wars_firefly_ui import Frame, Label, Page
+from tasks.weekly import currency_wars_ui as ui
+from tasks.weekly.currency_wars_ui import Label, Page
+
+Frame = policy.Frame
 from utils.pause import RunStopRequested
 
 
@@ -1931,7 +1933,7 @@ def test_firefly_injector_goes_to_an_ally_targeting_support():
 def test_gear_emblems_are_identifiable_and_do_not_fill_the_firefly_damage_slot():
     atlas = ui.template("screen/currency_wars/s2_firefly_equipment.png")
     x = policy.ITEMS.index("追击星徽") * 40
-    assert ui.equipment_name(atlas[:40, x:x + 40]) == "追击星徽"
+    assert policy.equipment_name(atlas[:40, x:x + 40]) == "追击星徽"
     assert not policy.RUNNER._spare_finished_item(None, None, "追击星徽")
     assert policy.RUNNER._spare_finished_item(None, None, "杀红眼")
 
@@ -2433,6 +2435,19 @@ def test_takeover_tracks_observed_losses_only_in_memory(world, monkeypatch, tmp_
     assert not list(tmp_path.iterdir())
 
 
+def test_missing_combat_health_does_not_reuse_the_previous_loss(world):
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.combat_losses.append(6)
+    war.last_combat_health = ("2-1", 80)
+    war._record_combat_health(page(Page.BOARD, stage="2-2", squad_health=None))
+    assert war.combat_losses == [] and war.last_combat_health is None
+    war.combat_losses.append(8)
+    war.frame = page(Page.BOARD, stage="2-2", squad_health=None, active_reward_node=False)
+    war._mark_battle_entry()
+    assert war.combat_losses == [] and war.last_combat_health is None
+
+
 def test_firefly_preparation_error_stops_on_first_attempt(world, monkeypatch):
     war = world.war
     frame = page(Page.BOARD, stage="1-1")
@@ -2483,7 +2498,7 @@ def test_spare_armor_pair_can_shield_bailu_after_her_first_defensive_item():
     assert policy.survival_recipe((((1650, 456), "轮滑鞋"), *pair), b, (fly, bailu)) == ("很硬的甲", *pair)
     assert policy.survival_recipe(pair[:1], b, (bailu,)) is None
     assert not policy.survival_recipient(b, fly, "很硬的甲")
-    choice = policy.EquipmentOption(bailu, ui.Equipment("很硬的甲"), ("痛觉阻断芯片",))
+    choice = policy.EquipmentOption(bailu, policy.Equipment("很硬的甲"), ("痛觉阻断芯片",))
     assert policy.equipment_score(b, choice) > 48
     assert policy.equipment_score(b, replace(choice, worn=("很硬的甲",))) == 0
 
@@ -2974,7 +2989,7 @@ def test_2_7_saw_waits_for_the_last_ally_and_dahlia_to_settle():
               stage="2-7", level=8, used=7, capacity=8, hp=68, lineup=firefly.LINEUP)
     def saw_score(state, name):
         s = next(s for s in state.field if s.unit and s.unit.name == name)
-        return policy.equipment_score(state, task.EquipmentOption(s, ui.Equipment("高周波电锯"), ()))
+        return policy.equipment_score(state, task.EquipmentOption(s, policy.Equipment("高周波电锯"), ()))
     for name, zone in (("寒鸦", "back"), ("大丽花", "back")):
         assert saw_score(b, "大丽花") == saw_score(b, "花火") == 0
         moves = policy.deployment(b)
@@ -3645,8 +3660,7 @@ def test_firefly_reserves_only_missing_parts_from_all_columns(worn, packed, free
     ((1610, 556), (1481, 556)), ((1532, 633), (1360, 633)),
 ])
 def test_synthesis_drops_on_actual_expanded_material_column(rest, held):
-    from tasks.weekly.currency_wars_firefly_ui import synthesis_drop_point
-    assert synthesis_drop_point(rest) == held
+    assert policy.synthesis_drop_point(rest) == held
 
 
 @pytest.mark.parametrize(("extra", "count", "give"), [
@@ -3708,7 +3722,7 @@ def test_privileged_perpetual_motion_reaches_a_deployed_ultimate_user():
     sparkle = slot("front", 1, replace(CORE, name="花火"))
     fugue = slot("back", 1, replace(CORE, name="忘归人"))
     b = board(dahlia, sparkle, fugue, lineup=policy.LINEUP)
-    scores = [policy.equipment_score(b, task.EquipmentOption(s, ui.Equipment("永动机"), ()))
+    scores = [policy.equipment_score(b, task.EquipmentOption(s, policy.Equipment("永动机"), ()))
               for s in (dahlia, sparkle, fugue)]
     assert scores[0] > scores[1] > scores[2] == 0
     assert policy.RECIPES[frozenset(("折叠小刀", "生命之花"))] == "杀红眼"
