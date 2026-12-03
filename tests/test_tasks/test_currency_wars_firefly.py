@@ -257,6 +257,42 @@ def test_firefly_spends_rail_power_on_core_material_and_requires_a_receipt(monke
     assert war._rail_purchase(catalog(19, "轮滑鞋")) is None
 
 
+@pytest.mark.parametrize("before_click", (True, False))
+def test_rail_shop_entry_interrupted_by_node_choice(world, monkeypatch, before_click):
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.pointer_parked_stage = "1-7"
+    ready = page(Page.BOARD, ("打开商店", 550, 282), ("有商品可购买", 452, 352),
+                 stage="1-7", active_reward_node=False, synthesis_buttons=())
+    choice = page(Page.CHOICE, stage="1-7", choice="请选择投资策略")
+    monkeypatch.setattr(war, "_settle_board", lambda frame: frame)
+    monkeypatch.setattr(war, "_collect_preparation_rewards", lambda frame: (frame, True))
+    state = drive(monkeypatch, world, ready, lambda s, _: setattr(s, "frame", choice))
+    if before_click:
+        state.frame = choice
+        assert war._prepare(ready) is choice
+        assert not state.clicks
+        assert ("1-7", "开拓商店查看") not in war.deferred_operations
+    else:
+        with pytest.raises(policy.CurrencyWarsReceiptTimeout, match="未打开开拓商店"):
+            war._prepare(ready)
+        assert state.clicks == [(Page.BOARD, (550, 282))]
+
+
+def test_four_to_five_after_a_loss_requires_an_immediate_fifth_member():
+    fly = replace(CORE, name="流萤", stars=1)
+    fifth = slot("bench", 0, replace(CER, name="忘归人"))
+    early = board(slot("front", 0, fly), slot("front", 1, FILLER),
+                  slot("back", 0, replace(CER, name="三月七")), slot("back", 1, BAILU),
+                  slot("back", 2), fifth, stage="1-4", hp=76, used=4, capacity=4, level=4,
+                  gold=10, exp=(0, 8), recent_loss=8, lineup=policy.LINEUP)
+    assert policy.should_buy_exp(early, 4)
+    assert not policy.should_buy_exp(replace(early, gold=9), 4)
+    assert not policy.should_buy_exp(replace(early, recent_loss=0), 4)
+    assert not policy.should_buy_exp(replace(early, slots=early.slots[:-1]), 4)
+    assert not policy.should_buy_exp(replace(early, level=5), 4)
+
+
 def test_firefly_refreshes_other_columns_and_protects_the_new_best_card(monkeypatch, world):
     war = world.war
     war.lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP

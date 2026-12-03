@@ -510,6 +510,9 @@ def _opening_strength(board: Board, field) -> int:
         bond_score += 30
     if {"仙舟舰队", "开拓银轨"} <= other_bonds:
         bond_score += 20
+    if board.recent_loss > 0 and other_bonds == {"开拓银轨"}:
+        # 单开银轨提供商店。上一战掉血后，有现成的战斗羁绊时先补战力。
+        bond_score -= 30
     # 五骁连携在三人档提高速度、群攻倍率及每次全队增伤。保住可直接上场的第三名。
     if len(names & CLOUD_QUINTET) >= 3:
         bond_score += 42
@@ -1423,7 +1426,10 @@ def observed_shop_level(level, stage, capacity, exp, previous):
 
 def experience_reserve(board: Board) -> int | None:
 
-    plane, _, _ = _progress(board)
+    plane, node, _ = _progress(board)
+    if (plane == 1 and 3 <= node <= 6 and board.level == 4 and board.recent_loss > 0
+            and board.used == board.capacity and _open_field_count(board)):
+        return COSTS[board.core]
     if plane >= 2 and board.level in (6, 7, 8):
         if (board.hp is not None and board.hp <= 35 or one_loss_from_exit(board)
                 or board.level == 6 and _progress(board)[:2] >= (2, 5)):
@@ -7190,13 +7196,14 @@ class FireflyExecutor(SharedExecutor):
                 return frame
         if not reward_node:
             frame, ready = self._collect_preparation_rewards(frame)
-            if not ready:
+            if not ready or frame.page != Page.BOARD or frame.stage != stage:
                 return frame
         if self.lineup and self.lineup.core == "流萤" and (stage, "开拓商店查看") not in self.deferred_operations:
             if self._rail_entry(frame):
                 key = stage, "开拓商店查看"
                 return self._click_to(frame, lambda f: ui.point(self._rail_entry(f)) if f.stage == stage else None,
-                                      lambda f: f.page == Page.RAIL_SHOP and f.stage == stage,
+                                      lambda f: (f.page == Page.RAIL_SHOP and f.stage == stage
+                                                 or f.page == Page.CHOICE and key not in self.deferred_operations),
                                       "未打开开拓商店", seconds=5, attempts=1,
                                       before_click=lambda: self.deferred_operations.add(key))
         refreshes = self.stage_refreshes.get(stage, 0)
@@ -7317,7 +7324,7 @@ class FireflyExecutor(SharedExecutor):
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 log.info(f"{stage} 奖励战出战：{board.used}/{board.capacity}，阵容{'、'.join(sorted(names))}，"
-                         f"伤害羁绊{'、'.join(bonds) or '未成档'}，保留 {board.gold} 金")
+                         f"已激活羁绊{'、'.join(bonds) or '无'}，保留 {board.gold} 金")
                 return self._advance_reward_node(frame)
             if (stage, "部署") not in self.deferred_operations and (stage, "备战腾位") not in self.deferred_operations:
                 spare_healer = self._reserve_sale_candidates(frame, spare_sustain_for_deployment(board))
