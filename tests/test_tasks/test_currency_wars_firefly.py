@@ -541,6 +541,20 @@ def test_first_boss_considers_fugues_final_position_when_comparing_sparkle_and_r
     assert {"波提欧", "流萤", "大丽花", "忘归人", "白露"} <= {s.unit.name for s in final.field}
 
 
+@pytest.mark.parametrize("first_boss,stage,spend", [
+    ("1-9", "2-6", False), ("1-9", "2-7", True), ("1-9", "3-1", True), ("1-6", "2-5", True),
+])
+def test_level_seven_spends_interest_at_second_boss_only_for_an_actual_eighth(first_boss, stage, spend):
+    field = [slot("front", i, replace(CORE, name=n)) for i,n in enumerate(("流萤", "波提欧", "大丽花", "花火"))]
+    field.extend(slot("back", i, replace(BAILU, name=n)) for i,n in enumerate(("风堇", "忘归人", "乱破")))
+    hanya = slot("bench", 0, replace(BAILU, name="寒鸦"))
+    team = board(*field, slot("back", 3), hanya, slot("bench", 1), stage=stage, first_boss=first_boss,
+                 used=7, capacity=7, level=7, exp=(8, 52), gold=44, hp=81, lineup=policy.LINEUP)
+    assert policy.should_buy_exp(team, 4) == spend
+    assert not policy.should_buy_exp(replace(team, gold=43), 4)
+    assert not policy.should_buy_exp(replace(team, slots=tuple(s for s in team.slots if s != hanya)), 4)
+
+
 def test_firefly_final_levels_before_paid_rerolls_then_uses_remaining_gold():
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     fly = policy.Unit("流萤", True, False, 2, True)
