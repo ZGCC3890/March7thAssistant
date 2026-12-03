@@ -695,6 +695,33 @@ def test_firefly_reward_advances_before_shop_exp_or_equipment(world, monkeypatch
     advance.assert_called_once_with(f, reward=True)
 
 
+def test_xueyi_handoff_checks_one_bag_icon_and_waits_for_her_own_gear_slot(monkeypatch, world):
+    snow = slot("front", 1, replace(CORE, name="雪衣", stars=1, equipment=0))
+    team = board(snow, stage="3-4", used=1, capacity=1, lineup=policy.LINEUP, firefly_full_set=True)
+    point, item = (1844, 325), "杀红眼"
+    before = page(Page.BOARD, stage=team.stage, capacity=(1, 1))
+    pending = page(Page.BOARD, stage=team.stage, capacity=(1, 1))
+    after = page(Page.BOARD, stage=team.stage, capacity=(1, 1))
+    mark = np.full((35, 35, 3), 110, dtype=np.uint8)
+    for f, count in ((before, 0), (pending, 0), (after, 1)):
+        monkeypatch.setattr(f, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(f, "slot_portrait_matches", lambda *args: True)
+        monkeypatch.setattr(f, "card_equipment", lambda _, count=count: count)
+        monkeypatch.setattr(f, "inventory_item_mark", lambda p: mark if p == point else None)
+    monkeypatch.setattr(before, "final_inventory", lambda: ((point, item),))
+    monkeypatch.setattr(pending, "final_inventory", Mock(side_effect=AssertionError("整包扫描")))
+    monkeypatch.setattr(after, "final_inventory", lambda: ())
+
+    def action(frame, locate, send, received, *args, **kwargs):
+        assert locate(pending) == (point, snow.point)
+        assert not received(pending)
+        assert received(after)
+        return after
+
+    monkeypatch.setattr(world.war, "_action", action)
+    assert world.war._distribute_equipment(before, team, recipient=snow, only_items=(item,)) is after
+
+
 def test_refit_keeps_last_slot_for_craftable_second_boot(monkeypatch, world):
     fly = slot("front", 0, replace(CORE, name="流萤", equipment=2))
     b = board(fly, used=1, capacity=1, lineup=rules.LINEUPS[rules.HIGH_FIREFLY])

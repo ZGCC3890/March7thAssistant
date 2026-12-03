@@ -768,6 +768,10 @@ class BackgroundInput(InputBase):
         def drag():
             steps = max(1, round(duration * 60))
             for index in range(repeats):
+                # 超时清理会在指针当前所在的位置松键。不能在已知来不及到达落点时按下。
+                hold = end_pause if index == repeats - 1 else 0
+                if input_deadline_reached(time.monotonic() + duration + hold):
+                    return False
                 self._move_screen(start_x, start_y)
                 start = self._point
                 end = self.api.screen_to_client(self._session[0], (round(end_x), round(end_y)))

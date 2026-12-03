@@ -5576,46 +5576,49 @@ class FireflyExecutor(SharedExecutor):
                 return frame
             _, _, _, point, name, slot = max(options, key=lambda option: option[:3])
             item = name or f"未识别装备（{point[0]}, {point[1]}）"
+            source_mark = frame.inventory_item_mark(point)
             portrait = frame.slot_mark(slot.point)
             count = frame.card_equipment(slot)
-            x, y = slot.point
-            gear_area = (x - 82, y + 66, x + 82, y + 100)
-            gear_before = frame.crop(gear_area)
 
             def same_card(f):
                 return (f.page == Page.BOARD and f.stage == board.stage and f.capacity == frame.capacity
                         and f.slot_occupied(slot.point) and f.slot_portrait_matches(slot.point, portrait))
 
             def locate(f):
-                if same_card(f) and f.card_equipment(slot) == count and (point, name) in f.final_inventory():
-                    if name is None:
-                        current = f.inventory_item_mark(point)
-                        if current is None or cv2.absdiff(unknown_icons[point], current).mean() > 8:
-                            return None
+                if not same_card(f) or f.card_equipment(slot) != count:
+                    return None
+                current = f.inventory_item_mark(point)
+                if source_mark is not None and current is not None and cv2.absdiff(source_mark, current).mean() <= 8:
                     return point, slot.point
+                if name is not None:
+                    if current is not None and f._bag_gear_name(*point) == name:
+                        return point, slot.point
+                    if source_mark is None and (point, name) in f.final_inventory():
+                        return point, slot.point
                 return None
 
             def received(f):
                 if not same_card(f):
                     return False
                 current = f.card_equipment(slot)
-                if current is None or current < count:
+                if current != count + 1:
                     return False
                 remaining = f.final_inventory()
-                if (name == "财富宝钻" or only_items) and current <= count:
-                    return False
                 return ((name is not None or len(remaining) < len(inventory))
-                        and sum(n == name for _, n in remaining) < sum(n == name for _, n in inventory)
-                        and (current > count or cv2.absdiff(gear_before, f.crop(gear_area)).mean() > 3))
+                        and sum(n == name for _, n in remaining) < sum(n == name for _, n in inventory))
 
             try:
                 frame = self._action(frame, locate, self._drag, received, f"未确认{slot.unit.name}穿戴{item}",
-                                     seconds=5, attempts=1, track_control=False)
+                                     seconds=12, attempts=1, track_control=False)
             except CurrencyWarsRecoverable:
                 current = self.frame
                 if current is None or not same_card(current):
                     return self._recover_equipment_menu(board.stage)
                 if not received(current):
+                    remaining = current.final_inventory()
+                    if sum(n == name for _, n in remaining) < sum(n == name for _, n in inventory):
+                        log.warning(f"{board.stage} {item}已离开背包，但未确认{slot.unit.name}穿戴，重新核对场上装备")
+                        return current
                     rejected.add((point, name, slot.point))
                 frame = current
                 continue

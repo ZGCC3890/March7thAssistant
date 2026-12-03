@@ -282,6 +282,15 @@ def test_drag_preserves_button_mask_and_restores(backend):
     assert b.api.cursor()==(7,9)
 
 
+def test_drag_declines_before_press_when_deadline_cannot_cover_the_drop(backend):
+    from module.automation.input_base import limit_input_deadline
+
+    with limit_input_deadline(module.time.monotonic() + 1):
+        assert backend.input.mouse_drag(300, 400, 500, 600, duration=1.5, end_pause=0.1) is False
+    assert not posts(backend.api, 0x201)
+    assert not posts(backend.api, 0x202)
+
+
 def test_drag_group_uses_one_session_and_holds_only_before_last_release(backend, monkeypatch):
     b = backend
     original_wait = b.input._wait
