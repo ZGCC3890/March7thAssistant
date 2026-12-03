@@ -3337,6 +3337,30 @@ def test_blade_and_dance_beam_preserve_three_worn_icons(monkeypatch):
         assert frame.card_equipment(fly) == count
 
 
+def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world, monkeypatch):
+    war = world.war
+    fly = replace(slot("front", 0, replace(CORE, name="流萤", stars=3, equipment=3)), point=(745, 405))
+    war.last_board = board(fly, slot("front", 2, replace(CER, name="花火")), stage="3-7", lineup=policy.LINEUP)
+    strip = Image.open(Path(__file__).parent / "fixtures" / "firefly_sparkle_gear.png")
+    frames = []
+    for i in range(2):
+        canvas = CANVAS.copy()
+        canvas.paste(strip.crop((0, i*105, 240, (i+1)*105)), (600, 460))
+        frame = Frame(canvas, ())
+        frame.__dict__["stage"] = "3-7"
+        assert not frame.blade_empowered(fly)
+        frames.append(frame)
+    old, now = [war._gear_icon_marks(frame, fly, 3) for frame in frames]
+    worn = ("反重力皮靴", "光速螺旋桨", "反重力皮靴")
+    war.firefly_worn_check = ("3-7", fly.point, "流萤", 3, 3), old, worn
+    assert not war._same_gear_marks(now, old)
+    assert war._cached_firefly_gear(frames[1], fly, 3, now) == worn
+    monkeypatch.setattr(frames[1], "field_equipment", lambda _: (None, "杀红眼", None))
+    assert war._cached_firefly_gear(frames[1], fly, 3, now) is None
+    monkeypatch.setattr(frames[1], "field_equipment", lambda _: (None, "光速螺旋桨", None))
+    assert war._cached_firefly_gear(frames[1], fly, 3, (now[0], now[1], now[1])) is None
+
+
 def test_retired_rappa_at_final_never_gets_bought_back():
     ff = policy
     group=tuple(slot("front",i,replace(CORE,name=n)) for i,n in enumerate(("流萤","雪衣","大丽花","忘归人")))

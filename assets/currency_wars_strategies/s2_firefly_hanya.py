@@ -4809,9 +4809,28 @@ class FireflyExecutor(SharedExecutor):
     def _cached_firefly_gear(self, frame, fly, count, marks):
         cached = self.firefly_worn_check
         key = (frame.stage, fly.point, fly.unit.name, fly.unit.stars, count)
-        if cached and cached[0] == key and self._same_gear_marks(marks, cached[1], frame.blade_empowered(fly)):
+        if not cached or cached[0] != key:
+            return None
+        if self._same_gear_marks(marks, cached[1], frame.blade_empowered(fly)):
             return cached[2]
-        return None
+        if not self.last_board or not any(s.unit.name == "花火" for s in self.last_board.field if s.unit):
+            return None
+        # 共舞连线会扫过图标。先在卡片左下方的空棋盘核实光束，再逐格核实装备。
+        x, y = fly.point
+        red, green, blue = frame.crop((x-140, y+55, x-75, y+160)).astype(np.int16).transpose(2, 0, 1)
+        beam = (red > 125) & (blue > 185) & (red-green > 16) & (blue-green > 35)
+        if np.count_nonzero(beam.sum(axis=0) >= 3) < 35:
+            return None
+        visible = frame.field_equipment(fly)
+        if len(visible) != count:
+            return None
+        for name, old, current, prior in zip(visible, cached[2], marks, cached[1]):
+            if name is not None:
+                if name != old:
+                    return None
+            elif not self._same_gear_marks((current,), (prior,), flame=True):
+                return None
+        return cached[2]
 
     def _read_firefly_gear(self, frame, fly):
         count = frame.card_equipment(fly)
