@@ -2445,6 +2445,23 @@ def test_large_gold_orb_below_route_counts_once(monkeypatch):
     assert frame.reward_orbs() == (*frame.large_gold_orbs, (1320, 310))
 
 
+def test_natural_black_swan_completes_dance_in_an_empty_back_seat():
+    names = ("流萤", "花火", "大丽花", "忘归人", "乱破", "白露")
+    field = tuple(slot("front" if i < 2 else "back", i if i < 2 else i-2,
+                       replace(CORE, name=name, stars=2, equipment=0)) for i, name in enumerate(names))
+    spots = (*field, slot("back", 4), slot("bench", 0), slot("bench", 1))
+    state = board(*spots, stage="2-2", used=6, capacity=7, level=7, gold=13, lineup=policy.LINEUP)
+    swan = policy.Offer("黑天鹅", 1, (300, 180), 3, False, True)
+    assert policy.shop_purchase(state, (swan,)) == swan
+    assert policy.shop_purchase(replace(state, capacity=6), (swan,)) is None
+    assert policy.shop_purchase(replace(state, stage="1-7"), (swan,)) is None
+    assert policy.shop_purchase(replace(state, sold_transition=frozenset({"黑天鹅"})), (swan,)) is None
+    absent = replace(field[1], unit=replace(field[1].unit, name="寒鸦"))
+    assert policy.shop_purchase(replace(state, slots=(field[0], absent, *spots[2:])), (swan,)) is None
+    standby = slot("bench", 1, replace(CORE, name="翡翠", front=False, back=True))
+    assert policy.shop_purchase(replace(state, slots=(*spots[:-1], standby)), (swan,)) is None
+
+
 def test_spare_armor_pair_can_shield_bailu_after_her_first_defensive_item():
     fly = slot("front", 0, replace(CORE, name="流萤", equipment=1))
     bailu = slot("back", 0, replace(BAILU, name="白露", equipment=1))

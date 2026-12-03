@@ -2424,8 +2424,14 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
                              and not _owned(board, name) and name not in board.sold_transition
                              and any(s.zone == "front" and not s.blocked and not s.occupied for s in board.slots)
                              and not _open_field_count(board))
+        dance_support = (name == "黑天鹅" and offer.cost == 1 and board.core == "流萤" and plane >= 2
+                         and board.used < board.capacity and {"花火", "大丽花", "流萤"} <= field
+                         and bool(field & board.sustain) and len(field & FIREFLY_BREAK) >= 4
+                         and "长夜月" not in field and "黄泉" not in field and not _owned(board, name)
+                         and name not in board.sold_transition and open_bench and not _open_field_count(board)
+                         and any(s.zone == "back" and not s.occupied and not s.blocked for s in board.slots))
         if (board.core == "流萤" and name not in board.sustain and name not in lineup.preferences
-                and not emergency_support and (has_four_breakers(board) or name in board.sold_transition)):
+                and not (emergency_support or dance_support) and (has_four_breakers(board) or name in board.sold_transition)):
             skip(offer, "四击破已齐或本节点已卖出这张过渡牌")
             continue
         if name in SPECIAL:
@@ -2438,7 +2444,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             skip(offer, "金币不足")
             continue
         copies = _owned(board, name)
-        if emergency_support:
+        if emergency_support or dance_support:
             choices.append((48, False, -offer.cost, -offer.column, offer))
             continue
         if board.core == LINEUP.core:
