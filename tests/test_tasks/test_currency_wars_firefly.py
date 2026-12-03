@@ -467,7 +467,7 @@ def test_firefly_healthy_opening_spends_rolls_at_first_boss_or_after_a_loss():
         assert not policy.should_refresh(replace(b, slots=(fly, *b.slots[1:])), 2, 6)
 
 
-def test_firefly_keeps_healer_when_xueyi_replaces_boothill_at_59_hp():
+def test_firefly_keeps_boothill_and_healer_when_xueyi_replaces_rappa():
     names = ("流萤", "大丽花", "波提欧", "花火", "灵砂", "乱破", "忘归人", "寒鸦")
     team = [slot("front" if i < 4 else "back", i % 4,
                  policy.Unit(name, i < 4, i >= 4 or name == "大丽花", 2 if name in {"流萤", "大丽花", "波提欧", "乱破", "忘归人"} else 1,
@@ -479,10 +479,11 @@ def test_firefly_keeps_healer_when_xueyi_replaces_boothill_at_59_hp():
     moves = policy.deployment(state)
     assert moves and moves[-1][0] == xueyi
     assert all(src.unit.name != "灵砂" for src, dst in moves if dst.zone == "bench")
-    assert any(src.unit.name == "波提欧" and dst.zone == "bench" for src, dst in moves)
+    assert [src.unit.name for src, dst in moves if dst.zone == "bench"] == ["乱破"]
+    assert any(s.zone == "front" and s.unit.name == "波提欧" for s in policy._opening_after(state, moves).field)
 
 
-def test_firefly_boothill_gives_his_seat_to_jade_at_full_population():
+def test_firefly_jade_replaces_rappa_and_keeps_boothill_at_full_population():
     names = ("流萤", "花火", "雪衣", "波提欧", "大丽花", "忘归人", "乱破", "灵砂")
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     team = [slot("front" if i < 4 else "back", i % 4,
@@ -492,9 +493,22 @@ def test_firefly_boothill_gives_his_seat_to_jade_at_full_population():
     b = board(*team, slot("back", 4), jade, slot("bench", 1), slot("bench", 2),
               used=8, capacity=8, stage="3-1", hp=31, lineup=lineup)
     moves = policy.deployment(b)
-    assert moves[0][0].unit.name == "波提欧" and moves[-1][0] == jade
+    assert moves[0][0].unit.name == "乱破" and moves[-1][0] == jade
+    assert any(s.zone == "front" and s.unit.name == "波提欧" for s in policy._opening_after(b, moves).field)
     expanded = replace(b, capacity=9)
     assert any(src == jade and dest.zone == "back" for src, dest in policy.deployment(expanded))
+
+
+@pytest.mark.parametrize("stage", ["1-7", "2-7", "3-7"])
+def test_boothill_returns_from_reserve_and_stays_through_the_boss(stage):
+    fly = slot("front", 0, replace(CORE, name="流萤"))
+    borrowed = slot("front", 1, replace(FILLER, name="瓦尔特"))
+    cowboy = slot("bench", 0, replace(CORE, name="波提欧"))
+    team = board(fly, borrowed, slot("back", 0, BAILU), cowboy, slot("bench", 1),
+                 stage=stage, used=3, capacity=3, lineup=policy.LINEUP)
+    final = settle_deployment(team)
+    assert {s.unit.name for s in final.field} == {"流萤", "白露", "波提欧"}
+    assert any(s.zone == "front" and s.unit.name == "波提欧" for s in final.field)
 
 
 def test_firefly_final_levels_before_paid_rerolls_then_uses_remaining_gold():
@@ -795,7 +809,7 @@ def test_firefly_saves_skates_while_transition_units_hold_the_board():
 
 
 @pytest.mark.parametrize("healer_on_field", (False, True))
-def test_firefly_opening_fields_dot_and_redeploys_bench_healer_at_one_seven(healer_on_field):
+def test_firefly_opening_fields_one_sustain_even_if_three_dot_needs_all_seats(healer_on_field):
     kafka = policy.Unit("卡芙卡", True, False, 1, output=True)
     swan = policy.Unit("黑天鹅", False, True, 1)
     gui = policy.Unit("桂乃芬", False, True, 1)
@@ -805,15 +819,14 @@ def test_firefly_opening_fields_dot_and_redeploys_bench_healer_at_one_seven(heal
                     lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     opening = settle_deployment(current)
     names = {s.unit.name for s in opening.field}
-    assert "持续伤害" in policy.opening_bonds(names)
-    assert names.isdisjoint(opening.sustain)
-    assert any(s.zone == "bench" and s.unit == BAILU for s in opening.slots)
+    assert names & opening.sustain == {"白露"}
+    assert "卡芙卡" in names
     encounter = settle_deployment(replace(opening, stage="1-7"))
     assert any(s.unit == BAILU for s in encounter.field)
 
 
 @pytest.mark.parametrize("support", ("忘归人", "大丽花"))
-def test_two_star_firefly_keeps_break_support_and_both_opening_damage_bonds(support):
+def test_two_star_firefly_keeps_boothill_and_both_opening_damage_bonds_until_room_for_support(support):
     current = board(slot("front", 0, replace(FILLER, name="灵砂")),
                     slot("front", 1, replace(FILLER, name="桂乃芬")),
                     slot("front", 2, replace(CORE, name="波提欧", stars=1)),
@@ -824,9 +837,11 @@ def test_two_star_firefly_keeps_break_support_and_both_opening_damage_bonds(supp
                     lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     final = settle_deployment(current)
     field = {s.unit.name for s in final.field}
-    assert {"流萤", support, "灵砂"} <= field
+    assert {"流萤", "波提欧", "灵砂"} <= field
     assert {"群攻", "仙舟舰队", "击破"} <= set(policy.opening_bonds(field))
     assert any(s.zone == "front" and s.unit.name == "流萤" for s in final.field)
+    expanded = settle_deployment(replace(final, capacity=6))
+    assert field | {support} == {s.unit.name for s in expanded.field}
 
 
 @pytest.mark.parametrize("charges", (1, 2))
@@ -1607,9 +1622,8 @@ def test_firefly_only_pays_for_third_star_at_1_7_and_levels_in_plane_two():
     assert not policy.should_buy_exp(replace(one, stage="2-1"), 4)
 
 
-@pytest.mark.parametrize("hp,reserve,four,retire", [(28, "花火", True, True), (40, "花火", True, False),
-                                                  (28, "白露", True, False), (28, "花火", False, False)])
-def test_endangered_plane_one_can_sell_idle_fifth_breaker(hp, reserve, four, retire):
+@pytest.mark.parametrize("hp,reserve,four", [(28, "花火", True), (40, "翡翠", True), (28, "白露", False)])
+def test_first_plane_retains_the_only_boothill_even_at_low_health(hp, reserve, four):
     def member(zone, index, name):
         return slot(zone, index, replace(CORE, name=name, equipment=0))
     cowboy = member("bench", 1, "波提欧")
@@ -1617,21 +1631,19 @@ def test_endangered_plane_one_can_sell_idle_fifth_breaker(hp, reserve, four, ret
               member("back", 1, "乱破" if four else "星期日"), member("back", 2, "风堇"),
               member("bench", 0, reserve), cowboy, member("bench", 2, "流萤"), stage="1-7",
               hp=hp, recent_loss=15, used=5, capacity=5, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
-    assert policy.boothill_retired(b) is retire
-    assert (cowboy in policy.retired_firefly_carries(b)) is retire
-    if retire:
-        sold = replace(b, slots=tuple(s for s in b.slots if s != cowboy))
-        assert policy.boothill_retired(sold)
+    assert cowboy not in policy.retired_firefly_carries(b)
+    assert cowboy not in policy.disposable_bench(b)
+    assert cowboy not in policy.overflow_reserves(b)
 
 
-def test_five_break_benches_boothill_for_support_and_accepts_xueyi():
+def test_five_breakers_keep_boothill_when_adding_sustain_or_xueyi():
     fly, bh, dahlia, fugue, rappa = [replace(CORE, name=n, equipment=0) for n in
                                      ("流萤", "波提欧", "大丽花", "忘归人", "乱破")]
     state = board(slot("front",0,fly), slot("front",1,bh), slot("front",2), slot("back",0,dahlia),
                   slot("back",1,fugue), slot("back",2,rappa), slot("back",3), slot("bench",0,BAILU),
                   slot("bench",1), stage="2-3", used=5, capacity=5, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     moves = policy.deployment(state)
-    assert moves[0][0].unit.name == "波提欧" and moves[-1][0].unit.name == "白露"
+    assert moves[0][0].unit.name not in {"流萤", "波提欧"} and moves[-1][0].unit.name == "白露"
     six = replace(state, used=6, capacity=7,
                   slots=tuple(slot("back",4,BAILU) if s.zone=="bench" and s.unit==BAILU else s for s in state.slots)
                   + (slot("bench",2,replace(fly,name="雪衣")),))
@@ -2041,15 +2053,16 @@ def test_firefly_never_counts_evernight_as_sustain(zone, partner):
     team = [slot(zone, 0, EVERNIGHT), slot("bench", 1)]
     if partner:
         team.append(slot("back", 2, replace(BAILU, name=partner)))
-    b = board(*team, stage="1-7", lineup=firefly.LINEUP, parked_sustains=frozenset({"长夜月"}))
+    b = board(*team, stage="1-7", lineup=firefly.LINEUP)
     assert "长夜月" not in b.healers
     assert "长夜月" not in b.sustain
-    assert {s.unit.name for s in firefly.sustain_pair(b)} == ({"风堇"} if partner == "风堇" else set())
+    best = firefly.best_sustain(b)
+    assert (best.unit.name if best else None) == ("风堇" if partner == "风堇" else None)
     assert "符玄" in b.sustain
 
 
 @pytest.mark.parametrize("moon_on_bench", (False, True))
-def test_firefly_rolled_shelf_takes_fuxuan_with_hyacine(moon_on_bench):
+def test_firefly_rolled_shelf_skips_other_sustains_with_hyacine(moon_on_bench):
     firefly = policy
     names = ("流萤", "忘归人", "乱破", "大丽花", "寒鸦", "风堇")
     team = tuple(slot("front" if i < 2 else "back", i, replace(FILLER, name=n, stars=2))
@@ -2058,12 +2071,12 @@ def test_firefly_rolled_shelf_takes_fuxuan_with_hyacine(moon_on_bench):
               stage="3-5", gold=67, used=6, capacity=6, level=9, lineup=firefly.LINEUP)
     fuxuan, moon = (policy.Offer(n, cost, (i, 0), i, front=True, back=True)
                     for i, (n, cost) in enumerate((("符玄", 3), ("长夜月", 1))))
-    assert policy.shop_purchase(b, (moon, fuxuan)) == fuxuan
-    assert policy.shop_purchase(b, (fuxuan, moon)) == fuxuan
+    assert policy.shop_purchase(b, (moon, fuxuan)) is None
+    assert policy.shop_purchase(b, (fuxuan, moon)) is None
     assert policy.shop_purchase(b, (moon,)) is None
     held = replace(b, slots=(*b.slots[:-1], slot("bench", 1, replace(FILLER, name="符玄"))))
-    assert {s.unit.name for s in firefly.sustain_pair(held)} == {"风堇", "符玄"}
-    assert firefly.firefly_sustain_count(held) == 1
+    assert firefly.best_sustain(held).unit.name == "风堇"
+    assert {s.unit.name for s in firefly.surplus_sustain_bench(held)} == {"符玄"}
     if moon_on_bench:
         assert b.slots[-2] in firefly.retired_firefly_carries(b)
 
@@ -2166,7 +2179,7 @@ def test_cached_firefly_gear_rechecks_changed_icons_and_preserves_second_boot(mo
     assert third.firefly_full_set and opened.call_count == 2
 
 
-def test_fifth_breaker_fills_spare_slot_before_boothill_retires():
+def test_fifth_breaker_fills_spare_slot_and_boothill_stays_when_support_arrives():
     lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     fly = replace(CORE,name="流萤",stars=1)
     bh = replace(CORE,name="波提欧",stars=1)
@@ -2176,13 +2189,12 @@ def test_fifth_breaker_fills_spare_slot_before_boothill_retires():
                  slot("back",1,replace(CORE,name="忘归人",back=True)),slot("back",2),
                  slot("back",3),slot("bench",0,fly),slot("bench",1,rappa),slot("bench",2),
                  stage="2-4",capacity=7,used=6,lineup=lineup)
-    assert not policy.boothill_retired(team)
     moves = policy.deployment(team)
     assert moves and moves[0][0].unit == rappa and moves[0][1].zone == "back"
     after = policy._opening_after(team,moves)
-    assert not policy.boothill_retired(after)
     with_support = replace(after, slots=(*after.slots,slot("bench",3,replace(CORE,name="寒鸦",front=False,back=True))))
-    assert policy.boothill_retired(with_support)
+    settled = settle_deployment(with_support)
+    assert any(s.unit.name == "波提欧" for s in settled.field)
 
 
 def test_precision_wrench_precedes_consumable_and_has_unlimited_uses(monkeypatch):
@@ -2370,6 +2382,51 @@ def test_firefly_encounter_waits_for_a_comparison_and_can_select_the_right_card(
         assert war._choice_option(frame) == expected
 
 
+@pytest.mark.parametrize("names,expected", [(("藿藿", "白露"), "白露"), (("白露", "风堇"), "风堇")])
+def test_recruitment_prefers_the_best_available_single_sustain(world, names, expected):
+    world.war.lineup = policy.LINEUP
+    cards = tuple(ui.Label(name, (600 + i * 400, 620)) for i, name in enumerate(names))
+    frame = page(Page.CHOICE, choice="员工招募书", recruitment_cards=cards)
+    assert world.war._choice_option(frame).text == expected
+
+
+def test_encounter_refresh_requires_a_receipt_before_selecting(world, monkeypatch):
+    cards = ((2, ui.Label("2星", (667, 390))), (3, ui.Label("3星", (1252, 390))))
+    frame = page(Page.CHOICE, choice="遭遇节点", stage="1-7", encounter_levels=cards, encounter_refresh_count=1)
+    actions = drive(monkeypatch, world, frame)
+    with pytest.raises(policy.CurrencyWarsReceiptTimeout, match="遭遇刷新未确认扣次"):
+        world.war._prepare_encounter(frame)
+    assert actions.clicks == [(Page.CHOICE, (671, 900))]
+
+
+def test_encounter_uses_visible_stars_over_card_titles_and_prefers_left_on_a_tie(world, monkeypatch):
+    def encounter(left, right, count):
+        shot = CANVAS.copy()
+        draw = ImageDraw.Draw(shot)
+        for x, stars in zip(ui.ENCOUNTER_CENTERS, (left, right)):
+            for i in range(stars):
+                start = x - (stars * 48 - 8) // 2 + i * 48
+                draw.rectangle((start, 476, start + 39, 494), fill=(84, 93, 210))
+        f = Frame(shot, labels(("遭遇其一", 667, 390), ("遭遇其二", 1252, 390)))
+        f.__dict__.update(page=Page.CHOICE, choice="遭遇节点", stage="1-7", encounter_refresh_count=count)
+        return f
+    war = world.war
+    initial = encounter(3, 2, 2)
+    refreshed = encounter(3, 1, 1)
+    actions = drive(monkeypatch, world, initial, lambda s, p: setattr(s, "frame", refreshed))
+    assert war._prepare_encounter(refreshed) is refreshed
+    assert not actions.clicks
+    assert war._prepare_encounter(initial) is refreshed
+    assert actions.clicks == [(Page.CHOICE, (671, 900))]
+    assert war._choice_option(refreshed).point[0] == ui.ENCOUNTER_CENTERS[1]
+    tied = encounter(2, 2, 1)
+    assert war._prepare_encounter(tied) is tied
+    assert war._choice_option(tied).point[0] == ui.ENCOUNTER_CENTERS[0]
+    exhausted = encounter(3, 2, 0)
+    assert war._choice_option(war._prepare_encounter(exhausted)).point[0] == ui.ENCOUNTER_CENTERS[1]
+    assert len(actions.clicks) == 1
+
+
 def test_rush_eight_can_keep_a_recruitable_support_instead_of_an_idle_damage_duplicate():
     def member(zone, index, name):
         return slot(zone, index, policy.Unit(name, front=name not in {"乱破", "白露"},
@@ -2378,7 +2435,7 @@ def test_rush_eight_can_keep_a_recruitable_support_instead_of_an_idle_damage_dup
     jiaoqiu, extra = member("bench", 0, "椒丘"), member("bench", 1, "乱破")
     b = board(member("front", 0, "流萤"), member("front", 1, "花火"), slot("front", 2),
               member("back", 0, "大丽花"), member("back", 1, "乱破"), member("back", 2, "忘归人"),
-              member("back", 3, "风堇"), member("back", 4, "白露"), jiaoqiu, extra, slot("bench", 2),
+              member("back", 3, "风堇"), member("back", 4, "寒鸦"), jiaoqiu, extra, slot("bench", 2),
               stage="2-7", used=7, capacity=7, level=7, hp=21, gold=45, exp=(6, 52), lineup=policy.LINEUP)
     assert policy.off_roster_bench(b, expansion_price=4) == (extra,)
     paid = replace(b, gold=48, slots=tuple(s for s in b.slots if s != extra))
@@ -2441,14 +2498,14 @@ def test_one_hp_battery_after_shop_needs_complete_core_and_one_known_part(world,
     assert war._equip_last_material(frame,full) == (frame,False)
 
 
-def test_critical_funded_shop_can_sell_one_displaced_filler_without_rebuy():
+def test_critical_shop_keeps_the_support_that_can_replace_an_extra_healer():
     names = ("流萤","花火","大丽花","忘归人","乱破","藿藿","白露","寒鸦","翡翠")
     field = [slot("front" if i < 3 else "back", i if i<3 else i-3,
                   replace(CORE,name=name,back=True)) for i,name in enumerate(names)]
     filler = slot("bench",0,replace(CORE,name="缇宝",stars=1,equipment=0,back=True))
     b = board(*field,filler,slot("bench",1),stage="3-5",level=9,hp=1,consecutive_losses=3,
               used=9,capacity=9,gold=0,lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
-    assert policy.retired_firefly_carries(b) == (filler,)
+    assert filler not in policy.retired_firefly_carries(b)
     assert not policy.retired_firefly_carries(replace(b,hp=75))
     assert not policy.retired_firefly_carries(replace(b,gold=8))
     after = replace(b,slots=(*field,slot("bench",0),slot("bench",1)),gold=4)
@@ -2633,13 +2690,13 @@ def test_dahlia_fills_front_when_firefly_star_mark_changes(stars):
     team = board(*slots, stage="2-2", used=7, capacity=7, level=7, hp=1, gold=3,
                  recent_loss=11, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     assert policy.deployment(team) == ((slots[6], slots[2]),)
-    # 换掉波提欧时直接补上前台空位。
+    # 大丽花只能换其他角色，不动波提欧。
     incoming = replace(team, slots=tuple(
         slot("front", 2, replace(CORE, name="波提欧")) if (s.zone, s.index) == ("front", 2)
         else slot("back", 2) if (s.zone, s.index) == ("back", 2)
         else slot("bench", 0, dahlia) if (s.zone, s.index) == ("bench", 0) else s for s in team.slots))
-    assert [(src.unit.name, dst.zone) for src, dst in policy.deployment(incoming)] == [
-        ("波提欧", "bench"), ("大丽花", "front")]
+    settled = settle_deployment(incoming)
+    assert any(s.zone == "front" and s.unit.name == "波提欧" for s in settled.field)
 
 
 def test_first_boss_has_bounded_extra_search_for_unarmed_two_star_firefly():
@@ -2658,7 +2715,8 @@ def test_first_boss_has_bounded_extra_search_for_unarmed_two_star_firefly():
         assert not policy.should_refresh(replace(team, slots=(geared, *team.slots[1:])), 2, 3)
 
 
-def test_lethal_repeat_alone_keeps_one_healer_until_two_actual_losses():
+@pytest.mark.parametrize("stage, losses", [("1-9", 0), ("2-1", 1), ("2-7", 2), ("3-5", 3)])
+def test_losses_never_add_a_second_healer(stage, losses):
     slots = (slot("front", 0, replace(CORE, name="流萤")), slot("front", 1, replace(CORE, name="波提欧")),
              slot("front", 2, CORE), slot("front", 3, replace(CORE, name="大黑塔")),
              slot("back", 0, BAILU), slot("back", 1, replace(CER, name="忘归人")),
@@ -2666,13 +2724,13 @@ def test_lethal_repeat_alone_keeps_one_healer_until_two_actual_losses():
     team = board(*slots, stage="2-1", hp=12, recent_loss=34, consecutive_losses=0,
                  used=7, capacity=7, gold=8, level=7, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     heal = policy.Offer("藿藿", 4, (1100, 300), 4, front=False, back=True)
-    assert policy.firefly_sustain_count(team) == 1
-    assert policy.shop_purchase(team, (heal,)) == heal
-    losing = replace(team, consecutive_losses=2)
-    assert policy.firefly_sustain_count(losing) == 2
-    assert policy.shop_purchase(losing, (heal,)) == heal
-    assert policy.firefly_sustain_count(replace(team, hp=60)) == 1
-    assert policy.firefly_sustain_count(replace(team, stage="1-9")) == 1
+    team = replace(team, stage=stage, consecutive_losses=losses)
+    assert policy.best_sustain(team).unit.name == "白露"
+    assert policy.shop_purchase(team, (heal,)) is None
+    assert policy.firefly_supply_need(team, "藿藿") == 0
+    gale = replace(heal, name="风堇")
+    assert policy.shop_purchase(team, (heal, gale)) == gale
+
 
 
 @pytest.mark.parametrize("visible", [("闪光手榴弹", "痛觉阻断芯片"), (None, None)])
@@ -3091,21 +3149,14 @@ def test_3_1_high_cost_before_exp_and_healthy_single_sustain(name, fee):
     names = {s.unit.name for s in b.field if s.unit}
     assert names & b.sustain == {"风堇"} and "寒鸦" in names
     pearl = next(s for s in b.slots if s.zone == "bench" and s.unit and s.unit.name == "真珠")
-    assert pearl not in firefly.retired_firefly_carries(b)
-    # 拆装后保留候补。白露实际到账后，风堇与白露占两个名额，再轮换多出的真珠。
-    emptied = replace(pearl, unit=replace(pearl.unit, equipment=0))
-    extra = next(s for s in b.empty_bench)
-    reserve = replace(b, parked_sustains=frozenset({"真珠"}), slots=tuple(
-        emptied if s == pearl else replace(s, occupied=True, unit=BAILU) if s == extra else s for s in b.slots))
-    assert [s.unit.name for s in firefly.sustain_pair(reserve)] == ["风堇", "白露"]
-    assert emptied in firefly.surplus_sustain_bench(reserve)
-    before_bailu = replace(reserve, slots=tuple(extra if s.point == extra.point else s for s in reserve.slots))
-    assert emptied in firefly.protected_sustain_bench(before_bailu)
-    for seller in (policy.off_roster_bench, policy.disposable_bench, policy.overflow_reserves):
-        assert emptied not in seller(before_bailu)
+    assert pearl in firefly.retired_firefly_carries(b)
+    reserve = next(s for s in b.empty_bench)
+    with_bailu = replace(b, slots=tuple(replace(s, unit=BAILU, occupied=True) if s == reserve else s for s in b.slots))
+    assert firefly.best_sustain(with_bailu).unit.name == "风堇"
+    assert {s.unit.name for s in firefly.surplus_sustain_bench(with_bailu)} == {"真珠", "白露"}
     losing = replace(b, consecutive_losses=2)
-    assert any(src == pearl and dest.zone != "bench" for src, dest in policy.deployment(losing))
-    assert [s.unit.name for s in firefly.retired_firefly_carries(replace(b, consecutive_losses=2))] == []
+    assert not any(src == pearl and dest.zone != "bench" for src, dest in policy.deployment(losing))
+
 
 
 def test_priority_gear_details_are_rechecked_after_same_count_icon_changes(world, monkeypatch):
@@ -3131,12 +3182,11 @@ def test_priority_gear_details_are_rechecked_after_same_count_icon_changes(world
     assert opened.call_count == 2
 
 
-@pytest.mark.parametrize("parked, charges, recovered", [(True, 2, True), (False, 2, False), (True, 1, False)])
-def test_parked_healer_can_lend_mixed_gear_and_remain_available(world, monkeypatch, parked, charges, recovered):
+@pytest.mark.parametrize("charges, recovered", [(2, True), (1, False)])
+def test_replaced_healer_can_return_mixed_gear(world, monkeypatch, charges, recovered):
     hyacine = slot("back", 0, replace(BAILU, name="风堇", equipment=1))
     pearl = slot("bench", 0, replace(BAILU, name="真珠", equipment=2))
-    team = board(hyacine, pearl, stage="3-2", lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP,
-                 parked_sustains=frozenset({"真珠"}) if parked else frozenset())
+    team = board(hyacine, pearl, stage="3-2", lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     frame = page(Page.BOARD, stage=team.stage)
     tool = (1844, 165)
     monkeypatch.setattr(frame, "disassembly_tool", lambda: tool)
@@ -3151,31 +3201,12 @@ def test_parked_healer_can_lend_mixed_gear_and_remain_available(world, monkeypat
         remove.assert_not_called()
 
 
-@pytest.mark.parametrize(("charges", "item", "losses", "recover"), [
-    (3, "武器大师", 0, True), (1, "武器大师", 0, False),
-    (3, "武器大师", 2, False), (3, "痛觉阻断芯片", 0, False),
-])
-def test_standby_bailu_shares_support_gear_with_active_team(world, monkeypatch, charges, item, losses, recover):
-    fly = slot("front", 0, replace(CORE, name="流萤", equipment=3))
-    active = slot("back", 0, replace(BAILU, name="风堇", equipment=1))
-    ally = slot("back", 1, replace(BAILU, name="忘归人", equipment=0))
-    bailu = slot("bench", 0, replace(BAILU, equipment=1))
-    snow = slot("front", 1, replace(CORE, name="雪衣", equipment=0))
-    dahlia = slot("back", 2, replace(BAILU, name="大丽花", equipment=1))
-    b = board(fly, active, ally, snow, dahlia, bailu, stage="3-4", hp=33, used=5, capacity=5, level=9,
-              consecutive_losses=losses, lineup=policy.LINEUP)
-    frame = page(Page.BOARD, stage=b.stage)
-    tool = (1844, 165)
-    monkeypatch.setattr(frame, "disassembly_tool", lambda: tool)
-    monkeypatch.setattr(frame, "wrench_charges", lambda _: charges)
-    monkeypatch.setattr(world.war, "_read_priority_gear", lambda f, s, **kw: (frame, (item,)))
-    remove = Mock(return_value=frame)
-    monkeypatch.setattr(world.war, "_remove_worn_equipment", remove)
-    world.war._reclaim_bench_gear(frame, b)
-    if recover:
-        remove.assert_called_once_with(frame, b, bailu, ally, tool)
-    else:
-        remove.assert_not_called()
+@pytest.mark.parametrize("losses", [0, 2])
+def test_superseded_bailu_returns_equipment_on_sale_without_keeping_a_second_sustain(losses):
+    active = slot("back", 0, replace(BAILU, name="风堇"))
+    bailu = slot("bench", 0, replace(BAILU, equipment=2))
+    state = board(active, bailu, stage="3-4", hp=12, consecutive_losses=losses, lineup=policy.LINEUP)
+    assert policy.retired_firefly_carries(state) == (bailu,)
 
 
 def test_3_5_spend_down_while_healthy_keeps_five_gold_for_next_shelf():
@@ -3194,7 +3225,7 @@ def test_3_5_spend_down_while_healthy_keeps_five_gold_for_next_shelf():
     assert not policy.should_refresh(replace(b, stage="3-4", gold=25), 2, 6, experience_price=4)
 
 
-def test_any_visible_shelf_can_complete_sustain_pair_without_triggering_paid_search():
+def test_no_extra_sustain_from_the_shop_with_a_full_team():
     fly = policy
     names = ("流萤", "雪衣", "忘归人", "乱破", "大丽花", "寒鸦", "翡翠", "风堇", "千冶·刃")
     slots = tuple(slot("front" if i<3 else "back", i if i<3 else i-3,
@@ -3203,14 +3234,14 @@ def test_any_visible_shelf_can_complete_sustain_pair_without_triggering_paid_sea
     b = board(*slots, slot("bench", 0), slot("bench", 1), stage="3-5", hp=76, gold=70,
               level=9, used=9, capacity=9, final_node="3-7", lineup=fly.LINEUP)
     bailu, pearl = (policy.Offer(n, fee, (i,0),i,back=True) for i,(n,fee) in enumerate((("白露",2),("真珠",1))))
-    assert policy.shop_purchase(b, (pearl, bailu)) == bailu
-    assert policy.shop_purchase(b, (pearl,)) == pearl
+    assert policy.shop_purchase(b, (pearl, bailu)) is None
+    assert policy.shop_purchase(b, (pearl,)) is None
     assert not policy.should_refresh(b, 2, 0, experience_price=4)
     reserve = replace(b, slots=(*slots, slot("bench",0,BAILU), slot("bench",1)))
     assert policy.shop_purchase(reserve, (pearl,)) is None
     assert not policy.should_refresh(reserve, 2, 0, experience_price=4)
     duplicate = replace(b, slots=(*slots, slot("bench",0,replace(BAILU,name="风堇")),slot("bench",1)))
-    assert policy.shop_purchase(duplicate, (pearl,)) == pearl
+    assert policy.shop_purchase(duplicate, (pearl,)) is None
 
 
 def test_firefly_shop_only_changes_leave_equipment_alone_but_recheck_tools_and_assets(world, monkeypatch):
@@ -3584,7 +3615,7 @@ def test_firefly_equipped_equal_star_jade_replaces_bare_copy_once():
     assert policy.stronger_bench_copy(replace(b,lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP),jade) is None
 
 
-def test_final_fugue_shifts_to_free_rear_without_benching_jade():
+def test_final_fugue_keeps_the_fourth_front_slot_occupied():
     ff = policy
 
     front = [slot("front",i,replace(CORE,name=name,back=name=="忘归人",equipment=3 if name in {"雪衣","流萤"} else 0))
@@ -3593,7 +3624,7 @@ def test_final_fugue_shifts_to_free_rear_without_benching_jade():
             for i,name in enumerate(("寒鸦","风堇",None,"翡翠","千冶·刃","大丽花"))]
     b = board(*front,*rear,slot("bench",0,replace(BAILU,name="缇宝",stars=2)),
               slot("bench",1),stage="3-7",final_node="3-7",used=9,capacity=9,lineup=ff.LINEUP)
-    assert policy.deployment(b) == ((front[1],rear[2]),)
+    assert not policy.deployment(b)
 
 
 def test_gray_equipment_on_right_bench_card_uses_bench_perspective():
@@ -3638,8 +3669,8 @@ def test_flame_dimmed_star_cores_remain_readable(monkeypatch,centers):
     assert f.card_stars(fly,separate_glow=True)==len(centers)
 
 
-@pytest.mark.parametrize("losses,recruit",((0,"寒鸦"),(3,"白露")))
-def test_completed_snow_team_releases_fifth_breaker_for_support_or_second_sustain(losses,recruit):
+@pytest.mark.parametrize("losses", (0, 3))
+def test_completed_snow_team_releases_fifth_breaker_for_support_even_after_losses(losses):
     ff = policy
 
     front=[slot("front",i,replace(CORE,name=n,equipment=3 if n in {"流萤","雪衣"} else 1))
@@ -3650,7 +3681,7 @@ def test_completed_snow_team_releases_fifth_breaker_for_support_or_second_sustai
     b=board(*front,*rear,*bench,slot("bench",2),stage="3-7",final_node="3-7",used=9,capacity=9,
             hp=13,level=9,lineup=ff.LINEUP,consecutive_losses=losses)
     plan=policy.deployment(b)
-    assert [s.unit.name for s,_ in plan]==["乱破",recruit]
+    assert [s.unit.name for s,_ in plan]==["乱破","寒鸦"]
     for move in plan:b=apply_deployment(b,move)
     assert b.used==9 and policy.deployment(b)==()
 
