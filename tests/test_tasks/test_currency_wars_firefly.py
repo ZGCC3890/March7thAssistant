@@ -194,7 +194,7 @@ def test_firefly_box_selects_the_missing_propeller_material(world, monkeypatch, 
     unopened = page(Page.BOARD, ("开启", 564, 953), stage="2-7")
     choice = page(Page.CHOICE, ("轮滑鞋", 450, 530), ("以太钻头", 850, 530), choice="简易武装箱", stage="2-7")
     detail = page(Page.DETAIL, stage="2-7")
-    monkeypatch.setattr(unopened, "final_inventory", lambda: tuple(((1820, 220 + i * 70), n) for i, n in enumerate(bag)))
+    monkeypatch.setattr(unopened, "visible_inventory_equipment", lambda: tuple(((1820, 220 + i * 70), n) for i, n in enumerate(bag)))
     monkeypatch.setattr(unopened, "card_equipment", lambda s: len(worn))
     monkeypatch.setattr(war, "_open_detail", lambda *args, **kw: detail)
     monkeypatch.setattr(detail, "employee_name", lambda **kw: owner)
@@ -366,7 +366,7 @@ def test_supply_waits_for_equipment_after_characters_appear(world, monkeypatch):
     items = [("", ""), ("", "折叠小刀"), ("轮滑鞋", "折叠小刀")]
     for frame, pair in zip(frames, items):
         cards = [(Label(name, (x, 566)), item, True) for name, x, item in zip(("风堇","流萤"), layout, pair)]
-        monkeypatch.setattr(frame, "supply_cards", lambda _, cards=cards: cards)
+        monkeypatch.setattr(frame, "supply_cards", lambda _, cards=cards, **kwargs: cards)
     def wait(ready, seconds):
         return next((f for f in frames[1:] if ready(f)), None)
     monkeypatch.setattr(world.war, "_wait", wait)
@@ -427,7 +427,7 @@ def test_firefly_secures_own_boots_and_propeller_slot_before_hanya():
     assert equipment_order(replace(state, firefly_core_gear_ready=True), (full_boots, choices[1])) == (choices[1],)
     frame = Frame(CANVAS, labels(("增幅", 420, 430), ("前台强度提高", 420, 520),
                                  ("破阵", 1500, 430), ("击破效率提高", 1500, 520)))
-    assert frame.halo_effect()[1] == 0 and frame.halo_effect(break_dps=True)[1] == 1
+    assert policy.choose_halo_effect(frame)[1] == 0 and policy.choose_halo_effect(frame, break_dps=True)[1] == 1
 
 
 def test_firefly_spends_on_a_playable_level_before_paid_searches():
@@ -616,8 +616,8 @@ def test_firefly_final_places_last_component_before_unknown_in_last_slot(monkeyp
         monkeypatch.setattr(frame, "slot_portrait_matches", lambda *_: True)
     monkeypatch.setattr(before, "card_equipment", lambda _: 2)
     monkeypatch.setattr(after, "card_equipment", lambda _: 3)
-    monkeypatch.setattr(before, "final_inventory", lambda: ((point, "折叠小刀"), unknown))
-    monkeypatch.setattr(after, "final_inventory", lambda: (unknown,))
+    monkeypatch.setattr(before, "visible_inventory_equipment", lambda: ((point, "折叠小刀"), unknown))
+    monkeypatch.setattr(after, "visible_inventory_equipment", lambda: (unknown,))
     state = drive(monkeypatch, world, before)
     world.auto.drag_mouse.side_effect = lambda *_args, **_kwargs: setattr(state, "frame", after)
     assert world.war._distribute_final_inventory(before, b) is after
@@ -640,8 +640,8 @@ def test_firefly_final_verifies_unknown_icons_and_dice_slots(monkeypatch, world,
         monkeypatch.setattr(frame, "slot_portrait_matches", lambda *_: True)
     monkeypatch.setattr(before, "card_equipment", lambda _: worn)
     monkeypatch.setattr(after, "card_equipment", lambda _: after_count)
-    monkeypatch.setattr(before, "final_inventory", lambda: ((point, name),))
-    monkeypatch.setattr(after, "final_inventory", lambda: ())
+    monkeypatch.setattr(before, "visible_inventory_equipment", lambda: ((point, name),))
+    monkeypatch.setattr(after, "visible_inventory_equipment", lambda: ())
     state = drive(monkeypatch, world, before)
     world.auto.drag_mouse.side_effect = lambda *_a, **_k: setattr(state, "frame", after)
     assert world.war._distribute_final_inventory(before, b) is (after if accepted else before)
@@ -688,19 +688,29 @@ def test_firefly_compares_a_known_opening_with_a_random_environment(world):
     assert world.war._choice_option(frame).text == "群攻概念股"
 
 
+def test_one_cost_promotion_uses_the_holder_of_the_observed_halo():
+    frame = Frame(CANVAS, labels(("一瞬提拔", 420, 430), ("1费角色进入战斗前升1星", 420, 520)))
+    boothill = policy.Unit("波提欧", True, False, 1)
+    for stars in (1, 2, 3):
+        choice = policy.choose_halo_effect(frame, firefly_holder=replace(boothill, stars=stars))
+        assert choice[2].text == "一瞬提拔"
+    for holder in (replace(boothill, stars=4), replace(boothill, name="流萤")):
+        assert policy.choose_halo_effect(frame, firefly_holder=holder) is None
+
+
 def test_firefly_halo_checks_which_employee_can_trigger_action_advance():
     frame = Frame(CANVAS, labels(("强化激素", 420, 430), ("该角色使我方角色行动提前后获得40%伤害增幅", 420, 520),
                                  ("虚弱猎手", 1500, 430), ("该角色在场时敌人造成的伤害降低", 1500, 520)))
     boothill = policy.Unit("波提欧", True, False, 2)
-    assert frame.halo_effect(firefly_holder=boothill)[2].text == "虚弱猎手"
+    assert policy.choose_halo_effect(frame, firefly_holder=boothill)[2].text == "虚弱猎手"
     only_stimulant = Frame(CANVAS, labels(("强化激素", 420, 430), ("该角色使我方角色行动提前后获得40%伤害增幅", 420, 520)))
-    assert only_stimulant.halo_effect(firefly_holder=boothill) is None
-    assert only_stimulant.halo_effect(firefly_holder=replace(boothill, name="花火"))[2].text == "强化激素"
+    assert policy.choose_halo_effect(only_stimulant, firefly_holder=boothill) is None
+    assert policy.choose_halo_effect(only_stimulant, firefly_holder=replace(boothill, name="花火"))[2].text == "强化激素"
     fly = replace(boothill, name="流萤")
     stars = Frame(CANVAS, labels(("双数跃迁", 420, 430), ("2费角色进入战斗前临时升至3星", 420, 520),
                                  ("前台专家", 1500, 430), ("获得40%前台强度", 1500, 520)))
-    assert stars.halo_effect(firefly_holder=fly, break_dps=True)[2].text == "双数跃迁"
-    assert stars.halo_effect(firefly_holder=replace(fly, stars=3), break_dps=True)[2].text == "前台专家"
+    assert policy.choose_halo_effect(stars, firefly_holder=fly, break_dps=True)[2].text == "双数跃迁"
+    assert policy.choose_halo_effect(stars, firefly_holder=replace(fly, stars=3), break_dps=True)[2].text == "前台专家"
 
 
 @pytest.mark.parametrize("failure", [task.CurrencyWarsReadTimeout, task.CurrencyWarsReceiptTimeout])
@@ -824,9 +834,9 @@ def test_xueyi_handoff_checks_one_bag_icon_and_waits_for_her_own_gear_slot(monke
         monkeypatch.setattr(f, "slot_portrait_matches", lambda *args: True)
         monkeypatch.setattr(f, "card_equipment", lambda _, count=count: count)
         monkeypatch.setattr(f, "inventory_item_mark", lambda p: mark if p == point else None)
-    monkeypatch.setattr(before, "final_inventory", lambda: ((point, item),))
-    monkeypatch.setattr(pending, "final_inventory", Mock(side_effect=AssertionError("整包扫描")))
-    monkeypatch.setattr(after, "final_inventory", lambda: ())
+    monkeypatch.setattr(before, "visible_inventory_equipment", lambda: ((point, item),))
+    monkeypatch.setattr(pending, "visible_inventory_equipment", Mock(side_effect=AssertionError("整包扫描")))
+    monkeypatch.setattr(after, "visible_inventory_equipment", lambda: ())
 
     def action(frame, locate, send, received, *args, **kwargs):
         assert locate(pending) == (point, snow.point)
@@ -844,7 +854,7 @@ def test_refit_keeps_last_slot_for_craftable_second_boot(monkeypatch, world):
     f = page(Page.BOARD, stage=b.stage)
     monkeypatch.setattr(f, "slot_occupied", lambda _: True)
     monkeypatch.setattr(f, "card_equipment", lambda _: 2)
-    monkeypatch.setattr(f, "final_inventory", lambda: (((1844, 248), "星航履"),
+    monkeypatch.setattr(f, "visible_inventory_equipment", lambda: (((1844, 248), "星航履"),
                                                        ((1844, 325), "轮滑鞋"), ((1844, 402), "轮滑鞋")))
     assert world.war._distribute_equipment(f, b, core=fly, worn_names=("光速螺旋桨", "反重力皮靴"),
                                            allow_filler=False) is f
@@ -934,7 +944,7 @@ def test_firefly_holds_support_equipment_while_filling_an_opening_slot(world, mo
     spare = slot("back", 0)
     b = board(sunday, bailu, spare, stage="1-3", used=1, capacity=2, lineup=policy.LINEUP)
     frame = page(Page.BOARD, stage=b.stage)
-    monkeypatch.setattr(frame, "final_inventory", lambda: (((1820, 215), "武器大师"),))
+    monkeypatch.setattr(frame, "visible_inventory_equipment", lambda: (((1820, 215), "武器大师"),))
     monkeypatch.setattr(policy, "deployment", lambda _: ((bailu, spare),))
     send = Mock()
     monkeypatch.setattr(world.war, "_distribute_equipment", send)
@@ -1063,13 +1073,14 @@ def test_plane_two_levels_even_after_natural_seventh_firefly_copy():
     assert not policy.should_refresh(replace(close, gold=53), 2, 0, experience_price=4)
 
 
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
 @pytest.mark.parametrize(("kind", "icon"), (("员工投影仪", "projector"), ("完美投影仪", "projector2"), ("好运令牌", "token")))
-def test_firefly_consumable_inventory_icons(kind, icon):
+def test_firefly_consumable_inventory_icons(frame_type, kind, icon):
     image = CANVAS.copy()
     glyph = Image.open(f"assets/images/share/aglaea/{icon}.png")
     image.paste(glyph, (1745, 143))
-    assert Frame(image, ()).firefly_consumables == {kind: (1745 + glyph.width // 2, 143 + glyph.height // 2)}
-    assert not Frame(CANVAS, ()).firefly_consumables
+    assert frame_type(image, ()).consumable_positions == {kind: (1745 + glyph.width // 2, 143 + glyph.height // 2)}
+    assert not frame_type(CANVAS, ()).consumable_positions
 
 
 def test_firefly_projectors_respect_cost_bench_and_merge():
@@ -1099,8 +1110,8 @@ def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
     b = board(fly, slot("bench", 0, unit), slot("bench", 1), used=1, capacity=1, lineup=war.lineup)
     merged = replace(b, slots=(replace(fly, unit=replace(unit, stars=2)), slot("bench", 0), slot("bench", 1)))
     point = (1766, 163)
-    before = page(Page.BOARD, stage=b.stage, capacity=(1, 1), firefly_consumables={kind: point})
-    after = page(Page.BOARD, stage=b.stage, capacity=(1, 1), firefly_consumables={})
+    before = page(Page.BOARD, stage=b.stage, capacity=(1, 1), consumable_positions={kind: point})
+    after = page(Page.BOARD, stage=b.stage, capacity=(1, 1), consumable_positions={})
     for f in (before, after):
         monkeypatch.setattr(f, "slot_occupied", lambda _: True)
         monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
@@ -1135,7 +1146,7 @@ def test_firefly_wears_spare_finished_items_on_core_only(monkeypatch, world, wre
     items = (((1766, 325), "火力风暴潮"), ((1766, 248), "杀红眼"), ((1844, 248), "折叠小刀"))
     frames = [page(Page.BOARD, stage=b.stage, capacity=(2, 2), active_reward_node=reward) for _ in range(3)]
     for n, f in enumerate(frames):
-        monkeypatch.setattr(f, "final_inventory", lambda n=n: items[n:])
+        monkeypatch.setattr(f, "visible_inventory_equipment", lambda n=n: items[n:])
         monkeypatch.setattr(f, "disassembly_tool", lambda: (1844, 163) if wrench else None)
         monkeypatch.setattr(f, "slot_occupied", lambda _: True)
         monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
@@ -1182,7 +1193,7 @@ def test_firefly_refit_only_for_real_improvement(monkeypatch, world, worn, goal,
     monkeypatch.setattr(initial, "disassembly_tool", lambda: tool)
     bag = (goal,) if isinstance(goal, str) else goal
     war.firefly_temporary_gear = None in worn
-    monkeypatch.setattr(initial, "final_inventory", lambda: tuple(((1844, 248+i*77), n) for i, n in enumerate(bag)))
+    monkeypatch.setattr(initial, "visible_inventory_equipment", lambda: tuple(((1844, 248+i*77), n) for i, n in enumerate(bag)))
     for f, n in ((initial, 3), (emptied, 0), (filled, 3)):
         monkeypatch.setattr(f, "card_equipment", lambda _, n=n: n)
     detail = page(Page.DETAIL)
@@ -1192,10 +1203,10 @@ def test_firefly_refit_only_for_real_improvement(monkeypatch, world, worn, goal,
     monkeypatch.setattr(war, "_close_detail", lambda _: initial)
     remove = Mock(return_value=emptied)
     product = goal if isinstance(goal, str) else "反重力皮靴" if len(set(goal)) == 1 else "光速螺旋桨"
-    real_bag = initial.final_inventory()
+    real_bag = initial.visible_inventory_equipment()
     packed = page(Page.BOARD, stage=b.stage)
-    monkeypatch.setattr(emptied, "final_inventory", lambda: real_bag)
-    monkeypatch.setattr(packed, "final_inventory", lambda: (((1844, 248), product),))
+    monkeypatch.setattr(emptied, "visible_inventory_equipment", lambda: real_bag)
+    monkeypatch.setattr(packed, "visible_inventory_equipment", lambda: (((1844, 248), product),))
     craft = Mock(return_value=packed)
     put_back = Mock(return_value=filled)
     monkeypatch.setattr(war, "_use_inventory_pair", craft)
@@ -1221,17 +1232,17 @@ def test_firefly_crafts_after_last_wrench_and_leaves_other_slots_open(monkeypatc
         monkeypatch.setattr(f, "card_equipment", lambda _, n=count: n)
     monkeypatch.setattr(old, "disassembly_tool", lambda: (1844, 163))
     monkeypatch.setattr(equipped, "disassembly_tool", lambda: None)
-    monkeypatch.setattr(old, "final_inventory", lambda: (((1844, 404), "轮滑鞋"), ((1844, 482), "轮滑鞋")))
+    monkeypatch.setattr(old, "visible_inventory_equipment", lambda: (((1844, 404), "轮滑鞋"), ((1844, 482), "轮滑鞋")))
     detail = page(Page.DETAIL)
     monkeypatch.setattr(detail, "employee_name", lambda **_: "流萤")
     monkeypatch.setattr(detail, "equipped_names", lambda: (None, None, "光速螺旋桨"))
     monkeypatch.setattr(war, "_open_detail", lambda *_a, **_k: detail)
     monkeypatch.setattr(war, "_close_detail", lambda _: old)
     monkeypatch.setattr(war, "_remove_worn_equipment", Mock(return_value=empty))
-    parts = old.final_inventory()
-    monkeypatch.setattr(empty, "final_inventory", lambda: parts)
+    parts = old.visible_inventory_equipment()
+    monkeypatch.setattr(empty, "visible_inventory_equipment", lambda: parts)
     packed = page(Page.BOARD, stage=b.stage)
-    monkeypatch.setattr(packed, "final_inventory", lambda: (((1844, 404), "反重力皮靴"),))
+    monkeypatch.setattr(packed, "visible_inventory_equipment", lambda: (((1844, 404), "反重力皮靴"),))
     direct = Mock(return_value=equipped)
     craft = Mock(return_value=packed)
     monkeypatch.setattr(war, "_distribute_equipment", direct)
@@ -1247,7 +1258,7 @@ def test_firefly_reserves_last_wrench_for_core(monkeypatch, world):
               lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP, stage="2-4", final_node="3-7")
     f = page(Page.BOARD)
     world.war.firefly_temporary_gear = True
-    monkeypatch.setattr(f, "final_inventory", lambda: ())
+    monkeypatch.setattr(f, "visible_inventory_equipment", lambda: ())
     for charges, expected in ((1, True), (2, False), (None, True)):
         monkeypatch.setattr(f, "wrench_charges", lambda _, n=charges: n)
         assert world.war._keep_core_wrench(f, b, (1844, 163)) == expected
@@ -1737,7 +1748,7 @@ def test_transfer_only_identified_storm_after_xueyi_joins(world, monkeypatch, ge
     b = board(fly,snow,stage="3-1",lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
     before, bag, after = [page(Page.BOARD,stage=b.stage,active_reward_node=False) for _ in range(3)]
     for frame in (before,bag,after):
-        monkeypatch.setattr(frame,"final_inventory",lambda frame=frame: (((1800,240),"火力风暴潮"),) if frame is bag else ())
+        monkeypatch.setattr(frame,"visible_inventory_equipment",lambda frame=frame: (((1800,240),"火力风暴潮"),) if frame is bag else ())
         monkeypatch.setattr(frame,"card_equipment",lambda s,frame=frame: int(frame is after) if s==snow else 2)
         monkeypatch.setattr(frame,"disassembly_tool",lambda: (1800,170) if tool else None)
     detail = page(Page.DETAIL,stage=b.stage)
@@ -1770,7 +1781,7 @@ def test_firefly_first_reward_picks_up_blue_and_silver_before_combat(world, monk
     popup=page(Page.CHOICE,stage="1-1")
     monkeypatch.setattr(war,"_settle_board",lambda frame:frame)
     monkeypatch.setattr(before,"halo_preview",lambda:False)
-    monkeypatch.setattr(before,"reward_orbs",lambda:((1426,290),(1395,400)))
+    monkeypatch.setattr(before, "reward_orbs", lambda *, include_large: ((1426, 290), (1395, 400)))
     take=Mock(return_value=(popup,False))
     monkeypatch.setattr(war,"_collect_preparation_rewards",take)
     monkeypatch.setattr(war,"_advance_board",Mock(side_effect=AssertionError("出战前还有奖励球")))
@@ -1803,6 +1814,32 @@ def test_firefly_opening_four_break_uses_spare_seat_and_stops(reverse_reserves):
     assert not policy.deployment(state)
 
 
+def test_reforge_accepts_a_box_only_in_a_previously_empty_seat(world, monkeypatch):
+    furnace = (1769, 157)
+    drill = ((1844, 248), "以太钻头")
+    knife = ((1844, 325), "折叠小刀")
+    empty = slot("bench", 0)
+    before = page(Page.BOARD, stage="1-3", smelting_furnace=furnace,
+                  visible_inventory_equipment=lambda: (drill, knife), bench_slots=lambda: (empty,))
+    opened = ("开启", empty.point[0], 950)
+    after = page(Page.BOARD, opened, stage="1-3", smelting_furnace=None,
+                 visible_inventory_equipment=lambda: (drill,), bench_slots=lambda: (replace(empty, occupied=True),))
+
+    def drag(frame, locate, received, *args, **kwargs):
+        assert locate(frame) == (furnace, knife[0])
+        assert received(after)
+        assert not received(before)
+        assert not received(page(Page.BOARD, stage="1-3", visible_inventory_equipment=lambda: (drill,)))
+        assert not received(page(Page.BOARD, opened, stage="1-3", visible_inventory_equipment=lambda: ()))
+        with monkeypatch.context() as patch:
+            patch.setattr(before, "bench_slots", after.bench_slots)
+            assert not received(after)
+        return after
+
+    monkeypatch.setattr(world.war, "_drag_to", drag)
+    assert world.war._use_inventory_pair(before, board(), None, (furnace, "冶金炉"), knife) is after
+
+
 def test_survival_recipe_and_reforge_reserve_firefly_materials():
     surplus_for_reforge, survival_recipe = policy.surplus_for_reforge, policy.survival_recipe
     heal=slot("back",0,BAILU)
@@ -1824,13 +1861,35 @@ def test_survival_recipe_and_reforge_reserve_firefly_materials():
     assert surplus_for_reforge(inv("轮滑鞋","以太钻头"), needs_survival=False, seek_second_boot=True)[1] == "以太钻头"
 
 
-def test_shop_recovers_missing_purple_price_and_clipped_blue_name(monkeypatch):
+def test_shared_visible_inventory_reads_expanded_columns_once(monkeypatch):
+    frame = ui.Frame(CANVAS, ())
+    usable = {(1844, 248): "轮滑鞋", (1766, 248): "和平手枪", (1688, 248): "光能电池"}
+    monkeypatch.setattr(frame, "inventory_items", lambda: ((1844, 248),))
+    monkeypatch.setattr(frame, "_inventory_column", lambda x: ((x, 248),) if x != 1610 else ())
+    monkeypatch.setattr(frame, "_equipment_icon", lambda x, y: usable.get((x, y)))
+    monkeypatch.setattr(frame, "inventory_equipment", Mock(side_effect=AssertionError("重复扫描背包列")))
+    assert frame.visible_inventory_equipment() == tuple(usable.items())
+
+
+def test_shared_supply_observes_unknown_characters_without_choosing_cards():
+    frame = ui.Frame(CANVAS, labels(("轮滑鞋", 482, 700), ("生命之花", 960, 700)))
+    cards = frame.supply_cards((482, 960), detailed=True)
+    assert [(label.text, label.point, item) for label, item, _ in cards] == [
+        ("", (482, 566), "轮滑鞋"), ("", (960, 566), "生命之花"),
+    ]
+    assert [(label.text, item) for label, item, _ in policy.firefly_supply_cards(frame, (482, 960))] == [
+        ("角色未辨认", "轮滑鞋"),
+    ]
+
+
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
+def test_shop_recovers_missing_purple_price_and_clipped_blue_name(frame_type, monkeypatch):
     purple, blue, gold = (367 + 269 * i for i in (1, 3, 4))
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)
     for x, color in ((purple, (143, 109, 248)), (blue, (89, 112, 226)), (gold, tuple(map(int, ui.CARD_COST_PALETTE[4])))):
         draw.rectangle((x + 152, 293, x + 169, 316), fill=color)
-    frame = Frame(image, labels(("藿藿", purple + 50, 302), ("光", blue + 45, 302),
+    frame = frame_type(image, labels(("藿藿", purple + 50, 302), ("光", blue + 45, 302),
                                 ("3", blue + 227, 302), ("雪衣", gold + 48, 302)))
     monkeypatch.setattr(frame, "match", lambda *args, **kwargs: None)
     read = Mock(return_value="爻光")
@@ -1848,6 +1907,15 @@ def test_shop_and_character_detail_use_the_same_blade_name(monkeypatch, reading)
     assert detail.employee_name() == "千冶·刃"
 
 
+def test_fortune_reward_uses_the_supported_popup_layout():
+    def center(area):
+        return ((area[0] + area[2]) // 2, (area[1] + area[3]) // 2)
+
+    entries = labels(("好运令牌", *center(ui.EQUIPMENT_REWARD_TITLE)), ("请选择1个", *center(ui.ITEM_SELECTION)))
+    assert Frame(CANVAS, entries).choice == ui.FORTUNE_REWARD
+    assert ui.Frame(CANVAS, entries).choice is None
+
+
 @pytest.mark.parametrize("buttons, expected", [(None, Page.UNKNOWN), (((1706, 711), (1821, 711)), Page.BOARD)])
 def test_synthesis_preview_can_cover_board_advance(buttons, expected):
     frame = Frame(CANVAS, labels(("备战阶段", 402, 48), ("2-7", 401, 83),
@@ -1861,11 +1929,11 @@ def test_firefly_halo_counts_actual_star_fee_gear_and_one_cost_teammates():
     fly = policy.Unit("流萤",True,False,2,equipment=1,cost=2)
     frame = Frame(CANVAS,labels(("三项冠军",420,430),("每满足一项获得伤害增幅和幸运一击伤害",420,520),
                                 ("从师",1500,430),("受益于师父的非独立羁绊效果",1500,520)))
-    assert frame.halo_effect(firefly_holder=fly,break_dps=True)[2].text=="从师"
-    assert frame.halo_effect(firefly_holder=replace(fly,equipment=3,stars=3),break_dps=True)[2].text=="三项冠军"
+    assert policy.choose_halo_effect(frame, firefly_holder=fly,break_dps=True)[2].text=="从师"
+    assert policy.choose_halo_effect(frame, firefly_holder=replace(fly,equipment=3,stars=3),break_dps=True)[2].text=="三项冠军"
     ants=Frame(CANVAS,labels(("蚁群效应",420,430),("每位1费提高前/后台强度",420,520)))
-    assert ants.halo_effect(firefly_holder=fly,one_cost_stacks=0) is None
-    assert ants.halo_effect(firefly_holder=fly,one_cost_stacks=2)[2].text=="蚁群效应"
+    assert policy.choose_halo_effect(ants, firefly_holder=fly,one_cost_stacks=0) is None
+    assert policy.choose_halo_effect(ants, firefly_holder=fly,one_cost_stacks=2)[2].text=="蚁群效应"
 
 
 @pytest.mark.parametrize("shift", (0,1,2))
@@ -1968,7 +2036,7 @@ def test_healer_change_reuses_verified_defense_preserving_main_wrench(world,monk
     f=page(Page.BOARD,stage=stage,active_reward_node=False)
     detail=page(Page.DETAIL)
     bag=[((1500,550),"绝对热量")] if has_spare else []
-    monkeypatch.setattr(f,"final_inventory",lambda:tuple(bag))
+    monkeypatch.setattr(f,"visible_inventory_equipment",lambda:tuple(bag))
     monkeypatch.setattr(f,"card_equipment",lambda s:s.unit.equipment)
     monkeypatch.setattr(f,"disassembly_tool",lambda:(1725,150))
     monkeypatch.setattr(f,"wrench_charges",lambda tool:charges)
@@ -2000,7 +2068,7 @@ def test_resume_reads_unidentified_fielded_healer_gear_before_reserving_material
     frame = page(Page.BOARD, stage=board_state.stage)
     monkeypatch.setattr(frame, "card_equipment", lambda s: 1)
     monkeypatch.setattr(frame, "field_equipment", lambda s: (None,))
-    monkeypatch.setattr(frame, "final_inventory", lambda: (((1844, 248), "和平手枪"), ((1844, 325), "以太钻头")))
+    monkeypatch.setattr(frame, "visible_inventory_equipment", lambda: (((1844, 248), "和平手枪"), ((1844, 325), "以太钻头")))
     read = Mock(return_value=(frame, ("痛觉阻断芯片",)))
     monkeypatch.setattr(world.war, "_read_priority_gear", read)
     after, state = world.war._prepare_priority_gear(frame, board_state)
@@ -2028,8 +2096,8 @@ def test_firefly_preserves_matching_two_cost_halo_only_when_extra_difficulty_is_
     f = page(Page.HALO, ("双数成阵", 410, 430), ("获得30%伤害增幅", 410, 550),
              ("敌人难度+3", 410, 640), ("五冕之王", 1530, 430), ("获得30%幸运一击率", 1530, 550))
     circumstances = dict(break_dps=True, firefly_holder=fly, two_cost_stars=4)
-    assert f.halo_effect(**circumstances, safe_break_field=True)[2].text == "双数成阵"
-    assert f.halo_effect(**circumstances)[2].text == "五冕之王"
+    assert policy.choose_halo_effect(f, **circumstances, safe_break_field=True)[2].text == "双数成阵"
+    assert policy.choose_halo_effect(f, **circumstances)[2].text == "五冕之王"
 
 
 def test_firefly_soul_striker_is_best_without_the_five_rank_penalty():
@@ -2039,9 +2107,9 @@ def test_firefly_soul_striker_is_best_without_the_five_rank_penalty():
     options = dict(break_dps=True, firefly_holder=fly, safe_break_field=True, allow_support=True)
     normal = page(Page.HALO, *cards)
     penalized = page(Page.HALO, *cards, ("敌人难度+5", 1500, 640))
-    assert normal.halo_effect(**options)[2].text == "灵魂打击者"
-    assert penalized.halo_effect(**options)[2].text == "普攻精英"
-    assert penalized.halo_effect(allowed=(1,), **options) is None
+    assert policy.choose_halo_effect(normal, **options)[2].text == "灵魂打击者"
+    assert policy.choose_halo_effect(penalized, **options)[2].text == "普攻精英"
+    assert policy.choose_halo_effect(penalized, allowed=(1,), **options) is None
 
 
 def test_firefly_injector_goes_to_an_ally_targeting_support():
@@ -2056,9 +2124,9 @@ def test_firefly_injector_goes_to_an_ally_targeting_support():
 
 
 def test_gear_emblems_are_identifiable_and_do_not_fill_the_firefly_damage_slot():
-    atlas = ui.template("screen/currency_wars/s2_firefly_equipment.png")
-    x = policy.ITEMS.index("追击星徽") * 40
-    assert policy.equipment_name(atlas[:40, x:x + 40]) == "追击星徽"
+    atlas = ui.template(ui.S2_EQUIPMENT_ART_ATLAS)
+    x = ui.S2_EQUIPMENT_ART_NAMES.index("追击星徽") * 40
+    assert ui.equipment_name(atlas[:40, x:x + 40], detailed_art=True) == "追击星徽"
     assert not policy.RUNNER._spare_finished_item(None, None, "追击星徽")
     assert policy.RUNNER._spare_finished_item(None, None, "杀红眼")
 
@@ -2070,7 +2138,7 @@ def test_two_shoes_make_second_boot_then_drag_product_to_main(world, monkeypatch
     before, packed, after = (page(Page.BOARD, stage=b.stage, active_reward_node=False) for _ in range(3))
     parts = (((1766, 248), "轮滑鞋"), ((1844, 402), "轮滑鞋"))
     for f, inventory, count in ((before, parts, 2), (packed, ((parts[0][0], "反重力皮靴"),), 2), (after, (), 3)):
-        monkeypatch.setattr(f, "final_inventory", lambda inventory=inventory: inventory)
+        monkeypatch.setattr(f, "visible_inventory_equipment", lambda inventory=inventory: inventory)
         monkeypatch.setattr(f, "card_equipment", lambda _, count=count: count)
         monkeypatch.setattr(f, "slot_occupied", lambda _: True)
         monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
@@ -2189,7 +2257,7 @@ def test_firefly_verified_recipe_restarts_before_any_equipment_or_shop_action(wo
     f = page(Page.BOARD, stage="2-4")
     new = page(Page.BOARD, stage="2-4")
     state = board(slot("front", 0, replace(CORE, name="流萤")), stage="2-4", lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
-    monkeypatch.setattr(f, "final_inventory", lambda: (((1700, 400), "轮滑鞋"), ((1700, 490), "轮滑鞋")))
+    monkeypatch.setattr(f, "visible_inventory_equipment", lambda: (((1700, 400), "轮滑鞋"), ((1700, 490), "轮滑鞋")))
     monkeypatch.setattr(war, "_use_firefly_consumable", Mock(return_value=None))
     def equip_once(*args):
         assert war.checking_firefly_assets
@@ -2549,8 +2617,8 @@ def test_one_hp_battery_after_shop_needs_complete_core_and_one_known_part(world,
     frame = page(Page.BOARD, stage="3-5")
     after = page(Page.BOARD, stage="3-5")
     bag = (((1844,248), "光能电池"),)
-    monkeypatch.setattr(frame, "final_inventory", lambda: bag)
-    monkeypatch.setattr(after, "final_inventory", lambda: ())
+    monkeypatch.setattr(frame, "visible_inventory_equipment", lambda: bag)
+    monkeypatch.setattr(after, "visible_inventory_equipment", lambda: ())
     monkeypatch.setattr(frame, "card_equipment", lambda s: s.unit.equipment)
     monkeypatch.setattr(war, "_check_firefly_materials", lambda f,b: (f,b))
     transfer = Mock(return_value=after)
@@ -2559,7 +2627,7 @@ def test_one_hp_battery_after_shop_needs_complete_core_and_one_known_part(world,
     full = replace(state,firefly_full_set=True)
     assert war._equip_last_material(frame,full) == (after,True)
     transfer.assert_called_once_with(frame,full,recipient=hanya,only_items=("光能电池",))
-    monkeypatch.setattr(frame, "final_inventory", lambda: (*bag,((1844,325),"生命之花")))
+    monkeypatch.setattr(frame, "visible_inventory_equipment", lambda: (*bag,((1844,325),"生命之花")))
     assert war._equip_last_material(frame,full) == (frame,False)
 
 
@@ -2650,15 +2718,23 @@ def test_firefly_preparation_error_stops_on_first_attempt(world, monkeypatch):
     attempt.assert_called_once_with(frame)
 
 
-def test_large_gold_orb_below_route_counts_once(monkeypatch):
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
+def test_reward_node_uses_the_highlighted_route_label(frame_type):
+    assert frame_type(CANVAS, labels(("补给", 800, 94))).active_reward_node
+    assert not frame_type(CANVAS, labels(("补给", 800, 150))).active_reward_node
+
+
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
+def test_large_gold_orb_below_route_counts_once(frame_type, monkeypatch):
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)
     draw.ellipse((1482, 215, 1570, 301), fill=(249, 187, 43))
-    frame = Frame(image, ())
-    monkeypatch.setattr(frame, "_reward_orbs_in", lambda _: ((1517, 261), (1537, 252), (1320, 310)))
+    frame = frame_type(image, ())
+    monkeypatch.setattr(frame, "_reward_orbs_in", lambda _, *, verify_glow: ((1517, 261), (1537, 252), (1320, 310)))
     assert frame.top_gold_orbs() == ()
     assert len(frame.large_gold_orbs) == 1
-    assert frame.reward_orbs() == (*frame.large_gold_orbs, (1320, 310))
+    assert frame.reward_orbs(include_large=True) == (*frame.large_gold_orbs, (1320, 310))
+    assert frame.reward_orbs() == ((1517, 261), (1537, 252), (1320, 310))
 
 
 def test_natural_black_swan_completes_dance_in_an_empty_back_seat():
@@ -2806,7 +2882,7 @@ def test_survival_read_uses_confirmed_field_icon_or_detail_name(world, monkeypat
     detail = page(Page.DETAIL, stage="2-1")
     monkeypatch.setattr(frame, "card_equipment", lambda s: 2)
     monkeypatch.setattr(frame, "field_equipment", lambda s: visible)
-    monkeypatch.setattr(frame, "final_inventory", lambda: ())
+    monkeypatch.setattr(frame, "visible_inventory_equipment", lambda: ())
     monkeypatch.setattr(detail, "employee_name", lambda **kw: "白露")
     monkeypatch.setattr(detail, "equipped_names", lambda: ("闪光手榴弹", "痛觉阻断芯片"))
     read = Mock(return_value=detail)
@@ -2895,8 +2971,8 @@ def test_temporary_double_drill_uses_spares_after_propeller(world, monkeypatch, 
            ((1844, 402), "以太钻头"), ((1844, 479), "轮滑鞋"))
     war.survival_holder = "白露"
     monkeypatch.setattr(frame, "card_equipment", lambda _: 1)
-    monkeypatch.setattr(frame, "final_inventory", lambda: bag)
-    monkeypatch.setattr(after, "final_inventory", lambda: (bag[0], ((1844, 325), product), bag[-1]))
+    monkeypatch.setattr(frame, "visible_inventory_equipment", lambda: bag)
+    monkeypatch.setattr(after, "visible_inventory_equipment", lambda: (bag[0], ((1844, 325), product), bag[-1]))
     monkeypatch.setattr(frame, "disassembly_tool", lambda: (1844, 170))
     monkeypatch.setattr(frame, "wrench_charges", lambda _: charges)
     monkeypatch.setattr(war, "_open_detail", lambda *a, **k: detail)
@@ -3029,7 +3105,7 @@ def test_recovered_or_crafted_saw_uses_frontline_and_rechecks_firefly(
     bag = ((a, "高周波电锯"),)
     parts = ((a, "折叠小刀"), (c, "幸运星"))
     for fr, contents in ((initial, bag if returned else parts), (recovered, bag), (done, ())):
-        monkeypatch.setattr(fr, "final_inventory", lambda contents=contents: contents)
+        monkeypatch.setattr(fr, "visible_inventory_equipment", lambda contents=contents: contents)
         monkeypatch.setattr(fr, "disassembly_tool", lambda: (1844, 163) if wrench else None)
         monkeypatch.setattr(fr, "card_equipment", lambda s, fr=fr: s.unit.equipment + int(
             fr is done and s.unit.name == expected))
@@ -3057,7 +3133,7 @@ def test_spare_drill_and_knife_make_frontline_sword_after_reserving_propeller(mo
     bits = tuple(((1844, 400 + i * 68), "以太钻头") for i in range(drills))
     before, after, done = [page(Page.BOARD, stage=b.stage) for _ in range(3)]
     for frame, bag in ((before, (knife, *bits)), (after, ((knife[0], "动能激发剑"),)), (done, ())):
-        monkeypatch.setattr(frame, "final_inventory", lambda bag=bag: bag)
+        monkeypatch.setattr(frame, "visible_inventory_equipment", lambda bag=bag: bag)
         monkeypatch.setattr(frame, "card_equipment", lambda s, frame=frame: 3 if frame is done else 2)
         monkeypatch.setattr(frame, "field_equipment", lambda s: ("反重力皮靴", "光速螺旋桨") if ready else ())
         monkeypatch.setattr(frame, "disassembly_tool", lambda: (1844, 163))
@@ -3123,7 +3199,7 @@ def test_hacker_chip_targets_deployed_silver_wolf_and_verifies_inventory(
     chip, shoe = ((1844, 479), firefly.HACKER_CHIP), ((1844, 248), "轮滑鞋")
     before, accepted, unread = [page(Page.BOARD, stage=b.stage, capacity=(2, 5)) for _ in range(3)]
     for fr, bag in ((before, (shoe, chip)), (accepted, (shoe,)), (unread, ())):
-        monkeypatch.setattr(fr, "final_inventory", lambda bag=bag: bag)
+        monkeypatch.setattr(fr, "visible_inventory_equipment", lambda bag=bag: bag)
         monkeypatch.setattr(fr, "card_equipment", lambda s: s.unit.equipment)
         monkeypatch.setattr(fr, "slot_occupied", lambda p: p == wolf.point)
         monkeypatch.setattr(fr, "slot_portrait_matches", lambda p, *_: p == wolf.point)
@@ -3317,7 +3393,7 @@ def test_firefly_shop_only_changes_leave_equipment_alone_but_recheck_tools_and_a
     frame = page(Page.BOARD, stage=state.stage, smelting_furnace=None)
     bag = [((1700, 400), "轮滑鞋")]
     tile = np.random.default_rng(671).integers(24, 206, (26, 30, 3), dtype=np.uint8)
-    monkeypatch.setattr(frame, "final_inventory", lambda: tuple(bag))
+    monkeypatch.setattr(frame, "visible_inventory_equipment", lambda: tuple(bag))
     monkeypatch.setattr(frame, "disassembly_tool", lambda: None)
     monkeypatch.setattr(frame, "crop", lambda rect: tile.copy())
     observed_tools = Mock(return_value=None)
@@ -3388,7 +3464,7 @@ def test_snow_inherits_two_storms_and_saw_from_actual_holders(world, monkeypatch
         return board(*slots,slot("bench",0),lineup=fly.LINEUP,stage="3-7",used=5,capacity=5,firefly_full_set=True)
     monkeypatch.setattr(frame,"disassembly_tool",lambda:(1800,170) if charges else None)
     monkeypatch.setattr(frame,"wrench_charges",lambda _:charges-len(moves))
-    monkeypatch.setattr(frame,"final_inventory",lambda:tuple(((1700,220+i*77),n) for i,n in enumerate(bag)))
+    monkeypatch.setattr(frame,"visible_inventory_equipment",lambda:tuple(((1700,220+i*77),n) for i,n in enumerate(bag)))
     monkeypatch.setattr(frame,"field_equipment",lambda s:tuple(gear[s.unit.name]))
     monkeypatch.setattr(war,"_read_priority_gear",lambda f,s,**kw:(f,tuple(gear[s.unit.name])))
     def remove(f,b,src,dst,tool,**kw):
@@ -3504,7 +3580,7 @@ def test_confirmed_shop_refresh_tolerates_blade_flame_but_checks_changed_gear(wo
     marks=[tile.copy() for _ in range(3)]
     monkeypatch.setattr(w,"_gear_icon_marks",lambda *args:[a.copy() for a in marks])
     monkeypatch.setattr(f,"blade_empowered",lambda s:s==snow)
-    monkeypatch.setattr(f,"final_inventory",lambda:(((1700,400),"轮滑鞋"),))
+    monkeypatch.setattr(f,"visible_inventory_equipment",lambda:(((1700,400),"轮滑鞋"),))
     monkeypatch.setattr(f,"disassembly_tool",lambda:None)
     monkeypatch.setattr(w,"_use_firefly_consumable",lambda *args:None)
     monkeypatch.setattr(w,"_equip_wealth_gem",lambda f,b:f)
@@ -3652,7 +3728,7 @@ def test_empty_furnace_never_reopens_equipped_snow(world, monkeypatch):
     f = page(Page.BOARD, stage="3-7", smelting_furnace=(1846,157))
     snow = slot("front", 1, replace(CORE, name="雪衣", equipment=3))
     b = board(snow, slot("bench",0), stage=f.stage, lineup=ff.LINEUP)
-    monkeypatch.setattr(f, "final_inventory", lambda: ())
+    monkeypatch.setattr(f, "visible_inventory_equipment", lambda: ())
     monkeypatch.setattr(f, "disassembly_tool", lambda: None)
     monkeypatch.setattr(world.war, "_use_firefly_consumable", lambda *args: None)
     equip = Mock(side_effect=AssertionError("空炉不应打开雪衣面板"))
@@ -3692,13 +3768,14 @@ def test_final_fugue_keeps_the_fourth_front_slot_occupied():
     assert not policy.deployment(b)
 
 
-def test_three_mixed_frames_keep_a_rear_dice_holder_full_under_perspective():
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
+def test_three_mixed_frames_keep_a_rear_dice_holder_full_under_perspective(frame_type):
     shot = CANVAS.copy()
     draw = ImageDraw.Draw(shot)
     for cx, color in zip((550, 592, 634), ((180, 120, 230), (208, 209, 215), (98, 215, 162))):
         draw.polygon(((cx-17, 728), (cx+19, 728), (cx+16, 764), (cx-20, 764)),
                      outline=color, fill=(42, 51, 64))
-    f = Frame(shot, ())
+    f = frame_type(shot, ())
     fugue = policy.Slot("back", 0, (605, 667), True, replace(FILLER, name="忘归人"))
     assert f.card_equipment(fugue) == 3
     assert f.card_equipment(replace(fugue, index=1, point=(747, 667))) == 0
@@ -3870,11 +3947,11 @@ def test_late_armor_reaches_an_equipped_ally(world, monkeypatch, extra, count, g
     state = board(healer, snow, stage="3-4", hp=1, lineup=policy.LINEUP, firefly_full_set=True)
     current = page(Page.BOARD, stage=state.stage)
     items = tuple(((1844, 249 + i * 78), name) for i, name in enumerate(("量产型装甲", *extra)))
-    monkeypatch.setattr(current, "final_inventory", lambda: items)
+    monkeypatch.setattr(current, "visible_inventory_equipment", lambda: items)
     monkeypatch.setattr(current, "card_equipment", lambda s: s.unit.equipment)
     monkeypatch.setattr(world.war, "_check_firefly_materials", lambda f, b: (f, b))
     after = page(Page.BOARD, stage=state.stage)
-    monkeypatch.setattr(after, "final_inventory", lambda: items[1:])
+    monkeypatch.setattr(after, "visible_inventory_equipment", lambda: items[1:])
     equip = Mock(return_value=after)
     monkeypatch.setattr(world.war, "_distribute_equipment", equip)
     assert world.war._equip_last_material(current, state) == ((after, True) if give else (current, False))
@@ -3914,7 +3991,7 @@ def test_privileged_perpetual_motion_reaches_a_deployed_ultimate_user():
     image = CANVAS.copy()
     with Image.open(tile) as crop:
         image.paste(crop, (1844 - 35, 402 - 35))
-    assert Frame(image, ())._bag_gear_name(1844, 402) == "永动机"
+    assert Frame(image, ())._equipment_icon(1844, 402) == "永动机"
     dahlia = slot("back", 0, replace(CORE, name="大丽花"))
     sparkle = slot("front", 1, replace(CORE, name="花火"))
     fugue = slot("back", 1, replace(CORE, name="忘归人"))
@@ -3925,13 +4002,16 @@ def test_privileged_perpetual_motion_reaches_a_deployed_ultimate_user():
     assert policy.RECIPES[frozenset(("折叠小刀", "生命之花"))] == "杀红眼"
 
 
-def test_firefly_two_stars_survive_the_moving_purple_beam():
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
+def test_firefly_two_stars_survive_the_moving_purple_beam(frame_type):
     with Image.open(Path(__file__).with_name("fixtures") / "firefly_stars_beam.png") as strip:
         for y in range(0, strip.height, 33):
             image = CANVAS.copy()
             image.paste(strip.crop((0, y, 78, y+33)), (706, 423))
             fly = policy.Slot("front", 0, (745, 405), True)
-            assert Frame(image, ()).card_stars(fly, separate_glow=True) == 2
+            frame = frame_type(image, ())
+            frame.s2_features = frame_type is ui.Frame
+            assert frame.card_stars(fly, separate_glow=True) == 2
 
 
 def test_worn_sword_on_resumed_firefly_allows_budgeting_for_the_second_boot():
@@ -3947,8 +4027,8 @@ def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     with Image.open(tile) as crop:
         image.paste(crop, (1844 - 35, 248 - 35))
     frame = Frame(image, ())
-    assert frame._bag_gear_name(1844, 248) == "动能激发剑"
-    assert frame._bag_gear_name(1844, 325) is None
+    assert frame._equipment_icon(1844, 248) == "动能激发剑"
+    assert frame._equipment_icon(1844, 325) is None
 
 
 def test_supply_beheading_operation_fits_snow_before_the_next_elite():
@@ -3956,7 +4036,7 @@ def test_supply_beheading_operation_fits_snow_before_the_next_elite():
     with Image.open(Path(__file__).with_name("fixtures") / "firefly_bag_beheading_operation.png") as icon:
         image.paste(icon, (1844 - 35, 325 - 35))
     frame = Frame(image, ())
-    assert frame._bag_gear_name(1844, 325) == "斩首行动"
+    assert frame._equipment_icon(1844, 325) == "斩首行动"
     snow = slot("front", 1, replace(CORE, name="雪衣", stars=1, equipment=1))
     team = board(snow, stage="3-4", used=1, capacity=1, lineup=policy.LINEUP, firefly_full_set=True)
     assert policy.xueyi_handoff_items(team, snow, ("杀红眼",), ("斩首行动", "火力风暴潮")) == ("火力风暴潮", "斩首行动")
@@ -3969,11 +4049,11 @@ def test_magenta_bag_item_is_a_finished_rifle_only_with_its_icon():
         image.paste(tile, (1809, 213))
     frame = Frame(image, ())
     assert frame.advanced_item_tile((1844, 248))
-    assert ((1844, 248), "反卫星狙击枪") in frame.final_inventory()
+    assert ((1844, 248), "反卫星狙击枪") in frame.visible_inventory_equipment()
     ImageDraw.Draw(image).rectangle((1820, 224, 1868, 272), fill=(74, 40, 64))
     other = Frame(image, ())
     assert not other.advanced_item_tile((1844, 248))
-    assert other._bag_gear_name(1844, 248) is None
+    assert other._equipment_icon(1844, 248) is None
 
 
 def test_live_second_row_pistol_is_a_named_basic_material():
@@ -3984,5 +4064,5 @@ def test_live_second_row_pistol_is_a_named_basic_material():
     with Image.open(tile) as crop:
         image.paste(crop, (1844 - 35, 325 - 35))
     frame = Frame(image, ())
-    assert frame._bag_gear_name(1844, 325) == "和平手枪"
-    assert frame._bag_gear_name(1844, 402) is None
+    assert frame._equipment_icon(1844, 325) == "和平手枪"
+    assert frame._equipment_icon(1844, 402) is None

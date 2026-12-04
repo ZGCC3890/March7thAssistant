@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from collections import Counter
-from functools import cached_property, lru_cache
+from functools import cached_property
 from PIL import Image
 from dataclasses import replace, dataclass
 from itertools import combinations, product
@@ -12,7 +12,7 @@ import numpy as np
 import time
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, Board as UpstreamBoard, COMBO_SUPPORT, CORE, COSTS, EVERNIGHT, HEALERS,
-    HIGH_HEALERS, HIGH_SUSTAIN, Lineup, Move, Offer, Point, SPECIAL, SUSTAIN, Slot, Unit,
+    HIGH_HEALERS, HIGH_SUSTAIN, Lineup, Move, Offer, Point, S2_SUPPLY_COSTS as SUPPLY_COST, SPECIAL, SUSTAIN, Slot, Unit,
     Zone, _copies_short, _merge_ready, _owned, _progress,
 )
 from tasks.weekly.currency_wars_strategies._formation import _empty, _guards_front
@@ -36,16 +36,9 @@ from time import perf_counter
 from module.screen import screen
 from module.automation.automation import screenshot_retry_timeout
 from tasks.weekly.currency_wars_ui import (
-    AHA_EQUIPMENT_REWARD, Area, BOARD_EFFECT_CONFIRM, BOARD_EFFECT_PROMPT, BOARD_SHOP, BOARD_STAGE,
-    BOTTOM_RIGHT, CARD_COST_PALETTE, CHOICES, CHOICE_TITLE, DETAIL_EQUIP, DETAIL_NAME,
-    DETAIL_RECOMMEND, DETAIL_ROLE, DRAGON_BOND_CARDS, DRAGON_BOND_CONFIRM, DRAGON_BOND_NAMES,
-    EMPLOYEE_EVENT_CONFIRM, EMPLOYEE_EVENT_SUBTITLE, EMPLOYEE_EVENT_TITLE, EMPLOYEE_NAME,
-    EQUIPMENT_REWARD, EQUIPMENT_REWARD_TITLE, GARDEN_SUBTITLE, GARDEN_TITLE, HALO_EFFECTS, HALO_HEADER,
-    HALO_RISKS, HOME_START, ITEM_CARD_DETAILS, ITEM_SELECTION, Label,
-    MATCH_LOSS_TITLES, MATCH_WIN_TITLES, MENTOR_TITLE, MODE_CARDS, MODE_ENTRIES, MODE_NAMES,
-    PARTNER_DETAIL_NAME, PARTNER_DETAIL_ROLE, PARTNER_DETAIL_TEXT, Page, RAIL_DETAILS, RAIL_TITLE,
-    RESULT_BUTTON, RESULT_TITLE, SHOP_ROW, SUPPLY_CENTERS, TEA_RETURN, TREASURY_PROMPT,
-    TREASURY_REFRESH, TREASURY_TITLE, WEAPON_BOXES, template,
+    AHA_EQUIPMENT_REWARD, Area, CARD_COST_PALETTE, DETAIL_NAME, DETAIL_ROLE, EMPLOYEE_NAME, EQUIPMENT_REWARD,
+    EXPANDED_INVENTORY_COLUMNS as INVENTORY_COLUMNS, HALO_RISKS, Label, Page,
+    S2_EQUIPMENT_ART_NAMES as ITEMS, WEAPON_BOXES,
 )
 from tasks.weekly.currency_wars_strategies._workflow import (
     StrategyRunner as SharedExecutor, ACTION_POLL, AUTO_RETRY_SECONDS, BATTLE_SECONDS, BOARD_PAGES, BOSS_STAGES, BOX_HOLD, CAPTURE_SECONDS, CurrencyWarsActionUnready,
@@ -62,17 +55,6 @@ from tasks.weekly.currency_wars_strategies._workflow import (
     REWARD_CHOICES, REWARD_PAGES, ReserveSaleAttempt, SAFE_BENEFITS, SHOP_FORCED_REFRESH_SECONDS,
     SUPPLY_ITEMS, SlotIdentity, task_limit_seconds,
 )
-
-
-# 只校验已核对的固定价格。其它角色和可变价格以当前商店的显示为准。
-# 入画奇航的基础费用仅用于补给估值；商店仍读取实际报价。
-SUPPLY_COST = {name: fee for fee, group in enumerate((
-    "桂乃芬 真珠 三月七·巡猎 火花 灵砂 那刻夏 瓦尔特 波提欧 托帕&账账 刻律德菈 景元 忘归人 长夜月 黑天鹅",
-    "知更鸟·晴歌 白露 绯英 万敌 知更鸟 星期日 云璃 娜塔莎 大黑塔 花火 流萤 海瑟音",
-    "银狼LV.999 开拓者·欢愉 爻光 大丽花 乱破 镜流 椒丘 飞霄 赛飞儿 罗刹 遐蝶 符玄",
-    "星神★阿哈 寒鸦 砂金·戏浪 希露瓦 姬子·启行 千冶·刃 昔涟 藿藿 风堇 砂金 黄泉 刃 缇宝",
-    "雪衣 帕姆王 克拉拉 不死途 丹恒·饮月 阿格莱雅 丹恒·腾荒 卡芙卡 白厄 翡翠",
-), 1) for name in group.split()}
 
 
 FIREFLY_HEALERS = HIGH_HEALERS - {EVERNIGHT}
@@ -208,16 +190,6 @@ def one_loss_from_exit(board: Board) -> bool:
 
 
 # 顺序对应正式服图鉴和推荐面板的图标模板。
-ITEMS = (
-    "轮滑鞋", "折叠小刀", "和平手枪", "幸运星", "生命之花", "量产型装甲", "以太钻头", "光能电池",
-    "追逐星辰", "光速螺旋桨", "武器大师", "高周波电锯", "信心注入器", "反卫星狙击枪",
-    "掩体生成枪", "蓄能帆", "随便骰子", "热血沸腾拳", "胜利之旗", "生命之环", "痛觉阻断芯片",
-    "反重力皮靴", "火力风暴潮", "电磁弹射器", "反螺旋舞步", "流星飞翼", "星航履", "杀红眼", "财富宝钻", "绝对热量", "闪光手榴弹",
-    "欢愉星徽", "追击星徽", "战技点星徽", "减益星徽", "群攻星徽", "燃血星徽",
-    "持续伤害星徽", "击破星徽", "能量星徽", "昼之半神星徽", "仙舟星徽", "夜之半神星徽",
-    "盛会之星星徽", "狼狩星徽", "贝洛伯格星徽", "星间旅人星徽", "银河学者星徽", "命运圣杯星徽",
-    "列车同行星徽", "护盾星徽", "治疗星徽", "量子同频星徽", "行星钻地弹", "幻造巨铠", "虫洞掘进钻头", "破解芯片",
-)
 BASE_RECIPES = {frozenset(parts): name for parts, name in {
     ("轮滑鞋", "轮滑鞋"): "反重力皮靴",
     ("折叠小刀", "轮滑鞋"): "火力风暴潮",
@@ -3048,13 +3020,7 @@ WEEKLY_TITLE = (55, 302, 260, 364)
 WEEKLY_SCORE = (135, 710, 415, 780)
 
 
-WEEKLY_CLAIM = (1450, 686, 1840, 765)
 
-
-REWARD_DISMISS = (535, 625, 1390, 1065)
-
-
-INVENTORY_COLUMNS = (1844, 1766, 1688, 1610, 1532)
 
 
 def synthesis_drop_point(point):
@@ -3073,46 +3039,113 @@ def normalized(text: str) -> str:
     return re.sub(r'[\s「」『』【】]', '', text).replace("／", "/").replace("－", "-").replace("•", "·")
 
 
-def equipment_name(mark: np.ndarray) -> str | None:
-    if min(mark.shape[:2]) < 12 or mark.std(axis=(0, 1)).max() < 24:
-        return None
-    atlas = template("screen/currency_wars/s2_firefly_equipment.png")
-    sample = cv2.resize(mark, (40, 40), interpolation=cv2.INTER_AREA)
-    scores = []
-    for index, name in enumerate(ITEMS):
-        x = index * 40
-        score = max(cv2.matchTemplate(sample, atlas[y:y + 40, x:x + 40], cv2.TM_CCOEFF_NORMED).item()
-                    for y in range(0, atlas.shape[0], 40))
-        scores.append((score, name))
-    scores.sort(reverse=True)
-    return scores[0][1] if scores[0][0] >= 0.48 and scores[0][0] - scores[1][0] >= 0.10 else None
 
 
-@lru_cache(maxsize=4)
-def _scaled_gear_templates(names, sizes):
-    atlas = template("screen/currency_wars/s2_firefly_equipment.png")
-    return tuple((name, tuple(cv2.resize(atlas[row:row+40, index*40:(index+1)*40], (size,size))
-                              for row in range(0, atlas.shape[0], 40) for size in sizes))
-                 for name in names for index in (ITEMS.index(name),))
+
+def firefly_supply_cards(frame, centers=None) -> tuple[tuple[Label, str, bool], ...]:
+    cards = []
+    for label, equipment, front in frame.supply_cards(centers, detailed=True, equipment_icons=("轮滑鞋",)):
+        if label.text:
+            cards.append((label, equipment, front))
+        elif "轮滑鞋" in equipment.split("、"):
+            cards.append((replace(label, text="角色未辨认"), equipment, front))
+    return tuple(cards)
 
 
-def _scaled_gear_name(tile, names, sizes, threshold, margin):
-    scores = []
-    for name, arts in _scaled_gear_templates(names, sizes):
-        best = max(cv2.minMaxLoc(cv2.matchTemplate(tile, art, cv2.TM_CCOEFF_NORMED))[1]
-                   for art in arts)
-        scores.append((best,name))
-    scores.sort(reverse=True)
-    if scores[0][0] >= threshold and scores[0][0] - scores[1][0] >= margin:
-        return scores[0][1]
-    return None
+def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=(0, 1), preferred=(),
+                break_dps=False, firefly_holder=None, one_cost_stacks=None, two_cost_stars=0, safe_break_field=False,
+                halo_board=None):
+    ranked = []
+    for index, title, text in frame.halo_options(allowed):
+        if any(risk in text for risk in HALO_RISKS):
+            continue
+        if break_dps and title.text in ("共生战衣", "乱披风拳法"):
+            continue
+        if firefly_holder and title.text == "强化激素" and firefly_holder.name == "波提欧":
+            # 需要佩戴者主动拉条。队友施放拉条技能不能触发佩戴者的光环。
+            continue
+        difficulty = 0
+        if "敌人难度" in text and (title.text != "遇强则强" or "敌人难度+" in text):
+            increase = re.search(r"敌人难度\+([1-9]\d?)", text)
+            limit = max_difficulty
+            if break_dps and safe_break_field and title.text == "双数成阵":
+                limit = max(limit, 3)
+            if not increase or int(increase[1]) > limit:
+                continue
+            difficulty = int(increase[1])
+        if break_dps and firefly_holder and firefly_holder.name == "流萤":
+            points = firefly_halo_score(title.text, firefly_holder, halo_board,
+                                        two_cost_stars=two_cost_stars, one_cost_stacks=one_cost_stacks)
+            if points:
+                ranked.append((points - 3 * difficulty, index, title))
+            continue
+        if firefly_holder and firefly_holder.name == "雪衣":
+            if title.text in {"双数跃迁", "双数成阵", "一瞬提拔", "四维狂潮", "共生战衣", "枯海行者",
+                              "乱披风拳法", "替罪羊", "风眼骑士", "意志传承"}:
+                continue
+            specialist = {"伤痕击破者": 100, "灵魂打击者": 97, "五冕之王": 90, "心灵激励师": 86,
+                          "脆弱杀手": 84, "虚弱猎手": 83, "速度专家": 80, "如履添翼": 80}
+            if title.text in specialist:
+                ranked.append((specialist[title.text] * 10 - difficulty, index, title))
+                continue
+        bonuses = ("前台强度", "前/后台强度", "伤害增幅", "施放战技", "暴击", "恢复能量",
+                   "速度增幅", "额外伤害", "真实伤害", "幸运一击率", "幸运一击伤害")
+        resources = ("商店内概率刷出2星", "必定出现1个与该角色任一羁绊相同", "获得自身的一个复制")
+        score = 2 * sum(bonus in text for bonus in bonuses) + sum(bonus in text for bonus in resources)
+        if break_dps:
+            score += 8 * any(word in text for word in ("击破效率", "削韧", "击破伤害", "超击破", "弱点击破效率"))
+            score += 4 * any(word in text for word in ("速度增幅", "额外行动", "行动提前"))
+        if firefly_holder:
+            if title.text == "一瞬提拔":
+                if (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 1 or firefly_holder.stars not in (1, 2, 3):
+                    continue
+                score = 8
+            if title.text == "三项冠军":
+                count = sum((firefly_holder.stars == 3, firefly_holder.equipment == 3,
+                             (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 3))
+                if not count:
+                    continue
+                score = 3 * count * (2 if count == 3 else 1)
+            if title.text == "双数成阵":
+                two_cost_holder = (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 2
+                score = 5 * two_cost_holder + min(12, 2 * two_cost_stars)
+            if title.text == "五冕之王" and (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 5:
+                score = 2
+            if title.text == "蚁群效应" and one_cost_stacks is not None:
+                if not one_cost_stacks:
+                    continue
+                score = min(16, 3 * one_cost_stacks)
+            if title.text == "从师":
+                score = max(score, 2)
+            if title.text == "虚弱猎手":
+                # 在场即降低敌方伤害，独立于另需脆弱状态的增伤。
+                score += 5
+            if (title.text == "双数跃迁" and firefly_holder.name == "流萤"
+                    and firefly_holder.stars in (1, 2)):
+                score += 11
+        score += bool(re.search(r"获得\d*金币", text))
+        if allow_support and not score:
+            healing = "获得" in text and "治疗强度" in text and "分摊" not in text
+            shielding = "获得" in text and "护盾强度" in text and "分摊" not in text
+            extending_battle = "倒计时延后" in text and "行动值" in text and "终结技" in text
+            score = int(healing or shielding or extending_battle)
+        # 策略首选的光环遇到就选，排在其它增益之前。
+        if score or title.text in preferred:
+            ranked.append((score * 10 - difficulty + 1000 * (title.text in preferred), index, title))
+    return max(ranked, key=lambda option: option[0], default=None)
 
 
 class Frame(ui.Frame):
-    @cached_property
-    def encounter_levels(self):
-        return tuple((stars, ui.Label(f"{stars} 星遭遇", (x, 390))) for x in ui.ENCOUNTER_CENTERS
-                     if (stars := self.encounter_stars(x)) is not None)
+    synthesis_preview_on_board = True
+    recognize_reward_cleanup = False
+    recognize_fortune_reward = True
+    encounter_icons_only = True
+    detailed_equipment_art = True
+    scan_aligned_inventory_column = False
+    inventory_columns = INVENTORY_COLUMNS
+    equipment_option_recipes = BASE_RECIPES
+    alternate_equipment_art_names = SURVIVAL_GEAR
+    equipped_name_candidates = FIREFLY_GOAL_GEAR
 
     @classmethod
     def from_ocr(cls, image: Image.Image, results):
@@ -3138,322 +3171,9 @@ class Frame(ui.Frame):
         return number if number <= upper else None
 
     @cached_property
-    def active_reward_node(self) -> bool:
-        # 路线中仅当前节点在图标正下方显示金色文字牌。模板同时包含高亮宝箱和文字牌。
-        advance = self.board_advance
-        return (bool(advance and advance.text in ("开启宝库", "幕后茶歇", "开始茶歇", "前往茶歇", "前往补给"))
-                or self.has("奖励", "茶歇", "幕后茶歇", "补给", area=(540, 83, 1490, 104))
-                or self.match("screen/currency_wars/s2_active_reward_node.png", (528, 25, 1500, 111), 0.77)
-                is not None
-                or self.match("screen/currency_wars/s2_reward_advance.png", (1645, 701, 1780, 800), 0.85)
-                is not None)
-
-    @cached_property
-    def choice(self) -> str | None:
-        label = self.find(EQUIPMENT_REWARD, "好运令牌", area=EQUIPMENT_REWARD_TITLE) or self.find(*CHOICES, area=CHOICE_TITLE)
-        if (label and (label.text in ("武装箱", "阿哈", "好运令牌", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
-                       or label.text.startswith("阿哈·"))
-                and not self.has("请选择1个", "请选择一个", area=ITEM_SELECTION)
-                and not self.has("查看详情", area=ITEM_CARD_DETAILS)):
-            return None
-        return label.text if label else self.priced_recruitment
-
-    @cached_property
     def recruitment_cards(self) -> tuple[Label, ...]:
         return tuple(label for label in self.texts((375, 369, 1680, 408))
                      if re.fullmatch(EMPLOYEE_NAME, label.text))
-
-    @cached_property
-    def page(self) -> Page:
-        if (self.find("连接中断") and self.find("退出游戏")) or (
-                self.find("加载失败", contains=True) and self.find("立即切换")):
-            return Page.DISCONNECTED
-        if "背包内助燃券持有数量已达上限" in "".join(
-                label.text for label in self.texts((385, 323, 1540, 650))):
-            return Page.REWARD_LIMIT
-        cancel = self.find("取消", area=(552, 631, 930, 720))
-        halo_replace = cancel and self.has("替换该角色原有光环", area=(713, 453, 1210, 565), contains=True)
-        fight_prompt = self.find("本局不再提示", area=(730, 480, 1150, 730)) and self.find(
-            "确认", area=(780, 605, 1280, 830))
-        # 未识别的居中提示可能覆盖已读到的背景控件。
-        if (not (halo_replace or fight_prompt) and self.has("提示", area=(868, 379, 1056, 443))
-                and self.has("确认", area=(1050, 631, 1310, 711))
-                and (cancel or self.texts((620, 486, 1310, 568))) and not self.empty_front_confirm()):
-            return Page.CONFLICT
-        try:
-            if self.reward_close():
-                return Page.REWARD_RECEIPT
-        except (OSError, cv2.error) as error:
-            log.debug(f"货币战争奖励关闭按钮暂未识别：{error}")
-            return Page.UNKNOWN
-        if self.find("积分奖励", area=WEEKLY_TITLE):
-            return Page.WEEKLY
-
-        node_title = self.find("挑战成功", "挑战失败", "挑战结束", area=RESULT_TITLE)
-        match_title = self.has(*MATCH_WIN_TITLES, *MATCH_LOSS_TITLES, area=RESULT_TITLE)
-        if self.promoted_rank is not None or self.has("返回货币战争", area=(500, 735, 1900, 1055)) or (
-                node_title and self.find("对局评价", area=RESULT_TITLE)) or match_title or (
-                self.has("触发晋升赛", area=RESULT_TITLE)
-                and self.find("下一页", "下一步", "前往结算", area=RESULT_BUTTON)):
-            return Page.CONFLICT if self.combat_buttons else Page.MATCH_RESULT
-        if node_title and self.find("继续挑战", "前往结算", area=RESULT_BUTTON):
-            return Page.CONFLICT if self.combat_buttons else Page.NODE_RESULT
-        if self.combat_buttons:
-            if self.season or self.board_advance:
-                return Page.CONFLICT
-            return Page.BATTLE
-        if self.end_match_dialog:
-            return Page.END_MATCH_CONFIRM
-        if self.empty_front_confirm():
-            return Page.EMPTY_FRONT
-        if (self.has("珠珠鱼宝库", "珠珠鱼的幸运宝库", area=TREASURY_TITLE, contains=True)
-                or self.has("刷新宝库或者拿走全部奖励", area=TREASURY_PROMPT)
-                or self.treasury_claim and self.has("刷新", area=TREASURY_REFRESH)):
-            return Page.TREASURY
-        if self.mentor_prompt or (self.has("从师", area=MENTOR_TITLE) and (
-                self.mentor_confirm_label or self.mentor_selection_prompt or self.mentor_confirm())):
-            return Page.HALO_MENTOR
-        if self.svarog_modification:
-            return Page.SVAROG_MODIFICATION
-        if self.dragon_cleanse:
-            return Page.DRAGON_CLEANSE
-        if all(self.dragon_bond_heading) or (self.has("确认选择", area=DRAGON_BOND_CONFIRM) and (
-                any(self.dragon_bond_heading)
-                or {label.text for label in self.matching(DRAGON_BOND_NAMES, DRAGON_BOND_CARDS)}
-                == set(DRAGON_BOND_NAMES))):
-            # 识别不全时仍把操作留在弹层，等标题和提示都恢复后再选。
-            return Page.DRAGON_BOND
-
-        if self.has("主角光环与奇遇详情", area=(420, 27, 1065, 104), contains=True) and (
-                self.has("前往重选", area=(640, 164, 1360, 260), contains=True)
-                or self.has("重选主角", area=(690, 640, 1250, 750))):
-            return Page.HALO_INFO
-        if self.stage and self.has("提示", area=(275, 202, 670, 297), contains=True) and self.has(
-                "重选主角光", area=(275, 202, 670, 297), contains=True):
-            highlight = self.crop((19, 119, 232, 225)).astype(np.int16)
-            red, green, blue = highlight.transpose(2, 0, 1)
-            bright = (green > 185) & (blue > 180) & (green - red > 30)
-            if bright.mean(axis=1).max() >= 0.66:
-                return Page.HALO_TIP
-
-        if self.dance_overlay:
-            return Page.DANCE
-        if (self.has("巡海游侠", area=EMPLOYEE_EVENT_TITLE)
-                and (self.has("任命1名角色", "任命一名角色", area=EMPLOYEE_EVENT_SUBTITLE, contains=True)
-                     or self.has("确认选择", area=EMPLOYEE_EVENT_CONFIRM))):
-            return Page.RANGER
-        if (self.has("奇兽花园", area=GARDEN_TITLE)
-                and (self.has("选择奇美拉", area=GARDEN_SUBTITLE, contains=True)
-                     or self.has("确认选择", area=BOARD_EFFECT_CONFIRM))):
-            return Page.GARDEN
-        if self.has("请选择一个骇入效果", area=EMPLOYEE_EVENT_SUBTITLE) or (
-                self.has("我来当", area=EMPLOYEE_EVENT_TITLE, contains=True)
-                and (self.has("请选择骇入效果", area=BOARD_EFFECT_PROMPT)
-                     or len(self.matching(("详情",), (535, 434, 1560, 479))) >= 2)):
-            return Page.HACK
-        if self.stage and self.has("开拓商店", area=RAIL_TITLE) and self.has("详情", area=RAIL_DETAILS):
-            return Page.RAIL_SHOP
-        if (self.has("黑市主理人", area=(850, 51, 1210, 104))
-                and self.has("轮换商品", "招牌商品", area=(785, 132, 1420, 192))
-                and len(self.matching(("详情",), (680, 457, 1415, 507))) >= 2):
-            return Page.BLACK_MARKET
-
-        if self.season:
-            if self.find("开始货币战争", area=HOME_START, contains=True):
-                return Page.HOME
-            if self.rank_mode and self.find("开始对局", area=BOTTOM_RIGHT):
-                return Page.RANK
-            if self.has(*MODE_NAMES.values(), area=MODE_CARDS) and (
-                    self.unfinished_match or self.has(*MODE_ENTRIES, area=BOTTOM_RIGHT)
-                    or self.find("周额外晋升点", area=(45, 115, 515, 173), contains=True)):
-                return Page.MODES
-
-        if fight_prompt:
-            return Page.CONFIRM_FIGHT
-        if halo_replace:
-            return Page.HALO_REPLACE
-        if self.find("选择一个角色获得主角光环", area=HALO_HEADER):
-            return Page.HALO
-        if (self.has("角色详情", area=(788, 925, 1132, 1015))
-                and self.has("前台", "后台", "前后台", area=(815, 228, 1030, 264))):
-            return Page.HALO_DETAIL
-        if (
-            self.value(r"[^-]{0,2}[1-3]-[1-9]\d?", (825, 16, 938, 84)) and (
-                self.has("返回备战界面", area=TEA_RETURN, contains=True)
-                or self.has("巧兔留影", area=(580, 109, 1350, 190)) and self.reveal_button()
-            )
-            or self.has("领取茶歇奖励", "离开幕后茶歇前", area=(615, 161, 1400, 293), contains=True)
-            and self.has("开启", area=(735, 927, 1170, 1032))
-        ):
-            return Page.TEA
-        if self.reveal_kind:
-            return Page.REVEAL
-        if self.choice:
-            return Page.CHOICE
-        if self.shop_open and self.has("剩余时间", area=BOARD_STAGE):
-            return Page.TIMED_SHOP
-        # 详情叠加推荐面板时，整屏 OCR 可能漏读姓名。实际装备操作单独复核角色。
-        if (self.has("推荐光环", area=(946, 371, 1125, 438))
-                and self.has("推荐装备", area=(946, 552, 1125, 637))):
-            return Page.EQUIPMENT
-        if self.stage and self.find("备战阶段", area=BOARD_STAGE):
-            partner_equipment = (self.has("携带装备", area=(1390, 601, 1620, 666))
-                                 and self.has("特殊角色携带的装备无法拆除",
-                                              area=(1390, 648, 1790, 706), contains=True))
-            if partner_equipment or (self.has("前台", "后台", "前后台", area=PARTNER_DETAIL_ROLE)
-                                     and self.value(EMPLOYEE_NAME, PARTNER_DETAIL_NAME)
-                                     and self.texts(PARTNER_DETAIL_TEXT)):
-                return Page.PARTNER_DETAIL
-            role_panel = self.has("前台", "后台", "前后台", area=DETAIL_ROLE) and self.has(
-                "能量", "速度", area=(1380, 333, 1880, 429)
-            )
-            sell = self.has("出售", area=(1685, 879, 1917, 958))
-            detail_buttons = sell and self.has("详情", area=(1400, 879, 1598, 958))
-            if role_panel or detail_buttons or self.employee_name() and (
-                    self.has(*DETAIL_RECOMMEND, area=DETAIL_EQUIP) or sell):
-                return Page.DETAIL
-            if self.bench_overflow:
-                return Page.BENCH_FULL
-            if self.shop_open:
-                return Page.SHOP
-            if (self.find("商店", area=BOARD_SHOP) and self._board_rows_visible()
-                    and (self.board_advance or self.synthesis_buttons)):
-                return Page.BOARD
-        return Page.UNKNOWN
-
-    def offer_border_cost(self, x: int) -> int | None:
-        color = np.median(self.crop((x + 152, 293, x + 169, 316)).reshape(-1, 3), axis=0)
-        hits = np.flatnonzero(np.abs(CARD_COST_PALETTE - color).sum(axis=1) < 39)
-        return int(hits[0]) + 1 if len(hits) == 1 else None
-
-    @cached_property
-    def offers(self) -> tuple[Offer, ...]:
-        offers = []
-        # OCR 可能把价格和名字合在一个框中，也可能拆成两个框。
-        for index in range(5):
-            x = 367 + 269 * index
-            names = self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3]))
-            joined = "".join(label.text for label in sorted(names, key=lambda label: label.point[0]))
-            # 报价前的金币图标常被识别成问号，例如「飞霄?3」。
-            joined = re.sub(r"[?？](?=[1-9]\d?$)", "", joined)
-            # 二星商店卡的底栏仍显示原费阶颜色。只根据可见金币报价成交。
-            stars = 2 if self.match("screen/currency_wars/s2_shop_two_star.png",
-                                    (x + 61, 61, x + 181, 125), 0.72) else 1
-            price_area = (x + 208, 282, x + 245, 333)
-            raw_price = (self.read_local(price_area, recognition_only=True) or "").lstrip("?？") if stars == 2 else None
-            if stars == 2 and not re.fullmatch(r"[1-9]\d?", raw_price or ""):
-                continue
-            ceiling = 15 if stars == 2 else 5
-            parsed = re.fullmatch(fr"({EMPLOYEE_NAME})([1-5])", joined) if stars == 1 else (
-                re.fullmatch(fr"({EMPLOYEE_NAME}){raw_price}", joined) if raw_price else None
-            )
-            if stars == 2 and (parsed or re.fullmatch(EMPLOYEE_NAME, joined)):
-                name = parsed[1] if parsed else joined
-                cost = int(raw_price)
-            elif parsed:
-                name, raw_cost = parsed.groups()
-                cost = int(raw_cost)
-            elif stars == 1 and re.fullmatch(EMPLOYEE_NAME, joined):
-                name = joined
-                # 低费卡先读独立的底栏颜色。散落的金币图标会使局部 OCR 把 1 读成 4。
-                cost = self.offer_border_cost(x)
-                if cost is None:
-                    cost = self.number((x + 208, 286, x + 240, 327), 5, local=True)
-            elif stars == 1 and (cost := self.offer_border_cost(x)) is not None:
-                # 全屏 OCR 偶尔只读到“爻光”的“光”。只从该格子已经确认的彩色底栏重读名字。
-                name = ui._employee_name(self.read_local((x + 3, 289, x + 159, 318)))
-                if name not in SUPPLY_COST:
-                    continue
-            else:
-                continue
-            # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
-            # 角色名没有以汉字加单个字母或数字结尾的（银狼LV.999 末尾的数字前面也是数字）。
-            name = ui._employee_name(re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name))
-            if cost is not None and 1 <= cost <= ceiling:
-                # 卡面右上角上下两枚方块，实心表示能上前台、后台，空心表示不能。只取方块内部，
-                # 避开空心方块的边框和下方的「试用」角标。
-                front_square = self.crop((x + 212, 79, x + 220, 87))
-                is_front = bool((front_square.min(axis=2) > 205).sum() >= 48)
-                back_square = self.crop((x + 212, 97, x + 220, 105))
-                is_back = bool((back_square.min(axis=2) > 205).sum() >= 48)
-                offers.append(Offer(name, cost, (x + 106, 194), index, is_front,
-                                    is_back if is_front or is_back else None, stars))
-        return tuple(offers)
-
-    def reward_orbs(self) -> tuple[Point, ...]:
-        gold = self.large_gold_orbs
-        lower = self._reward_orbs_in((1275, 202, 1624, 465))
-        return gold + tuple(p for p in lower if all((p[0]-x)**2 + (p[1]-y)**2 > 54**2 for x, y in gold))
-
-    def top_gold_orbs(self) -> tuple[Point, ...]:
-        return tuple(p for p in self.large_gold_orbs if p[1] < 230)
-
-    @cached_property
-    def large_gold_orbs(self) -> tuple[Point, ...]:
-        # 顶部金矿直径约 80 像素，常有一部分被路线栏盖住。普通的找圆会漏掉被遮的圆弧，
-        # 也会把右侧小道具误当奖励。只在棋盘内识别金色实心球及其可见下半部。
-        left, top, right, bottom = 1250, 105, 1640, 482
-        hsv = cv2.cvtColor(self.crop((left, top, right, bottom)), cv2.COLOR_RGB2HSV)
-        mask = cv2.inRange(hsv, (12, 95, 128), (37, 255, 255))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-        _, _, boxes, _ = cv2.connectedComponentsWithStats(mask)
-        points = []
-        for x, y, width, height, size in boxes[1:]:
-            if not (58 <= width <= 100 and 0.58 * width <= height <= 1.12 * width
-                    and 0.55 <= size / (width * height) <= 0.92 and y + height < bottom - top):
-                continue
-            if not mask[y + height // 2, x + width // 2]:
-                continue
-            point = (int(left + x + width // 2), int(top + y + 0.58 * height))
-            if self._outside_timed_gift(point):
-                points.append(point)
-        return tuple(points)
-
-    @cached_property
-    def _timed_gift_position(self):
-        return self.match("screen/currency_wars/s2_timed_gift.png", (1280, 112, 1570, 270), 0.86)
-
-    def _outside_timed_gift(self, point):
-        gift = self._timed_gift_position
-        return gift is None or not (gift[0] - 83 <= point[0] <= gift[0] + 83
-                                    and gift[1] - 51 <= point[1] <= gift[1] + 112)
-
-    def _reward_orbs_in(self, area: Area) -> tuple[Point, ...]:
-        left, top, right, bottom = area
-        margin = 46
-        gray = cv2.cvtColor(self.crop((left-margin, top-margin, right+margin, bottom+margin)), cv2.COLOR_RGB2GRAY)
-        inner = gray[margin:-margin, margin:-margin]
-        circles = cv2.HoughCircles(cv2.medianBlur(inner, 5), cv2.HOUGH_GRADIENT, 1.1, 22,
-                                   param1=85, param2=17, minRadius=12, maxRadius=37)
-        if circles is None:
-            return ()
-        # 发光球边缘比周围棋盘亮。只用找圆时，棋盘上的斜线交点也会被当成银球。
-        angles = np.linspace(0, 2*np.pi, 24, endpoint=False)
-        dx, dy = np.cos(angles), np.sin(angles)
-        found = []
-        for x, y, radius in circles[0]:
-            def ring(distance):
-                row = np.rint(margin + y + distance * dy).astype(int)
-                col = np.rint(margin + x + distance * dx).astype(int)
-                return gray[row, col].astype(np.int16)
-            edge = np.maximum.reduce([ring(radius + offset) for offset in (-3, 0, 3)])
-            if np.count_nonzero(edge > ring(radius + 7) + 18) < 12:
-                continue
-            point = left + int(x), top + int(y)
-            if self._outside_timed_gift(point):
-                found.append(point)
-        return tuple(found)
-
-    def blade_empowered(self, slot: Slot) -> bool:
-        x, y = slot.point
-        rgb = self.crop((x - 83, y - 77, x + 84, y + 78)).astype(np.int16)
-        if rgb.shape[:2] != (155, 167):
-            return False
-        r, g, b = rgb.transpose(2, 0, 1)
-        flame = (r > 183) & (g < 156) & (r > g + 68) & (g > b + 12)
-        # 红色衣饰和邻格特效可能压到单侧。强化火焰同时包住两侧下缘及卡片底部。
-        return (flame[73:145, :30].mean() >= .032 and flame[73:145, -30:].mean() >= .032
-                and flame[140:152, 25:143].mean() >= .02)
 
     def card_cost(self, slot: Slot) -> int | None:
         # 五档费用沿用灰、绿、蓝、紫、金底边。避开中心星标，左右两侧共同确认同一行。
@@ -3468,78 +3188,6 @@ class Frame(ui.Frame):
             if hits.max() >= 2 and np.count_nonzero(hits == hits.max()) == 1:
                 return int(hits.argmax()) + 1
         return None
-
-    def card_stars(self, slot: Slot, *, separate_glow=False) -> int | None:
-        x, y = slot.point
-        radius = 39 if separate_glow else 34
-        # 选中或刚移动的前台卡会上抬，保留星标的两种高度。
-        top = y + (18 if slot.zone == "front" else 30)
-        img = self.crop((x - radius, top, x + radius, y + 51)).astype(np.int16)
-        r, g, b = img.transpose(2, 0, 1)
-        # 只取星标的高亮核心，分离相邻星星的光晕。
-        red_floor = 232 if separate_glow else 223
-        green_floor = 183 if separate_glow else 171
-        gold = (r > red_floor) & (g > green_floor) & (g - b > 17)
-        blue = (b > 228) & (g > 202) & (b - r > 35)
-
-        def components(mask):
-            _, _, stats, centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
-            return [(cx, cy) for (_, _, w, h, area), (cx, cy) in zip(stats[1:], centers[1:])
-                    if 21 <= area <= 140 and 5 <= w <= 20 and 5 <= h <= 18]
-
-        if not separate_glow:
-            count = len(components(gold | blue))
-            return count if 1 <= count <= 3 else None
-
-        if slot.zone == "front" and self.blade_empowered(slot):
-            # 火焰会压暗星标的蓝色轮廓，白色星芯仍在相同的水平线和固定间距上。
-            high = img.max(axis=2)
-            low = img.min(axis=2)
-            cores = sorted((cx, cy) for cx, cy in components((low > 173) & (high - low < 65))
-                           if 10 <= cy <= 26)
-            if (1 <= len(cores) <= 4 and abs((cores[0][0] + cores[-1][0]) / 2 - radius) <= 5
-                    and max(cy for _, cy in cores) - min(cy for _, cy in cores) <= 4
-                    and all(13 <= nxt[0] - prev[0] <= 21 for prev, nxt in zip(cores, cores[1:]))):
-                return len(cores)
-
-        # 星标一行只有一种颜色。主角镀金边及装备数字可能在附近形成异色亮点。
-        groups = []
-        for mask in (gold, blue):
-            stars = sorted(components(mask))
-            if 1 <= len(stars) <= 4 and max(y for _, y in stars) - min(y for _, y in stars) <= 5:
-                if all(11 <= b[0] - a[0] <= 24 for a, b in zip(stars, stars[1:])):
-                    groups.append(stars)
-        if len(groups) == 1:
-            stars = groups[0]
-            if slot.zone == "front" and len(stars) == 1 and stars == components(blue):
-                cx, cy = stars[0]
-                if 5 <= abs(cx - radius) <= 14 and 13 <= cy <= 25:
-                    # 紫色连线掩住一颗蓝星时，用固定间距复核另一侧仍可见的蓝边和白芯。
-                    other = round(cx + (18 if cx < radius else -18))
-                    row = round(cy)
-                    patch = img[row-5:row+7, other-6:other+7]
-                    pr, pg, pb = patch.transpose(2, 0, 1)
-                    rim = (pb > 228) & (pg > 190) & (pb - pr > 35)
-                    core = (patch.min(axis=2) > 188) & (patch.max(axis=2) - patch.min(axis=2) < 66)
-                    beam = (pb > 174) & (pr - pg > 18) & (pb - pg > 35)
-                    if rim.sum() >= 5 and core.sum() >= 17 and beam.sum() >= 8:
-                        return 2
-            return len(stars)
-        for stars in groups:
-            if len(stars) >= 2 and abs((stars[0][0] + stars[-1][0]) / 2 - radius) <= 13:
-                if all(other is stars or len(other) == 1 for other in groups):
-                    return len(stars)
-        return None
-
-    def assigned_halo(self, point: Point) -> bool:
-        x, y = point
-        # 光环闪烁时模板相似度会下降，同时核对该卡位上的青色像素。
-        mark = self.match("screen/currency_wars/s2_halo_assigned.png", (x - 36, y - 115, x + 36, y - 59), 0.52)
-        if mark is None:
-            return False
-        cx, cy = mark
-        red, green, blue = self.crop((cx - 15, cy - 15, cx + 15, cy + 15)).astype(np.int16).transpose(2, 0, 1)
-        return bool(((blue > 175) & (green > 145) & (blue - red > 35)).sum() >= 40)
 
     def employee_name(self, *, local=False) -> str | None:
         role = self.find("前台", "后台", "前后台", area=DETAIL_ROLE)
@@ -3565,543 +3213,6 @@ class Frame(ui.Frame):
         else:
             return None
         return ui._employee_name(name)
-
-    def field_equipment(self, slot):
-        count = self.card_equipment(slot)
-        if not count:
-            return ()
-        x, y = slot.point
-        names = []
-        for i in range(count):
-            offset = (i - (count - 1) / 2) * 41.5
-            # 背包图样只包含图案内芯；人物卡下等效为 24 像素，需要排除金框与透视偏移。
-            center = round(x + (x - 960) * .027 + offset)
-            inner = self.crop((center-12, y+66, center+12, y+90))
-            name = ui.equipment_name(inner, a820=True)
-            if name not in (*SURVIVAL_GEAR, "蓄能帆", "行星钻地弹", "天基轨道炮"):
-                cx = round(x + (x - 960) * .04 + offset)
-                name = equipment_name(self.crop((cx-18, y+65, cx+18, y+101)))
-            names.append(name)
-        return tuple(names)
-
-    def card_equipment(self, slot: Slot) -> int | None:
-        # 卡片下方的装备图标按件数居中排列，每件约 38 像素宽、间隔约 3 像素，四周是金色边框。
-        # 透视使整组图标随卡位略向两侧偏移。按卡片正下方那组金框的总宽度换算件数；
-        # 「0」等角标遮住底边一角时，左右竖边仍在。
-        x, y = slot.point
-        left = max(0, x - 110)
-        band = self.crop((left, y + 66, x + 110, y + 100)).astype(np.int16)
-        red, green, blue = band[..., 0], band[..., 1], band[..., 2]
-        gold = (red > 165) & (green > 120) & (blue < 125) & (red - blue > 70)
-        groups = []
-        for column in np.flatnonzero(gold.sum(axis=0) >= 2):
-            if groups and column - groups[-1][1] <= 16:
-                groups[-1][1] = column
-            else:
-                groups.append([column, column])
-        center = x + (x - 960) * 0.04 - left
-        width = next((end - start + 1 for start, end in groups if start - 12 <= center <= end + 12), 0)
-        count = min(3, round(width / 41.5))
-        if count == 3:
-            return count
-        if slot.zone == "front" and self.blade_empowered(slot):
-            # 火焰和共舞连线会盖住顶边。卡片弹起时三格仍共享底边，各自两侧仍可见。
-            cx = round(x + (x - 960) * .04)
-            icons = self.crop((cx - 70, y + 58, cx + 71, y + 104)).astype(np.int16)
-            down = np.abs(np.diff(icons, axis=0)).max(axis=2) > 25
-            across = np.abs(np.diff(icons, axis=1)).max(axis=2) > 25
-            centers = (28, 70, 112)
-            for bottom in range(23, 43):
-                vertical = across[bottom - 18:bottom - 5].mean(axis=0)
-                if all(vertical[c + side - 5:c + side + 6].max() >= .85
-                       for c in centers for side in (-18, 18)) and all(
-                        down[bottom - 1:bottom + 2, c - 8:c + 12].mean(axis=1).max() >= .73 for c in centers):
-                    return 3
-        # 特权装备的紫框和部分青框没有金边。每格两条竖边和同一高度的顶边
-        # 必须同时成立，以免把角标数字或卡面背景算成额外装备。
-        art = self.crop((x - 100, y + 50, x + 101, y + 96)).astype(np.int16)
-        sides = (np.abs(np.diff(art, axis=1)).max(axis=2)[15:30] > 24).astype(np.uint8)
-        if slot.zone != "bench":
-            # 在场卡片有透视，装备竖边在这 15 行间会横向偏移一个像素。
-            sides = cv2.dilate(sides, np.ones((1, 3), np.uint8))
-        vertical = sides.mean(axis=0)
-        if np.count_nonzero(vertical >= 0.85) < 2:
-            return count
-        horizontal = np.abs(np.diff(art, axis=0)).max(axis=2)[6:20] > 25
-        # 候补位正对屏幕，图标宽 33、中心间距 38，不沿用前后台透视偏移。
-        on_bench = slot.zone == "bench"
-        center = 98 if on_bench else 100 + (x - 960) * 0.04
-        spacing = 38 if on_bench else 42
-        half = 16 if on_bench else 18
-        for size in range(3, count, -1):
-            for shift in range(-8, 9):
-                centers = [round(center + shift + (j - (size - 1) / 2) * spacing) for j in range(size)]
-                if any(vertical[c + side - 2:c + side + 3].max() < 0.85 for c in centers for side in (-half, half)):
-                    continue
-                tops = np.stack([horizontal[:, c - 14:c + 15].mean(axis=1) for c in centers])
-                if tops.min(axis=0).max() >= 0.85:
-                    return size
-        return count
-
-    def reward_close(self) -> Point | None:
-        if label := self.find("点击空白处关闭", area=REWARD_DISMISS, contains=True):
-            return label.point
-        if self.has("获得物品", "获得奖励", "获得道具", area=(570, 105, 1350, 610)):
-            return self.match("zh_CN/base/click_close.png", REWARD_DISMISS, 0.80)
-        return None
-
-    def claim_button_visible(self) -> bool:
-        text = "".join(label.text for label in sorted(self.texts(WEEKLY_CLAIM), key=lambda item: item.point[0]))
-        patch = self.crop(WEEKLY_CLAIM)
-        yellow = (patch[:, :, 0] > 204) & (patch[:, :, 1] > 141) & (patch[:, :, 2] < 140)
-        return "键领取" in text and float(yellow.mean()) > 0.18
-
-    def claim_available(self) -> bool | None:
-        if self.claim_button_visible():
-            return True
-
-        # 全部可领取奖励到账后，正式服会隐藏按钮。以积分档位与已领标志为证据。
-        score = self.ratio(WEEKLY_SCORE)
-        if score is None:
-            return None
-        tiers = sorted(
-            (label.point[0], int(label.text)) for label in self.texts((72, 562, 1834, 624))
-            if re.fullmatch(r"\d{1,7}", label.text)
-        )
-        if (len(tiers) < 2 or tiers[0][0] > 230 or tiers[-1][0] < 1600
-                or tiers[-1][1] != score[1]):
-            return None
-        gaps = np.diff([x for x, _ in tiers])
-        if gaps.max() > 1.45 * np.median(gaps) or any(
-                left[1] >= right[1] for left, right in zip(tiers, tiers[1:])):
-            return None
-        if all(self.match("screen/currency_wars/s2_points_claimed.png", (x - 40, 481, x + 40, 553), 0.88)
-               for x, threshold in tiers if threshold <= score[0]):
-            return False
-        return None
-
-    @cached_property
-    def precision_wrench(self):
-        return self.match("screen/currency_wars/s2_precision_wrench.png", (1540, 111, 1890, 206), 0.82)
-
-    def disassembly_tool(self) -> Point | None:
-        return self.precision_wrench or self.match("screen/currency_wars/s2_wrench.png", (1540, 111, 1890, 206), 0.82)
-
-    def wrench_charges(self, tool):
-        if tool and tool == self.precision_wrench:
-            return float("inf")
-        x, y = tool
-        return self.number((x + 6, y + 4, x + 41, y + 39), 99, local=True, badge=True)
-
-    @cached_property
-    def synthesis_buttons(self):
-        """装备栏合成预览独有的绿勾和红叉并排出现，随材料格上下移动。"""
-        left, top = 1200, 135
-        region = self.crop((left, top, 1887, 832)).astype(np.int16)
-        r, g, b = region.transpose(2, 0, 1)
-        green = (g > 105) & (g < 210) & (g-r > 38) & (g-b > 15) & (r < 160) & (b > 65)
-        _, _, stats, centers = cv2.connectedComponentsWithStats(green.astype(np.uint8))
-        for (_, _, w, h, count), center in zip(stats[1:], centers[1:]):
-            if not (21 <= w <= 38 and 15 <= h <= 30 and 130 < count < 450):
-                continue
-            x, y = round(center[0])+left, round(center[1])+top
-            cancel = (x-115, y)
-            for cx in (x, cancel[0]):
-                panel = self.crop((cx-36, y-11, cx+36, y+12))
-                if np.mean(np.min(panel, axis=2) > 207) < 0.53:
-                    break
-            else:
-                red, gr, bl = self.crop((cancel[0]-19, y-16, cancel[0]+20, y+17)).astype(np.int16).transpose(2,0,1)
-                if np.count_nonzero((red-gr > 52) & (red-bl > 44) & (red > 145)) > 95:
-                    return cancel, (x, y)
-        return None
-
-    @cached_property
-    def synthesis_materials(self):
-        if not self.synthesis_buttons:
-            return ()
-        x, y = self.synthesis_buttons[1]
-        materials = []
-        for dx in (-195, -90):
-            tile = self.crop((x+dx-40, y-119, x+dx+40, y-39))
-            name = _scaled_gear_name(tile, ITEMS[:8], (34,42,50,58,66), 0.72, 0.08)
-            if not name:
-                return ()
-            materials.append(name)
-        return tuple(materials)
-
-    @cached_property
-    def smelting_furnace(self):
-        return self.match("share/aglaea/stove.png", (1470, 109, 1892, 710), 0.86)
-
-    @cached_property
-    def firefly_consumables(self) -> dict[str, Point]:
-        icons = (("员工投影仪", "projector"), ("完美投影仪", "projector2"), ("好运令牌", "token"))
-        return {name: point for name, icon in icons
-                if (point := self.match(f"share/aglaea/{icon}.png", (1470, 109, 1892, 710), 0.86))}
-
-    def _bag_gear_name(self, x, y):
-        cache = self.__dict__.setdefault("_bag_gear_names", {})
-        if (x, y) not in cache:
-            mark = self.crop((x-24, y-24, x+24, y+24))
-            name = equipment_name(mark)
-            if name is None:
-                name = self._bag_symbol((x, y))
-            if name is None:
-                extra = ui.equipment_name(mark, a820=True)
-                # 成装的边角可能与棋盘同色。两套图集都认出的实物不依赖边角亮度。
-                if (extra in (*DIAMOND_MATERIALS, "天基轨道炮")
-                        or extra in ITEMS[8:] and self._finished_icon(x, y) == extra):
-                    name = extra
-            if name is None and not self.advanced_item_tile((x, y)):
-                tile = self.crop((x-35, y-35, x+35, y+35))
-                name = _scaled_gear_name(tile, ITEMS[:8], (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
-            if name is None:
-                name = self._survival_icon(x, y)
-            if name is None and self.advanced_item_tile((x, y)):
-                name = self._finished_icon(x, y)
-            cache[x, y] = name
-        return cache[x, y]
-
-    def _bag_symbol(self, point):
-        mark = self.inventory_item_mark(point)
-        if mark is None:
-            return None
-        # 用实物内芯定位图标，避开选中边框。星徽还需和图集中其他羁绊的徽记区分。
-        gray = cv2.cvtColor(mark, cv2.COLOR_RGB2GRAY)
-        sample = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
-        edges = np.packbits(sample[:, 1:] > sample[:, :-1])
-        icon_hash = int.from_bytes(edges.tobytes(), "big")
-        if (icon_hash ^ 0x850B15A1E9500EBC).bit_count() <= 5:
-            return "垃圾袋"
-        if (icon_hash ^ 0x4BCFE6309182C065).bit_count() <= 6:
-            # 面具的眉心是红点，白色面部占据大半内芯。图标从背包第二格移到第一格仍可核对。
-            red, green, blue = mark[:10, 14:27].astype(np.int16).transpose(2, 0, 1)
-            forehead = (red > 120) & (red - green > 45) & (red - blue > 35)
-            if forehead.sum() >= 20 and (mark.min(axis=2) > 180).mean() > 0.5:
-                return "未唱名面具"
-        if (icon_hash ^ 0xB8C2A2B2B8B8BC59).bit_count() <= 6:
-            x, y = point
-            emblems = tuple(name for name in ITEMS if name.endswith("星徽"))
-            tile = self.crop((x-35, y-35, x+35, y+35))
-            if _scaled_gear_name(tile, emblems, (28, 32, 36, 40, 44, 48, 52, 56, 60, 64), 0.63, 0.08) == "击破星徽":
-                return "击破星徽"
-        return None
-
-    @cached_property
-    def active_break_count(self):
-        title = self.find("击破", area=(105, 210, 205, 845))
-        if title:
-            y = title.point[1]
-            count = self.read_local((80, y+21, 101, y+45), recognition_only=True)
-            if count and re.fullmatch(r"[1-8]", count):
-                return int(count)
-        return None
-
-    def _finished_icon(self, x, y):
-        tile = self.crop((x-35, y-35, x+35, y+35))
-        name = _scaled_gear_name(tile, ITEMS, (28, 32, 36, 40, 48, 56, 64), 0.78, 0.10)
-        if name is not None:
-            return name
-        mark = self.crop((x-24, y-24, x+24, y+24))
-        extended = ui.equipment_name(mark, a820=True)
-        return extended if extended in ("动能激发剑", "永动机", "斩首行动") else None
-
-    def _survival_icon(self, x, y):
-        tile = self.crop((x-35, y-35, x+35, y+35))
-        if tile.std(axis=(0,1)).max() < 24:
-            return None
-        survival = SURVIVAL_GEAR
-        name = _scaled_gear_name(tile, tuple(n for n in survival if n in ITEMS), (32,40,48,56,64), 0.80, 0.12)
-        if name is None:
-            name = ui.equipment_name(self.crop((x-24, y-24, x+24, y+24)), a820=True)
-        return name if name in survival else None
-
-    def inventory_equipment(self) -> tuple[tuple[Point, str | None], ...]:
-        result = []
-        for x, y in self.inventory_items():
-            result.append(((x, y), self._bag_gear_name(x, y)))
-        return tuple(result)
-
-    def inventory_items(self) -> tuple[Point, ...]:
-        # 装备格有贯穿其宽度的水平边缘。左列的场景纹理容易误判，右列覆盖所有行。
-        return self._inventory_column(INVENTORY_COLUMNS[0])
-
-    def spare_inventory_items(self) -> tuple[Point, ...]:
-        """物品超过六件时向左扩出的列。只用于逐件比对配装记录：误认的底纹前后一致，不影响对照。"""
-        items = []
-        previous = ()
-        for column, x in enumerate(INVENTORY_COLUMNS[1:], 1):
-            if column >= 3 and len(previous) != 6:
-                break
-            previous = self._inventory_column(x)
-            items.extend(previous)
-        return tuple(items)
-
-    def final_inventory(self):
-        items = list(self.inventory_equipment())
-        by_column = {x: set() for x in INVENTORY_COLUMNS}
-        for (x, y), _ in items:
-            by_column[x].add(y)
-        for x, y in self.spare_inventory_items():
-            column = INVENTORY_COLUMNS.index(x)
-            previous_full = len(by_column[INVENTORY_COLUMNS[column - 1]]) == 6
-            if column >= 3 and not previous_full:
-                continue
-            name = self._bag_gear_name(x, y)
-            if name or previous_full and self.advanced_item_tile((x, y)):
-                items.append(((x, y), name))
-                by_column[x].add(y)
-        return tuple((pos, name) for pos, name in items
-                     if all(max(abs(a - b) for a, b in zip(pos, tool)) > 32 for tool in (*self.firefly_consumables.values(), self.smelting_furnace) if tool is not None))
-
-    def inventory_item_mark(self, point: Point) -> np.ndarray | None:
-        x, y = point
-        if x not in INVENTORY_COLUMNS or not 240 <= y <= 665:
-            return None
-        mark = self.crop((x - 19, y - 20, x + 16, y + 14))
-        return mark if mark.std(axis=(0, 1)).max() >= 20 else None
-
-    def advanced_item_tile(self, point):
-        x, y = point
-        if self.inventory_item_mark(point) is None:
-            return False
-        bright = magenta = 0
-        for dx, dy in ((-27, -26), (27, -26), (-27, 26), (27, 26)):
-            corner = np.median(self.crop((x + dx - 2, y + dy - 2, x + dx + 3, y + dy + 3)), axis=(0, 1))
-            red, green, blue = corner
-            bright += int(corner.max() >= 118 and green >= 85)
-            magenta += int(red > 150 and blue - green > 45 and red - blue > 35)
-        if bright >= 2:
-            return True
-        # 玫红成装另验图标，避免把红色货币、货架或场景纹理当成装备。
-        if magenta >= 2:
-            tile = self.crop((x - 35, y - 35, x + 35, y + 35))
-            return _scaled_gear_name(tile, ITEMS[8:], (28, 32, 36, 40, 48, 56, 64), 0.86, 0.13) is not None
-        return False
-
-    def equipment_option(self, button: Label) -> Equipment:
-        x, y = button.point
-        column = min((1010, 1147, 1284), key=lambda center: abs(x - 20 - center))
-        row = 656 if y < 795 else 845
-        icon = self.crop((column - 24, row - 24, column + 24, row + 24))
-        name = equipment_name(icon)
-        ingredients = ()
-        if button.text == "合成":
-            ingredients = tuple(equipment_name(self.crop((column + 48, row + dy - 11,
-                                                           column + 70, row + dy + 11))) for dy in (-19, 18))
-            if name is None and all(ingredients):
-                name = BASE_RECIPES.get(frozenset(ingredients))
-        return Equipment(name, ingredients, (column, row))
-
-    def _worn_firefly_goal(self, center: int) -> str | None:
-        atlas = template("screen/currency_wars/s2_firefly_equipment.png")
-        tile = self.crop((center - 35, 781, center + 35, 851))
-        scores = []
-        for name in FIREFLY_GOAL_GEAR:
-            column = ITEMS.index(name) * 40
-            best = 0
-            for row in range(0, atlas.shape[0], 40):
-                art = atlas[row:row + 40, column:column + 40]
-                for size in (32, 48, 54):
-                    icon = cv2.resize(art, (size, size))
-                    score = cv2.minMaxLoc(cv2.matchTemplate(tile, icon, cv2.TM_CCOEFF_NORMED))[1]
-                    best = max(best, score)
-            scores.append((best, name))
-        scores.sort(reverse=True)
-        if scores[0][0] >= 0.72 and scores[0][0] - scores[1][0] >= 0.10:
-            return scores[0][1]
-        return None
-
-    def equipped_names(self) -> tuple[str | None, ...]:
-        names = []
-        for x, mark in zip((1646, 1731, 1819), self.equipped_slots()):
-            if mark.std(axis=(0, 1)).max() >= 28:
-                name = equipment_name(self.crop((x - 24, 793, x + 24, 841)))
-                # 详情页大图标的缩放和中心点随装备美术而异，核对流萤核心与过渡成装的实际图案。
-                names.append(name if name in FIREFLY_GOAL_GEAR else self._worn_firefly_goal(x) or name or self._survival_icon(x, 817) or self._finished_icon(x, 817))
-        return tuple(names)
-
-    def investment_card_title(self, column: int) -> Label | None:
-        texts = self.investment_card_texts(column)
-        title = min(texts, key=lambda label: label.point[1], default=None)
-        bottom = 420 if self.choice == "投资环境" else (597 if self.paired_investment else 560)
-        if (title and title.text not in ("投资环境", "投资策略", "确认", "请选择投资策略") and title.point[1] < bottom
-                and any(label.point[1] >= title.point[1] + 24 for label in texts)):
-            return title
-        return None
-
-    def investment_selected_column(self) -> int | None:
-        scores = []
-        for col in range(3):
-            x, _ = self.investment_card_point(col)
-            region = self.crop((x - 118, 172, x + 118, 365))
-            scores.append(float((region.min(axis=2) > 205).mean(axis=1).max()))
-        order = sorted(range(3), key=scores.__getitem__, reverse=True)
-        best = order[0]
-        group = next(g for g in self.investment_groups if best in g)
-        other = max(scores[i] for i in order if i not in group)
-        return best if scores[best] > .77 and scores[best] - other > .21 else None
-
-    @cached_property
-    def environment_refresh_remaining(self) -> int | None:
-        if self.choice != "投资环境":
-            return None
-        area = (685, 958, 861, 1010)
-        count = self.value(r"剩余次数[:：]?[0-9]", area)
-        if count:
-            return int(count[-1])
-        if self.has("剩余次数", area=area, contains=True):
-            return self.number((817, 966, 857, 1003), 9, local=True, badge=True)
-        return None
-
-    def investment_refresh_count(self, point: Point) -> int | None:
-        x, y = point
-        value = self.value(r"刷新次数[0-9]+", (x + 18, y - 31, x + 176, y + 31))
-        return int(value.removeprefix("刷新次数")) if value else None
-
-    def supply_refresh_button(self):
-        # 只点补给面板的刷新控件，忽略候选卡说明。次数耗尽的页面不再发出点击。
-        area = (15, 758, 1900, 1052)
-        labels = self.texts(area)
-        if any(re.search(r"(?:剩余次数|刷新次数|剩余刷新次数|剩余)[:：]?0(?:次|$)", lab.text) for lab in labels):
-            return None
-        return next((lab for lab in labels if re.fullmatch(
-            r"(?:免费刷新|刷新(?:补给)?|(?:剩余次数|刷新次数|剩余刷新次数)[:：]?[1-9]次?)", lab.text)), None)
-
-    def _supply_shoe_icon(self, x):
-        cache = self.__dict__.setdefault("_supply_shoes", {})
-        if x not in cache:
-            tile = self.crop((x-141, 605, x+141, 820))
-            found = False
-            if tile.std() > 16:
-                templates = _scaled_gear_templates(ITEMS[:8], (32, 40, 48, 56, 64))
-                for idx, shoe in enumerate(templates[0][1]):
-                    _, confidence, _, (sx, sy) = cv2.minMaxLoc(cv2.matchTemplate(tile, shoe, cv2.TM_CCOEFF_NORMED))
-                    if confidence < 0.77:
-                        continue
-                    region = tile[sy:sy+shoe.shape[0], sx:sx+shoe.shape[1]]
-                    rivals = [cv2.matchTemplate(region, arts[idx], cv2.TM_CCOEFF_NORMED).item()
-                              for _, arts in templates[1:]]
-                    if confidence >= max(rivals) + 0.08:
-                        found = True
-                        break
-            cache[x] = found
-        return cache[x]
-
-    def supply_cards(self, centers=None) -> tuple[tuple[Label, str, bool], ...]:
-        cards = []
-        for x in centers or self.supply_layout or SUPPLY_CENTERS:
-            labels = self.texts((x - 150, 380, x + 150, 843))
-            names = list(dict.fromkeys(l.text for l in labels if l.text in SUPPLY_COST))
-            if not names:
-                names = [label.text for label in self.texts((x - 129, 545, x + 129, 586))
-                         if re.fullmatch(EMPLOYEE_NAME, label.text)]
-            equipment = []
-            for label in sorted(labels, key=lambda l: (l.point[1], l.point[0])):
-                if label.text in ITEMS:
-                    equipment.append(label.text)
-                elif label.point[1] >= 595:
-                    equipment.extend(n for n in ITEMS if n in label.text)
-            if not equipment:
-                equipment = [l.text for l in self.texts((x-137, 674, x+137, 724))
-                             if re.fullmatch(EMPLOYEE_NAME, l.text) and l.text not in names]
-            if len(names) != 1:
-                if not (equipment and "轮滑鞋" in equipment or self._supply_shoe_icon(x)):
-                    continue
-                names = ["角色未辨认"]
-            if "轮滑鞋" not in equipment and self._supply_shoe_icon(x):
-                equipment.append("轮滑鞋")
-            role = self.crop((x + 94, 304, x + 117, 326))
-            front = bool((role.min(axis=2) > 210).sum() >= 70)
-            cards.append((Label(names[0], (x, 566)), "、".join(equipment), front))
-        return tuple(cards)
-
-    def halo_effect(self, *, max_difficulty=0, allow_support=False, allowed=(0, 1), preferred=(),
-                    break_dps=False, firefly_holder=None, one_cost_stacks=None, two_cost_stars=0, safe_break_field=False,
-                    halo_board=None):
-        ranked = []
-        for index in allowed:
-            area = HALO_EFFECTS[index]
-            title = self.halo_title_label(index)
-            labels = self.texts(area)
-            text = "".join(label.text for label in labels)
-            if title is None or any(risk in text for risk in HALO_RISKS):
-                continue
-            if break_dps and title.text in ("共生战衣", "乱披风拳法"):
-                continue
-            if firefly_holder and title.text == "强化激素" and firefly_holder.name == "波提欧":
-                # 需要佩戴者主动拉条。队友施放拉条技能不能触发佩戴者的光环。
-                continue
-            difficulty = 0
-            if "敌人难度" in text and (title.text != "遇强则强" or "敌人难度+" in text):
-                increase = re.search(r"敌人难度\+([1-9]\d?)", text)
-                limit = max_difficulty
-                if break_dps and safe_break_field and title.text == "双数成阵":
-                    limit = max(limit, 3)
-                if not increase or int(increase[1]) > limit:
-                    continue
-                difficulty = int(increase[1])
-            if break_dps and firefly_holder and firefly_holder.name == "流萤":
-                points = firefly_halo_score(title.text, firefly_holder, halo_board,
-                                            two_cost_stars=two_cost_stars, one_cost_stacks=one_cost_stacks)
-                if points:
-                    ranked.append((points - 3 * difficulty, index, title))
-                continue
-            if firefly_holder and firefly_holder.name == "雪衣":
-                if title.text in {"双数跃迁", "双数成阵", "一瞬提拔", "四维狂潮", "共生战衣", "枯海行者",
-                                  "乱披风拳法", "替罪羊", "风眼骑士", "意志传承"}:
-                    continue
-                specialist = {"伤痕击破者": 100, "灵魂打击者": 97, "五冕之王": 90, "心灵激励师": 86,
-                              "脆弱杀手": 84, "虚弱猎手": 83, "速度专家": 80, "如履添翼": 80}
-                if title.text in specialist:
-                    ranked.append((specialist[title.text] * 10 - difficulty, index, title))
-                    continue
-            bonuses = ("前台强度", "前/后台强度", "伤害增幅", "施放战技", "暴击", "恢复能量",
-                       "速度增幅", "额外伤害", "真实伤害", "幸运一击率", "幸运一击伤害")
-            resources = ("商店内概率刷出2星", "必定出现1个与该角色任一羁绊相同", "获得自身的一个复制")
-            score = 2 * sum(bonus in text for bonus in bonuses) + sum(bonus in text for bonus in resources)
-            if break_dps:
-                score += 8 * any(word in text for word in ("击破效率", "削韧", "击破伤害", "超击破", "弱点击破效率"))
-                score += 4 * any(word in text for word in ("速度增幅", "额外行动", "行动提前"))
-            if firefly_holder:
-                if title.text == "一瞬提拔":
-                    if (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 1 or firefly_holder.stars not in (1, 2, 3):
-                        continue
-                    score = 8
-                if title.text == "三项冠军":
-                    count = sum((firefly_holder.stars == 3, firefly_holder.equipment == 3,
-                                 (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 3))
-                    if not count:
-                        continue
-                    score = 3 * count * (2 if count == 3 else 1)
-                if title.text == "双数成阵":
-                    two_cost_holder = (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 2
-                    score = 5 * two_cost_holder + min(12, 2 * two_cost_stars)
-                if title.text == "五冕之王" and (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 5:
-                    score = 2
-                if title.text == "蚁群效应" and one_cost_stacks is not None:
-                    if not one_cost_stacks:
-                        continue
-                    score = min(16, 3 * one_cost_stacks)
-                if title.text == "从师":
-                    score = max(score, 2)
-                if title.text == "虚弱猎手":
-                    # 在场即降低敌方伤害，独立于另需脆弱状态的增伤。
-                    score += 5
-                if (title.text == "双数跃迁" and firefly_holder.name == "流萤"
-                        and firefly_holder.stars in (1, 2)):
-                    score += 11
-            score += bool(re.search(r"获得\d*金币", text))
-            if allow_support and not score:
-                healing = "获得" in text and "治疗强度" in text and "分摊" not in text
-                shielding = "获得" in text and "护盾强度" in text and "分摊" not in text
-                extending_battle = "倒计时延后" in text and "行动值" in text and "终结技" in text
-                score = int(healing or shielding or extending_battle)
-            # 策略首选的光环遇到就选，排在其它增益之前。
-            if score or title.text in preferred:
-                ranked.append((score * 10 - difficulty + 1000 * (title.text in preferred), index, title))
-        return max(ranked, key=lambda option: option[0], default=None)
 
 
 @dataclass(frozen=True)
@@ -4850,7 +3961,7 @@ class FireflyExecutor(SharedExecutor):
             return frame
         self.box_wants_drill = False
         if self.lineup and self.lineup.core == "流萤":
-            self.box_materials = tuple(name for _, name in frame.final_inventory() if name)
+            self.box_materials = tuple(name for _, name in frame.visible_inventory_equipment() if name)
             if ("轮滑鞋" in self.box_materials and "以太钻头" not in self.box_materials
                     and "光速螺旋桨" not in self.box_materials and self.last_board):
                 fly = next((s for s in self.last_board.field if s.zone == "front" and not s.blocked and s.unit
@@ -4949,9 +4060,9 @@ class FireflyExecutor(SharedExecutor):
         return frame
 
     def _reward_points(self, frame):
-        found = frame.reward_orbs()
+        found = frame.reward_orbs(include_large=True)
         if not found and frame.stage == "1-1" and (self.default_strategy or self.lineup and self.lineup.core == "流萤"):
-            return frame.opening_orbs()
+            return frame.opening_orbs(verify_glow=True)
         return found
 
     def _visible_reward_pickups(self, frame):
@@ -5475,7 +4586,7 @@ class FireflyExecutor(SharedExecutor):
         return f"留到最终节点或生命值低于 {threshold} 再配"
 
     def _use_firefly_consumable(self, frame, board):
-        for kind, origin in frame.firefly_consumables.items():
+        for kind, origin in frame.consumable_positions.items():
             key = (board.stage, kind)
             if key in self.consumable_attempted:
                 continue
@@ -5508,7 +4619,7 @@ class FireflyExecutor(SharedExecutor):
         occupied = tuple(s.occupied for s in frame.bench_slots())
 
         def locate(f):
-            point = f.firefly_consumables.get(kind)
+            point = f.consumable_positions.get(kind)
             if (point and max(abs(a - b) for a, b in zip(point, origin)) <= 5
                     and f.capacity == (board.used, board.capacity) and f.stage == board.stage
                     and f.slot_occupied(target.point) and f.slot_portrait_matches(target.point, face)
@@ -5529,7 +4640,7 @@ class FireflyExecutor(SharedExecutor):
                 return True
             if token or f.page != Page.BOARD or f.stage != board.stage:
                 return False
-            return (kind not in f.firefly_consumables or self._card_stars(f, target) != unit.stars
+            return (kind not in f.consumable_positions or self._card_stars(f, target) != unit.stars
                     or tuple(s.occupied for s in f.bench_slots()) != occupied
                     or not np.array_equal(frame.crop(badge), f.crop(badge)))
 
@@ -5541,7 +4652,7 @@ class FireflyExecutor(SharedExecutor):
                 fresh = self._choose(fresh, token_loadout=(board, target, worn))
                 if fresh.page == Page.BOARD and fresh.stage == board.stage:
                     log.info(f"{board.stage} {unit.name}的好运令牌选装已返回棋盘")
-                    if (fresh.firefly_consumables.get(kind) != origin or
+                    if (fresh.consumable_positions.get(kind) != origin or
                             fresh.slot_portrait_matches(target.point, face) and fresh.card_equipment(target) != unit.equipment
                             or not np.array_equal(frame.crop(badge), fresh.crop(badge))):
                         self.consumable_attempted.discard((board.stage, kind))
@@ -5564,7 +4675,7 @@ class FireflyExecutor(SharedExecutor):
         core = next((s for s in board.field if s.unit and s.unit.name == board.core), None)
         if core is None:
             return False
-        bag = frame.final_inventory()
+        bag = frame.visible_inventory_equipment()
         needed = core.unit.equipment == 3 and bool(available_firefly_goals(bag))
         if board.stage != board.final_node:
             needed = needed or self.firefly_temporary_gear or (core.unit.equipment in (0, 1, 2)
@@ -5627,7 +4738,7 @@ class FireflyExecutor(SharedExecutor):
         target_face = frame.slot_mark(target.point)
         sent_frame = None
         if refit:
-            initial_bag = frame.final_inventory()
+            initial_bag = frame.visible_inventory_equipment()
             expected = Counter(n for _, n in initial_bag if n)
             marks = self._gear_icon_marks(frame, source, unit.equipment)
             worn = self._cached_firefly_gear(frame, source, unit.equipment, marks)
@@ -5680,7 +4791,7 @@ class FireflyExecutor(SharedExecutor):
                 return False
             if refit:
                 # 扳手先清空卡面，随后三件装备分批入包。下一次合成必须从到齐的背包起算。
-                bag = f.final_inventory()
+                bag = f.visible_inventory_equipment()
                 return (len(bag) == len(initial_bag) + unit.removable_equipment
                         and expected <= Counter(n for _, n in bag if n))
             return (len(f.inventory_items()) > len(sent_frame.inventory_items())
@@ -5988,7 +5099,7 @@ class FireflyExecutor(SharedExecutor):
         full = len(worn) == 3
         reserve = int(not board.firefly_full_set and any(s.unit and s.unit.name == board.core
                       and s.unit.equipment == 3 for s in board.field))
-        bag = tuple(n for _, n in frame.final_inventory())
+        bag = tuple(n for _, n in frame.visible_inventory_equipment())
         items = xueyi_handoff_items(board, snow, worn, bag)
         ideal = tuple(n for n in items if n in missing)
         if ideal:
@@ -6035,7 +5146,7 @@ class FireflyExecutor(SharedExecutor):
 
     def _prepare_priority_gear(self, frame, board):
         snow = next((s for s in board.field if s.unit and s.unit.name == "雪衣" and not s.blocked), None)
-        inventory = frame.final_inventory()
+        inventory = frame.visible_inventory_equipment()
         early_stock = (sum(n in ITEMS[:8] for _, n in inventory) >= 4
                        or any(n in SURVIVAL_GEAR for _, n in inventory))
         survival_due = board.stage.startswith(("2-", "3-")) or board.stage.startswith("1-") and early_stock
@@ -6052,7 +5163,7 @@ class FireflyExecutor(SharedExecutor):
         slots = sorted((s for s in board.slots if s.unit and not s.blocked and s.unit.name not in SPECIAL),
                        key=lambda s: (s != snow, s.unit.name != self.survival_holder, s.zone == "bench"))
         found_survival = False
-        bag_storm = snow and any(n == "火力风暴潮" for _, n in frame.final_inventory())
+        bag_storm = snow and any(n == "火力风暴潮" for _, n in frame.visible_inventory_equipment())
         can_reclaim = snow and not bag_storm and frame.disassembly_tool() is not None
         for slot in slots:
             want_storm = snow and (slot == snow or can_reclaim and "火力风暴潮" not in gear.get(snow, ()))
@@ -6092,7 +5203,7 @@ class FireflyExecutor(SharedExecutor):
             def on_board(f):
                 return f.page == Page.BOARD and f.stage == board.stage
             def has_storm(f):
-                return any(n == "火力风暴潮" for _, n in f.final_inventory())
+                return any(n == "火力风暴潮" for _, n in f.visible_inventory_equipment())
             donor = next((s for s, worn in gear.items() if s.unit.name == board.core and "火力风暴潮" in worn), None)
             if not has_storm(frame) and donor and (tool := frame.disassembly_tool()):
                 if (board.stage, donor.unit.name) not in self.disassembly_attempted:
@@ -6109,17 +5220,17 @@ class FireflyExecutor(SharedExecutor):
                     if on_board(frame) and (frame.card_equipment(snow) or 0) > count:
                         board = replace(board, xueyi_has_storm=True)
         if (board.needs_survival_gear and frame.page == Page.BOARD and frame.stage == board.stage
-                and not any(n in SURVIVAL_GEAR for _, n in frame.final_inventory())):
+                and not any(n in SURVIVAL_GEAR for _, n in frame.visible_inventory_equipment())):
             recipients = [s for s in board.field if s.unit and not s.blocked
                           and frame.card_equipment(s) in (0, 1, 2)]
-            plan = None if reclaim_only else survival_recipe(frame.final_inventory(), board, recipients)
+            plan = None if reclaim_only else survival_recipe(frame.visible_inventory_equipment(), board, recipients)
             if plan:
                 product, first, second = plan
                 frame = self._use_inventory_pair(frame, board, product, first, second)
             elif recipients:
                 frame = self._recover_benched_survival(frame, board, recipients)
         if (board.needs_survival_gear and frame.page == Page.BOARD and frame.stage == board.stage
-                and any(n in SURVIVAL_GEAR for _, n in frame.final_inventory())):
+                and any(n in SURVIVAL_GEAR for _, n in frame.visible_inventory_equipment())):
             frame = self._distribute_equipment(frame, board, only_items=SURVIVAL_GEAR)
             if self.survival_holder:
                 board = replace(board, needs_survival_gear=False)
@@ -6154,12 +5265,12 @@ class FireflyExecutor(SharedExecutor):
     def _use_inventory_pair(self, frame, board, product, first, second):
         """合成用两个已识别实物格，重铸只对背包基础件操作。"""
         stage = board.stage
-        key = (stage, product or "冶金炉", first, second, tuple(frame.final_inventory()))
+        key = (stage, product or "冶金炉", first, second, tuple(frame.visible_inventory_equipment()))
         if key in self.consumable_attempted or self.last_bag_input is frame:
             return frame
         self.consumable_attempted.add(key)
         self.last_bag_input = frame
-        initial_bag = frame.final_inventory()
+        initial_bag = frame.visible_inventory_equipment()
         before = Counter(n for _, n in initial_bag if n)
         target_name = second[1]
 
@@ -6171,7 +5282,7 @@ class FireflyExecutor(SharedExecutor):
         def locate(f):
             if f.page != Page.BOARD or f.stage != stage or f.synthesis_buttons:
                 return None
-            bag = f.final_inventory()
+            bag = f.visible_inventory_equipment()
             origin = origin_item[0] if product and origin_item in bag else f.smelting_furnace if not product else None
             if origin == origin_item[0] and target_item in bag and origin != target_item[0]:
                 return origin, synthesis_drop_point(target_item[0]) if product else target_item[0]
@@ -6179,7 +5290,7 @@ class FireflyExecutor(SharedExecutor):
         def receipt(f, confirmed_preview=False):
             if f.page != Page.BOARD or f.stage != stage:
                 return False
-            bag = f.final_inventory()
+            bag = f.visible_inventory_equipment()
             after = Counter(n for _, n in bag if n)
             if product:
                 consumed = before - after
@@ -6217,8 +5328,8 @@ class FireflyExecutor(SharedExecutor):
             log.info(f"{stage} {product}预览不符：{origin_item} → {target_item}，实际 {actual}，取消合成")
             frame = self._cancel_synthesis(result)
             if (attempt or origin_item[0][0] == target_item[0][0] == INVENTORY_COLUMNS[0] or frame.page != Page.BOARD
-                    or frame.stage != stage or origin_item not in frame.final_inventory()
-                    or target_item not in frame.final_inventory()):
+                    or frame.stage != stage or origin_item not in frame.visible_inventory_equipment()
+                    or target_item not in frame.visible_inventory_equipment()):
                 return frame
             origin_item, target_item = target_item, origin_item
         confirmed_preview = bool(pending(result))
@@ -6231,7 +5342,7 @@ class FireflyExecutor(SharedExecutor):
         verified = receipt(result, confirmed_preview)
         if verified:
             self.consumable_attempted.discard(key)
-        gained = Counter(n for _, n in result.final_inventory() if n) - before
+        gained = Counter(n for _, n in result.visible_inventory_equipment() if n) - before
         if not product and verified and not gained:
             log.info(f"{stage} 冶金炉已消耗{target_name}，原空备战席新出现武装箱，按开箱后的实物配装")
         elif product and gained == Counter(("垃圾袋",)):
@@ -6257,7 +5368,7 @@ class FireflyExecutor(SharedExecutor):
         if (board.stage.startswith("1-") and self._deployment_layout(board) not in self.deployment_history
                 and deployment(board)):
             return frame
-        bag = frame.final_inventory()
+        bag = frame.visible_inventory_equipment()
         seek_second_boot = (board.firefly_core_gear_ready and not board.firefly_full_set and board.stage != board.final_node)
         candidate = surplus_for_reforge(bag, needs_survival=not self.survival_holder, seek_second_boot=seek_second_boot)
         drill_candidate = surplus_for_reforge(bag, needs_survival=not self.survival_holder, seek_drill=True)
@@ -6271,7 +5382,7 @@ class FireflyExecutor(SharedExecutor):
                     or not all(worn) and not (self.firefly_temporary_gear and FIREFLY_CORE_GEAR.issubset(worn))
                     or frame.card_equipment(fly) != len(worn)):
                 return frame
-        bag = frame.final_inventory()
+        bag = frame.visible_inventory_equipment()
         goals = [*worn, *(n for _, n in bag)]
         replaceable = len(worn) == 2 or (len(worn) == 3 and self.firefly_temporary_gear
                                          and frame.disassembly_tool() is not None)
@@ -6288,7 +5399,7 @@ class FireflyExecutor(SharedExecutor):
         after = self._use_inventory_pair(frame, board, None, (frame.smelting_furnace, "冶金炉"), candidate)
         if after.page != Page.BOARD or after.stage != board.stage:
             return after
-        received = Counter(name for _, name in after.final_inventory()) - Counter(name for _, name in bag)
+        received = Counter(name for _, name in after.visible_inventory_equipment()) - Counter(name for _, name in bag)
         if sum(received.values()) != 1:
             return after
         if received["轮滑鞋"] or missing_drill and received["以太钻头"]:
@@ -6303,7 +5414,7 @@ class FireflyExecutor(SharedExecutor):
         if core is None:
             return frame
         tool = frame.disassembly_tool()
-        bag = frame.final_inventory()
+        bag = frame.visible_inventory_equipment()
         count = frame.card_equipment(core)
         goals = available_firefly_goals(bag)
         if board.xueyi_storm_count < 2 and any(s.unit and s.unit.name == "雪衣" and not s.blocked for s in board.slots):
@@ -6337,7 +5448,7 @@ class FireflyExecutor(SharedExecutor):
             count = frame.card_equipment(core)
             if count is None or count >= 3:
                 break
-            bag = frame.final_inventory()
+            bag = frame.visible_inventory_equipment()
             options = available_firefly_goals(bag)
             if board.xueyi_storm_count < 2 and any(s.unit and s.unit.name == "雪衣" and not s.blocked for s in board.slots):
                 options.discard("火力风暴潮")
@@ -6354,7 +5465,7 @@ class FireflyExecutor(SharedExecutor):
                         and (frame.wrench_charges(tool) or 0) > 0):
                     frame = self._use_inventory_pair(frame, board, product, *pair)
                     if (frame.page != Page.BOARD or frame.stage != board.stage
-                            or not any(n == product for _, n in frame.final_inventory())):
+                            or not any(n == product for _, n in frame.visible_inventory_equipment())):
                         return frame
                     return self._distribute_equipment(frame, board, core=core, worn_names=worn, only_items=(product,))
                 return self._distribute_equipment(frame, board, core=core, worn_names=worn)
@@ -6366,7 +5477,7 @@ class FireflyExecutor(SharedExecutor):
                     break
                 frame = self._use_inventory_pair(frame, board, goal, *pair)
                 if (frame.page != Page.BOARD or frame.stage != board.stage
-                        or not any(n == goal for _, n in frame.final_inventory())):
+                        or not any(n == goal for _, n in frame.visible_inventory_equipment())):
                     return frame
             frame = self._distribute_equipment(frame, board, core=core, worn_names=worn, only_items=(goal,))
             if frame.page != Page.BOARD or frame.stage != board.stage or frame.card_equipment(core) != count + 1:
@@ -6388,12 +5499,12 @@ class FireflyExecutor(SharedExecutor):
                     and f.slot_occupied(holder.point) and f.slot_portrait_matches(holder.point, face))
 
         def locate(f):
-            if same_board(f) and (origin, HACKER_CHIP) in f.final_inventory():
+            if same_board(f) and (origin, HACKER_CHIP) in f.visible_inventory_equipment():
                 return origin, holder.point
 
         def received(f):
             # 骇客改件可能使用独立装备位，不能以普通装备多一格作为唯一回执。
-            return same_board(f) and Counter(n for _, n in f.final_inventory()) == expected
+            return same_board(f) and Counter(n for _, n in f.visible_inventory_equipment()) == expected
 
         self.deferred_operations.add(key)
         updated = self._action(frame, locate, self._drag, received, "未确认银狼接收破解芯片",
@@ -6418,7 +5529,7 @@ class FireflyExecutor(SharedExecutor):
         holder = min(candidates, key=lambda s: (priority.index(s.unit.name) if s.unit.name in priority else len(priority),
                                                  frame.card_equipment(s)))
         portrait = frame.slot_mark(holder.point)
-        before = Counter(n for _, n in frame.final_inventory())
+        before = Counter(n for _, n in frame.visible_inventory_equipment())
         expected = before - Counter(("击破星徽",))
 
         def same_board(f):
@@ -6426,12 +5537,12 @@ class FireflyExecutor(SharedExecutor):
                     and f.slot_occupied(holder.point) and f.slot_portrait_matches(holder.point, portrait))
 
         def locate(f):
-            if same_board(f) and f.active_break_count == count and (origin, "击破星徽") in f.final_inventory():
+            if same_board(f) and f.active_break_count == count and (origin, "击破星徽") in f.visible_inventory_equipment():
                 return origin, holder.point
 
         def received(f):
             return (same_board(f) and f.active_break_count == count + 1
-                    and Counter(n for _, n in f.final_inventory()) == expected)
+                    and Counter(n for _, n in f.visible_inventory_equipment()) == expected)
 
         updated = self._drag_to(frame, locate, received, f"{board.stage} 未确认{holder.unit.name}接收击破星徽并激活羁绊",
                                 seconds=8, attempts=1, track_control=False)
@@ -6444,7 +5555,7 @@ class FireflyExecutor(SharedExecutor):
         # 从背包实物出发选择可穿戴人，整个流程无需访问推荐页。
         rejected = set()
         while frame.page == Page.BOARD and frame.stage == board.stage:
-            bag = frame.final_inventory()
+            bag = frame.visible_inventory_equipment()
             if not bag:
                 break
             emblem = next((point for point, name in bag if name == "击破星徽"), None)
@@ -6526,7 +5637,7 @@ class FireflyExecutor(SharedExecutor):
                 frame = self._use_inventory_pair(frame, board, product, *pair)
                 if frame.page != Page.BOARD or frame.stage != board.stage:
                     return frame
-                if not any(n == product for _, n in frame.final_inventory()):
+                if not any(n == product for _, n in frame.visible_inventory_equipment()):
                     rejected.add((bag, product))
                     continue
             before = frame.card_equipment(target)
@@ -6539,7 +5650,7 @@ class FireflyExecutor(SharedExecutor):
             if frame.card_equipment(target) == before:
                 if target == temporary_core:
                     return frame
-                rejected.add((frame.final_inventory(), product, target.point))
+                rejected.add((frame.visible_inventory_equipment(), product, target.point))
         return frame
 
     @staticmethod
@@ -6549,12 +5660,12 @@ class FireflyExecutor(SharedExecutor):
         return not name.endswith("星徽") and name not in (*ITEMS[:8], *DIAMOND_MATERIALS, *SURVIVAL_GEAR, "随便骰子", "财富宝钻", "信心注入器", "行星钻地弹", HACKER_CHIP)
 
     def _equip_wealth_gem(self, frame, board):
-        if board.core == "流萤" and any(n == "财富宝钻" for _, n in frame.final_inventory()):
+        if board.core == "流萤" and any(n == "财富宝钻" for _, n in frame.visible_inventory_equipment()):
             return self._distribute_equipment(frame, board, wealth_only=True)
         return frame
 
     def _equip_last_material(self, frame, board):
-        bag = frame.final_inventory()
+        bag = frame.visible_inventory_equipment()
         materials = [name for _, name in bag if name in ITEMS[:8]]
         if len(materials) != 1:
             return frame, False
@@ -6562,7 +5673,7 @@ class FireflyExecutor(SharedExecutor):
         if frame.page != Page.BOARD or frame.stage != board.stage or not board.firefly_full_set:
             return frame, False
         item = materials[0]
-        if frame.final_inventory() != bag:
+        if frame.visible_inventory_equipment() != bag:
             return frame, True
         energy = ("雪衣", "寒鸦", "翡翠", "花火", "忘归人", "藿藿", "大丽花", "白露")
         candidates = [s for s in board.field if s.unit and not s.blocked and s.unit.name not in SPECIAL
@@ -6576,10 +5687,10 @@ class FireflyExecutor(SharedExecutor):
             return equipment_score(board, EquipmentOption(slot, Equipment(item), ()))
         target = max(candidates, key=lambda s: (preference(s), -frame.card_equipment(s)))
         updated = self._distribute_equipment(frame, board, recipient=target, only_items=(item,))
-        return updated, updated.page == Page.BOARD and updated.final_inventory() != bag
+        return updated, updated.page == Page.BOARD and updated.visible_inventory_equipment() != bag
 
     def _distribute_final_inventory(self, frame, board):
-        if frame.final_inventory():
+        if frame.visible_inventory_equipment():
             frame, board = self._check_firefly_materials(frame, board)
             if frame.page != Page.BOARD or frame.stage != board.stage:
                 return frame
@@ -6589,7 +5700,7 @@ class FireflyExecutor(SharedExecutor):
         # 推荐合成结束后，只处理装备列里的实物。无名称时比对原格图标。
         rejected = set()
         while frame.page == Page.BOARD and frame.stage == board.stage:
-            inventory = frame.final_inventory()
+            inventory = frame.visible_inventory_equipment()
             spare_skates = self._spare_skates(frame, board, inventory)
             goals = available_firefly_goals(inventory) if core else set()
             if board.xueyi_storm_count < 2 and any(s.unit and s.unit.name == "雪衣" and not s.blocked for s in board.slots):
@@ -6674,9 +5785,9 @@ class FireflyExecutor(SharedExecutor):
                 if source_mark is not None and current is not None and cv2.absdiff(source_mark, current).mean() <= 8:
                     return point, slot.point
                 if name is not None:
-                    if current is not None and f._bag_gear_name(*point) == name:
+                    if current is not None and f._equipment_icon(*point) == name:
                         return point, slot.point
-                    if source_mark is None and (point, name) in f.final_inventory():
+                    if source_mark is None and (point, name) in f.visible_inventory_equipment():
                         return point, slot.point
                 return None
 
@@ -6688,7 +5799,7 @@ class FireflyExecutor(SharedExecutor):
                 expected = 3 if name == "随便骰子" and count == 0 else count + 1
                 if current != expected:
                     return False
-                remaining = f.final_inventory()
+                remaining = f.visible_inventory_equipment()
                 return ((name is not None or len(remaining) < len(inventory))
                         and sum(n == name for _, n in remaining) < sum(n == name for _, n in inventory))
 
@@ -7119,7 +6230,7 @@ class FireflyExecutor(SharedExecutor):
                         or name == "乱破" and {"流萤", "雪衣", "大丽花", "忘归人"} <= {
                             s.unit.name for s in self.last_board.field if s.unit}))
                    and not slot.unit.has_halo)
-        inventory_before = len(before.final_inventory()) if reclaim and slot.unit.equipment else None
+        inventory_before = len(before.visible_inventory_equipment()) if reclaim and slot.unit.equipment else None
         final_aha = (identified and retire_carry and self.last_board and self.last_board.stage == before.stage
                      and final_reserve_aha(self.last_board, slot))
 
@@ -7171,7 +6282,7 @@ class FireflyExecutor(SharedExecutor):
                 self.sold_transition.add((frame.stage, name or slot.unit.name))
             log.info(f"已出售多余角色{name or slot.unit.name}")
             if inventory_before is not None:
-                returned = len(frame.final_inventory()) - inventory_before
+                returned = len(frame.visible_inventory_equipment()) - inventory_before
                 if returned >= slot.unit.removable_equipment:
                     log.info(f"{frame.stage} 已确认退场{name}装备回包 {returned} 件，重新核对上阵角色配装")
                 else:
@@ -7227,7 +6338,7 @@ class FireflyExecutor(SharedExecutor):
         # 低星已卸装，先完成两步同名换人，避免裸装的旧角色再把装备穿回去。
         if self._ready_star_swap(board):
             return frame, False
-        bag, tool = tuple(frame.final_inventory()), frame.disassembly_tool()
+        bag, tool = tuple(frame.visible_inventory_equipment()), frame.disassembly_tool()
         state = self._firefly_equipment_state(frame, board, bag, tool)
         previous = self.firefly_equipment_state
         if previous and previous[0] == state[0] and len(state[1]) == len(previous[1]):
@@ -7247,14 +6358,14 @@ class FireflyExecutor(SharedExecutor):
                     frame = self._equip_wealth_gem(frame, board)
                 if frame.page == Page.BOARD and frame.stage == board.stage and frame.disassembly_tool():
                     frame = self._reclaim_bench_gear(frame, board)
-                if frame.page == Page.BOARD and frame.stage == board.final_node and frame.final_inventory():
+                if frame.page == Page.BOARD and frame.stage == board.final_node and frame.visible_inventory_equipment():
                     frame = self._distribute_final_inventory(frame, board)
         except FireflyAssetChanged as receipt:
             return receipt.frame, True
         finally:
             self.checking_firefly_assets = False
         if frame.page == Page.BOARD and frame.stage == board.stage:
-            if frame.final_inventory() != bag:
+            if frame.visible_inventory_equipment() != bag:
                 # 确认动画使读数迟到时也重排队列，继续处理新成装和余料。
                 return frame, True
             self.firefly_equipment_state = state
@@ -7732,7 +6843,7 @@ class FireflyExecutor(SharedExecutor):
         if missing.total() != 1:
             return frozenset()
         goal = next(iter(missing))
-        bag = frame.final_inventory()
+        bag = frame.visible_inventory_equipment()
         if goal in available_firefly_goals(bag):
             return frozenset()
         return frozenset({goal} | {part for part in FIREFLY_MATERIALS for _, owned in bag
@@ -7750,13 +6861,13 @@ class FireflyExecutor(SharedExecutor):
             finishes_set = not self.supply_finishing_items.isdisjoint(items)
             return finishes_set, premium, premium and name == "雪衣", "轮滑鞋" in items, need, fee, -label.point[0]
 
-        cards = (card for card in frame.supply_cards(self.supply_layout) if card[0].text not in SPECIAL)
+        cards = (card for card in firefly_supply_cards(frame, self.supply_layout) if card[0].text not in SPECIAL)
         return [card[0] for card in sorted(cards, key=priority, reverse=True)]
 
     def _settle_firefly_supply(self, frame, layout):
         # 翻牌动画先显示角色，后显示携带装备。只比较同一排整帧读数。
         best = frame
-        seen = sum(bool(item) for _, item, _ in frame.supply_cards(layout))
+        seen = sum(bool(item) for _, item, _ in firefly_supply_cards(frame, layout))
         if seen == len(layout):
             return frame
 
@@ -7764,7 +6875,7 @@ class FireflyExecutor(SharedExecutor):
             nonlocal best, seen
             if f.page != Page.CHOICE or f.choice != "补给阶段" or f.stage != frame.stage:
                 return True
-            count = sum(bool(item) for _, item, _ in f.supply_cards(layout))
+            count = sum(bool(item) for _, item, _ in firefly_supply_cards(f, layout))
             if count > seen:
                 best, seen = f, count
             return count == len(layout)
@@ -7777,7 +6888,7 @@ class FireflyExecutor(SharedExecutor):
         frame = self._settle_firefly_supply(frame, layout)
         if self.supply_refresh_sent or frame.page != Page.CHOICE or frame.choice != "补给阶段":
             return frame
-        cards = frame.supply_cards(layout)
+        cards = firefly_supply_cards(frame, layout)
         count = frame.supply_selection()
         board = self.last_board
         if board and _first_plane(board) and board.recent_loss and any(label.text == board.core for label, _, _ in cards):
@@ -7793,7 +6904,7 @@ class FireflyExecutor(SharedExecutor):
             return frame
 
         def signature(f):
-            return tuple((label.text, item) for label, item, _ in f.supply_cards(layout))
+            return tuple((label.text, item) for label, item, _ in firefly_supply_cards(f, layout))
 
         before = signature(frame)
         def locate(f):
@@ -7810,14 +6921,14 @@ class FireflyExecutor(SharedExecutor):
         try:
             updated = self._action(frame, locate, refresh,
                 lambda f: f.page != Page.CHOICE or f.choice != "补给阶段"
-                or len(f.supply_cards(layout)) == len(layout) and signature(f) != before,
+                or len(firefly_supply_cards(f, layout)) == len(layout) and signature(f) != before,
                 "补给刷新后未确认新候选", seconds=6, attempts=1)
         except CurrencyWarsRecoverable:
             updated = self.frame or frame
         if self.supply_refresh_sent and updated.page == Page.CHOICE and updated.choice == "补给阶段":
             updated = self._settle_firefly_supply(updated, layout)
             if (updated.page == Page.CHOICE and updated.choice == "补给阶段" and signature(updated) != before
-                    and len(updated.supply_cards(layout)) == len(layout)):
+                    and len(firefly_supply_cards(updated, layout)) == len(layout)):
                 log.info("补给已刷新一次，按新货架重选")
         return updated
 
@@ -7825,7 +6936,7 @@ class FireflyExecutor(SharedExecutor):
         if not self.lineup or self.lineup.core != "流萤" or self.last_board is None:
             return
         owned = {u.name for u in self.last_board.units}
-        for label, item, _ in frame.supply_cards(self.supply_layout):
+        for label, item, _ in firefly_supply_cards(frame, self.supply_layout):
             if (label.point[0] == x and label.text not in owned and label.text not in {"雪衣", "翡翠"}
                     and label.text not in SPECIAL and not firefly_supply_need(self.last_board, label.text)):
                 self.supply_for_sale.add(label.text)
@@ -7857,7 +6968,7 @@ class FireflyExecutor(SharedExecutor):
         if title == "补给阶段":
             if self.lineup and self.lineup.core == "流萤":
                 return next(iter(self._firefly_supply(frame)), None)
-            eligible = [card for card in frame.supply_cards(self.supply_layout) if card[0].text not in SPECIAL
+            eligible = [card for card in firefly_supply_cards(frame, self.supply_layout) if card[0].text not in SPECIAL
                         and (self.default_strategy or card[1] or card[0].text in priorities)]
             if self.default_strategy and (self.last_board is None or not self.last_board.front_count):
                 eligible = [card for card in eligible if card[2]] or eligible
@@ -8382,7 +7493,7 @@ class FireflyExecutor(SharedExecutor):
                 frame = self._refresh_firefly_supply(frame, supply_layout)
                 if frame.page != Page.CHOICE or frame.choice != title:
                     return frame
-                offers = {label.point[0]: (label.text, item) for label, item, _ in frame.supply_cards(supply_layout)}
+                offers = {label.point[0]: (label.text, item) for label, item, _ in firefly_supply_cards(frame, supply_layout)}
                 ordered = [offers[label.point[0]] for label in self._firefly_supply(frame)]
                 if ordered:
                     log.info("补给候选优先顺序：" + "、".join(f"{name}（{item or '装备未识别'}）" for name, item in ordered))
@@ -8696,7 +7807,7 @@ class FireflyExecutor(SharedExecutor):
                                                   and len({s.unit.name for s in board.field if s.unit} & FIREFLY_BREAK) >= 4)
                     kwargs["one_cost_stacks"] = sum(1 + (slot.unit.stars == 3) for slot in self.last_board.field
                                                      if slot.unit and (slot.unit.cost or SUPPLY_COST.get(slot.unit.name)) == 1)
-            return frame.halo_effect(preferred=halos, **kwargs)
+            return choose_halo_effect(frame, preferred=halos, **kwargs)
         if not self.default_strategy and not any(frame.halo_effect_texts()):
             frame = self._wait(lambda f: f.page == Page.HALO and any(f.halo_effect_texts()), 3) or frame
         stage = self.last_result_stage
