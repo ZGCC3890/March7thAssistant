@@ -7076,10 +7076,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 attempt = self.autonomous_catalog_misses[stage]
                 columns = "、".join(str(i + 1) for i in unknown)
                 if attempt <= 2 and unknown:
-                    log.info(f"{stage} [连击大黑塔·商店] 第 {columns} 栏未识别，将安排第 {attempt}/2 次重试")
+                    log.info(f"{stage} 第 {columns} 栏未识别，将安排第 {attempt}/2 次重试")
                 elif attempt > 2:
                     if unknown:
-                        log.warning(f"{stage} [连击大黑塔·商店] 第 {columns} 栏仍未识别，已重试 2 次，本节点暂停访问商店")
+                        log.warning(f"{stage} 第 {columns} 栏仍未识别，已重试 2 次，本节点暂停访问商店")
                     self.deferred_operations.add((stage, "商店"))
 
         deferred = self._autonomous_deferred(stage)
