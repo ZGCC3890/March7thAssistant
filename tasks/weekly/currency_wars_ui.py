@@ -1164,8 +1164,20 @@ class Frame:
         patch = self.slot_mark(point)
         contrast = patch.std(axis=(0, 1))
         if point[1] in (FRONT_Y, BACK_Y):
-            # 共舞等彩色连线会穿过空格。角色肖像有多通道纹理，右上也可能显示站位标记。
-            return bool(contrast.min() >= 17 or contrast.max() >= 14 and any(self._card_role(point, 44)))
+            if contrast.max() < 14:
+                return False
+            if any(self._card_role(point, 44)):
+                return True
+            if contrast.min() < 17:
+                return False
+            # 共舞连线发亮时三个通道都有对比度。只在长条紫光横穿卡面内区时检查线外纹理。
+            purple = cv2.inRange(cv2.cvtColor(patch, cv2.COLOR_RGB2HSV), (128, 92, 156), (158, 255, 255))
+            points = cv2.findNonZero(purple)
+            if points is not None:
+                width, length = sorted(cv2.minAreaRect(points)[1])
+                if length >= patch.shape[1] * 0.8 and width < length * 0.4:
+                    return bool(patch[purple == 0].std(axis=0).min() >= 17)
+            return True
         # 溢出页给空格绘制红色斜纹。真正角色仍有多通道纹理。
         return float(np.median(contrast) if self.bench_overflow else contrast.max()) >= 14.0
 
@@ -1507,15 +1519,33 @@ class Frame:
             return 0
         return value
 
+    @cached_property
+    def active_break_count(self):
+        title = self.find("击破", area=(105, 210, 205, 845))
+        if title:
+            y = title.point[1]
+            count = self.read_local((80, y+21, 101, y+45), recognition_only=True)
+            if count and re.fullmatch(r"[1-8]", count):
+                return int(count)
+        return None
+
     def field_equipment(self, slot: Slot) -> tuple[str | None, ...]:
         count = self.card_equipment(slot)
         if not count:
             return ()
         x, y = slot.point
-        center = x + (x - 960) * 0.04
-        centers = (round(center + (i - (count - 1) / 2) * 41.5) for i in range(count))
-        return tuple(equipment_name(self.crop((cx - 18, y + 65, cx + 18, y + 101)), detailed_art=True)
-                     for cx in centers)
+        names = []
+        for i in range(count):
+            offset = (i - (count - 1) / 2) * 41.5
+            # 图标内芯和完整卡框的透视偏移不同，以图集对应的裁剪尺寸辨认。
+            inner_x = round(x + (x - 960) * 0.027 + offset)
+            inner = self.crop((inner_x - 12, y + 66, inner_x + 12, y + 90))
+            name = equipment_name(inner, a820=True)
+            if name not in (*self.alternate_equipment_art_names, "蓄能帆", "行星钻地弹", "天基轨道炮"):
+                cx = round(x + (x - 960) * 0.04 + offset)
+                name = equipment_name(self.crop((cx - 18, y + 65, cx + 18, y + 101)), detailed_art=True)
+            names.append(name)
+        return tuple(names)
 
     def card_equipment(self, slot: Slot) -> int | None:
         # 卡片下方的装备图标按件数居中排列，每件约 38 像素宽、间隔约 3 像素，四周是金色边框。
@@ -1784,10 +1814,43 @@ class Frame:
             return scaled_equipment_name(tile, S2_EQUIPMENT_ART_NAMES[8:], (28, 32, 36, 40, 48, 56, 64), 0.86, 0.13) is not None
         return False
 
+    def _bag_symbol(self, point):
+        mark = self.inventory_item_mark(point)
+        if mark is None:
+            return None
+        # 用实物内芯定位图标，避开选中边框。星徽还需和图集中其他羁绊的徽记区分。
+        gray = cv2.cvtColor(mark, cv2.COLOR_RGB2GRAY)
+        sample = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+        edges = np.packbits(sample[:, 1:] > sample[:, :-1])
+        icon_hash = int.from_bytes(edges.tobytes(), "big")
+        if (icon_hash ^ 0x850B15A1E9500EBC).bit_count() <= 5:
+            return "垃圾袋"
+        if (icon_hash ^ 0x4BCFE6309182C065).bit_count() <= 6:
+            # 面具的眉心是红点，白色面部占据大半内芯。图标从背包第二格移到第一格仍可核对。
+            red, green, blue = mark[:10, 14:27].astype(np.int16).transpose(2, 0, 1)
+            forehead = (red > 120) & (red - green > 45) & (red - blue > 35)
+            if forehead.sum() >= 20 and (mark.min(axis=2) > 180).mean() > 0.5:
+                return "未唱名面具"
+        if (icon_hash ^ 0xB8C2A2B2B8B8BC59).bit_count() <= 6:
+            x, y = point
+            emblems = tuple(name for name in S2_EQUIPMENT_ART_NAMES if name.endswith("星徽"))
+            tile = self.crop((x-35, y-35, x+35, y+35))
+            if scaled_equipment_name(tile, emblems, (28, 32, 36, 40, 44, 48, 52, 56, 60, 64), 0.63, 0.08) == "击破星徽":
+                return "击破星徽"
+        return None
+
     def _detailed_equipment_icon(self, x: int, y: int) -> str | None:
         cache = self.__dict__.setdefault("_detailed_equipment_icons", {})
         if (x, y) not in cache:
-            name = equipment_name(self.crop((x-24, y-24, x+24, y+24)), detailed_art=True)
+            mark = self.crop((x - 24, y - 24, x + 24, y + 24))
+            name = equipment_name(mark, detailed_art=True)
+            if name is None:
+                name = self._bag_symbol((x, y))
+            if name is None:
+                extra = equipment_name(mark, a820=True)
+                if (extra in (RED_DIAMOND, BLUE_DIAMOND, "天基轨道炮")
+                        or extra in S2_EQUIPMENT_ART_NAMES[8:] and self._finished_icon(x, y) == extra):
+                    name = extra
             if name is None and not self.advanced_item_tile((x, y)):
                 tile = self.crop((x-35, y-35, x+35, y+35))
                 name = scaled_equipment_name(tile, S2_EQUIPMENT_ART_NAMES[:8], (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
@@ -1817,7 +1880,7 @@ class Frame:
         if name := scaled_equipment_name(tile, candidates, (32, 40, 48, 56, 64), 0.80, 0.12):
             return name
         extended = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), a820=True)
-        return extended if extended in names and extended not in S2_EQUIPMENT_ART_NAMES else None
+        return extended if extended in names else None
 
     def inventory_equipment(self) -> tuple[tuple[Point, str | None], ...]:
         return self._inventory_equipment

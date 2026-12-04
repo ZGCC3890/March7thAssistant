@@ -161,7 +161,7 @@ def can_move(board: Board, source: Slot, target: Slot, *, replacing_same_name=Fa
             or target.occupied or target.blocked):
         return False
     if target.zone == "bench":
-        if board.core == "流萤" and unit.name == "波提欧" and not replacing_same_name:
+        if board.core == "流萤" and unit.name in {"流萤", "波提欧"} and not replacing_same_name:
             return False
         return source.zone != "bench" and (not unit.has_halo or replacing_same_name or allow_halo_retirement)
     if not _zone_allowed(board, unit, target.zone):
@@ -231,6 +231,7 @@ XUEYI_STORM = "火力风暴潮"
 XUEYI_SAW = "高周波电锯"
 KINETIC_SWORD = "动能激发剑"
 RECIPES = {**BASE_RECIPES,
+           frozenset(("和平手枪",)): "天基轨道炮",
            frozenset(("折叠小刀", "以太钻头")): KINETIC_SWORD,
            frozenset(("折叠小刀", "生命之花")): "杀红眼",
            frozenset(("以太钻头", "和平手枪")): "斩首行动",
@@ -325,10 +326,19 @@ def equipped_support_copy(board, field_unit, reserve_unit):
             and field_unit.stars == reserve_unit.stars and bool(reserve_unit.equipment))
 
 
-def snow_break_core_ready(board):
+def can_finish_six_break(board, field, *, planning_ninth=False):
+    late_seat = (_progress(board)[0] == 3 and (board.capacity >= 9
+                 or planning_ninth and board.level == board.used == board.capacity == 8))
+    return (board.core == "流萤" and board.stage is not None and board.capacity >= 8
+            and (late_seat or board.stage == board.final_node and "寒鸦" in field)
+            and len(field & board.sustain) == 1
+            and FIREFLY_BREAK - {"乱破"} <= field)
+
+
+def snow_replaces_rappa(board):
     field = {s.unit.name for s in board.field if s.unit and not s.blocked}
     return (board.core == "流萤" and board.used == board.capacity
-            and {"流萤", "雪衣", "大丽花", "忘归人"} <= field)
+            and {"流萤", "雪衣", "大丽花", "忘归人"} <= field and not can_finish_six_break(board, field))
 
 
 def final_reserve_aha(board, slot):
@@ -345,13 +355,19 @@ def retired_firefly_carries(board: Board) -> tuple[Slot, ...]:
              and any(s.zone == "front" and s.unit and s.unit.name == board.core for s in board.field)
              and len(field & FIREFLY_BREAK) >= 2)
     retired = set()
-    if snow_break_core_ready(board):
+    keep = None
+    if snow_replaces_rappa(board):
         retired.update(XUEYI_REPLACEMENTS - field)
+        if can_finish_six_break(board, field, planning_ninth=True):
+            # 五名击破已经上场，留一张实际持有的乱破给第九人，重复牌仍可回收。
+            keep = max((s for s in board.slots if s.zone == "bench" and not s.blocked
+                        and s.unit and s.unit.name == "乱破"),
+                       key=lambda s: (s.unit.stars or 0, s.unit.equipment or 0), default=None)
     retired.update(s.unit.name for s in surplus_sustain_bench(board))
     if ready and not _transition(board):
         retired.update(("那刻夏", "大黑塔", EVERNIGHT))
     return tuple(s for s in board.slots if final_reserve_aha(board, s) or (
-        s.zone == "bench" and not s.blocked and s.unit and s.unit.name in retired
+        s.zone == "bench" and s != keep and not s.blocked and s.unit and s.unit.name in retired
         and s.unit.stars and not s.unit.has_halo and s.unit.equipment is not None))
 
 
@@ -437,12 +453,14 @@ def _opening_strength(board: Board, field) -> int:
             + sum(4 * (u.stars or 1) + 2 * (u.removable_equipment or 0) for u, _ in field))
 
 
-def allowed_xueyi_exchange(incoming, outgoing, field):
+def allowed_xueyi_exchange(board, incoming, outgoing, field):
+    if outgoing == "寒鸦" and "乱破" in field and can_finish_six_break(board, field):
+        return False
     if incoming == "雪衣":
         return outgoing in XUEYI_REPLACEMENTS
     if "雪衣" in field:
         if incoming in XUEYI_REPLACEMENTS:
-            return False
+            return can_finish_six_break(board, field) and outgoing not in FIREFLY_BREAK | board.sustain | {"寒鸦"}
         if outgoing in BREAK_SUPPORTS | {"雪衣"} and incoming not in BREAK_SUPPORTS:
             return False
     return True
@@ -458,10 +476,8 @@ def _opening_exchanges(board: Board, candidates):
                     yield ((source, target),)
         elif spare:
             for old in board.field:
-                if (not can_move(board, old, spare) or not allowed_xueyi_exchange(
-                        source.unit.name, old.unit.name, {s.unit.name for s in board.field if s.unit})
-                        or old.unit.name == board.core and old.zone == "front"
-                        and (old.unit.stars or 0) >= 2):
+                if not can_move(board, old, spare) or not allowed_xueyi_exchange(
+                        board, source.unit.name, old.unit.name, {s.unit.name for s in board.field if s.unit}):
                     continue
                 for target in (_empty(old), *empty):
                     if not _can_deploy_to(board, source.unit, target.zone):
@@ -545,6 +561,14 @@ def _firefly_weak_opening(board: Board) -> bool:
 
 
 def _firefly_six_reserve(board: Board) -> int:
+    if board.stage == "1-7" and board.level == board.used == board.capacity == 5 and board.consecutive_losses >= 2:
+        field = {s.unit.name for s in board.field if s.unit and not s.blocked}
+        open_rows = {s.zone for s in board.slots if s.zone != "bench" and not s.occupied and not s.blocked}
+        if (len(field & FIREFLY_BREAK) >= 4 and field & board.sustain
+                and any(s.unit.name in {"花火", "寒鸦"} - field
+                        and any(_can_deploy_to(board, s.unit, zone) for zone in open_rows)
+                        for s in _bench_candidates(board))):
+            return 20
     missing = _copies_short(board, board.core, 2)
     return 20 + (6 + COSTS[board.core] * missing if missing else 0)
 
@@ -786,6 +810,7 @@ def hacker_chip_holder(board):
 
 FIREFLY_GOAL_GEAR = ("反重力皮靴", "光速螺旋桨", "火力风暴潮", "反螺旋舞步", "星航履", "杀红眼")
 FIREFLY_CORE_GEAR = frozenset(("反重力皮靴", "光速螺旋桨"))
+DIAMOND_MATERIALS = (ui.RED_DIAMOND, ui.BLUE_DIAMOND)
 FIREFLY_MATERIALS = frozenset(("轮滑鞋", "以太钻头"))
 SURVIVAL_GEAR = ("绝对热量", "闪光手榴弹", "痛觉阻断芯片", "很硬的甲", "掩体生成枪", "生命之环")
 SURVIVAL_PARTS = frozenset(("生命之花", "和平手枪", "量产型装甲", "光能电池"))
@@ -854,6 +879,10 @@ def ally_inventory(inventory, board):
         else:
             free.append(entry)
     parts = Counter({"轮滑鞋": 2 * wanted[boots] + wanted[prop], "以太钻头": wanted[prop]})
+    # 终战奖励已收齐，单只散鞋合不出第二双皮靴，留给队友凑成装。
+    if (board.stage and board.stage == board.final_node and board.firefly_core_gear_ready
+            and wanted[boots] == 1 and not wanted[prop] and sum(n == "轮滑鞋" for _, n in free) == 1):
+        parts["轮滑鞋"] = 0
     spare = []
     for entry in free:
         if parts[entry[1]] > 0:
@@ -894,6 +923,9 @@ def surplus_for_reforge(inventory, *, needs_survival, seek_drill=False, seek_sec
 def survival_recipient(board, slot, name):
     if not slot.unit or slot.zone == "bench" or slot.unit.name == board.core:
         return False
+    if (name == "很硬的甲" and slot.zone == "front" and slot.unit.name == "波提欧"
+            and board.stage.startswith(("2-", "3-")) and board.firefly_core_gear_ready):
+        return any(s.unit and s.unit.name in board.sustain and s.unit.equipment for s in board.field)
     if name in ("痛觉阻断芯片", "很硬的甲"):
         return slot.unit.name in board.sustain
     return name in SURVIVAL_GEAR
@@ -958,7 +990,11 @@ def equipment_override(board, option, *, core, imminent, sustain):
         if item in SURVIVAL_PARTS or SURVIVAL_PARTS.intersection(option.action.ingredients):
             return 0
     if item == "很硬的甲":
+        if unit.name == "波提欧" and item not in worn and survival_recipient(board, option.slot, item):
+            return 185
         return 135 if sustain and not core and item not in worn else 0
+    if item == "痛觉阻断芯片" and sustain and not core and item not in worn and board.firefly_core_gear_ready:
+        return 180
     if (item in SURVIVAL_GEAR and unit.name == "风堇" and not option.action.ingredients
             and item not in worn):
         return 174 - SURVIVAL_GEAR.index(item)
@@ -983,6 +1019,10 @@ def equipment_override(board, option, *, core, imminent, sustain):
         if deployment(board):
             return 0
         return 78 if unit.is_output else 52
+    if item == "天基轨道炮":
+        if option.slot.zone != "back" or unit.name not in ("乱破", "雪衣") or item in worn:
+            return 0
+        return 124 if (unit.stars or 0) >= 2 else 96
     if item == "永动机":
         if item in worn or option.slot.zone == "bench":
             return 0
@@ -1061,6 +1101,10 @@ def investment_cost_text(effect):
 
 
 def investment_fit(effect, stage, board, boss_stages):
+    if "前段发力" in effect and "行动提前" in effect and "强度提高" in effect:
+        pressured = (board is not None and stage.startswith(("2-", "3-")) and board.hp is not None
+                     and board.recent_loss > 0 and board.hp <= board.recent_loss)
+        return (40 if pressured else 10), "全队开战时行动提前并提高前后台强度，强度随行动值衰减"
     if "爆仓" in effect and "敌方目标" in effect and "斩杀" in effect:
         threshold = re.search(r"生命(?:值)?百分比(?:少于|低于)([1-9]\d?)%", effect)
         if threshold:
@@ -1298,6 +1342,18 @@ def observed_shop_level(level, stage, capacity, exp, previous):
     return level
 
 
+def midgame_attack_reserve(board):
+    field = {s.unit.name for s in board.field if s.unit and not s.blocked}
+    # 第二首领前若再掉上场的血就会跌过搜牌线，八人齐场时先在本级补寒鸦和升星。
+    boss_loss = (board.recent_loss if board.level == board.used == board.capacity == 8
+                 and any((board.first_boss, board.stage) == bosses[:2] for bosses in BOSS_STAGES.values()) else 0)
+    if (board.hp is not None and board.hp - boss_loss <= 65 and board.level in (7, 8)
+            and board.core_ready and len(field & FIREFLY_BREAK) >= 4
+            and field & board.sustain and not _owned(board, "寒鸦")):
+        return 20
+    return 50
+
+
 def experience_reserve(board: Board) -> int | None:
 
     plane, node, _ = _progress(board)
@@ -1311,10 +1367,27 @@ def experience_reserve(board: Board) -> int | None:
                 and _eight_ready(board)):
             # 第八人已经到手，首领前把整级预算用于实际出战人数。
             return 0
+        if (plane == 3 and board.stage != board.final_node and board.level == board.used == board.capacity == 8
+                and one_loss_from_exit(board)):
+            # 八人已就位，升九只多一张无装的一星辅助。给场上已有的对子留出买第三张的钱。
+            ninth = _bench_candidates(board)
+            if ninth and all(s.unit.name in {"翡翠", "千冶·刃"} and s.unit.stars == 1
+                             and s.unit.equipment == 0 for s in ninth):
+                pairs = {s.unit.name for s in board.field if s.unit and s.unit.stars == 1
+                         and s.unit.name in LINEUP.preferences and _merge_ready(_owned(board, s.unit.name))}
+                if len(pairs) >= 2:
+                    return sum(SUPPLY_COST[name] for name in pairs)
         if (board.hp is not None and board.hp <= 35 or one_loss_from_exit(board)
                 or board.level == 6 and _progress(board)[:2] >= (2, 5)):
             return 0
-        return 50
+        if plane == 2 and board.level == board.used == board.capacity == 6 and board.core_ready:
+            field = {s.unit.name for s in board.field if s.unit and not s.blocked}
+            if field & board.sustain and len(field & FIREFLY_BREAK) == 3:
+                vacancies = {s.zone for s in board.slots if s.zone != "bench" and not s.occupied and not s.blocked}
+                if any(s.unit.name in FIREFLY_BREAK - field and any(_can_deploy_to(board, s.unit, z) for z in vacancies)
+                       for s in _bench_candidates(board)):
+                    return 40
+        return midgame_attack_reserve(board)
     if plane >= 2 and (board.level or 0) < 6:
         return 0
     if board.level == 5 and board.stage == "1-7":
@@ -1329,6 +1402,8 @@ def experience_reserve(board: Board) -> int | None:
                 vacancies = {s.zone for s in board.slots if s.zone != "bench" and not s.occupied and not s.blocked}
                 incoming = {s.unit.name for s in _bench_candidates(board)
                             if any(_can_deploy_to(board, s.unit, z) for z in vacancies)}
+                if board.level == board.used == board.capacity == 5 and count < 4 and incoming & (FIREFLY_BREAK - names):
+                    return 10
                 new_tier = count in (3, 5) and bool(incoming & FIREFLY_BREAK)
                 first_sustain = not names & board.sustain and bool(incoming & board.sustain)
                 if not (new_tier or first_sustain or "大丽花" in incoming):
@@ -1379,7 +1454,7 @@ def priority_deployment(board, front, rear, spare, candidates, field_names):
 
     field_sustain = field_names & board.sustain
 
-    if snow_break_core_ready(board):
+    if snow_replaces_rappa(board):
         if field_names & XUEYI_REPLACEMENTS:
             need_sustain = not field_sustain
             replacement_names = board.sustain if need_sustain else {"寒鸦", "翡翠"}
@@ -1478,8 +1553,11 @@ def refresh_override(board, price, refreshes, experience_price):
     urgent = board.hp is not None and board.hp <= 55
     lacks_sustain = (firefly_needs_sustain(board) and (plane >= 2 and node >= 4 or board.consecutive_losses >= 2)
                      and not any(u.name in board.sustain for u in board.units))
-    if plane >= 2 and board.level == 8 and not _eight_ready(board):
-        reserve = 0 if danger else 50
+    reserve = midgame_attack_reserve(board)
+    if plane >= 2 and board.level == 8 and (not _eight_ready(board) or reserve == 20):
+        if danger or (board.hp is not None and board.hp <= 35 and board.used < board.capacity
+                      and not _open_field_count(board)):
+            reserve = 0
         return refreshes < 32 and board.gold >= reserve + price + 5
     if (plane >= 2 and (board.level or 0) < 9
             and should_buy_exp(board, experience_price)):
@@ -1674,12 +1752,29 @@ def natural_offer(board, offer, copies, field, experience_price):
             if not open_bench:
                 return None, "备战席已满，无法买入新的生存"
             return (161 if best is None else 145) + rank, None
+        if (plane >= 2 and name in {"白露", "风堇"} and name in field and best and best.unit.name == name
+                and offer.stars == 1 and all(slot.unit.stars == 1 for slot in copies)):
+            if _merge_ready(copies) or (len(copies) == 1 and len(board.empty_bench) >= 2
+                                        and board.gold - offer.cost >= 20):
+                return 115, None
+    if (plane >= 2 and name == "花火" and offer.stars == 1
+            and any(s.zone == "front" and s.unit and not s.blocked and s.unit.name == name for s in board.field)
+            and copies and all(not s.blocked and s.unit.stars == 1 for s in copies)):
+        # 前台花火要扛伤害。宽裕时留自然货架的第二张，第三张直接升星。
+        if _merge_ready(copies) or (len(copies) == 1 and len(board.empty_bench) >= 2
+                                    and board.gold - offer.cost >= 50):
+            return 104, None
     if (board.stage == "3-5" and board.final_node in (None, "3-7") and name in field and name in LINEUP.preferences
             and copies and all(s.unit.stars == 1 for s in copies) and len(copies) == 1
             and len(board.empty_bench) >= 2 and board.gold >= 2 * offer.cost + 2):
         return 91, None
+    if (plane == 1 and name == "波提欧" and name in field and field & board.sustain
+            and offer.stars == offer.cost == 1 and copies and all(slot.unit.stars == 1 for slot in copies)):
+        if _merge_ready(copies) or (len(copies) == 1 and len(board.empty_bench) >= 2
+                                    and board.gold >= 3 and (board.gold > 50 or board.gold % 10)):
+            return 112, None
     if _first_plane(board) and name != board.core and any(u.name == name for u in board.units):
-        return None, "第一位面只买流萤的重复牌，保留利息"
+        return None, "第一位面暂缓这张重复牌，保留金币"
     return None, None
 
 
@@ -1822,8 +1917,17 @@ def slot_priority(board: Board, unit: Unit, zone: Zone) -> int:
     if (board.cheer_active and zone == "back" and unit.name in lineup.back and unit.name not in lineup.compatible_front
             and sum(s.zone == "back" for s in board.field) <= 4):
         base += 6
+    if zone == "back" and unit.name == "寒鸦" and _firefly_late_support(board):
+        if board.stage.startswith("3-") and board.core_ready:
+            base += 35
+        elif (unit.stars or 0) >= 2:
+            base += 23
     if board.core == "流萤" and zone == "back" and unit.name in {"翡翠", "千冶·刃"}:
         base += 23 if _firefly_late_support(board) else -30
+        if (unit.name == "千冶·刃" and board.stage.startswith("3-") and one_loss_from_exit(board)
+                and board.core_ready and any(s.unit and s.unit.name == "寒鸦" for s in board.field)):
+            # 仍由寒鸦提速，濒危时让同星无装的两个辅助位优先开流萤的双星核猎手。
+            base += 6
     if zone == "back" and unit.name == "赛飞儿" and _cipher_transition(board):
         base = 60
     if zone == "back" and unit.name == "风堇":
@@ -1868,7 +1972,8 @@ def _bench_candidates(board: Board) -> tuple[Slot, ...]:
                 or not (_can_deploy_to(board, unit, "front") or _can_deploy_to(board, unit, "back"))):
             continue
         if (board.core == "流萤" and "雪衣" in deployed and unit.name in XUEYI_REPLACEMENTS
-                and (board.used >= board.capacity or not BREAK_SUPPORTS <= deployed)):
+                and (board.used >= board.capacity or not BREAK_SUPPORTS <= deployed)
+                and not can_finish_six_break(board, deployed)):
             continue
         previous = available.get(unit.name)
         if (previous is None or (unit.stars or 0) > (previous.unit.stars or 0)
@@ -2162,7 +2267,7 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                 if (unit is None or unit.name == board.core or (unit.name == BACK_LEAD and board.core != "流萤")
                         or not can_move(board, victim, spare)):
                     continue
-                if board.core == "流萤" and not allowed_xueyi_exchange(source.unit.name, unit.name, field_names):
+                if board.core == "流萤" and not allowed_xueyi_exchange(board, source.unit.name, unit.name, field_names):
                     continue
                 if at_sustain_limit and source.unit.name in board.sustain and (
                         unit.name not in board.sustain or sustain_priority(source.unit.name) <= sustain_priority(unit.name)):
@@ -2226,6 +2331,9 @@ def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
                         if refill:
                             net_gain -= shift_value(refill[0][0])
                             moves += refill
+                    if (source.unit.name == "乱破" and can_finish_six_break(board, field_names)
+                            and _opening_after(board, moves).front_count >= board.front_count):
+                        net_gain = max(net_gain, 1)
                     if net_gain > 0:
                         replacements.append((incoming_priority, net_gain, moves))
     if replacements:
@@ -2403,7 +2511,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
     choices = []
     for offer in offers:
         name = offer.name
-        if name in XUEYI_REPLACEMENTS and snow_break_core_ready(board) and name not in field:
+        if name in XUEYI_REPLACEMENTS and snow_replaces_rappa(board) and name not in field:
             skip(offer, "四击破已成型，雪衣已接替该副输出")
             continue
         if name == "乱破" and name in field and name in board.sold_transition:
@@ -2988,6 +3096,10 @@ def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=
             score += 8 * any(word in text for word in ("击破效率", "削韧", "击破伤害", "超击破", "弱点击破效率"))
             score += 4 * any(word in text for word in ("速度增幅", "额外行动", "行动提前"))
         if firefly_holder:
+            if title.text == "一瞬提拔":
+                if (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 1 or firefly_holder.stars not in (1, 2, 3):
+                    continue
+                score = 8
             if title.text == "三项冠军":
                 count = sum((firefly_holder.stars == 3, firefly_holder.equipment == 3,
                              (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 3))
@@ -3169,6 +3281,7 @@ class FireflyExecutor(SharedExecutor):
         self.last_halo_holder = None
         self.stage_refreshes = {}
         self.firefly_worn_check = None
+        self.supply_finishing_items = frozenset()
         self.survival_refresh_start = {}
         self.deployment_stage = None
         self.deployment_moves = ()
@@ -4624,6 +4737,12 @@ class FireflyExecutor(SharedExecutor):
         source_face = frame.slot_mark(source.point)
         target_face = frame.slot_mark(target.point)
         sent_frame = None
+        if refit:
+            initial_bag = frame.visible_inventory_equipment()
+            expected = Counter(n for _, n in initial_bag if n)
+            marks = self._gear_icon_marks(frame, source, unit.equipment)
+            worn = self._cached_firefly_gear(frame, source, unit.equipment, marks)
+            expected.update(n for n in worn or () if n)
 
         def loadout_unchanged(f, before, equipped):
             target_equipment = f.card_equipment(target)
@@ -4665,12 +4784,18 @@ class FireflyExecutor(SharedExecutor):
             return self._drag(f, tool, recipient, mark_sent=mark_sent, before_drag=lambda: mark_disassembly(f))
 
         def transferred(f):
-            return f.page in PREP_OVERLAYS or (sent_frame is not None
-                    and f.page == Page.BOARD and f.stage == board.stage
-                    and f.slot_portrait_matches(source.point, source_face)
-                    and f.card_equipment(source) == retained
-                    and (len(f.inventory_items()) > len(sent_frame.inventory_items())
-                         or self._equipment_inventory_changed(sent_frame, f)))
+            if f.page in PREP_OVERLAYS:
+                return True
+            if (sent_frame is None or f.page != Page.BOARD or f.stage != board.stage
+                    or not f.slot_portrait_matches(source.point, source_face) or f.card_equipment(source) != retained):
+                return False
+            if refit:
+                # 扳手先清空卡面，随后三件装备分批入包。下一次合成必须从到齐的背包起算。
+                bag = f.visible_inventory_equipment()
+                return (len(bag) == len(initial_bag) + unit.removable_equipment
+                        and expected <= Counter(n for _, n in bag if n))
+            return (len(f.inventory_items()) > len(sent_frame.inventory_items())
+                    or self._equipment_inventory_changed(sent_frame, f))
 
         try:
             # 卡面动画会改变中心像素，连续两帧核对工具位置、星级和肖像后即可拖动。
@@ -4757,26 +4882,30 @@ class FireflyExecutor(SharedExecutor):
         key = (frame.stage, fly.point, fly.unit.name, fly.unit.stars, count)
         if not cached or cached[0] != key:
             return None
-        if self._same_gear_marks(marks, cached[1], frame.blade_empowered(fly)):
-            return cached[2]
-        if not self.last_board or not any(s.unit.name == "花火" for s in self.last_board.field if s.unit):
-            return None
+        return cached[2] if self._worn_icons_match(frame, fly, marks, cached[1], cached[2]) else None
+
+    def _worn_icons_match(self, frame, slot, marks, previous, names):
+        if self._same_gear_marks(marks, previous, frame.blade_empowered(slot)):
+            return True
+        if (not names or not all(names) or len(names) != len(marks) or len(previous) != len(marks)
+                or not self.last_board or not any(s.unit.name == "花火" for s in self.last_board.field if s.unit)):
+            return False
         # 共舞连线会扫过图标。先在卡片左下方的空棋盘核实光束，再逐格核实装备。
-        x, y = fly.point
+        x, y = slot.point
         red, green, blue = frame.crop((x-140, y+55, x-75, y+160)).astype(np.int16).transpose(2, 0, 1)
         beam = (red > 125) & (blue > 185) & (red-green > 16) & (blue-green > 35)
         if np.count_nonzero(beam.sum(axis=0) >= 3) < 35:
-            return None
-        visible = frame.field_equipment(fly)
-        if len(visible) != count:
-            return None
-        for name, old, current, prior in zip(visible, cached[2], marks, cached[1]):
+            return False
+        visible = frame.field_equipment(slot)
+        if len(visible) != len(marks):
+            return False
+        for name, old, current, prior in zip(visible, names, marks, previous):
             if name is not None:
                 if name != old:
-                    return None
+                    return False
             elif not self._same_gear_marks((current,), (prior,), flame=True):
-                return None
-        return cached[2]
+                return False
+        return True
 
     def _read_firefly_gear(self, frame, fly):
         count = frame.card_equipment(fly)
@@ -4936,7 +5065,7 @@ class FireflyExecutor(SharedExecutor):
         key = (slot.zone, slot.index)
         identity = (frame.stage, slot.point, slot.unit.name, slot.unit.stars, count)
         cached = self.priority_gear_reads.get(key)
-        if cached and cached[0] == identity and self._same_gear_marks(marks, cached[1], frame.blade_empowered(slot)):
+        if cached and cached[0] == identity and self._worn_icons_match(frame, slot, marks, cached[1], cached[2]):
             return frame, cached[2]
         detail = (self._open_detail(frame, slot, check_portrait=True) if check_portrait
                   else self._open_detail(frame, slot))
@@ -5141,7 +5270,8 @@ class FireflyExecutor(SharedExecutor):
             return frame
         self.consumable_attempted.add(key)
         self.last_bag_input = frame
-        before = Counter(n for _, n in frame.visible_inventory_equipment() if n)
+        initial_bag = frame.visible_inventory_equipment()
+        before = Counter(n for _, n in initial_bag if n)
         target_name = second[1]
 
         origin_item, target_item = first, second
@@ -5157,15 +5287,33 @@ class FireflyExecutor(SharedExecutor):
             if origin == origin_item[0] and target_item in bag and origin != target_item[0]:
                 return origin, synthesis_drop_point(target_item[0]) if product else target_item[0]
 
-        def receipt(f):
+        def receipt(f, confirmed_preview=False):
             if f.page != Page.BOARD or f.stage != stage:
                 return False
-            after = Counter(n for _, n in f.visible_inventory_equipment() if n)
+            bag = f.visible_inventory_equipment()
+            after = Counter(n for _, n in bag if n)
             if product:
-                return (after[product] == before[product] + 1
-                        and before - after == Counter((first[1], target_name)))
-            return (before - after == Counter((target_name,)) and sum((after - before).values()) == 1
-                    and set(after - before) <= set(ITEMS[:8]))
+                consumed = before - after
+                gained = after - before
+                if gained == Counter(("垃圾袋",)):
+                    # 「变宝为废」只改变已确认合成的产物，其他背包物品仍须对得上。
+                    return (confirmed_preview and 1 <= consumed.total() <= 2 and consumed <= parts
+                            and sum(n is None for _, n in bag) == sum(n is None for _, n in initial_bag))
+                # 已核准两项配方时，成品到账后背包里仍可能留有一件同名材料。
+                return (gained == Counter((product,)) and (consumed == parts or
+                        confirmed_preview and consumed.total() == 1 and consumed <= parts))
+            if before - after != Counter((target_name,)):
+                return False
+            gained = after - before
+            if gained:
+                return gained.total() == 1 and set(gained) <= set(ITEMS[:8])
+            # 随机简易装备也会以武装箱到账。确认其它背包格不变，新「开启」落在原先的空席。
+            if len(bag) + 1 != len(initial_bag) or self._box_count(f) != self._box_count(frame) + 1:
+                return False
+            empty_seats = {s.index for s in frame.bench_slots() if not s.occupied and not s.blocked}
+            buttons = [q for q in f.texts(ui.BENCH_BOX) if q.text == "开启"]
+            return any(s.index in empty_seats and s.occupied and any(abs(q.point[0] - s.point[0]) < 35 for q in buttons)
+                       for s in f.bench_slots())
 
         def pending(f):
             return product and f.page == Page.BOARD and f.stage == stage and f.synthesis_buttons
@@ -5173,7 +5321,7 @@ class FireflyExecutor(SharedExecutor):
         parts = Counter((first[1], target_name))
         for attempt in range(2):
             result = self._drag_to(frame, locate, lambda f: pending(f) or receipt(f), f"{stage}背包装备变化未确认",
-                                   seconds=5, attempts=1, track_control=False)
+                                   seconds=12, attempts=1, track_control=False)
             if not pending(result) or Counter(result.synthesis_materials) == parts:
                 break
             actual = "、".join(result.synthesis_materials) or "未辨认"
@@ -5184,17 +5332,23 @@ class FireflyExecutor(SharedExecutor):
                     or target_item not in frame.visible_inventory_equipment()):
                 return frame
             origin_item, target_item = target_item, origin_item
-        if pending(result):
+        confirmed_preview = bool(pending(result))
+        if confirmed_preview:
             def confirm(f):
                 if pending(f) and Counter(f.synthesis_materials) == parts:
                     return f.synthesis_buttons[1]
-            result = self._click_to(result, confirm, lambda f: not pending(f) and receipt(f),
+            result = self._click_to(result, confirm, lambda f: not pending(f) and receipt(f, confirmed_preview=True),
                                     f"{product}确认后未核实材料与成装", seconds=6, attempts=1)
-        verified = receipt(result)
+        verified = receipt(result, confirmed_preview)
         if verified:
             self.consumable_attempted.discard(key)
         gained = Counter(n for _, n in result.visible_inventory_equipment() if n) - before
-        log.info(f"{stage} {'合成' if product else '冶金炉重铸'}{target_name}，背包新增{'、'.join(gained)}")
+        if not product and verified and not gained:
+            log.info(f"{stage} 冶金炉已消耗{target_name}，原空备战席新出现武装箱，按开箱后的实物配装")
+        elif product and gained == Counter(("垃圾袋",)):
+            log.info(f"{stage} 预览合成{product}，背包实际新增垃圾袋，按现有物品重新配装")
+        else:
+            log.info(f"{stage} {'合成' if product else '冶金炉重铸'}{target_name}，背包新增{'、'.join(gained)}")
         if verified and self.checking_firefly_assets:
             raise FireflyAssetChanged(result)
         return result
@@ -5209,6 +5363,10 @@ class FireflyExecutor(SharedExecutor):
 
     def _reforge_surplus(self, frame, board):
         if not frame.smelting_furnace or (board.stage, "冶金炉") in self.consumable_attempted:
+            return frame
+        # 开局上人和补位后会重算队友配方，布阵前不能把待用的散件当作余料重铸。
+        if (board.stage.startswith("1-") and self._deployment_layout(board) not in self.deployment_history
+                and deployment(board)):
             return frame
         bag = frame.visible_inventory_equipment()
         seek_second_boot = (board.firefly_core_gear_ready and not board.firefly_full_set and board.stage != board.final_node)
@@ -5356,6 +5514,43 @@ class FireflyExecutor(SharedExecutor):
             raise FireflyAssetChanged(updated)
         return updated
 
+    def _equip_break_emblem(self, frame, board, origin):
+        count = frame.active_break_count
+        if count not in (1, 3, 5, 7):
+            return frame
+        native_count = len({s.unit.name for s in board.field if s.unit and not s.blocked} & FIREFLY_BREAK)
+        candidates = [s for s in board.field if s.unit and not s.blocked and s.unit.name not in FIREFLY_BREAK | SPECIAL
+                      and frame.card_equipment(s) in (0, 1, 2)
+                      and not any(name == "击破星徽" or name is None and count > native_count
+                                  for name in frame.field_equipment(s))]
+        if not candidates:
+            return frame
+        priority = ("寒鸦", "花火", "风堇", "白露")
+        holder = min(candidates, key=lambda s: (priority.index(s.unit.name) if s.unit.name in priority else len(priority),
+                                                 frame.card_equipment(s)))
+        portrait = frame.slot_mark(holder.point)
+        before = Counter(n for _, n in frame.visible_inventory_equipment())
+        expected = before - Counter(("击破星徽",))
+
+        def same_board(f):
+            return (f.page == Page.BOARD and f.stage == board.stage and f.capacity == frame.capacity
+                    and f.slot_occupied(holder.point) and f.slot_portrait_matches(holder.point, portrait))
+
+        def locate(f):
+            if same_board(f) and f.active_break_count == count and (origin, "击破星徽") in f.visible_inventory_equipment():
+                return origin, holder.point
+
+        def received(f):
+            return (same_board(f) and f.active_break_count == count + 1
+                    and Counter(n for _, n in f.visible_inventory_equipment()) == expected)
+
+        updated = self._drag_to(frame, locate, received, f"{board.stage} 未确认{holder.unit.name}接收击破星徽并激活羁绊",
+                                seconds=8, attempts=1, track_control=False)
+        log.info(f"{board.stage} {holder.unit.name}已穿戴击破星徽，棋盘击破人数 {count} → {updated.active_break_count}")
+        if self.checking_firefly_assets:
+            raise FireflyAssetChanged(updated)
+        return updated
+
     def _equip_firefly_allies(self, frame, board):
         # 从背包实物出发选择可穿戴人，整个流程无需访问推荐页。
         rejected = set()
@@ -5363,6 +5558,11 @@ class FireflyExecutor(SharedExecutor):
             bag = frame.visible_inventory_equipment()
             if not bag:
                 break
+            emblem = next((point for point, name in bag if name == "击破星徽"), None)
+            if emblem:
+                updated = self._equip_break_emblem(frame, board, emblem)
+                if updated is not frame:
+                    return updated
             chip = next((point for point, name in bag if name == HACKER_CHIP), None)
             if chip:
                 updated = self._equip_hacker_chip(frame, board, bag, chip)
@@ -5370,11 +5570,21 @@ class FireflyExecutor(SharedExecutor):
                     return updated
             spare = ally_inventory(bag, board)
             options = []
-            recipes = [(n, (), None) for _, n in spare if n and n not in ITEMS[:8] and n != HACKER_CHIP]
+            recipes = [(n, (), None) for _, n in spare if n and n not in (*ITEMS[:8], *DIAMOND_MATERIALS, HACKER_CHIP)]
             finished = {n for n, _, _ in recipes}
+            spend_pistols = one_loss_from_exit(board) or board.stage == board.final_node
             recipes.extend((product, (a[1], b[1]), (a, b)) for a, b in combinations(spare, 2)
                            if a[0] != b[0] and (product := RECIPES.get(frozenset((a[1], b[1]))))
+                           and (product != "天基轨道炮" or spend_pistols)
                            and product not in finished and (bag, product) not in rejected)
+            protection = {"很硬的甲", "痛觉阻断芯片"}
+            if (board.stage.startswith(("2-", "3-")) and board.stage != board.final_node
+                    and board.firefly_core_gear_ready and self.survival_holder
+                    and any(n == "量产型装甲" for _, n in spare)
+                    and any(s.zone == "front" and s.unit and s.unit.name == "波提欧" for s in board.field)
+                    and not any(protection.intersection(frame.field_equipment(s))
+                                for s in board.field if s.unit and not s.blocked and s.unit.equipment)):
+                recipes = [r for r in recipes if "量产型装甲" not in r[1] or r[0] in protection]
             if any(name == "行星钻地弹" for name, _, _ in recipes):
                 active = any("行星钻地弹" in frame.field_equipment(s) for s in board.field
                              if s.unit and not s.blocked and (s.unit.equipment or 0) > 0)
@@ -5447,7 +5657,7 @@ class FireflyExecutor(SharedExecutor):
     def _spare_finished_item(frame, point, name):
         if name is None:
             return frame.advanced_item_tile(point)
-        return not name.endswith("星徽") and name not in (*ITEMS[:8], *SURVIVAL_GEAR, "随便骰子", "财富宝钻", "信心注入器", "行星钻地弹", HACKER_CHIP)
+        return not name.endswith("星徽") and name not in (*ITEMS[:8], *DIAMOND_MATERIALS, *SURVIVAL_GEAR, "随便骰子", "财富宝钻", "信心注入器", "行星钻地弹", HACKER_CHIP)
 
     def _equip_wealth_gem(self, frame, board):
         if board.core == "流萤" and any(n == "财富宝钻" for _, n in frame.visible_inventory_equipment()):
@@ -5505,7 +5715,8 @@ class FireflyExecutor(SharedExecutor):
                 if worn is None or worn >= 3:
                     continue
                 for point, name in inventory:
-                    if name == HACKER_CHIP or only_items and name not in only_items:
+                    # 钻石和角色已穿的散件会就地合成星徽。它们只按明确配方使用。
+                    if name in (*DIAMOND_MATERIALS, HACKER_CHIP, "击破星徽") or only_items and name not in only_items:
                         continue
                     if slot.unit.name != board.core and uses_second_boot_material(Equipment(name), spare_skates):
                         continue
@@ -5518,7 +5729,7 @@ class FireflyExecutor(SharedExecutor):
                         continue
                     if (board.core == "流萤" and slot.unit.name == board.core
                             and (name and name.endswith("星徽")
-                                 or name is None and board.stage != board.final_node)):
+                                 or name in (None, "垃圾袋") and board.stage != board.final_node)):
                         continue
                     if name == "蓄能帆" and worn and "蓄能帆" in (worn_names if core else frame.field_equipment(slot)):
                         continue
@@ -5546,7 +5757,7 @@ class FireflyExecutor(SharedExecutor):
                             continue
                     option = EquipmentOption(slot, Equipment(name), worn_names if core else (None,) * worn)
                     score = equipment_score(board, option) if name else -worn
-                    if name == "高周波电锯" and not score and board.stage != board.final_node:
+                    if not score and (name == "天基轨道炮" or name == "高周波电锯" and board.stage != board.final_node):
                         continue
                     options.append((name is not None, score, -worn, point, name, slot))
             if not options:
@@ -5905,6 +6116,11 @@ class FireflyExecutor(SharedExecutor):
                     if not self.deployment_moves:
                         self.held_deployment = None
                     continue
+                if (self.held_deployment == (original, target) and target.zone == "bench"
+                        and same_unit(source) and not destination.occupied and not destination.blocked):
+                    # 备战弹窗打断首步时，以原位角色和空候补格共同核实尚未暂存。
+                    log.info(f"{board.stage} {original.unit.name}仍在原位，候补第 {target.index + 1} 格为空，重新布阵")
+                    self.held_deployment = None
             log.debug("部署计划的角色或卡位已变化，按当前棋盘重新规划")
             self.deployment_moves = ()
         if self.held_deployment is not None:
@@ -6408,20 +6624,23 @@ class FireflyExecutor(SharedExecutor):
         if not frame.stage or stage == frame.stage:
             return
         self.last_combat_health = None
-        if hp is None:
-            self.combat_losses.clear()
-            return
-        opening_finished = stage.startswith("1-") and not frame.stage.startswith("1-")
-        damage = max(0, before - hp) if not opening_finished else 0
+        damage = max(0, before - hp) if hp is not None else 0
         if damage:
             self.combat_losses.append(damage)
         else:
             self.combat_losses.clear()
-        log.info(f"{stage} 战后生命 {before} → {hp}，连续净掉血 {len(self.combat_losses)} 场")
+        if self.last_board is not None:
+            # 投资或补给可能先于下一次完整读盘弹出，使用刚结算的生命和净损失。
+            self.last_board = replace(self.last_board, hp=hp, recent_loss=damage, consecutive_losses=len(self.combat_losses))
+        if hp is not None:
+            log.info(f"{stage} 战后生命 {before} → {hp}，连续净掉血 {len(self.combat_losses)} 场")
 
     def _mark_battle_entry(self):
         self._battle_entry_stage = self.frame.stage or self.last_result_stage or ""
-        if self.lineup and self.lineup.core == "流萤" and self.frame.page == Page.BOARD and not self.frame.active_reward_node:
+        if self.lineup and self.lineup.core == "流萤" and self.frame.page == Page.BOARD:
+            self.supply_finishing_items = self._supply_finishers(self.frame)
+            if self.frame.active_reward_node:
+                return
             hp = self.frame.squad_health
             if hp is None or not self.frame.stage:
                 self.last_combat_health = None
@@ -6591,7 +6810,7 @@ class FireflyExecutor(SharedExecutor):
 
     def _firefly_investment_fit(self, effect, stage):
         board = self.last_board
-        stage = stage or (board.stage if board else self.last_result_stage) or "1-1"
+        stage = stage or self.last_result_stage or (board.stage if board else None) or "1-1"
         return investment_fit(effect, stage, board, BOSS_STAGES[self.mode])
 
     @staticmethod
@@ -6606,6 +6825,30 @@ class FireflyExecutor(SharedExecutor):
                     break
         return blocked
 
+    def _supply_finishers(self, frame):
+        # 补给页看不到背包。用出战前同一张棋盘核实已穿件、材料和换装次数。
+        board = self.last_board
+        if board is None or board.stage != frame.stage or not self.firefly_worn_check:
+            return frozenset()
+        fly = next((s for s in board.field if s.zone == "front" and not s.blocked and s.unit and s.unit.name == "流萤"), None)
+        count = frame.card_equipment(fly) if fly else None
+        if count not in (2, 3):
+            return frozenset()
+        if count == 3 and not ((tool := frame.disassembly_tool()) and (frame.wrench_charges(tool) or 0) > 0):
+            return frozenset()
+        worn = self._cached_firefly_gear(frame, fly, count, self._gear_icon_marks(frame, fly, count))
+        if not worn:
+            return frozenset()
+        missing = Counter(("反重力皮靴", "反重力皮靴", "光速螺旋桨")) - Counter(worn)
+        if missing.total() != 1:
+            return frozenset()
+        goal = next(iter(missing))
+        bag = frame.visible_inventory_equipment()
+        if goal in available_firefly_goals(bag):
+            return frozenset()
+        return frozenset({goal} | {part for part in FIREFLY_MATERIALS for _, owned in bag
+                                   if owned in FIREFLY_MATERIALS and RECIPES.get(frozenset((part, owned))) == goal})
+
     def _firefly_supply(self, frame):
         board = self.last_board
         def priority(card):
@@ -6614,7 +6857,9 @@ class FireflyExecutor(SharedExecutor):
             need = firefly_supply_need(board, name)
             fee = SUPPLY_COST.get(name, 0)
             premium = name in ("雪衣", "翡翠") and fee == 5
-            return premium, premium and name == "雪衣", "轮滑鞋" in item.split("、"), need, fee, -label.point[0]
+            items = item.split("、")
+            finishes_set = not self.supply_finishing_items.isdisjoint(items)
+            return finishes_set, premium, premium and name == "雪衣", "轮滑鞋" in items, need, fee, -label.point[0]
 
         cards = (card for card in firefly_supply_cards(frame, self.supply_layout) if card[0].text not in SPECIAL)
         return [card[0] for card in sorted(cards, key=priority, reverse=True)]
@@ -6645,9 +6890,16 @@ class FireflyExecutor(SharedExecutor):
             return frame
         cards = firefly_supply_cards(frame, layout)
         count = frame.supply_selection()
+        board = self.last_board
+        if board and _first_plane(board) and board.recent_loss and any(label.text == board.core for label, _, _ in cards):
+            copies = _owned(board, board.core)
+            if not copies or not board.core_upgraded and _merge_ready(copies):
+                # 前一战已掉血，首张流萤或当场能合二星的流萤有确定收益。
+                return frame
         if (len(cards) != len(layout) or count and count[0] > 0
                 or any(frame.supply_card_selected(x) for x in layout)
-                or any(label.text in {"雪衣", "翡翠"} or "轮滑鞋" in item.split("、") for label, item, _ in cards)
+                or any(label.text in {"雪衣", "翡翠"} or "轮滑鞋" in item.split("、")
+                       or not self.supply_finishing_items.isdisjoint(item.split("、")) for label, item, _ in cards)
                 or not frame.supply_refresh_button()):
             return frame
 
@@ -8018,6 +8270,7 @@ class FireflyExecutor(SharedExecutor):
     def _reset_match_state(self):
         self.slot_cache.clear()
         self.firefly_worn_check = None
+        self.supply_finishing_items = frozenset()
         self.moved_identities.clear()
         self.blocked_orbs.clear()
         self.equipment_checks.clear()

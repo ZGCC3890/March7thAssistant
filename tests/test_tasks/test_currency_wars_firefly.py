@@ -688,6 +688,16 @@ def test_firefly_compares_a_known_opening_with_a_random_environment(world):
     assert world.war._choice_option(frame).text == "群攻概念股"
 
 
+def test_one_cost_promotion_uses_the_holder_of_the_observed_halo():
+    frame = Frame(CANVAS, labels(("一瞬提拔", 420, 430), ("1费角色进入战斗前升1星", 420, 520)))
+    boothill = policy.Unit("波提欧", True, False, 1)
+    for stars in (1, 2, 3):
+        choice = policy.choose_halo_effect(frame, firefly_holder=replace(boothill, stars=stars))
+        assert choice[2].text == "一瞬提拔"
+    for holder in (replace(boothill, stars=4), replace(boothill, name="流萤")):
+        assert policy.choose_halo_effect(frame, firefly_holder=holder) is None
+
+
 def test_firefly_halo_checks_which_employee_can_trigger_action_advance():
     frame = Frame(CANVAS, labels(("强化激素", 420, 430), ("该角色使我方角色行动提前后获得40%伤害增幅", 420, 520),
                                  ("虚弱猎手", 1500, 430), ("该角色在场时敌人造成的伤害降低", 1500, 520)))
@@ -1802,6 +1812,32 @@ def test_firefly_opening_four_break_uses_spare_seat_and_stops(reverse_reserves):
     assert state.used==6 and {"流萤","波提欧","忘归人","大丽花"} <= field
     assert len(field & state.sustain) <= 1
     assert not policy.deployment(state)
+
+
+def test_reforge_accepts_a_box_only_in_a_previously_empty_seat(world, monkeypatch):
+    furnace = (1769, 157)
+    drill = ((1844, 248), "以太钻头")
+    knife = ((1844, 325), "折叠小刀")
+    empty = slot("bench", 0)
+    before = page(Page.BOARD, stage="1-3", smelting_furnace=furnace,
+                  visible_inventory_equipment=lambda: (drill, knife), bench_slots=lambda: (empty,))
+    opened = ("开启", empty.point[0], 950)
+    after = page(Page.BOARD, opened, stage="1-3", smelting_furnace=None,
+                 visible_inventory_equipment=lambda: (drill,), bench_slots=lambda: (replace(empty, occupied=True),))
+
+    def drag(frame, locate, received, *args, **kwargs):
+        assert locate(frame) == (furnace, knife[0])
+        assert received(after)
+        assert not received(before)
+        assert not received(page(Page.BOARD, stage="1-3", visible_inventory_equipment=lambda: (drill,)))
+        assert not received(page(Page.BOARD, opened, stage="1-3", visible_inventory_equipment=lambda: ()))
+        with monkeypatch.context() as patch:
+            patch.setattr(before, "bench_slots", after.bench_slots)
+            assert not received(after)
+        return after
+
+    monkeypatch.setattr(world.war, "_drag_to", drag)
+    assert world.war._use_inventory_pair(before, board(), None, (furnace, "冶金炉"), knife) is after
 
 
 def test_survival_recipe_and_reforge_reserve_firefly_materials():
