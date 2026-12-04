@@ -1034,8 +1034,20 @@ class Frame:
         patch = self.slot_mark(point)
         contrast = patch.std(axis=(0, 1))
         if point[1] in (FRONT_Y, BACK_Y):
-            # 共舞等彩色连线会穿过空格。角色肖像有多通道纹理，右上也可能显示站位标记。
-            return bool(contrast.min() >= 17 or contrast.max() >= 14 and any(self._card_role(point, 44)))
+            if contrast.max() < 14:
+                return False
+            if any(self._card_role(point, 44)):
+                return True
+            if contrast.min() < 17:
+                return False
+            # 共舞连线发亮时三个通道都有对比度。只在长条紫光横穿卡面内区时检查线外纹理。
+            purple = cv2.inRange(cv2.cvtColor(patch, cv2.COLOR_RGB2HSV), (128, 92, 156), (158, 255, 255))
+            points = cv2.findNonZero(purple)
+            if points is not None:
+                width, length = sorted(cv2.minAreaRect(points)[1])
+                if length >= patch.shape[1] * 0.8 and width < length * 0.4:
+                    return bool(patch[purple == 0].std(axis=0).min() >= 17)
+            return True
         # 溢出页给空格绘制红色斜纹。真正角色仍有多通道纹理。
         return float(np.median(contrast) if self.bench_overflow else contrast.max()) >= 14.0
 
