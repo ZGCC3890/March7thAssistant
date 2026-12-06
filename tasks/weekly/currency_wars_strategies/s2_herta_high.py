@@ -2160,14 +2160,25 @@ class HertaAutonomousStrategy:
             eligible = [c for c in cards if not c.selected and _name(c.title) not in SPECIAL
                         and (c.supply_item or _name(c.title) in order)]
             observed = [c for c in state.cards if c.selected or c.index in state.attempted_indices]
+            supplied_items = tuple(item for c in observed for item in c.supply_item.split("、") if item)
             acquired = _acquired_counts(state.acquired_basic_counts, state.inventory_items, state.worn_gear)
-            acquired.update(basic_equipment_counts(c.supply_item for c in observed))
+            acquired.update(basic_equipment_counts(supplied_items))
             trace.info.append(_acquired_text(acquired))
             late_plane = state.stage.startswith("3-") or bool(state.board and (state.board.level or 0) >= 8)
             loadouts = _reward_loadouts(state)
             stock = Counter(state.inventory_items)
-            stock.update(c.supply_item for c in observed if c.supply_item)
+            stock.update(supplied_items)
             roster = _names(state.board.slots) if state.board else None
+
+            if state.refresh_available and not observed and not state.attempted_indices:
+                if state.stage.startswith("3-"):
+                    if all(_name(c.title) != "雪衣" for c in eligible):
+                        return trace.choose(RefreshDialogAction(), "刷新补给", "三位面候选没有雪衣")
+                else:
+                    core_room, saws, blades = _core_supply_needs(loadouts, stock)
+                    priorities = (*CORE_GEAR, "折叠小刀", "幸运星") if core_room > saws + blades else ("光能电池",)
+                    if all(item not in priorities for c in eligible for item in c.supply_item.split("、")):
+                        return trace.choose(RefreshDialogAction(), "刷新补给", f"候选没有 {_items(priorities)}")
 
             def equipment_order() -> tuple[str, ...]:
                 if late_plane:
@@ -2180,8 +2191,9 @@ class HertaAutonomousStrategy:
             def supply_rank(card: DialogCard) -> tuple:
                 name = _name(card.title)
                 needed = name in STAR_TARGETS and (state.board is None or _needs_upgrade(state.board, name))
-                return (not (late_plane and name == "雪衣"), _index(gear_order, card.supply_item),
-                        not needed, _index(order, name), _index(SUPPLY_ITEMS, card.supply_item),
+                items = card.supply_item.split("、")
+                return (not (late_plane and name == "雪衣"), min(_index(gear_order, item) for item in items),
+                        not needed, _index(order, name), min(_index(SUPPLY_ITEMS, item) for item in items),
                         not card.supply_front, card.index)
 
             remaining = max(0, state.selection_count - len(observed))
@@ -2194,8 +2206,9 @@ class HertaAutonomousStrategy:
                     ranked.append(chosen)
                     eligible.remove(chosen)
                     if chosen.supply_item:
-                        acquired.update(basic_equipment_counts((chosen.supply_item,)))
-                        stock[chosen.supply_item] += 1
+                        items = chosen.supply_item.split("、")
+                        acquired.update(basic_equipment_counts(items))
+                        stock.update(items)
                         gear_order = equipment_order()
             others = [c for c in cards if c not in ranked and not c.selected and _name(c.title) not in SPECIAL]
             trace.debug.extend(f"{_dialog_card_text(c)}，兜底靠中距离={abs(c.index - 960)}" for c in others)

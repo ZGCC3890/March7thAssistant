@@ -1930,11 +1930,33 @@ def test_early_supply_prefers_knife_then_star_then_battery(stage):
     supply = dialog("补给阶段", *cards, stage=stage, refresh_available=True)
     assert POLICY.decide_dialog(supply) == cw.SelectDialogIndicesAction((1550,))
     assert POLICY.decide_dialog(replace(supply, cards=cards[:2])) == cw.SelectDialogIndicesAction((950,))
-    assert POLICY.decide_dialog(replace(supply, cards=cards[:1])) == cw.SelectDialogIndicesAction((450,))
+    battery_only = replace(supply, cards=cards[:1])
+    assert POLICY.decide_dialog(battery_only) == cw.RefreshDialogAction()
+    assert POLICY.decide_dialog(replace(battery_only, refresh_available=False)) == cw.SelectDialogIndicesAction((450,))
     stocked = replace(supply, inventory_items=("折叠小刀",) * 3 + ("幸运星",) * 3)
     assert POLICY.decide_dialog(stocked) == cw.SelectDialogIndicesAction((450,))
     only_stars = replace(supply, cards=cards[:2], inventory_items=("幸运星",) * 3)
     assert POLICY.decide_dialog(only_stars) == cw.SelectDialogIndicesAction((450,))
+
+
+@pytest.mark.parametrize("stage", ("1-4", "2-2"))
+@pytest.mark.parametrize(("stock", "item", "should_refresh"), (
+    ((), "轮滑鞋", True),
+    ((), "折叠小刀", False),
+    ((), "幸运星", False),
+    ((), "高周波电锯", False),
+    ((), "碎星斩舰刀", False),
+    ((), "轮滑鞋、折叠小刀", False),
+    (("高周波电锯",) * 3, "折叠小刀", True),
+    (("折叠小刀",) * 6, "幸运星", True),
+    (("折叠小刀",) * 6, "光能电池", False),
+))
+def test_early_supply_refresh_checks_core_stock_and_priority_items(stage, stock, item, should_refresh):
+    state = dialog("补给阶段", cw.DialogCard(605, "白露", supply_item=item),
+                   board=board(stage=stage, level=8), stage=stage, inventory_items=stock, refresh_available=True)
+    picks = cw.SelectDialogIndicesAction((605,))
+    assert POLICY.decide_dialog(state) == (cw.RefreshDialogAction() if should_refresh else picks)
+    assert POLICY.decide_dialog(replace(state, refresh_available=False)) == picks
 
 
 def test_global_basic_reward_order_and_generic_box_product_priority():
@@ -1999,7 +2021,8 @@ def test_multi_supply_balances_provisional_selected_and_attempted_cards_once(rep
     assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((605, 1315))
     for chosen, attempted in ((replace(first, selected=True), frozenset()), (first, frozenset({605})),
                               (replace(first, selected=True), frozenset({605}))):
-        assert POLICY.decide_dialog(replace(state, cards=(chosen, same, other), attempted_indices=attempted)) == (
+        assert POLICY.decide_dialog(replace(state, cards=(chosen, same, other), attempted_indices=attempted,
+                                           refresh_available=True)) == (
             cw.SelectDialogIndicesAction((1315,))
         )
         assert "轮滑鞋×1" in trace_text(POLICY)[0]
@@ -2041,9 +2064,97 @@ def test_third_plane_supply_picks_snow_then_equipment_that_is_still_needed():
                    worn_gear=((core.point, herta.CORE_GEAR + (herta.CORE_GEAR[0],)),))
     assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((1550,))
     state = replace(state, cards=cards[:2])
+    assert POLICY.decide_dialog(state) == cw.RefreshDialogAction()
+    state = replace(state, refresh_available=False)
     assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((950,))
     b = replace(b, slots=(replace(core, unit=replace(core.unit, equipment=0)),))
     assert POLICY.decide_dialog(replace(state, board=b, worn_gear=())) == cw.SelectDialogIndicesAction((450,))
+
+
+@pytest.mark.parametrize("scenario", ("new-cards", "button-gone", "timeout", "late-equipment",
+                                      "selected", "selection-count", "attempted", "no-button"))
+def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monkeypatch, scenario):
+    task = CurrencyWars()
+    task.autonomous_strategy = herta.HertaAutonomousStrategy()
+    task.last_result_stage = "1-3"
+    stage = "1-4"
+    layout = ui.SUPPLY_CENTERS
+    button = ui.Label("免费刷新", (125, 912))
+    original = ("轮滑鞋", "和平手枪", "生命之花", "量产型装甲", "以太钻头")
+    fresh = original[:1] + ("折叠小刀",) + original[2:]
+    selected = {layout[0]} if scenario == "selected" else set()
+    if scenario in ("selected", "selection-count"):
+        count = (1, 2)
+    else:
+        count = (0, 2 if scenario == "attempted" else 1)
+    next_frames = iter(())
+    clicks = []
+
+    def supply_frame(items, *, refresh=True, frame_stage=stage):
+        def supply_cards(centers, *, detailed, equipment_icons):
+            assert centers == layout and detailed
+            assert {"折叠小刀", "幸运星", "光能电池"} <= set(equipment_icons)
+            return tuple((ui.Label("白露", (x, 566)), item, False) for x, item in zip(centers, items))
+
+        return SimpleNamespace(
+            page=cw.Page.CHOICE, choice="补给阶段", stage=frame_stage, gold=0, squad_health=None,
+            supply_layout=layout, supply_cards=supply_cards, choice_confirm=lambda: None, find=lambda *a, **k: None,
+            supply_selection=lambda: count, supply_card_selected=selected.__contains__,
+            supply_refresh_button=lambda: button if refresh else None,
+        )
+
+    def observe(*, until=None):
+        task.frame = next(next_frames, task.frame)
+        return task.frame
+
+    def run_refresh(frame, locate, receipt, message, *, attempts, same_view, **kwargs):
+        nonlocal next_frames
+        assert scenario in ("new-cards", "button-gone", "timeout")
+        assert attempts == 1 and same_view(frame)
+        assert locate(frame) == button.point and not receipt(frame)
+        assert (stage, "补给刷新") in task.deferred_operations
+        assert not task.autonomous_supply_items
+        clicks.append(button.point)
+        if scenario == "timeout":
+            raise runtime.CurrencyWarsReceiptTimeout(message)
+        task.frame = supply_frame(original if scenario == "button-gone" else fresh,
+                                  refresh=scenario == "new-cards", frame_stage=None)
+        assert receipt(task.frame)
+        if scenario == "button-gone":
+            next_frames = iter((task.frame, supply_frame(fresh, refresh=False, frame_stage=None)))
+        return task.frame
+
+    def choose_supply(frame, received_count, received_layout, *, select_centers, on_selected):
+        assert received_layout == layout and received_count == count
+        attempted = task.supply_attempted
+        state = task._autonomous_dialog_snapshot(frame, attempted=frozenset(attempted))
+        assert not state.refresh_available or scenario == "late-equipment"
+        chosen = select_centers(frame, attempted)[0]
+        clicks.append((chosen, 566))
+        on_selected((chosen,))
+        if scenario in ("new-cards", "button-gone"):
+            assert task.autonomous_supply_items == dict(zip(layout, fresh))
+        return SimpleNamespace(page=cw.Page.BOARD, choice=None)
+
+    initial_items = original[:1] + ("",) + original[2:] if scenario == "late-equipment" else original
+    task.frame = supply_frame(initial_items, refresh=scenario != "no-button")
+    if scenario == "late-equipment":
+        next_frames = iter((supply_frame(fresh),))
+    if scenario == "attempted":
+        task.supply_attempted[layout[0]] = count
+    if scenario in ("new-cards", "button-gone", "timeout"):
+        task.autonomous_supply_items[999] = "光能电池"
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_click_to", run_refresh)
+    monkeypatch.setattr(task, "_choose_supply", choose_supply)
+
+    assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+    refreshed = scenario in ("new-cards", "button-gone", "timeout")
+    expected_center = layout[1] if scenario in ("new-cards", "button-gone", "late-equipment") else (
+        layout[1] if scenario in ("selected", "attempted") else layout[0]
+    )
+    assert clicks == ([button.point] if refreshed else []) + [(expected_center, 566)]
+    assert ((stage, "补给刷新") in task.deferred_operations) == refreshed
 
 
 class SimFrame:

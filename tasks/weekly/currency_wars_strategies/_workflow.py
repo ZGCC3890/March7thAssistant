@@ -7516,10 +7516,76 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.halo_candidate = None
         return updated
 
+    @staticmethod
+    def _autonomous_supply_cards(frame, layout):
+        return frame.supply_cards(layout, detailed=True, equipment_icons=("折叠小刀", "幸运星", "光能电池"))
+
+    def _settle_autonomous_supply(self, frame, layout, same_popup, *, before_refresh=()):
+        # 翻牌时先读到角色，再读到装备。等两帧完整卡面一致，超时则采用读得最全的一帧。
+        best = frame
+        previous = self._autonomous_supply_cards(frame, layout)
+
+        def completeness(cards):
+            signature = tuple((label, item) for label, item, _ in cards)
+            new_row = len(cards) == len(layout) and signature != before_refresh
+            return new_row, sum(bool(label.text) + bool(item) for label, item in signature)
+
+        seen = completeness(previous)
+
+        def ready(f):
+            nonlocal best, previous, seen
+            if not same_popup(f):
+                return True
+            cards = self._autonomous_supply_cards(f, layout)
+            count = completeness(cards)
+            if count >= seen:
+                best, seen = f, count
+            stable = cards == previous and count == (True, 2 * len(layout))
+            previous = cards
+            return stable
+
+        return self._wait(ready, 3, until=time.monotonic() + 3) or best
+
+    def _refresh_autonomous_supply(self, frame, stage, layout, same_popup):
+        def signature(f):
+            return tuple((label, item) for label, item, _ in self._autonomous_supply_cards(f, layout))
+
+        before = signature(frame)
+
+        def button(f):
+            if not same_popup(f) or any(f.supply_card_selected(x) for x in layout):
+                return None
+            count = f.supply_selection()
+            if (count and count[0]) or signature(f) != before:
+                return None
+            return ui.point(f.supply_refresh_button())
+
+        def refreshed(f):
+            if not same_popup(f):
+                return f.page in ACTIVE_PAGES
+            cards = signature(f)
+            return (f.supply_refresh_button() is None
+                    or len(cards) == len(layout) and cards != before)
+
+        self.deferred_operations.add((stage, "补给刷新"))
+        self.autonomous_supply_items.clear()
+        before_refresh = before
+        try:
+            updated = self._click_to(frame, button, refreshed, "补给刷新后未确认新候选",
+                                     seconds=6, attempts=1, same_view=same_popup, until=time.monotonic() + 10)
+        except CurrencyWarsRecoverable as error:
+            log.warning(f"{stage} 补给刷新未确认：{error}。若仍在补给阶段，按当前候选选卡")
+            updated = self.frame or frame
+            before_refresh = ()
+        if same_popup(updated):
+            return self._settle_autonomous_supply(updated, layout, same_popup, before_refresh=before_refresh)
+        return updated
+
     def _autonomous_dialog_snapshot(self, frame, *, attempted=frozenset()):
         page = frame.page
-        stage = frame.stage or self.last_result_stage or "1-1"
         title = frame.choice or page.value
+        supply_stage = self.supply_stage if title == "补给阶段" else None
+        stage = frame.stage or supply_stage or self.last_result_stage or "1-1"
         equipment_reward = title in ui.ITEM_CHOICES or "武装箱" in title or "阿哈" in title
         equipment_context = title == "补给阶段" or equipment_reward
         board = self.last_board
@@ -7564,16 +7630,20 @@ class StrategyRunner(io.CurrencyWarsIO):
             layout = self.supply_layout or frame.supply_layout or ui.SUPPLY_CENTERS
             count = frame.supply_selection()
             selection_count = count[1] if count else self.supply_required or 1
-            entries = frame.supply_cards(layout)
+            selected = {x for x in layout if frame.supply_card_selected(x)}
+            refresh = ((stage, "补给刷新") not in self.deferred_operations
+                       and not self.supply_attempted and not attempted and not selected
+                       and (not count or count[0] == 0) and frame.supply_refresh_button() is not None)
+            entries = self._autonomous_supply_cards(frame, layout)
             cards = tuple(
                 cw.DialogCard(x, card.text, point=card.point,
                               supply_item=item or self.autonomous_supply_items.get(x, ""), supply_front=front,
-                              selected=frame.supply_card_selected(x))
+                              selected=x in selected)
                 for card, item, front in entries if (x := min(layout, key=lambda n: abs(n - card.point[0])))
             )
             found = {c.index for c in cards}
             cards += tuple(cw.DialogCard(x, point=(x, 566), supply_item=self.autonomous_supply_items.get(x, ""),
-                                         selected=frame.supply_card_selected(x))
+                                         selected=x in selected)
                            for x in layout if x not in found)
         elif title == "投资环境" or title in ui.INVESTMENT_CHOICES:
             groups = frame.investment_groups
@@ -7642,6 +7712,23 @@ class StrategyRunner(io.CurrencyWarsIO):
         if title == "补给阶段":
             self.supply_stage = stage
             self.supply_layout = frame.supply_layout or self.supply_layout or ui.SUPPLY_CENTERS
+            layout = self.supply_layout
+
+            def same_popup(f):
+                return (f.page == Page.CHOICE and f.choice == title
+                        and f.stage in (None, stage) and f.supply_layout in (None, layout))
+
+            if state.refresh_available:
+                frame = self._settle_autonomous_supply(frame, layout, same_popup)
+                if not same_popup(frame):
+                    return frame
+                state = self._autonomous_dialog_snapshot(frame)
+                if state.refresh_available and isinstance(decide(state), cw.RefreshDialogAction):
+                    frame = self._refresh_autonomous_supply(frame, stage, layout, same_popup)
+                    if not same_popup(frame):
+                        return frame
+                    state = self._autonomous_dialog_snapshot(frame)
+
             count = frame.supply_selection()
             if count is not None:
                 self.supply_required = count[1]
@@ -7653,15 +7740,15 @@ class StrategyRunner(io.CurrencyWarsIO):
             def choose_centers(f, attempted):
                 current = self._autonomous_dialog_snapshot(f, attempted=frozenset(attempted))
                 remember_items(current)
-                result = decide(current)
+                result = decide(replace(current, refresh_available=False))
                 return result.indices if isinstance(result, cw.SelectDialogIndicesAction) else ()
 
             remember_items(state)
-            updated = self._choose_supply(frame, count, self.supply_layout, select_centers=choose_centers,
+            updated = self._choose_supply(frame, count, layout, select_centers=choose_centers,
                                           on_selected=self.autonomous_supply_selected.update)
             if updated.page in ACTIVE_PAGES and updated.choice != title:
-                self._credit_autonomous_equipment(self.autonomous_supply_items.get(x, "")
-                                                  for x in self.autonomous_supply_selected)
+                self._credit_autonomous_equipment(item for x in self.autonomous_supply_selected
+                                                  for item in self.autonomous_supply_items.get(x, "").split("、"))
                 self._reset_supply()
             return updated
 
