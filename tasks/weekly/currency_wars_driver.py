@@ -239,6 +239,9 @@ DREAM_EMBLEM = "梦境交织星徽"
 
 
 PRIVILEGED_PROPELLER = "光速螺旋桨·特权"
+FORTUNE_TOKEN = "好运令牌"
+PRIVILEGE_CARD = "特权赋予卡"
+PROJECTORS = ("实习生投影仪", "员工投影仪", "完美投影仪")
 
 
 ROASTED_SWEET_POTATO = "迷境烤红薯"
@@ -306,9 +309,14 @@ S2_RECIPES = {
 _BASIC_PARTS = {product: parts for parts, product in S2_RECIPES.items()}
 
 
+def base_equipment_name(item: str) -> str:
+    return item.removesuffix("·特权")
+
+
 def basic_equipment_counts(items: Iterable[str]) -> Counter[str]:
     """将简易装备与 S2 成品换算为简易装备件数。"""
-    return Counter(part for item in items for part in ((item,) if item in BASIC else _BASIC_PARTS.get(item, ())))
+    return Counter(part for item in items
+                   for part in ((item,) if item in BASIC else _BASIC_PARTS.get(base_equipment_name(item), ())))
 
 
 @dataclass(frozen=True)
@@ -382,6 +390,13 @@ class ShopCatalog:
 
 
 @dataclass(frozen=True)
+class Consumable:
+    name: str
+    point: Point
+    charges: int | None
+
+
+@dataclass(frozen=True)
 class PrepSnapshot:
     board: Board
     mode: str = "normal"
@@ -406,6 +421,7 @@ class PrepSnapshot:
     unavailable_equip_actions: frozenset[tuple[str, ...]] = frozenset()
     acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
     inherited_gear: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    consumables: tuple[Consumable, ...] = ()
 
     @property
     def stage(self) -> str:
@@ -422,6 +438,8 @@ class ShopSnapshot:
     unavailable_columns: frozenset[int] = frozenset()
     empty_columns: frozenset[int] = frozenset()
     special_columns: tuple[tuple[int, str], ...] = ()
+    inventory_items: tuple[str, ...] = ()
+    worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
 
     @property
     def stage(self) -> str:
@@ -486,6 +504,8 @@ class DialogSnapshot:
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
     acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
+    consumable_item: str | None = None
+    consumable_target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -530,6 +550,8 @@ class OverflowSnapshot:
     optional: bool = False
     deferred_ops: frozenset[str] = frozenset()
     failed_moves: frozenset[tuple[Point, Point]] = frozenset()
+    inventory_items: tuple[str, ...] = ()
+    worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -560,6 +582,13 @@ class SellUnitAction:
 class DisassembleAction:
     slot: Slot
     replacement: Slot | None = None
+    inherit_to: str | None = None
+
+
+@dataclass(frozen=True)
+class UseConsumableAction:
+    item: str
+    slot: Slot
 
 
 @dataclass(frozen=True)
@@ -590,7 +619,7 @@ class AdvanceBoardAction:
 
 PrepAction = (
     CollectRewardsAction | MoveUnitAction | SellUnitAction | DisassembleAction | BuyExpAction
-    | OpenShopAction | RunEquipAction | EnterHaloAction | AdvanceBoardAction
+    | OpenShopAction | RunEquipAction | EnterHaloAction | AdvanceBoardAction | UseConsumableAction
 )
 
 
