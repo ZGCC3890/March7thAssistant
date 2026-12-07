@@ -67,7 +67,7 @@ def test_s2_equipment_icon_checks_pure_axis_offsets(monkeypatch, offset):
     dx, dy = offset
     wanted = x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24
     monkeypatch.setattr(frame, "crop", lambda area: area)
-    monkeypatch.setattr(ui, "equipment_name", lambda area, *, a820: "闪光手榴弹" if area == wanted else None)
+    monkeypatch.setattr(ui, "equipment_name", lambda area, *, extended: "闪光手榴弹" if area == wanted else None)
     assert frame._equipment_icon(x, y) == "闪光手榴弹"
 
 
@@ -398,7 +398,7 @@ def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypa
     def supply(selected):
         return page(Page.CHOICE, (f"已选择{len(selected)}/2", 1683, 924), stage=stage, choice="补给阶段",
                     supply_layout=centers, supply_card_selected=selected.__contains__,
-                    supply_cards=lambda _: tuple(opt for opt in options if opt[0].point[0] not in selected))
+                    supply_cards=lambda _, **kwargs: tuple(opt for opt in options if opt[0].point[0] not in selected))
 
     initial, first, both = supply(set()), supply({605}), supply({605, 1315})
     result = page(Page.BOARD, stage=stage)

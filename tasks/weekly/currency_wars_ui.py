@@ -12,7 +12,10 @@ from PIL import Image
 from module.logger import log
 from tasks.weekly.currency_wars_io import CurrencyWarsIO
 from tasks.weekly import weekly_reward as reward_ui
-from tasks.weekly.currency_wars_driver import NON_COMBAT_ADVANCE, S2_EMPLOYEE_ALIASES, Page
+from tasks.weekly.currency_wars_driver import (
+    FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS, S2_EMPLOYEE_ALIASES, S2_RECIPES,
+    Consumable, Page, base_equipment_name,
+)
 from tasks.weekly.currency_wars_strategies._equipment import (
     BLUE_DIAMOND, DREAM_EMBLEM, EXTRA_EQUIPMENT, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
     A820_RECIPES, Equipment, ITEMS, RECIPES,
@@ -199,7 +202,10 @@ CONTINUE_MATCH = ("继续进度", "继续对局", "继续博弈")
 END_MATCH = ("结束并结算", "放弃并结算")
 WEAPON_BOXES = ("武装箱", "简易武装箱", "完整武装箱", "进阶武装箱", "特权武装箱")
 EQUIPMENT_REWARD = "选择装备"
-FORTUNE_REWARD = "好运令牌"
+FORTUNE_REWARD = FORTUNE_TOKEN
+S2_TOOLBAR = (1536, 106, 1896, 213)
+S2_REWARD_TOOLS = (FORTUNE_REWARD, PRIVILEGE_CARD)
+_S2_RECIPE_RESULTS = {frozenset(parts): item for parts, item in S2_RECIPES.items()}
 AHA_EQUIPMENT_REWARD = "为阿哈选择1件简易装备"
 ITEM_CHOICES = (*WEAPON_BOXES, *(f"阿哈·{box}" for box in WEAPON_BOXES),
                 "星徽秘典", "阿哈", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
@@ -293,7 +299,7 @@ S2_EQUIPMENT_ART_NAMES = (
 )
 
 
-def equipment_name(mark: np.ndarray, *, a820=False, detailed_art=False) -> str | None:
+def equipment_name(mark: np.ndarray, *, extended=False, a820=False, detailed_art=False) -> str | None:
     if min(mark.shape[:2]) < 12 or mark.std(axis=(0, 1)).max() < 24:
         return None
     atlas = template(S2_EQUIPMENT_ART_ATLAS if detailed_art else "screen/currency_wars/s2_equipment.png")
@@ -306,7 +312,7 @@ def equipment_name(mark: np.ndarray, *, a820=False, detailed_art=False) -> str |
                     for y in range(0, atlas.shape[0], 40))
         scores.append((score, name))
     scores.sort(reverse=True)
-    if a820:
+    if extended or a820:
         # 背包与配方小图有留边，允许在固定图标格内少量缩放。
         def icon_score(patterns):
             return max(cv2.matchTemplate(sample, art, cv2.TM_CCOEFF_NORMED).max() for art in patterns)
@@ -645,9 +651,9 @@ class Frame:
 
     @cached_property
     def choice(self) -> str | None:
-        if (self.a820 and self.find(FORTUNE_REWARD, area=EQUIPMENT_REWARD_TITLE)
-                and self.has("请选择1个", "请选择一个", area=ITEM_SELECTION)):
-            return FORTUNE_REWARD
+        if self.s2_features and (label := self.find(*S2_REWARD_TOOLS, area=EQUIPMENT_REWARD_TITLE)):
+            if self.has("请选择1个", "请选择一个", area=ITEM_SELECTION) or self.s2_consumable_reward_cards():
+                return label.text
         reward_titles = (EQUIPMENT_REWARD, FORTUNE_REWARD) if self.recognize_fortune_reward else (EQUIPMENT_REWARD,)
         label = self.find(*reward_titles, area=EQUIPMENT_REWARD_TITLE) or self.find(*CHOICES, area=CHOICE_TITLE)
         if (label and (label.text in ("武装箱", "阿哈", FORTUNE_REWARD, EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
@@ -882,11 +888,11 @@ class Frame:
             return Page.EQUIPMENT
         preparing = self.find("备战阶段", area=BOARD_STAGE)
         separate_craft_page = self.s2_features and not self.synthesis_preview_on_board
-        if (separate_craft_page and not self.a820
+        if (separate_craft_page and (not preparing or not self.stage)
                 and (preparing or self.find("商店", area=BOARD_SHOP) and self.board_advance and self._board_rows_visible())
                 and not self.shop_open and self.inventory_craft_buttons):
             return Page.INVENTORY_CRAFT
-        if preparing and (self.stage or separate_craft_page and not self.a820):
+        if preparing and (self.stage or separate_craft_page):
             partner_equipment = (self.has("携带装备", area=(1390, 601, 1620, 666))
                                  and self.has("特殊角色携带的装备无法拆除",
                                               area=(1390, 648, 1790, 706), contains=True))
@@ -908,7 +914,7 @@ class Frame:
                 return Page.BENCH_FULL
             if self.shop_open:
                 return Page.SHOP
-            if separate_craft_page and self.a820 and self.inventory_craft_prompt:
+            if separate_craft_page and self.inventory_craft_buttons:
                 return Page.INVENTORY_CRAFT
             if (self.find("商店", area=BOARD_SHOP)
                     and (self.board_advance or self.synthesis_preview_on_board and self.synthesis_buttons)
@@ -1540,7 +1546,7 @@ class Frame:
             # 图标内芯和完整卡框的透视偏移不同，以图集对应的裁剪尺寸辨认。
             inner_x = round(x + (x - 960) * 0.027 + offset)
             inner = self.crop((inner_x - 12, y + 66, inner_x + 12, y + 90))
-            name = equipment_name(inner, a820=True)
+            name = equipment_name(inner, extended=True)
             if name not in (*self.alternate_equipment_art_names, "蓄能帆", "行星钻地弹", "天基轨道炮"):
                 cx = round(x + (x - 960) * 0.04 + offset)
                 name = equipment_name(self.crop((cx - 18, y + 65, cx + 18, y + 101)), detailed_art=True)
@@ -1708,8 +1714,8 @@ class Frame:
                 if (point := self.match(f"share/aglaea/{icon}.png", (1470, 109, 1892, 710), 0.86))}
 
     def _toolbar_tool(self, asset: str) -> Point | None:
-        left, top = 1536, 106
-        toolbar = self.crop((left, top, 1896, 213))
+        left, top, *_ = S2_TOOLBAR
+        toolbar = self.crop(S2_TOOLBAR)
         art = template(f"screen/currency_wars/{asset}")
         best = (0.85, None)
         for width in (32, 36, 40, 44, 48):
@@ -1724,8 +1730,8 @@ class Frame:
     def good_fortune_tokens(self) -> tuple[Point, ...]:
         if self.page != Page.BOARD:
             return ()
-        left, top = 1536, 106
-        toolbar = self.crop((left, top, 1896, 213))
+        left, top, *_ = S2_TOOLBAR
+        toolbar = self.crop(S2_TOOLBAR)
         art = template("screen/currency_wars/s2_live_good_fortune_token.png")
         matches = cv2.matchTemplate(toolbar, art, cv2.TM_CCOEFF_NORMED)
         points = []
@@ -1762,6 +1768,32 @@ class Frame:
                 continue
             tools.append((name, ceiling, position, self._toolbar_charges(position)))
         return tuple(tools)
+
+    @cached_property
+    def s2_consumables(self) -> tuple[Consumable, ...]:
+        if not self.s2_features or self.page != Page.BOARD:
+            return ()
+        tools = [Consumable(name, point, charges) for name, _, point, charges in self.employee_projectors]
+        recognized = {tool.name for tool in tools}
+        tools.extend(Consumable(name, point, self._toolbar_charges(point))
+                     for name, point in self.consumable_positions.items()
+                     if name in PROJECTORS and name not in recognized)
+        tokens = self.good_fortune_tokens
+        if not tokens and (point := self.consumable_positions.get(FORTUNE_TOKEN)):
+            tokens = (point,)
+        tools.extend(Consumable(FORTUNE_TOKEN, point, self._toolbar_charges(point) or 1) for point in tokens)
+        # 仓库没有赋予卡图标。只接受工具栏内唯一的精确文字匹配，避免把特权装备当成道具。
+        cards = self.matching((PRIVILEGE_CARD,), S2_TOOLBAR)
+        if len(cards) == 1:
+            point = cards[0].point
+            tools.append(Consumable(PRIVILEGE_CARD, point, self._toolbar_charges(point) or 1))
+        return tuple(tools)
+
+    @cached_property
+    def privilege_card_unlocated(self) -> bool:
+        return (self.s2_features and self.page == Page.BOARD
+                and not any(tool.name == PRIVILEGE_CARD for tool in self.s2_consumables)
+                and self.has(PRIVILEGE_CARD, area=(1465, 106, 1918, 710)))
 
     def _toolbar_charges(self, tool: Point | None) -> int | None:
         if tool is None:
@@ -1847,7 +1879,7 @@ class Frame:
             if name is None:
                 name = self._bag_symbol((x, y))
             if name is None:
-                extra = equipment_name(mark, a820=True)
+                extra = equipment_name(mark, extended=True)
                 if (extra in (RED_DIAMOND, BLUE_DIAMOND, "天基轨道炮")
                         or extra in S2_EQUIPMENT_ART_NAMES[8:] and self._finished_icon(x, y) == extra):
                     name = extra
@@ -1867,7 +1899,7 @@ class Frame:
         if name is not None:
             return name
         mark = self.crop((x-24, y-24, x+24, y+24))
-        extended = equipment_name(mark, a820=True)
+        extended = equipment_name(mark, extended=True)
         return extended if extended in ("动能激发剑", "永动机", "斩首行动") else None
 
     def _alternate_equipment_icon(self, x: int, y: int, names: tuple[str, ...]) -> str | None:
@@ -1879,7 +1911,7 @@ class Frame:
         candidates = tuple(name for name in names if name in S2_EQUIPMENT_ART_NAMES)
         if name := scaled_equipment_name(tile, candidates, (32, 40, 48, 56, 64), 0.80, 0.12):
             return name
-        extended = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), a820=True)
+        extended = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), extended=True)
         return extended if extended in names else None
 
     def inventory_equipment(self) -> tuple[tuple[Point, str | None], ...]:
@@ -1894,12 +1926,12 @@ class Frame:
         # 右列填满后按同一行高向左扩展。左列从上往下填满，空格之后的场景边缘不属于装备栏。
         expanded = []
         bottom = right[-1][1] if right else 0
-        if self.s2_features and (len(right) == 6 or not self.a820 and bottom >= 248 + 77 * 5):
+        if self.s2_features and (len(right) == 6 or bottom >= 248 + 77 * 5):
             for y in range(bottom - 77 * 5, bottom + 1, 77):
                 point = (1767, y)
                 if self._inventory_cell(*point):
                     expanded.append((point, self._equipment_icon(*point)))
-                elif (not self.a820 and max(self._inventory_cell_edges(*point)) >= 0.65
+                elif (max(self._inventory_cell_edges(*point)) >= 0.65
                       and (name := self._equipment_icon(*point))):
                     expanded.append((point, name))
                 else:
@@ -1909,14 +1941,20 @@ class Frame:
     def _equipment_icon(self, x, y) -> str | None:
         if self.detailed_equipment_art:
             return self._detailed_equipment_icon(x, y)
-        name = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), a820=self.s2_features)
+        if self.s2_features:
+            privileged = self.texts((x - 37, y - 37, x + 37, y + 37))
+            names = {label.text for label in privileged if label.text.endswith("·特权")
+                     and base_equipment_name(label.text) in _S2_RECIPE_RESULTS.values()}
+            if len(names) == 1:
+                return names.pop()
+        name = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), extended=self.s2_features)
         if name is not None or not self.s2_features:
             return name
         # 先核对小幅横纵偏移，再处理转场中整列装备的垂直位移。
         for offsets in (((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (-2, 2), (2, -2), (2, 2)),
                         ((0, -8), (0, -4), (0, 4), (0, 8))):
             alternatives = {candidate for dx, dy in offsets if (
-                candidate := equipment_name(self.crop((x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24)), a820=True))}
+                candidate := equipment_name(self.crop((x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24)), extended=True))}
             if alternatives:
                 return next(iter(alternatives)) if len(alternatives) == 1 else None
         return None
@@ -1974,7 +2012,7 @@ class Frame:
             return tuple(positions)
 
         preferred = cells(start)
-        if not self.s2_features or self.a820 or x != INVENTORY_COLUMNS[0] or len(preferred) == 6:
+        if not self.s2_features or x != INVENTORY_COLUMNS[0] or len(preferred) == 6:
             return preferred
         alternate = cells(248 if start == 271 else 271)
         if len(alternate) > len(preferred) and any(self._equipment_icon(*point) for point in alternate):
@@ -1995,7 +2033,7 @@ class Frame:
     def inventory_craft_buttons(self) -> tuple[Point, Point] | None:
         # 弹层跟随装备格上下移动。同一行的红叉与绿勾用于识别页面和取消。
         left, top = 1400, 268
-        colors = self.crop((left, top, 1902, 887 if not self.a820 else 769)).astype(np.int16)
+        colors = self.crop((left, top, 1902, 887)).astype(np.int16)
         red, green, blue = colors.transpose(2, 0, 1)
 
         def buttons(mask):
@@ -2042,7 +2080,7 @@ class Frame:
         column = min((1010, 1147, 1284), key=lambda center: abs(x - 20 - center))
         row = 656 if y < 795 else 845
         icon = self.crop((column - 24, row - 24, column + 24, row + 24))
-        recognition = dict(detailed_art=True) if self.detailed_equipment_art else dict(a820=self.s2_features)
+        recognition = dict(detailed_art=True) if self.detailed_equipment_art else dict(extended=self.s2_features)
         name = equipment_name(icon, **recognition)
         ingredients = ()
         if button.text == "合成":
@@ -2051,7 +2089,9 @@ class Frame:
             if name is None and all(ingredients):
                 recipes = self.equipment_option_recipes
                 if recipes is None:
-                    recipes = A820_RECIPES if self.s2_features else RECIPES
+                    recipes = _S2_RECIPE_RESULTS if self.s2_features else RECIPES
+                    if self.a820:
+                        recipes = A820_RECIPES
                 name = recipes.get(frozenset(ingredients))
         return Equipment(name, ingredients, (column, row))
 
@@ -2214,6 +2254,11 @@ class Frame:
         return tuple(label for label in self.texts(ITEM_CARD_NAMES)
                      if re.fullmatch(r"[\u3400-\u9fff·]{3,16}", label.text) and self.has(
                          "查看详情", area=(label.point[0] - 95, 354, label.point[0] + 95, 410)))
+
+    def s2_consumable_reward_cards(self) -> tuple[Label, ...]:
+        names = {*S2_EQUIPMENT_ART_NAMES, *EXTRA_EQUIPMENT, *_S2_RECIPE_RESULTS.values()}
+        names.update(base_equipment_name(card.text) for card in self.item_cards())
+        return tuple(label for label in self.texts(ITEM_CARD_NAMES) if base_equipment_name(label.text) in names)
 
     @cached_property
     def employee_event_details(self) -> tuple[Label, ...]:
