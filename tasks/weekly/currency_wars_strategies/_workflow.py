@@ -270,6 +270,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     formation = formation
     shop_rules = shop_rules
+    include_large_reward_orbs = False
 
     def _strategy_rules(self):
         lineup = vars(self).get("lineup")
@@ -1979,13 +1980,17 @@ class StrategyRunner(io.CurrencyWarsIO):
                 and frame.capacity and frame.capacity[0] == frame.capacity[1]
                 and any(slot.zone == "front" and slot.occupied for slot in frame.slots()))
 
+    def _preparation_orbs(self, frame, *, opening):
+        orbs = frame.reward_orbs(include_large=True) if self.include_large_reward_orbs else frame.reward_orbs()
+        return orbs or (frame.opening_orbs() if opening else ())
+
     def _gather(self, frame):
         track_bench = self.default_strategy or self.autonomous_strategy is not None or bool(self.lineup and self.lineup.a820)
         opening = track_bench and frame.stage == "1-1" and frame.capacity and frame.capacity[0] == 0
         stage = frame.stage
 
         def reward_orbs(f):
-            return f.reward_orbs() or (f.opening_orbs() if opening else ())
+            return self._preparation_orbs(f, opening=opening)
 
         if opening and not any(slot.occupied for slot in frame.bench_slots()) and not reward_orbs(frame):
             fresh = self._wait(
@@ -2030,7 +2035,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if found := collectable(f):
                     # 球体会漂移，每次横扫都使用最新的坐标。
                     swept = x, y = found[0]
-                    return (max(1275, x - 86), y), (min(1638, x + 88), y)
+                    large = self.include_large_reward_orbs and swept in f.large_gold_orbs
+                    # 大矿从可见球体内起拖，避免在上方路线栏内从旁边起拖。
+                    return (x if large else max(1275, x - 86), y), (min(1638, x + 88), y)
                 return None
 
             def blocked(f):
@@ -3292,6 +3299,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return frame, False
         previous = None
         diamond_result = {cw.RED_DIAMOND: cw.BLUE_DIAMOND, cw.BLUE_DIAMOND: cw.RED_DIAMOND}.get(item)
+        boxes = self._box_count(frame) if diamond_result is None else 0
 
         def locate(f):
             tool = f.reforge_tool()
@@ -3300,7 +3308,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     and f.reforge_charges == charges and (observed == inventory
                         and self._inventory_points_match(inventory, observed, (point,)))
                     and target in inventory and max(abs(a - b) for a, b in zip(tool, point)) > 55):
-                return point, tool
+                return tool, point
             return None
 
         def receipt(f):
@@ -3311,12 +3319,29 @@ class StrategyRunner(io.CurrencyWarsIO):
                 previous = None
                 return False
             current = Counter(name for _, name in f.inventory_equipment())
-            state = current, f.reforge_charges
+            if f.reforge_charges != charges - 1 or original - current != Counter({item: 1}):
+                previous = None
+                return False
+            added = current - original
+            received_box = False
+            if diamond_result is None and not added:
+                buttons = [label for label in f.texts(ui.BENCH_BOX) if label.text == "开启"]
+                received_box = len(buttons) == boxes + 1 and any(
+                    f.slot_occupied(slot.point) and any(abs(button.point[0] - slot.point[0]) < 35 for button in buttons)
+                    for slot in board.empty_bench
+                )
+            state = current, received_box
             stable = state == previous
             previous = state
-            added = current - original
-            return (stable and state[1] == charges - 1 and original - current == Counter({item: 1})
-                    and (added == Counter({diamond_result: 1}) if diamond_result else added.total() == 1))
+            return stable and (added == Counter({diamond_result: 1}) if diamond_result
+                               else added.total() == 1 or received_box)
+
+        def record_reforge(f):
+            added = Counter(name for _, name in f.inventory_equipment()) - original
+            result = (next(iter(added)) or "待识别装备") if added else "武装箱"
+            self.autonomous_basic_spent[item] += 1
+            log.info(f"{board.stage} {label} 冶金炉 {charges} → {f.reforge_charges} 次，{item} → {result}")
+            return f, True
 
         try:
             frame = self._drag_to(
@@ -3330,25 +3355,18 @@ class StrategyRunner(io.CurrencyWarsIO):
                 current = Counter(name for _, name in frame.inventory_equipment())
                 if frame.reforge_charges == charges - 1 and original - current == Counter({item: 1}):
                     fresh = self._wait(receipt, 3)
-                    if fresh is not None and fresh.page != Page.BOARD:
-                        return fresh, False
                     if fresh is not None and fresh.page == Page.BOARD:
-                        self.autonomous_basic_spent[item] += 1
-                        result = next(iter(Counter(name for _, name in fresh.inventory_equipment()) - original))
-                        log.info(f"{board.stage} {label} 冶金炉 {charges} → {fresh.reforge_charges} 次，"
-                                 f"{item} → {result or '待识别装备'}")
-                        return fresh, True
+                        return record_reforge(fresh)
+                    self.autonomous_basic_spent[item] += 1
                     log.warning(f"{board.stage} {label} 冶金炉已扣次 {charges} → {frame.reforge_charges}，"
                                 f"已收走{item}，新装备待核对")
+                    return (fresh if fresh is not None else frame), False
                 else:
                     log.warning(f"{board.stage} {label} 冶金炉重铸{item}回执待确认")
             return frame, False
         if frame.page != Page.BOARD:
             return frame, False
-        result = next(iter(Counter(name for _, name in frame.inventory_equipment()) - original))
-        self.autonomous_basic_spent[item] += 1
-        log.info(f"{board.stage} {label} 冶金炉 {charges} → {frame.reforge_charges} 次，{item} → {result or '待识别装备'}")
-        return frame, True
+        return record_reforge(frame)
 
     def _return_from_equipment(self, frame):
         if frame.page == Page.EQUIPMENT:
@@ -4432,7 +4450,20 @@ class StrategyRunner(io.CurrencyWarsIO):
         return self._advance_board(frame, fight)
 
     def _mark_battle_entry(self):
-        self._battle_entry_stage = self.frame.stage or self.last_result_stage or ""
+        previous_stage = self._battle_entry_stage
+        stage = self._battle_entry_stage = self.frame.stage or self.last_result_stage or ""
+        format_roster = getattr(self.autonomous_strategy, "battle_roster", None)
+        if format_roster is None or stage == previous_stage:
+            return
+        board = self.last_board
+        prefix = f"{stage or '未知节点'} [{self.autonomous_strategy.display_name}·出战阵容]"
+        if (board is None or board.stage != stage
+                or self.frame.page == Page.BOARD and self.frame.capacity != (board.used, board.capacity)):
+            log.warning(f"{prefix} 当前节点的棋盘阵容未核对")
+            return
+        worn_gear = dict(self._autonomous_loadouts(board, include_confirmed=True)[0])
+        for row in format_roster(board, worn_gear):
+            log.info(f"{prefix} {row}")
 
     def _advance_board(self, frame, fight):
         stage = frame.stage
@@ -6907,7 +6938,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             advance = frame.board_advance
             opening = stage == "1-1" and not board.used
             reward_visible = ("武装箱" not in deferred and self._box_button(frame)
-                              or "晶矿" not in deferred and (frame.reward_orbs() or opening and frame.opening_orbs()))
+                              or "晶矿" not in deferred and self._preparation_orbs(frame, opening=opening))
             inventory = tuple(name for _, name in frame.inventory_equipment() if name)
             blocked_sales = self._autonomous_sale_blocks(frame, board, allow_equipped=True)
             worn_gear, unsynced = self._autonomous_loadouts(
@@ -6971,8 +7002,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     operation = "武装箱"
                     return self._open_box(frame, box)
                 updated = self._gather(frame)
-                if updated.page == Page.BOARD and updated.stage == stage and (
-                        updated.reward_orbs() or stage == "1-1" and not board.used and updated.opening_orbs()):
+                if (updated.page == Page.BOARD and updated.stage == stage
+                        and self._preparation_orbs(updated, opening=stage == "1-1" and not board.used)):
                     self.deferred_operations.add((stage, operation))
                 return updated
             if isinstance(action, cw.MoveUnitAction):
@@ -7791,9 +7822,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             def investment_card(index, group_id):
                 texts = frame.investment_card_texts(index)
                 label = frame.investment_card_title(index)
-                if label is None and title == "投资环境":
-                    label = min((text for text in texts if 360 <= text.point[1] < 420),
-                                key=lambda text: text.point[1], default=None)
                 return cw.DialogCard(
                     index, label.text if label else "", "".join(text.text for text in texts),
                     frame.investment_card_point(index), group_id, index in uncollected,

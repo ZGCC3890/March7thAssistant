@@ -9,7 +9,7 @@ import re
 from typing import NamedTuple, TypeVar
 
 from tasks.weekly.currency_wars_s2_catalog import (
-    S2_INVESTMENTS, S2_HALOS, resolve_environment, resolve_investment, resolve_halo,
+    S2_HALOS, resolve_environment, resolve_investment, resolve_halo,
 )
 from tasks.weekly.currency_wars_strategies._workflow import AUTONOMOUS_DIALOGS, StrategyRunner
 from tasks.weekly.currency_wars_driver import (
@@ -64,6 +64,7 @@ AOE = frozenset(AOE_ORDER)
 COMBO_ORDER = ("寒鸦", BACK_LEAD, "白露", "星期日")
 COMBO = frozenset((*COMBO_ORDER, "那刻夏", "镜流", "阿格莱雅"))
 TRANSITION = DOT | MONSTER_GARDEN | FLEET | EXPRESS | SUSTAINS
+EARLY_SALE_STAGES = ((1, 1), (1, 2))
 PURCHASE_ONLY = (STAR_TARGETS.keys() | PREDECESSORS.keys()) - TRANSITION
 # 入画奇航羁绊图鉴的分级人数，按策略已知成员和当前人口计算可达档位。
 TRANSITION_BONDS = ((DOT, (3, 5, 7, 9)), (MONSTER_GARDEN, (3,)),
@@ -122,9 +123,17 @@ def _slot_text(slot: Slot) -> str:
     return f"{_seat(slot)} {name}"
 
 
-def _roster_text(slots) -> str:
+def _roster_text(slots, *, worn_gear: dict[Point, tuple[str, ...]] | None = None) -> str:
+    def equipment_text(slot):
+        quantity = slot.unit.equipment
+        if worn_gear is None:
+            return _known(quantity)
+        if (worn := _known_worn(slot, worn_gear)) is not None:
+            return _items(worn)
+        return "未识别" if quantity is None else f"{quantity} 件，名称未识别"
+
     return _items(
-        f"{_slot_text(s)}（{_known(s.unit.stars)}★，装备 {_known(s.unit.equipment)}，"
+        f"{_slot_text(s)}（{f'{s.unit.stars}★' if s.unit.stars is not None else '星级未识别'}，装备 {equipment_text(s)}，"
         f"光环{'有' if s.unit.has_halo else '无'}{'，已锁定' if s.blocked else ''}）"
         if s.unit else f"{_slot_text(s)}{'（已锁定）' if s.blocked else ''}"
         for s in slots
@@ -1338,10 +1347,12 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False,
                      carriers: frozenset[str] = frozenset(("白露", "瓦尔特")),
                      debug: list[str] | None = None) -> tuple[Slot, ...]:
     candidates = []
-    names = _names(board.slots)
-    transition = () if formed else _transition_roster_value(board, names)
-    protected = _carrier_points(board, carriers) | _retained_reserves(board, names)
-    star_targets = _star_targets(board)
+    early_sale = _progress(board) in EARLY_SALE_STAGES
+    if not early_sale:
+        names = _names(board.slots)
+        transition = () if formed else _transition_roster_value(board, names)
+        protected = _carrier_points(board, carriers) | _retained_reserves(board, names)
+        star_targets = _star_targets(board)
 
     def sale_rank(slot: Slot) -> tuple:
         return (_name(slot.unit.name) in LINEUP_CANDIDATES, slot.unit.stars,
@@ -1362,6 +1373,14 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False,
             reason = "保留，光环保护"
         elif unit.equipment is None or unit.stars not in (1, 2, 3):
             reason = "保留，星级或装备数量未核对"
+        elif early_sale:
+            if unit.equipment:
+                reason = "保留，装备保护"
+            elif name in TRANSITION | LINEUP_CANDIDATES:
+                reason = "保留，开局过渡或主力阵容所需"
+            else:
+                reason = "可卖，开局阵容外角色"
+                candidates.append(slot)
         elif not _can_fill_population(board, slot):
             reason = "保留，售出后无法补满当前人口"
         elif slot.point in protected:
@@ -1410,7 +1429,8 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False,
 
 def _field_replacement_sale(board: Board, formed: bool, blocked: frozenset[Point],
                             failed_moves: frozenset[tuple[Point, Point]], carriers: frozenset[str]) -> Slot | None:
-    if _opening_transition(board, formed) or board.has_bench_space or (board.level or board.capacity) < 6:
+    if (_progress(board) in EARLY_SALE_STAGES or _opening_transition(board, formed)
+            or board.has_bench_space or (board.level or board.capacity) < 6):
         return None
     if board.used < board.capacity and deployment(board, formed=formed, overflow=True, failed_moves=failed_moves):
         return None
@@ -1956,75 +1976,75 @@ def _early_equipment_order(loadouts: dict[str, tuple[str, ...]], stock: Counter[
     return tuple(dict.fromkeys(priority))
 
 
-# 投资分值使用筛选表的图鉴全名。未评分的投资策略计 0 分。
+# 投资分值按《连击大黑塔_选择结果.txt》导出的图鉴全名配置。
 HERTA_ENVIRONMENT_SCORES: dict[str, int] = {
     "火药味": 4,
-    "特权阶级": 3,
+    "特权阶级": 2,
     "增发货币": 3,
     "深井角斗场": 2,
-    "经济过热": 2,
+    "经济过热": -1,
     "二手市场": 4,
-    "人身意外险": 3,
+    "人身意外险": 4,
     "过剩经费": 3,
     "人才引进": 2,
-    "彩虹时代": 2,
-    "黄金时代": 2,
-    "白银时代": 1,
+    "彩虹时代": 5,
+    "黄金时代": 0,
+    "白银时代": 0,
     "蓝海": 1,
-    "轮岗": 1,
+    "轮岗": -1,
     "三星佩佩": 1,
     "粗星佩佩": 1,
     "战争边疆": -1,
     "劳务派遣合同": 1,
-    "经济严重过热": 2,
+    "经济严重过热": -1,
     "长线利好": 5,
-    "人才下沉": 4,
+    "人才下沉": 3,
     "联席决策": 2,
-    "头彩": 4,
-    "尾彩": 2,
+    "头彩": 2,
+    "尾彩": 1,
     "红钻贵族": 3,
-    "蓝钻贵族": 2,
-    "英雄登场": 1,
+    "蓝钻贵族": 3,
+    "英雄登场": 2,
     "命运礼物": 2,
     "银·金·彩": 4,
     "战力提升": 1,
-    "战力飙升": 2,
+    "战力飙升": 1,
     "成功经验": 3,
     "人才储备": 1,
-    "进化算法": 4,
-    "敌后破坏": 1,
+    "进化算法": 2,
+    "敌后破坏": 2,
     "策略大师": 2,
-    "提前登场": 2,
+    "提前登场": 1,
     "刷刷刷": 2,
-    "光环采购": 3,
-    "青梅牛马": 3,
-    "仙舟舰队邀请": 3,
-    "奇兽花园邀请": 0,
-    "幻月游戏邀请": 2,
-    "星间旅人邀请": 2,
+    "光环采购": 1,
+    "青梅牛马": 0,
+    "仙舟舰队邀请": 4,
+    "奇兽花园邀请": 1,
+    "幻月游戏邀请": 0,
+    "星间旅人邀请": 0,
     "开拓银轨邀请": 1,
     "星核猎手邀请": 0,
-    "小小巨人邀请": 3,
-    "梦境交织邀请": 1,
+    "小小巨人邀请": 1,
+    "梦境交织邀请": 4,
     "黄金大饭店邀请": 0,
-    "追击邀请": 1,
+    "追击邀请": 0,
     "持续伤害邀请": 1,
-    "群攻邀请": 4,
+    "群攻邀请": 0,
     "连击邀请": 4,
     "击破邀请": 0,
     "召唤邀请": 0,
     "欢愉邀请": 0,
     "反击邀请": 0,
     "能量邀请": 0,
-    "仙舟舰队概念股": 3,
-    "奇兽花园概念股": 0,
-    "幻月游戏概念股": 4,
+    "仙舟舰队概念股": 1,
+    "奇兽花园概念股": 1,
+    "幻月游戏概念股": 0,
     "开拓银轨概念股": 2,
     "千星商会概念股": 0,
-    "追击概念股": 1,
+    "追击概念股": 0,
     "持续伤害概念股": 2,
-    "群攻概念股": 5,
-    "连击概念股": 5,
+    "群攻概念股": 2,
+    "连击概念股": 2,
     "击破概念股": 0,
     "召唤概念股": 0,
     "欢愉概念股": 0,
@@ -2032,305 +2052,310 @@ HERTA_ENVIRONMENT_SCORES: dict[str, int] = {
     "能量概念股": 0,
 }
 HERTA_INVESTMENT_SCORES: dict[str, int] = {
-    **dict.fromkeys(S2_INVESTMENTS, 0),
     "特战资金": 2,
-    "特战资金+": 3,
+    "特战资金+": 2,
     "经验到账": 2,
     "免费午餐": 3,
-    "二费援军": 2,
+    "二费援军": 3,
     "三费援军": 1,
     "四费援军": 3,
-    "存款回报": 2,
-    "尾款交付": 2,
+    "存款回报": 1,
+    "尾款交付": 3,
     "打捞人才库": 2,
-    "打捞人才库+": 3,
-    "胜利，还是胜利": 2,
+    "打捞人才库+": 2,
+    "胜利，还是胜利": 1,
     "全队的希望": 2,
-    "黄金期货": 1,
+    "黄金期货": 2,
     "黄金期货+": 2,
     "返利": 0,
     "返利+": 1,
     "规模效应": 4,
-    "军火贸易": 2,
+    "军火贸易": 3,
     "军火贸易+": 3,
     "以战养战": 3,
     "人才激励": 4,
-    "人才激励+": 5,
+    "人才激励+": 4,
     "成长基金": 3,
-    "武力刷新": 2,
+    "武力刷新": 1,
     "节省工位": -1,
     "躺平": -1,
     "公司人才流动": -1,
-    "市场干预": 0,
-    "恢复生机": 2,
-    "扩充团队": 1,
+    "市场干预": -1,
+    "恢复生机": 3,
+    "扩充团队": 2,
     "武装支援": 1,
-    "武装支援+": 3,
-    "爆晶矿·银": 3,
+    "武装支援+": 2,
+    "爆晶矿·银": 5,
     "全员晋升": -1,
-    "合并同类项": 2,
+    "合并同类项": 3,
     "无伤通关": 1,
     "招聘资金": 1,
-    "招聘资金+": 3,
+    "招聘资金+": 2,
     "气氛组": 1,
-    "气氛组+": 2,
-    "健康充值": 2,
+    "气氛组+": 1,
+    "健康充值": 3,
     "溜佩佩": 1,
     "溜佩佩+": 2,
     "招财狗": 1,
     "成长的快乐": 3,
-    "二极管": -1,
-    "免费升舱": 1,
-    "星星相印": 5,
+    "二极管": 2,
+    "免费升舱": 2,
+    "星星相印": 2,
     "片场解散": -1,
-    "投资升级": 2,
-    "实习生培养计划": 3,
+    "投资升级": 1,
+    "实习生培养计划": 1,
     "买彩票": 1,
     "买彩票+": 1,
     "公司军火更新·银": -1,
     "许诺特权": 2,
-    "赌神·银": 1,
+    "赌神·银": 0,
     "钻石商人": 2,
-    "保险": 0,
+    "保险": 1,
     "自由市场": 5,
-    "先亏后盈": 1,
-    "精密拆装·银": 2,
-    "好运令牌·银": 3,
-    "全都要·银": 3,
+    "先亏后盈": 2,
+    "精密拆装·银": 1,
+    "好运令牌·银": 1,
+    "全都要·银": -1,
     "无害垃圾": 1,
-    "团队力量·银": 2,
-    "应援团": 3,
-    "正能量": 4,
-    "完美开局": 3,
+    "团队力量·银": 1,
+    "应援团": 2,
+    "正能量": 1,
+    "完美开局": 1,
     "基层贡献": 1,
-    "榜样的力量·银": 3,
-    "当头一棒": 4,
-    "简单模式": 3,
-    "难度修改器": 4,
+    "榜样的力量·银": 1,
+    "当头一棒": 2,
+    "简单模式": 1,
+    "难度修改器": 1,
     "幸运喷雾": 2,
-    "免战牌": 3,
-    "定期福利": 2,
-    "孪生素数": 3,
-    "加油站": 3,
+    "免战牌": 0,
+    "定期福利": 4,
+    "孪生素数": 2,
+    "加油站": 4,
     "价值投资·金": 2,
-    "枪在手": 2,
-    "枪在手+": 3,
+    "枪在手": 1,
+    "枪在手+": 2,
     "小复制": 4,
-    "小复制+": 5,
-    "延迟收益": 3,
+    "小复制+": 4,
+    "延迟收益": 1,
     "市场活力": 3,
     "不要小看我们的羁绊": 0,
-    "星级压制": 3,
+    "星级压制": 1,
     "彩虹期货": 2,
-    "彩虹期货+": 3,
-    "采购专员·金": 1,
-    "长期主义": 2,
+    "彩虹期货+": 2,
+    "采购专员·金": -1,
+    "长期主义": 3,
     "长期主义+": 3,
-    "星变": 2,
-    "嘴硬": 1,
-    "固定理财": 2,
-    "固定理财+": 3,
+    "星变": 1,
+    "嘴硬": -1,
+    "固定理财": 1,
+    "固定理财+": 1,
     "市场混乱": -1,
-    "爆晶矿·金": 4,
+    "爆晶矿·金": 5,
     "大裁员": -1,
-    "四费晋升": 5,
+    "四费晋升": 4,
     "空仓": 0,
     "空仓+": 1,
     "超发货币": -1,
     "人才空洞": 0,
-    "人才济济": 1,
-    "剩余价值": 2,
-    "成本控制": 4,
+    "人才济济": 0,
+    "剩余价值": 1,
+    "成本控制": 5,
     "五百强": 3,
-    "大扩招": -1,
-    "白银投资": 2,
-    "专家招募": 2,
-    "专家招募+": 3,
+    "大扩招": 5,
+    "白银投资": 3,
+    "专家招募": 4,
+    "专家招募+": 4,
     "全都要·金": 3,
     "广聚天下英才": 3,
-    "双星馈赠": 2,
+    "双星馈赠": 1,
     "人才大礼包": 2,
     "人才大礼包+": 3,
     "人才大礼包++": 3,
-    "新人报到": 1,
-    "换角开演": 2,
-    "刷新连锁": 2,
-    "刷新连锁+": 3,
-    "再议一次·金": 2,
+    "新人报到": 2,
+    "换角开演": 1,
+    "刷新连锁": 0,
+    "刷新连锁+": 0,
+    "再议一次·金": 3,
     "仙舟舰队星徽": 3,
     "奇兽花园星徽": 0,
-    "幻月游戏星徽": 3,
-    "星间旅人星徽": 2,
-    "开拓银轨星徽": 1,
+    "幻月游戏星徽": 0,
+    "星间旅人星徽": 1,
+    "开拓银轨星徽": 0,
     "星核猎手星徽": 0,
-    "小小巨人星徽": 4,
-    "梦境交织星徽": 1,
+    "小小巨人星徽": 3,
+    "梦境交织星徽": 3,
     "黄金大饭店星徽": 0,
-    "追击星徽": 1,
-    "持续伤害星徽": 1,
-    "群攻星徽": 4,
+    "追击星徽": 0,
+    "持续伤害星徽": 0,
+    "群攻星徽": 0,
     "连击星徽": 4,
     "击破星徽": 0,
     "召唤星徽": 0,
     "欢愉星徽": 0,
     "反击星徽": 0,
     "能量星徽": 0,
-    "治疗星徽": 2,
+    "治疗星徽": 0,
     "守护星徽": 0,
-    "幸运星祝福": 3,
-    "折叠小刀祝福": 3,
-    "和平手枪祝福": 3,
+    "幸运星祝福": 2,
+    "折叠小刀祝福": 2,
+    "和平手枪祝福": 0,
     "公司军火更新·金": -1,
     "回收计划": 1,
-    "回收计划+": 2,
-    "升级锅炉": 4,
-    "秘密典籍": 1,
+    "回收计划+": 1,
+    "升级锅炉": -1,
+    "秘密典籍": 2,
     "秘密典籍+": 2,
-    "全武行": 5,
-    "这么大的钻石": 3,
+    "全武行": 1,
+    "这么大的钻石": 4,
     "红钻闪耀": 4,
-    "蓝钻闪耀": 3,
-    "精密拆装·金": 3,
-    "好运令牌·金": 3,
-    "好运来": 4,
+    "蓝钻闪耀": 4,
+    "精密拆装·金": 2,
+    "好运令牌·金": 2,
+    "好运来": 5,
     "黄金垃圾": 4,
     "奇美成长记": 0,
-    "舰装焕新": 3,
-    "幻月集结": 3,
+    "舰装焕新": 0,
+    "幻月集结": 2,
     "全速开拓": 1,
     "全速开拓+": 1,
     "终结加演": 2,
     "伙伴总动员": 1,
     "愈挫愈烈": 0,
     "阿哈大悦": 0,
-    "人海战术": 4,
-    "打通上下游·金": 3,
+    "人海战术": 1,
+    "打通上下游·金": 2,
     "独狼": 0,
-    "中产阶级": 4,
-    "前段发力": 4,
-    "三三三": 4,
+    "中产阶级": 2,
+    "前段发力": 2,
+    "三三三": 1,
     "创伤小组": -1,
-    "绕口令": 4,
-    "榜样的力量·金": 5,
-    "OOTD·金": 3,
-    "打人就打脸·金": 4,
-    "团队力量·金": 3,
-    "钻石恒永久": 4,
-    "星魂升华": 5,
-    "爆仓": 4,
+    "绕口令": 1,
+    "榜样的力量·金": 1,
+    "OOTD·金": 1,
+    "打人就打脸·金": 2,
+    "团队力量·金": 1,
+    "钻石恒永久": 2,
+    "星魂升华": 4,
+    "爆仓": 3,
     "终身雇佣": -1,
-    "高端人才投资": 3,
-    "超额幸运": 3,
-    "退化": 5,
-    "开源节流": 3,
-    "商业间谍": 4,
-    "概率事件": 3,
-    "天降救兵": 2,
+    "高端人才投资": 2,
+    "超额幸运": 2,
+    "退化": 4,
+    "开源节流": 4,
+    "商业间谍": 3,
+    "概率事件": 5,
+    "天降救兵": 1,
     "被动收入": 2,
-    "及时雨": 5,
+    "及时雨": 3,
     "利息上调": 4,
-    "买断制": -1,
-    "本金充裕": 3,
+    "买断制": 1,
+    "本金充裕": 4,
     "本金充裕+": 4,
     "节节高升": 2,
-    "彩虹矿": 3,
-    "彩虹矿+": 3,
+    "彩虹矿": 2,
+    "彩虹矿+": 2,
     "晋升名额": 1,
-    "公司严选": 5,
+    "公司严选": 4,
     "爆晶矿·彩": 5,
-    "淘金客": 2,
+    "淘金客": 3,
     "高效决策": -1,
     "奋斗协议": -1,
-    "临时工合约": 3,
+    "临时工合约": 4,
     "武装突入": 3,
-    "黄晶矿工": 3,
-    "黄金投资": 3,
+    "黄晶矿工": 1,
+    "黄金投资": 4,
     "决议：娱乐星球": -1,
-    "伟大征服": 1,
-    "孪生姵姵": 1,
+    "伟大征服": 2,
+    "孪生姵姵": 0,
     "价值投资·彩": 3,
     "节假日礼盒": 1,
     "藏一手": 5,
     "控制规模": -1,
-    "星际和平保险": 4,
-    "采购专员·彩": 1,
-    "金币大使叽米": 3,
+    "星际和平保险": 5,
+    "采购专员·彩": 0,
+    "金币大使叽米": 5,
     "武器批发商": 4,
     "远见": -1,
     "搜打撤": 4,
     "不等价交换": -1,
     "着眼当下": -1,
-    "装备变现": 3,
-    "装备变现+": 4,
+    "装备变现": 2,
+    "装备变现+": 2,
     "中坚接力": 1,
-    "再议一次·彩": 2,
-    "分批扩招": 3,
-    "星徽大使叽米": 2,
-    "仙舟舰队星徽套组": 3,
-    "奇兽花园星徽套组": 2,
-    "幻月游戏星徽套组": 3,
-    "星间旅人星徽套组": 2,
-    "开拓银轨星徽套组": 3,
+    "再议一次·彩": 3,
+    "分批扩招": 4,
+    "星徽大使叽米": 5,
+    "仙舟舰队星徽套组": 2,
+    "奇兽花园星徽套组": 1,
+    "幻月游戏星徽套组": 1,
+    "星间旅人星徽套组": 1,
+    "开拓银轨星徽套组": 1,
     "星核猎手星徽套组": 0,
-    "小小巨人星徽套组": 5,
-    "梦境交织星徽套组": 1,
-    "黄金大饭店星徽套组": 2,
-    "追击星徽套组": 1,
-    "持续伤害星徽套组": 2,
-    "群攻星徽套组": 5,
-    "连击星徽套组": 4,
+    "小小巨人星徽套组": 2,
+    "梦境交织星徽套组": 2,
+    "黄金大饭店星徽套组": 0,
+    "追击星徽套组": 0,
+    "持续伤害星徽套组": 0,
+    "群攻星徽套组": 2,
+    "连击星徽套组": 3,
     "击破星徽套组": 0,
-    "召唤星徽套组": 2,
-    "欢愉星徽套组": 2,
-    "反击星徽套组": 2,
-    "能量星徽套组": 2,
-    "治疗星徽套组": 2,
-    "守护星徽套组": 1,
-    "优势火力论": 5,
+    "召唤星徽套组": 1,
+    "欢愉星徽套组": 1,
+    "反击星徽套组": 1,
+    "能量星徽套组": 1,
+    "治疗星徽套组": 0,
+    "守护星徽套组": 0,
+    "优势火力论": 3,
     "财富就是力量": 3,
-    "复印件": 3,
-    "客制化服务": 5,
+    "复印件": 0,
+    "客制化服务": 2,
     "军备供应链": 4,
     "公司军火更新·彩": -1,
-    "手枪发烧友": 2,
+    "手枪发烧友": 1,
     "多元化团队": 4,
-    "终身学习": 3,
-    "佩佩客串": 3,
-    "入职礼包": 4,
-    "独家代言": 4,
-    "精密拆装·彩": 3,
-    "好运令牌·彩": 5,
-    "全都要·彩": 4,
+    "终身学习": 2,
+    "佩佩客串": 2,
+    "入职礼包": 1,
+    "独家代言": -1,
+    "精密拆装·彩": 0,
+    "好运令牌·彩": 2,
+    "全都要·彩": 3,
     "分解万物": -1,
     "脱颖而出": 4,
-    "融合召唤": 4,
-    "环保大使叽米": 2,
+    "融合召唤": 3,
+    "环保大使叽米": 5,
     "跨界礼包": 3,
     "人脉网络": 2,
-    "人脉网络+": 3,
+    "人脉网络+": 2,
     "扩编筹备": 3,
-    "人脉进阶": 2,
+    "人脉进阶": 1,
     "独乐乐不如众乐乐": 0,
-    "幸运之子": 4,
-    "超光速提拔": 3,
-    "战术义眼": 3,
-    "战术义眼+": 3,
-    "战术义眼++": 4,
-    "榜样的力量·彩": 5,
-    "佩佩驾到": 2,
-    "万箭齐发": 3,
-    "后勤超响应": 3,
-    "三五成群": 4,
-    "更快，更幸运": 3,
-    "打通上下游·彩": 5,
-    "野蛮成长": 3,
+    "幸运之子": 3,
+    "超光速提拔": 1,
+    "战术义眼": 2,
+    "战术义眼+": 2,
+    "战术义眼++": 2,
+    "榜样的力量·彩": 4,
+    "佩佩驾到": 1,
+    "万箭齐发": 1,
+    "后勤超响应": 0,
+    "三五成群": 1,
+    "更快，更幸运": 1,
+    "打通上下游·彩": 2,
+    "野蛮成长": 1,
     "攻防一体": 4,
     "幸运闪避EX": 3,
     "羁绊的力量": 3,
-    "定点爆破": 4,
+    "定点爆破": 1,
     "乱成一锅粥": -1,
     "乱成一锅粥+": -1,
     "扩张的代价": -1,
+    "狸财经狸": 0,
+    "龙虎兄弟狸": 0,
+    "狸狸的早晨": 0,
+    "大变活狸": 0,
+    "狸职手续": 0,
+    "双手狸开键盘！": 0,
 }
 HERTA_HALO_SCORES: dict[str, int] = dict.fromkeys(S2_HALOS, 0)
 
@@ -2379,16 +2404,6 @@ def _risk_matches(text: str, words: tuple[str, ...], pattern: str) -> list[str]:
     return matches
 
 
-def _environment_entry_score(card: DialogCard) -> int:
-    entry = resolve_environment(card.title)
-    return HERTA_ENVIRONMENT_SCORES.get(entry.name, 0) if entry else 0
-
-
-def _investment_entry_score(card: DialogCard) -> int:
-    entry = resolve_investment(card.title)
-    return HERTA_INVESTMENT_SCORES.get(entry.name, 0) if entry else 0
-
-
 def _halo_entry_score(card: HaloOptionCard) -> int:
     entry = resolve_halo(card.title)
     return HERTA_HALO_SCORES.get(entry.name, 0) if entry else 0
@@ -2432,18 +2447,32 @@ def _decide_investment(state: DialogSnapshot, trace: _Decision) -> DialogAction:
         for group in groups
     ) + f"；收录优先={'是' if state.catalog_first else '否'}，可刷新={'是' if state.refresh_available else '否'}，"
         f"可跳过={'是' if state.can_skip else '否'}")
-    ungrouped = [card for card in state.cards if not any(card.index in group for group in groups)]
-    if ungrouped:
-        trace.info.append("未分组卡 " + _items(map(_dialog_card_text, ungrouped)))
     is_environment = state.title == "投资环境"
-    score_entry = _environment_entry_score if is_environment else _investment_entry_score
+    resolve = resolve_environment if is_environment else resolve_investment
+    score_table = HERTA_ENVIRONMENT_SCORES if is_environment else HERTA_INVESTMENT_SCORES
+    readable = {i: card for i, card in cards.items() if card.title.strip()}
+    catalog_scores = {i: score_table[entry.name] for i, card in readable.items()
+                      if (entry := resolve(card.title)) is not None and entry.name in score_table}
+
+    def score_text(index: int) -> str:
+        if index not in readable:
+            return f"{index}:未完整识别"
+        value = f"{catalog_scores[index]} 分" if index in catalog_scores else "图鉴未匹配，按 0 分"
+        return f"{_dialog_card_text(cards[index])}={value}"
+
+    indices = cards.keys() | {index for group in groups for index in group}
+    trace.info.append("单卡评分 " + _items(map(score_text, sorted(indices))))
     ranked = []
     for group in groups:
-        if not all(index in cards and cards[index].title.strip() for index in group):
+        if not all(index in readable for index in group):
             trace.debug.append(f"投资组 {group}，未读到组内完整卡名")
+            if len(group) > 1:
+                trace.info.append(f"投资组 {group}，组评分=未完整识别")
             continue
-        scores = tuple(score_entry(cards[index]) for index in group)
+        scores = tuple(catalog_scores.get(index, 0) for index in group)
         score = min(scores) if min(scores) < 0 else sum(scores)
+        if len(group) > 1:
+            trace.info.append(f"投资组 {group}，组评分={score} 分")
         trace.debug.append(f"投资组 {group} {_items(cards[i].title for i in group)}，单卡评分={scores}，组评分={score}")
         ranked.append((score, -min(group), group))
 
@@ -2510,6 +2539,14 @@ class HertaAutonomousStrategy:
     def _begin(self, stage: str, section: str) -> _Decision:
         self._last_trace = _Decision(stage, section)
         return self._last_trace
+
+    @staticmethod
+    def battle_roster(board: Board, worn_gear: dict[Point, tuple[str, ...]]) -> tuple[str, ...]:
+        return tuple(
+            _roster_text(sorted((s for s in board.slots if s.zone == zone), key=lambda s: s.index),
+                         worn_gear=worn_gear)
+            for zone in ("front", "back")
+        )
 
     @staticmethod
     def _board(board: Board, worn_gear=()) -> Board:
@@ -2630,6 +2667,9 @@ class HertaAutonomousStrategy:
         if isinstance(consumable, UseConsumableAction) and consumable.item == PRIVILEGE_CARD:
             return trace.choose(consumable, f"对{consumable.slot.unit.name}使用{consumable.item}",
                                 "打开选装，领取特权装备")
+        if sales and _progress(board) in EARLY_SALE_STAGES:
+            sale = sales[0]
+            return trace.choose(SellUnitAction(sale), f"出售{_slot_text(sale)}", "开局出售阵容外角色，回笼金币")
         worn = dict(state.worn_gear)
         core = next((slot for slot in _owned(board, CORE) if slot.zone != "bench"), None)
         if (board.level or board.capacity) >= 8 and core:
@@ -3214,11 +3254,13 @@ class HertaAutonomousStrategy:
             for s in board.slots
         ))
         formed = self._formed(board)
-        moves = deployment(available, formed=formed, overflow=True, failed_moves=state.failed_moves, debug=trace.debug)
         exp = None if state.optional else _exp_action(board, state.experience_cost, state.deferred_ops, formed=formed)
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
         sales = disposable_bench(board, formed=formed, overflow=not state.optional, carriers=carriers,
                                  blocked_points=state.blocked_points, failed_moves=state.failed_moves, debug=trace.debug)
+        early_sale = _progress(board) in EARLY_SALE_STAGES
+        moves = () if early_sale and sales else deployment(
+            available, formed=formed, overflow=True, failed_moves=state.failed_moves, debug=trace.debug)
         if not sales and (direct_sale := _field_replacement_sale(
                 board, formed, state.blocked_points, state.failed_moves, carriers)):
             sales = (direct_sale,)
@@ -3231,12 +3273,12 @@ class HertaAutonomousStrategy:
                            f"经验报价={_known(state.experience_cost)}，延后项={_items(sorted(state.deferred_ops))}")
         if moves:
             return trace.choose(OverflowMoveAction(*moves[0]), _plan_text(moves), "空位补阵，直接腾出备战位")
-        if exp:
+        if exp and not (early_sale and sales):
             return trace.choose(OverflowBuyExpAction(exp.times, exp.probe), "试买经验" if exp.probe else f"购买经验 {exp.times} 次",
                                 f"{_exp_reason(board, formed=formed)}，增加人口后再腾位")
         if sales:
             sale = sales[0]
-            successor = _successor(board, _name(sale.unit.name), _names(board.slots))
+            successor = None if early_sale else _successor(board, _name(sale.unit.name), _names(board.slots))
             return trace.choose(OverflowSellAction(sale, allow_equipped=bool(successor or sale.unit.equipment),
                                                    inherit_to=successor),
                                 f"出售{_slot_text(sale)}", "为上位成员腾位并继承装备" if successor else "卖出最低保留顺位候补")
@@ -3247,6 +3289,8 @@ class HertaAutonomousStrategy:
 
 
 class HertaRunner(StrategyRunner):
+    include_large_reward_orbs = True
+
     def _advance_existing_team(self):
         if self.autonomous_strategy is None:
             return super()._advance_existing_team()
