@@ -13,7 +13,8 @@ from module.logger import log
 from tasks.weekly.currency_wars_io import CurrencyWarsIO
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import (
-    FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS, S2_EMPLOYEE_ALIASES, S2_RECIPES,
+    COMBO_EMBLEM, FLEET_EMBLEM, FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
+    S2_EMBLEM_RECIPES, S2_EMPLOYEE_ALIASES, S2_RECIPES,
     Consumable, Page, base_equipment_name,
 )
 from tasks.weekly.currency_wars_strategies._equipment import (
@@ -114,6 +115,7 @@ ENCOUNTER_CONFIRM = (895, 866, 1280, 936)
 ENCOUNTER_CENTERS = (667, 1252)
 ENCOUNTER_REFRESH = (645, 865, 854, 935)
 INVESTMENT_CENTERS = (460, 960, 1460)
+ENVIRONMENT_REFRESH = (672, 984)
 INVESTMENT_REFRESH = ((389, 856), (888, 856), (1388, 856))
 PAIRED_INVESTMENT_CENTERS = (514, 1005, 1409)
 PAIRED_INVESTMENT_REFRESH = ((441, 841), (1135, 841))
@@ -206,6 +208,7 @@ FORTUNE_REWARD = FORTUNE_TOKEN
 S2_TOOLBAR = (1536, 106, 1896, 213)
 S2_REWARD_TOOLS = (FORTUNE_REWARD, PRIVILEGE_CARD)
 _S2_RECIPE_RESULTS = {frozenset(parts): item for parts, item in S2_RECIPES.items()}
+_S2_EMBLEM_RESULTS = {frozenset(parts): item for parts, item in S2_EMBLEM_RECIPES.items()}
 AHA_EQUIPMENT_REWARD = "为阿哈选择1件简易装备"
 ITEM_CHOICES = (*WEAPON_BOXES, *(f"阿哈·{box}" for box in WEAPON_BOXES),
                 "星徽秘典", "阿哈", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
@@ -298,6 +301,9 @@ S2_EQUIPMENT_ART_NAMES = (
     "列车同行星徽", "护盾星徽", "治疗星徽", "量子同频星徽", "行星钻地弹", "幻造巨铠", "虫洞掘进钻头", "破解芯片",
 )
 
+# 复用图集中旧名称对应的徽记；流萤的图集识别仍保留其原名称。
+_S2_EMBLEM_ART_NAMES = {"追击星徽": COMBO_EMBLEM, "仙舟星徽": FLEET_EMBLEM}
+
 
 def equipment_name(mark: np.ndarray, *, extended=False, a820=False, detailed_art=False) -> str | None:
     if min(mark.shape[:2]) < 12 or mark.std(axis=(0, 1)).max() < 24:
@@ -333,6 +339,23 @@ def equipment_name(mark: np.ndarray, *, extended=False, a820=False, detailed_art
                 and score - ranked[1][0] >= 0.12):
             return name
     return scores[0][1] if scores[0][0] >= 0.48 and scores[0][0] - scores[1][0] >= 0.10 else None
+
+
+@lru_cache(maxsize=1)
+def _s2_emblem_art():
+    atlas = template(S2_EQUIPMENT_ART_ATLAS)
+    return tuple((_S2_EMBLEM_ART_NAMES.get(name, name), atlas[:, i * 40:(i + 1) * 40])
+                 for i, name in enumerate(S2_EQUIPMENT_ART_NAMES) if name.endswith("星徽"))
+
+
+def _s2_emblem_name(mark: np.ndarray, threshold: float) -> str | None:
+    if not isinstance(mark, np.ndarray) or mark.size == 0:
+        return None
+    sample = cv2.resize(mark, (40, 40), interpolation=cv2.INTER_AREA)
+    scores = sorted(((cv2.matchTemplate(art, sample, cv2.TM_CCOEFF_NORMED)[::40].max(), name)
+                     for name, art in _s2_emblem_art()), reverse=True)
+    score, name = scores[0]
+    return name if score >= threshold and score - scores[1][0] >= 0.09 else None
 
 
 @lru_cache(maxsize=4)
@@ -1947,7 +1970,13 @@ class Frame:
                      and base_equipment_name(label.text) in _S2_RECIPE_RESULTS.values()}
             if len(names) == 1:
                 return names.pop()
-        name = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), extended=self.s2_features)
+        mark = self.crop((x - 24, y - 24, x + 24, y + 24))
+        emblem_art = self.s2_features and not self.a820
+        if emblem_art and (emblem := _s2_emblem_name(mark, 0.94)):
+            return emblem
+        name = equipment_name(mark, extended=self.s2_features)
+        if name is None and emblem_art:
+            name = _s2_emblem_name(mark, 0.79)
         if name is not None or not self.s2_features:
             return name
         # 先核对小幅横纵偏移，再处理转场中整列装备的垂直位移。
@@ -2089,9 +2118,10 @@ class Frame:
             if name is None and all(ingredients):
                 recipes = self.equipment_option_recipes
                 if recipes is None:
-                    recipes = _S2_RECIPE_RESULTS if self.s2_features else RECIPES
                     if self.a820:
                         recipes = A820_RECIPES
+                    else:
+                        recipes = _S2_RECIPE_RESULTS | _S2_EMBLEM_RESULTS if self.s2_features else RECIPES
                 name = recipes.get(frozenset(ingredients))
         return Equipment(name, ingredients, (column, row))
 
@@ -2247,8 +2277,8 @@ class Frame:
 
     def investment_refresh_count(self, point: Point) -> int | None:
         x, y = point
-        value = self.value(r"刷新次数[0-9]+", (x + 18, y - 31, x + 176, y + 31))
-        return int(value.removeprefix("刷新次数")) if value else None
+        value = self.value(r"(?:剩余)?刷新次数[:：]?[0-9]+", (x + 18, y - 31, x + 176, y + 31))
+        return int(re.search(r"[0-9]+$", value)[0]) if value else None
 
     def item_cards(self) -> tuple[Label, ...]:
         return tuple(label for label in self.texts(ITEM_CARD_NAMES)

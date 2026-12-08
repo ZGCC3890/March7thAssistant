@@ -236,6 +236,12 @@ BLUE_DIAMOND = "蓝钻"
 
 
 DREAM_EMBLEM = "梦境交织星徽"
+COMBO_EMBLEM = "连击星徽"
+FLEET_EMBLEM = "仙舟舰队星徽"
+S2_EMBLEM_RECIPES = {
+    (BLUE_DIAMOND, "折叠小刀"): COMBO_EMBLEM,
+    (RED_DIAMOND, "折叠小刀"): FLEET_EMBLEM,
+}
 
 
 PRIVILEGED_PROPELLER = "光速螺旋桨·特权"
@@ -263,6 +269,7 @@ SUPPORT = {"信心注入器", "武器大师", "胜利之旗", "掩体生成枪",
 
 
 BASIC = frozenset(ITEMS[:8])
+REFORGEABLE = BASIC | {RED_DIAMOND, BLUE_DIAMOND}
 
 
 # 保留两个材料的位置，同种散件也需要消耗两件。
@@ -440,6 +447,7 @@ class ShopSnapshot:
     special_columns: tuple[tuple[int, str], ...] = ()
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
+    failed_moves: frozenset[tuple[Point, Point]] = frozenset()
 
     @property
     def stage(self) -> str:
@@ -506,6 +514,7 @@ class DialogSnapshot:
     acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
     consumable_item: str | None = None
     consumable_target: str | None = None
+    refreshable_groups: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -686,7 +695,7 @@ class SelectDialogIndicesAction:
 
 @dataclass(frozen=True)
 class RefreshDialogAction:
-    pass
+    groups: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)
