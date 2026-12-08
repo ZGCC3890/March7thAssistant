@@ -11,6 +11,7 @@ from PIL import Image
 
 from module.logger import log
 from tasks.weekly.currency_wars_io import CurrencyWarsIO
+from tasks.weekly.currency_wars_s2_catalog import resolve_environment
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import (
     COMBO_EMBLEM, FLEET_EMBLEM, FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
@@ -2217,13 +2218,18 @@ class Frame:
         return self.texts((x - 195, top, x + 195, 829))
 
     def investment_card_title(self, column: int) -> Label | None:
-        controls = ("投资环境", "投资策略", "确认", "请选择投资策略")
+        controls = ("投资环境", "确认", *INVESTMENT_CHOICES)
         texts = self.investment_card_texts(column)
         title = min(texts, key=lambda label: label.point[1], default=None)
         bottom = 420 if self.choice == "投资环境" else (597 if self.paired_investment else 560)
-        if title and title.text not in controls and title.point[1] < bottom and (
-                self.a820 and self.choice == "投资环境" and title.text in A820_ENVIRONMENT_SCORES
-                or any(label.point[1] >= title.point[1] + 24 for label in texts)):
+        if not title or title.text in controls or title.point[1] >= bottom:
+            return None
+        if self.choice == "投资环境":
+            if self.a820 and title.text in A820_ENVIRONMENT_SCORES:
+                return title
+            if self.s2_features and not self.a820 and resolve_environment(title.text):
+                return title
+        if any(label.point[1] >= title.point[1] + 24 for label in texts):
             return title
         return None
 
