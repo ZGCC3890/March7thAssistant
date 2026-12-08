@@ -7804,7 +7804,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             area = ui.ITEM_CARD_NAMES if title in (ui.EQUIPMENT_REWARD, ui.AHA_EQUIPMENT_REWARD) else (230, 220, 1750, 839)
             names = {*ui.OBSERVED_ITEMS, *(card.text for card in frame.item_cards())}
             cards = labels(tuple(ui.reward_equipment_label(card, title) for card in frame.texts(area)
-                                 if cw.base_equipment_name(card.text) in names))
+                                 if card.text in names))
             if not cards:
                 details = frame.matching(("查看详情",), ui.ITEM_CARD_DETAILS)
                 fallback = (min(details, key=lambda label: label.point[0]).point[0], 230) if details else None

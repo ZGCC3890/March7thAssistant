@@ -203,6 +203,10 @@ def test_capture_sets_s2_features_independently_of_a820(strategy_id, mode, s2_fe
 
 def test_s2_ui_detects_craft_collapsed_board_inventory_and_supply_alias(monkeypatch):
     image = Image.new("RGB", (1920, 1080))
+    right = tuple((1844, 248 + 77 * i) for i in range(6))
+    icon = Image.fromarray(cv2.resize(ui.equipment_art()["永动机"][1], (48, 48)))
+    for x, y in (*right, (1767, 248)):
+        image.paste(icon, (x - 24, y - 24))
     frame = ui.Frame(image, (ui.Label("干冶·刃", (450, 566)),))
     frame.s2_features = True
     frame.__dict__.update(stage="2-2", inventory_craft_buttons=((800, 850), (1100, 850)))
@@ -213,14 +217,12 @@ def test_s2_ui_detects_craft_collapsed_board_inventory_and_supply_alias(monkeypa
     collapsed.__dict__["collapsed_preparation"] = ui.Label("展开", (960, 720))
     assert collapsed.page == cw.Page.PREP_COLLAPSED
 
-    right = tuple((1844, 248 + 77 * i) for i in range(6))
     monkeypatch.setattr(frame, "inventory_items", lambda: right)
     monkeypatch.setattr(frame, "_inventory_cell", lambda x, y: (x, y) == (1767, 248))
-    monkeypatch.setattr(ui, "equipment_name", lambda mark, *, extended=False: "永动机" if extended else None)
     assert frame.inventory_equipment() == tuple((point, "永动机") for point in (*right, (1767, 248)))
     assert frame.supply_cards((450,))[0][0].text == "千冶·刃"
     legacy = ui.Frame(image, frame.labels)
-    assert legacy._equipment_icon(1844, 248) is None
+    assert legacy.equipment_icon(1844, 248) == "永动机"
     assert legacy.supply_cards((450,))[0][0].text == "干冶·刃"
 
 
@@ -275,6 +277,8 @@ def test_a820_keeps_the_legacy_emblem_recipe_without_exposing_it_to_herta(monkey
         (1058, 663, 1080, 685): "生命之花",
     }.get(area))
     frame = ui.Frame(Image.new("RGB", (1920, 1080)), ())
+    monkeypatch.setattr(frame, "equipment_icon", lambda x, y: None)
+    monkeypatch.setattr(frame, "_visible_privileged_equipment", lambda x, y: None)
     monkeypatch.setattr(frame, "crop", lambda area: area)
     frame.s2_features = True
     button = ui.Label("合成", (1030, 710))
@@ -317,7 +321,7 @@ def test_s2_privilege_choice_reads_the_base_name_and_preserves_the_suffix():
     }
     bag = ui.Frame(Image.new("RGB", (1920, 1080)), (ui.Label(name, (1835, 248)),))
     bag.s2_features = True
-    assert bag._equipment_icon(1844, 248) == name
+    assert bag.equipment_icon(1844, 248) == name
 
 
 def test_s2_fortune_reward_reads_standalone_template_and_detail_card_names():
@@ -493,7 +497,7 @@ def test_front_one_can_fill_a_missing_role_and_same_row_parking_keeps_an_existin
 @pytest.mark.parametrize("scale", (64, 68, 72))
 @pytest.mark.parametrize("name", ("碎星斩舰刀", "闪光手榴弹", "很硬的甲"))
 def test_s2_crafted_products_are_recognized_in_scaled_inventory_and_detail_crops(scale, name):
-    icon = cv2.resize(ui.equipment_art()[name].inventory, (scale, scale), interpolation=cv2.INTER_AREA)
+    icon = cv2.resize(ui.inventory_art()[name], (scale, scale), interpolation=cv2.INTER_AREA)
     start = (scale - 48) // 2
     assert ui.equipment_name(icon[start:start + 48, start:start + 48], extended=True) == name
     image = Image.new("RGB", (1920, 1080))

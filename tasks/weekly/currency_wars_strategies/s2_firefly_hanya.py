@@ -3140,12 +3140,7 @@ class Frame(ui.Frame):
     recognize_reward_cleanup = False
     recognize_fortune_reward = True
     encounter_icons_only = True
-    detailed_equipment_art = True
-    scan_aligned_inventory_column = False
-    inventory_columns = INVENTORY_COLUMNS
     equipment_option_recipes = BASE_RECIPES
-    alternate_equipment_art_names = SURVIVAL_GEAR
-    equipped_name_candidates = FIREFLY_GOAL_GEAR
 
     @classmethod
     def from_ocr(cls, image: Image.Image, results):
@@ -5785,7 +5780,7 @@ class FireflyExecutor(SharedExecutor):
                 if source_mark is not None and current is not None and cv2.absdiff(source_mark, current).mean() <= 8:
                     return point, slot.point
                 if name is not None:
-                    if current is not None and f._equipment_icon(*point) == name:
+                    if current is not None and f.equipment_icon(*point) == name:
                         return point, slot.point
                     if source_mark is None and (point, name) in f.visible_inventory_equipment():
                         return point, slot.point
@@ -7031,7 +7026,7 @@ class FireflyExecutor(SharedExecutor):
             if items and self.box_wants_drill and title in ui.WEAPON_BOXES:
                 items = ("光速螺旋桨", "以太钻头", *items)
             for name in (*priorities, *items, *SUPPLY_ITEMS):
-                for candidate in (name, name + "·特权") if name in ui.EQUIPMENT_ADVANCED else (name,):
+                for candidate in (name, name + "·特权") if name + "·特权" in ui.EQUIPMENT_PRIVILEGED else (name,):
                     if label := frame.find(candidate, area=area):
                         return ui.reward_equipment_label(label, title)
             if title in ITEM_CHOICES:
