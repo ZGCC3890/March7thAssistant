@@ -38,7 +38,7 @@ from module.automation.automation import screenshot_retry_timeout
 from tasks.weekly.currency_wars_ui import (
     AHA_EQUIPMENT_REWARD, Area, CARD_COST_PALETTE, DETAIL_NAME, DETAIL_ROLE, EMPLOYEE_NAME, EQUIPMENT_REWARD,
     EXPANDED_INVENTORY_COLUMNS as INVENTORY_COLUMNS, HALO_RISKS, Label, Page,
-    S2_EQUIPMENT_ART_NAMES as ITEMS, WEAPON_BOXES,
+    EQUIPMENT_BASIC, OBSERVED_ITEMS, WEAPON_BOXES,
 )
 from tasks.weekly.currency_wars_strategies._workflow import (
     StrategyRunner as SharedExecutor, ACTION_POLL, AUTO_RETRY_SECONDS, BATTLE_SECONDS, BOARD_PAGES, BOSS_STAGES, BOX_HOLD, CAPTURE_SECONDS, CurrencyWarsActionUnready,
@@ -831,7 +831,7 @@ def spare_drill_pair(inventory, worn, *, reserve_grenade=False):
 
 def available_firefly_goals(inventory):
     """背包中的目标成装，以及用两个不同实物格可以合成的目标件。"""
-    materials = [name for _, name in inventory if name in ITEMS[:8]]
+    materials = [name for _, name in inventory if name in EQUIPMENT_BASIC]
     ready = {name for _, name in inventory if name in FIREFLY_GOAL_GEAR}
     for pair in combinations(materials, 2):
         item = RECIPES.get(frozenset(pair))
@@ -893,7 +893,7 @@ def ally_inventory(inventory, board):
 
 
 def survival_recipe(inventory, board, recipients):
-    materials = [(point, name) for point, name in ally_inventory(inventory, board) if name in ITEMS[:8]]
+    materials = [(point, name) for point, name in ally_inventory(inventory, board) if name in EQUIPMENT_BASIC]
     choices = []
     for a, b in combinations(materials, 2):
         pair = frozenset((a[1], b[1]))
@@ -905,7 +905,7 @@ def survival_recipe(inventory, board, recipients):
 
 
 def surplus_for_reforge(inventory, *, needs_survival, seek_drill=False, seek_second_boot=False):
-    materials = [(point, n) for point, n in inventory if n in ITEMS[:8]]
+    materials = [(point, n) for point, n in inventory if n in EQUIPMENT_BASIC]
     counts = Counter(n for _, n in materials)
     if seek_drill:
         if not counts["轮滑鞋"] or counts["以太钻头"]:
@@ -939,7 +939,7 @@ def reserved_for_firefly(action: Equipment) -> bool:
     known_recipe = RECIPE_PARTS.get(action.name)
     if known_recipe is not None:
         return not FIREFLY_MATERIALS.isdisjoint(known_recipe)
-    return any(part not in ITEMS[:8] for part in action.ingredients) or len(action.ingredients) != 2
+    return any(part not in EQUIPMENT_BASIC for part in action.ingredients) or len(action.ingredients) != 2
 
 
 def uses_second_boot_material(action: Equipment, spare_skates: int | None) -> bool:
@@ -950,8 +950,8 @@ def uses_second_boot_material(action: Equipment, spare_skates: int | None) -> bo
     required = action.ingredients.count("轮滑鞋")
     if action.name in SKATE_RECIPES:
         required = max(required, 2 if action.name == "反重力皮靴" else 1)
-    elif not action.name and any(part not in ITEMS[:8] for part in action.ingredients):
-        required += sum(part not in ITEMS[:8] for part in action.ingredients)
+    elif not action.name and any(part not in EQUIPMENT_BASIC for part in action.ingredients):
+        required += sum(part not in EQUIPMENT_BASIC for part in action.ingredients)
     return required > spare_skates
 
 
@@ -2971,7 +2971,7 @@ def equipment_score(board: Board, option: EquipmentOption) -> int:
         score = 64 if not worn & (SPEED | DAMAGE) else 43
     elif item in SUPPORT | DEFENSE:
         score = 58 if item not in worn else 32
-    if item in ITEMS[:8]:
+    if item in EQUIPMENT_BASIC:
         score = min(score, 35)
     if item in worn and item in {"生命之环", "掩体生成枪", "反重力皮靴"}:
         score //= 2
@@ -4983,7 +4983,7 @@ class FireflyExecutor(SharedExecutor):
                 if not inventory:
                     break
                 # 单独的简易材料留给后续奖励配对。终局交给游戏推荐的可穿戴项。
-                if (board.stage != board.final_node and len(inventory) == 1 and inventory[0][1] in ITEMS[:8]):
+                if (board.stage != board.final_node and len(inventory) == 1 and inventory[0][1] in EQUIPMENT_BASIC):
                     break
                 rounds += 1
                 spare_skates = self._spare_skates(frame, board, inventory)
@@ -5147,7 +5147,7 @@ class FireflyExecutor(SharedExecutor):
     def _prepare_priority_gear(self, frame, board):
         snow = next((s for s in board.field if s.unit and s.unit.name == "雪衣" and not s.blocked), None)
         inventory = frame.visible_inventory_equipment()
-        early_stock = (sum(n in ITEMS[:8] for _, n in inventory) >= 4
+        early_stock = (sum(n in EQUIPMENT_BASIC for _, n in inventory) >= 4
                        or any(n in SURVIVAL_GEAR for _, n in inventory))
         survival_due = board.stage.startswith(("2-", "3-")) or board.stage.startswith("1-") and early_stock
         reclaim_only = (not survival_due and _first_plane(board) and not firefly_sustain_optional(board.stage)
@@ -5306,7 +5306,7 @@ class FireflyExecutor(SharedExecutor):
                 return False
             gained = after - before
             if gained:
-                return gained.total() == 1 and set(gained) <= set(ITEMS[:8])
+                return gained.total() == 1 and set(gained) <= set(EQUIPMENT_BASIC)
             # 随机简易装备也会以武装箱到账。确认其它背包格不变，新「开启」落在原先的空席。
             if len(bag) + 1 != len(initial_bag) or self._box_count(f) != self._box_count(frame) + 1:
                 return False
@@ -5570,7 +5570,7 @@ class FireflyExecutor(SharedExecutor):
                     return updated
             spare = ally_inventory(bag, board)
             options = []
-            recipes = [(n, (), None) for _, n in spare if n and n not in (*ITEMS[:8], *DIAMOND_MATERIALS, HACKER_CHIP)]
+            recipes = [(n, (), None) for _, n in spare if n and n not in (*EQUIPMENT_BASIC, *DIAMOND_MATERIALS, HACKER_CHIP)]
             finished = {n for n, _, _ in recipes}
             spend_pistols = one_loss_from_exit(board) or board.stage == board.final_node
             recipes.extend((product, (a[1], b[1]), (a, b)) for a, b in combinations(spare, 2)
@@ -5657,7 +5657,7 @@ class FireflyExecutor(SharedExecutor):
     def _spare_finished_item(frame, point, name):
         if name is None:
             return frame.advanced_item_tile(point)
-        return not name.endswith("星徽") and name not in (*ITEMS[:8], *DIAMOND_MATERIALS, *SURVIVAL_GEAR, "随便骰子", "财富宝钻", "信心注入器", "行星钻地弹", HACKER_CHIP)
+        return not name.endswith("星徽") and name not in (*EQUIPMENT_BASIC, *DIAMOND_MATERIALS, *SURVIVAL_GEAR, "随便骰子", "财富宝钻", "信心注入器", "行星钻地弹", HACKER_CHIP)
 
     def _equip_wealth_gem(self, frame, board):
         if board.core == "流萤" and any(n == "财富宝钻" for _, n in frame.visible_inventory_equipment()):
@@ -5666,7 +5666,7 @@ class FireflyExecutor(SharedExecutor):
 
     def _equip_last_material(self, frame, board):
         bag = frame.visible_inventory_equipment()
-        materials = [name for _, name in bag if name in ITEMS[:8]]
+        materials = [name for _, name in bag if name in EQUIPMENT_BASIC]
         if len(materials) != 1:
             return frame, False
         frame, board = self._check_firefly_materials(frame, board)
@@ -6947,11 +6947,12 @@ class FireflyExecutor(SharedExecutor):
         title = frame.choice
         if token_loadout and title in ITEM_CHOICES:
             board, target, worn = token_loadout
-            names = tuple(dict.fromkeys((*FIREFLY_ITEMS, *ITEMS)))
+            names = tuple(dict.fromkeys((*FIREFLY_ITEMS, *OBSERVED_ITEMS)))
             options = []
             for name in names:
                 if label := frame.find(name, area=(230, 220, 1750, 839)):
-                    score = equipment_score(board, EquipmentOption(target, Equipment(name), worn))
+                    label = ui.reward_equipment_label(label, title)
+                    score = equipment_score(board, EquipmentOption(target, Equipment(label.text), worn))
                     options.append((score, label))
             if options:
                 return max(options, key=lambda option: option[0])[1]
@@ -7030,10 +7031,12 @@ class FireflyExecutor(SharedExecutor):
             if items and self.box_wants_drill and title in ui.WEAPON_BOXES:
                 items = ("光速螺旋桨", "以太钻头", *items)
             for name in (*priorities, *items, *SUPPLY_ITEMS):
-                if label := frame.find(name, area=area):
-                    return label
+                for candidate in (name, name + "·特权") if name in ui.EQUIPMENT_ADVANCED else (name,):
+                    if label := frame.find(candidate, area=area):
+                        return ui.reward_equipment_label(label, title)
             if title in ITEM_CHOICES:
-                return next(iter(frame.item_cards()), None)
+                card = next(iter(frame.item_cards()), None)
+                return ui.reward_equipment_label(card, title) if card else None
 
         # 对可选说明逐栏检查；拿不到完整效果时等候可识别选项。
         # 主要匹配显式收益，排除涉及放弃、支付或替换角色的效果。

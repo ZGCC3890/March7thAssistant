@@ -2124,9 +2124,8 @@ def test_firefly_injector_goes_to_an_ally_targeting_support():
 
 
 def test_gear_emblems_are_identifiable_and_do_not_fill_the_firefly_damage_slot():
-    atlas = ui.template(ui.S2_EQUIPMENT_ART_ATLAS)
-    x = ui.S2_EQUIPMENT_ART_NAMES.index("追击星徽") * 40
-    assert ui.equipment_name(atlas[:40, x:x + 40], detailed_art=True) == "追击星徽"
+    icon = ui.equipment_art()["追击星徽"].detailed[0]
+    assert ui.equipment_name(icon, detailed_art=True) == "追击星徽"
     assert not policy.RUNNER._spare_finished_item(None, None, "追击星徽")
     assert policy.RUNNER._spare_finished_item(None, None, "杀红眼")
 

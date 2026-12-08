@@ -28,22 +28,70 @@ from utils.pause import RunStopRequested
 CANVAS = Image.new("RGB", (1920, 1080), (35, 30, 74))
 
 
-@pytest.mark.parametrize("scale", (52, 54, 56, 58, 60, 62, 64, 68, 72))
+@pytest.mark.parametrize("scale", (52, 54, 55, 56, 58, 60, 62, 64, 67, 68, 72))
 def test_s2_extra_atlas_icons_stay_distinct_in_inventory_crops(scale):
-    atlas = ui.template("screen/currency_wars/s2_extra_equipment.png")
-    for index, name in enumerate(ui.EXTRA_EQUIPMENT):
-        art = atlas[:, index * 64:(index + 1) * 64]
+    samples = {name: art.inventory for name, art in ui.equipment_art().items() if art.inventory is not None}
+    assert len(samples) == 19
+    for name, art in samples.items():
         icon = cv2.resize(art, (scale, scale), interpolation=cv2.INTER_AREA)
         start = (scale - 48) // 2
-        assert ui.equipment_name(icon[start:start + 48, start:start + 48], a820=True) == name
+        assert ui.equipment_name(icon[start:start + 48, start:start + 48], extended=True) == name
+        image = CANVAS.copy()
+        image.paste(Image.fromarray(icon), (1844 - scale // 2, 248 - scale // 2))
+        for frame_type in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
+            frame = frame_type(image, ())
+            frame.s2_features = frame_type is Frame
+            assert frame._equipment_icon(1844, 248) == name
 
 
 def test_s2_inventory_templates_keep_the_standard_equipment_atlas_distinct():
-    atlas = ui.template("screen/currency_wars/s2_equipment.png")
-    for index, name in enumerate(ui.ITEMS):
-        for row in range(0, atlas.shape[0], 40):
-            icon = atlas[row:row + 40, index * 40:(index + 1) * 40]
-            assert ui.equipment_name(icon) == ui.equipment_name(icon, a820=True) == name
+    for name in ui.ITEMS:
+        assert len(ui.equipment_art()[name].standard) == 3
+        for icon in ui.equipment_art()[name].standard:
+            assert ui.equipment_name(icon) == ui.equipment_name(icon, extended=True) == name
+
+
+@pytest.mark.parametrize("category", ui.EQUIPMENT_SHEETS)
+def test_catalog_equipment_in_both_strategy_frames(category):
+    frames = (ui.Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame)
+    for name in ui.EQUIPMENT_SHEETS[category]:
+        art = ui.equipment_art()[name].icon
+        point = (1844, 248)
+        image = CANVAS.copy()
+        image.paste(Image.fromarray(cv2.resize(art, (48, 48), interpolation=cv2.INTER_AREA)), (1820, 224))
+        privileged = category == "privileged"
+        labels = (ui.Label("特权", point),) if privileged else ()
+        for frame_type in frames:
+            frame = frame_type(image, labels)
+            frame.s2_features = frame_type is ui.Frame
+            if name in ("护盾星徽", "守护星徽"):
+                assert frame._equipment_icon(*point) is None
+                frame.labels = (Label(name, point),)
+            assert frame._equipment_icon(*point) == name
+            if privileged:
+                ordinary = frame_type(image, ())
+                ordinary.s2_features = frame_type is ui.Frame
+                assert ordinary._equipment_icon(*point) == name.removesuffix("·特权")
+
+
+def test_same_slot_equipment_text_disambiguates_identical_art_and_conflicts():
+    point = (1844, 248)
+    neighbor = (1844, 325)
+    frame = Frame(CANVAS, (Label("守护星徽", point), Label("特权", neighbor)))
+    frame.s2_features = True
+    assert frame._equipment_icon(*point) == "守护星徽"
+    assert frame._equipment_icon(*neighbor) is None
+    frame.labels = (Label("碎星斩舰刀", point), Label("特权", point))
+    assert frame._equipment_icon(*point) == "碎星斩舰刀·特权"
+    frame.labels += (Label("光能盾牌", point),)
+    assert frame._equipment_icon(*point) is None
+
+
+@pytest.mark.parametrize("title", ("特权武装箱", "阿哈·特权武装箱", model.PRIVILEGE_CARD, "进阶武装箱"))
+def test_equipment_reward_uses_the_visible_box_type(title):
+    card = Label("碎星斩舰刀", (906, 316), 0.9)
+    expected = card.text if title == "进阶武装箱" else "碎星斩舰刀·特权"
+    assert ui.reward_equipment_label(card, title) == replace(card, text=expected)
 
 
 @pytest.mark.parametrize(("name", "filename"), (

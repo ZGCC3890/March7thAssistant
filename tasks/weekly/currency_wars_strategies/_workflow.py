@@ -7793,7 +7793,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             cards = labels(matches)
             fallback = ui.point(skip) or (666, 390)
         elif consumable_reward:
-            entries = frame.s2_consumable_reward_cards()
+            entries = tuple(ui.reward_equipment_label(card, source.item if source else title)
+                            for card in frame.s2_consumable_reward_cards())
             if title == ui.FORTUNE_REWARD:
                 entries = tuple(ui.Label(card.text, (card.point[0], 220)) for card in entries)
             cards = labels(entries)
@@ -7801,8 +7802,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             cards = labels(frame.recruitment_cards)
         elif equipment_reward:
             area = ui.ITEM_CARD_NAMES if title in (ui.EQUIPMENT_REWARD, ui.AHA_EQUIPMENT_REWARD) else (230, 220, 1750, 839)
-            names = {*ui.ITEMS, *ui.EXTRA_EQUIPMENT, *(card.text for card in frame.item_cards())}
-            cards = labels(tuple(card for card in frame.texts(area) if cw.base_equipment_name(card.text) in names))
+            names = {*ui.OBSERVED_ITEMS, *(card.text for card in frame.item_cards())}
+            cards = labels(tuple(ui.reward_equipment_label(card, title) for card in frame.texts(area)
+                                 if cw.base_equipment_name(card.text) in names))
             if not cards:
                 details = frame.matching(("查看详情",), ui.ITEM_CARD_DETAILS)
                 fallback = (min(details, key=lambda label: label.point[0]).point[0], 230) if details else None

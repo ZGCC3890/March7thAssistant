@@ -3,12 +3,12 @@
 import re
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image
 
+from utils import paths
 from module.logger import log
 from tasks.weekly.currency_wars_io import CurrencyWarsIO
 from tasks.weekly import weekly_reward as reward_ui
@@ -17,7 +17,7 @@ from tasks.weekly.currency_wars_driver import (
     Consumable, Page, base_equipment_name,
 )
 from tasks.weekly.currency_wars_strategies._equipment import (
-    BLUE_DIAMOND, DREAM_EMBLEM, EXTRA_EQUIPMENT, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
+    BLUE_DIAMOND, DREAM_EMBLEM, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
     A820_RECIPES, Equipment, ITEMS, RECIPES,
 )
 from tasks.weekly.currency_wars_driver import (
@@ -235,13 +235,20 @@ class Label:
     confidence: float = 1.0
 
 
+def reward_equipment_label(label: Label, title: str) -> Label:
+    if title in ("特权武装箱", "阿哈·特权武装箱", PRIVILEGE_CARD) and label.text + "·特权" in EQUIPMENT_PRIVILEGED:
+        return Label(label.text + "·特权", label.point, label.confidence)
+    return label
+
+
 def _employee_name(text: str) -> str:
     return S2_EMPLOYEE_ALIASES.get(text, text)
 
 
 @lru_cache(maxsize=16)
 def template(path: str) -> np.ndarray:
-    return np.asarray(Image.open(Path("assets/images") / path).convert("RGB"))
+    with Image.open(paths.layout().install / "assets" / "images" / path) as image:
+        return np.asarray(image.convert("RGB"))
 
 
 @lru_cache(maxsize=1)
@@ -252,15 +259,14 @@ def _equipment_icon_patterns():
              ("反螺旋舞步", "s2_spiral_step.png"), ("蓄能帆", "s2_charge_sail.png"),
              ("痛觉阻断芯片", "s2_pain_block_chip.png"),
              ("信心注入器", "s2_live_confidence_injector.png"),
-             ("追逐星辰", "s2_star_chaser.png"), (PRIVILEGED_PROPELLER, "s2_privileged_propeller.png"),
+             ("追逐星辰", "s2_star_chaser.png"), (base_equipment_name(PRIVILEGED_PROPELLER), "s2_privileged_propeller.png"),
              ("掩体生成枪", "s2_live_cover_generator.png"), ("战场进化手册", "s2_live_combat_manual.png"),
              ("奇兽花园星徽", "s2_live_garden_emblem.png"), ("生命之环", "s2_live_life_ring.png"),
              ("小小巨人星徽", "s2_live_giant_emblem.png"),
              ("小小巨人星徽", "s2_live_giant_emblem_crafted.png"),
              (ROASTED_SWEET_POTATO, "s2_live_roasted_sweet_potato.png"),
              (BLUE_DIAMOND, "s2_live_blue_diamond.png"))
-    extra = template("screen/currency_wars/s2_extra_equipment.png")
-    extra_arts = [(name, extra[:, index * 64:(index + 1) * 64]) for index, name in enumerate(EXTRA_EQUIPMENT)]
+    extra_arts = [(name, art.inventory) for name, art in equipment_art().items() if art.inventory is not None]
     arts = [(name, template(f"screen/currency_wars/{path}")) for name, path in icons]
     patterns = {}
     for name, art in (*arts, *extra_arts):
@@ -277,42 +283,157 @@ def _equipment_icon_patterns():
     inventory_patterns = []
     for name, art in extra_arts:
         images = []
-        for scale in (52, 56, 60, 64, 68, 72):
-            icon = cv2.resize(art, (scale, scale), interpolation=cv2.INTER_AREA)
-            start = (scale - 48) // 2
-            crop = cv2.resize(icon[start:start + 48, start:start + 48], (40, 40), interpolation=cv2.INTER_AREA)
+        for view in _inventory_art_views(art, range(52, 73, 4)):
+            crop = cv2.resize(view, (40, 40), interpolation=cv2.INTER_AREA)
             images.append(crop[3:-3, 3:-3])
         inventory_patterns.append((name, tuple(images)))
     return tuple(patterns.items()), tuple(inventory_patterns)
 
 
-S2_EQUIPMENT_ART_ATLAS = "screen/currency_wars/s2_firefly_equipment.png"
-S2_EQUIPMENT_ART_NAMES = (
-    "轮滑鞋", "折叠小刀", "和平手枪", "幸运星", "生命之花", "量产型装甲", "以太钻头", "光能电池",
-    "追逐星辰", "光速螺旋桨", "武器大师", "高周波电锯", "信心注入器", "反卫星狙击枪",
-    "掩体生成枪", "蓄能帆", "随便骰子", "热血沸腾拳", "胜利之旗", "生命之环", "痛觉阻断芯片",
-    "反重力皮靴", "火力风暴潮", "电磁弹射器", "反螺旋舞步", "流星飞翼", "星航履", "杀红眼", "财富宝钻", "绝对热量", "闪光手榴弹",
-    "欢愉星徽", "追击星徽", "战技点星徽", "减益星徽", "群攻星徽", "燃血星徽",
-    "持续伤害星徽", "击破星徽", "能量星徽", "昼之半神星徽", "仙舟星徽", "夜之半神星徽",
-    "盛会之星星徽", "狼狩星徽", "贝洛伯格星徽", "星间旅人星徽", "银河学者星徽", "命运圣杯星徽",
-    "列车同行星徽", "护盾星徽", "治疗星徽", "量子同频星徽", "行星钻地弹", "幻造巨铠", "虫洞掘进钻头", "破解芯片",
+# BWIKI 装备一览（含各赛季）：https://wiki.biligame.com/sr/装备一览
+EQUIPMENT_BASIC = ITEMS[:8]
+
+EQUIPMENT_ADVANCED = (
+    "反螺旋舞步", "星航履", "信心注入器", "光能盾牌", "光速螺旋桨", "动能激发剑",
+    "反卫星狙击枪", "反重力皮靴", "很硬的甲", "战场进化手册", "掩体生成枪", "杀红眼",
+    "武器大师", "永动机", "流星飞翼", "火力风暴潮", "热血沸腾拳", "物质分解液",
+    "生命之环", "电磁弹射器", "痛觉阻断芯片", "碎星斩舰刀", "胜利之旗", "蓄能帆",
+    "虫洞掘进钻头", "行星钻地弹", "追逐星辰", "闪光手榴弹", "随便骰子", "高周波电锯",
+    "以牙还牙甲", "冷笑话引擎", "天基轨道炮", "斩首行动", "步步生花", "电光履",
+    "绝对热量", "自适应外骨骼", "幻造巨铠", "未唱名面具",
 )
 
+EQUIPMENT_PRIVILEGED = (
+    "以牙还牙甲·特权", "信心注入器·特权", "光能盾牌·特权", "光速螺旋桨·特权", "冷笑话引擎·特权", "动能激发剑·特权",
+    "反卫星狙击枪·特权", "反重力皮靴·特权", "天基轨道炮·特权", "很硬的甲·特权", "战场进化手册·特权", "掩体生成枪·特权",
+    "斩首行动·特权", "杀红眼·特权", "步步生花·特权", "武器大师·特权", "永动机·特权", "流星飞翼·特权",
+    "火力风暴潮·特权", "热血沸腾拳·特权", "物质分解液·特权", "生命之环·特权", "电光履·特权", "电磁弹射器·特权",
+    "痛觉阻断芯片·特权", "碎星斩舰刀·特权", "绝对热量·特权", "胜利之旗·特权", "自适应外骨骼·特权", "蓄能帆·特权",
+    "虫洞掘进钻头·特权", "行星钻地弹·特权", "追逐星辰·特权", "闪光手榴弹·特权", "随便骰子·特权", "高周波电锯·特权",
+)
 
-def equipment_name(mark: np.ndarray, *, extended=False, a820=False, detailed_art=False) -> str | None:
+EQUIPMENT_EMBLEM = (
+    "命运圣杯星徽", "欢愉星徽", "仙舟星徽", "列车同行星徽", "夜之半神星徽", "星间旅人星徽",
+    "昼之半神星徽", "狼狩星徽", "盛会之星星徽", "贝洛伯格星徽", "银河学者星徽", "减益星徽",
+    "击破星徽", "战技点星徽", "护盾星徽", "持续伤害星徽", "治疗星徽", "燃血星徽",
+    "群攻星徽", "能量星徽", "追击星徽", "量子同频星徽", "仙舟舰队星徽", "千星商会星徽",
+    "反击星徽", "召唤星徽", "奇兽花园星徽", "守护星徽", "小小巨人星徽", "幻月游戏星徽",
+    "开拓银轨星徽", "星核猎手星徽", "梦境交织星徽", "连击星徽", "黄金大饭店星徽",
+)
+# 两个名称的图鉴图案逐像素相同，只有卡位文字能确定名称。
+INDISTINGUISHABLE_EMBLEMS = frozenset(("护盾星徽", "守护星徽"))
+
+# 每列是一件装备。前 64 像素是图鉴图标，之后是两组各三张 40px 的实机样本，
+# 以及一张 64px 的背包样本。空格表示没有此场景的实拍；特权图只存图鉴图标。
+EQUIPMENT_SHEETS = {
+    "basic": EQUIPMENT_BASIC, "advanced": EQUIPMENT_ADVANCED,
+    "privileged": EQUIPMENT_PRIVILEGED, "emblem": EQUIPMENT_EMBLEM,
+}
+SPECIAL_ITEM_SAMPLES = {"财富宝钻": "s2_wealth_gem.png", "破解芯片": "s2_hacker_chip.png"}
+EQUIPMENT_NAMES = (*EQUIPMENT_BASIC, *EQUIPMENT_ADVANCED, *EQUIPMENT_PRIVILEGED, *EQUIPMENT_EMBLEM)
+OBSERVED_ITEMS = (*EQUIPMENT_NAMES, *SPECIAL_ITEM_SAMPLES)
+FINISHED_ART_NAMES = (*EQUIPMENT_ADVANCED, *EQUIPMENT_EMBLEM, *SPECIAL_ITEM_SAMPLES)
+EQUIPMENT_TEXT = re.compile("|".join(map(re.escape, sorted(OBSERVED_ITEMS, key=len, reverse=True))))
+
+
+@dataclass(frozen=True)
+class EquipmentArt:
+    icon: np.ndarray | None
+    standard: tuple[np.ndarray, ...]
+    detailed: tuple[np.ndarray, ...]
+    inventory: np.ndarray | None
+
+
+@lru_cache(maxsize=1)
+def equipment_art():
+    def samples(column, top):
+        tiles = (column[y:y + 40, :40] for y in range(top, top + 120, 40))
+        return tuple(tile for tile in tiles if tile.any())
+
+    result = {}
+    for category, names in EQUIPMENT_SHEETS.items():
+        sheet = template(f"screen/currency_wars/s2_equipment_{category}.png")
+        expected_height = 64 if category == "privileged" else 368
+        if sheet.shape[:2] != (expected_height, 64 * len(names)):
+            raise ValueError(f"货币战争装备图集尺寸与名称表不一致：{category}")
+        for index, name in enumerate(names):
+            column = sheet[:, index * 64:(index + 1) * 64]
+            inventory = column[304:368]
+            result[name] = EquipmentArt(column[:64], samples(column, 64), samples(column, 184),
+                                        inventory if inventory.any() else None)
+    for name, filename in SPECIAL_ITEM_SAMPLES.items():
+        image = template(f"screen/currency_wars/{filename}")
+        result[name] = EquipmentArt(None, (), tuple(image[y:y + 40] for y in (0, 40, 80)), None)
+    return result
+
+
+def _normalized_art(image):
+    sample = cv2.resize(image, (40, 40), interpolation=cv2.INTER_AREA).astype(np.float32)
+    sample -= sample.mean(axis=(0, 1))
+    norm = np.linalg.norm(sample)
+    return (sample / norm if norm else sample).ravel()
+
+
+def _inventory_art_views(art, scales):
+    for scale in scales:
+        image = cv2.resize(art, (scale, scale), interpolation=cv2.INTER_AREA)
+        start = (scale - 48) // 2
+        yield image[start:start + 48, start:start + 48]
+
+
+@lru_cache(maxsize=5)
+def _equipment_bank(source):
+    names, offsets, images = [], [], []
+    for name, art in equipment_art().items():
+        if source in ("privileged", "icon"):
+            if (name in EQUIPMENT_PRIVILEGED) != (source == "privileged") or art.icon is None:
+                continue
+            variants = (art.icon,)
+        elif source == "observed":
+            variants = (*art.standard, *art.detailed)
+        elif source == "inventory":
+            variants = tuple(_inventory_art_views(art.inventory, range(52, 73))) if art.inventory is not None else ()
+        else:
+            variants = art.standard
+        if variants:
+            names.append(name)
+            offsets.append(len(images))
+            images.extend(_normalized_art(image) for image in variants)
+    return tuple(names), offsets, np.stack(images)
+
+
+def _best_equipment(sample, source):
+    names, offsets, images = _equipment_bank(source)
+    scores = np.maximum.reduceat(np.einsum("ij,j->i", images, sample), offsets)
+    best = int(scores.argmax())
+    runner_up = np.partition(scores, -2)[-2]
+    return names[best], float(scores[best]), float(scores[best] - runner_up)
+
+
+def equipment_name(mark: np.ndarray, *, extended=False, detailed_art=False, privileged=False) -> str | None:
     if min(mark.shape[:2]) < 12 or mark.std(axis=(0, 1)).max() < 24:
         return None
-    atlas = template(S2_EQUIPMENT_ART_ATLAS if detailed_art else "screen/currency_wars/s2_equipment.png")
-    names = S2_EQUIPMENT_ART_NAMES if detailed_art else ITEMS
     sample = cv2.resize(mark, (40, 40), interpolation=cv2.INTER_AREA)
-    scores = []
-    for index, name in enumerate(names):
-        x = index * 40
-        score = max(cv2.matchTemplate(sample, atlas[y:y + 40, x:x + 40], cv2.TM_CCOEFF_NORMED).item()
-                    for y in range(0, atlas.shape[0], 40))
-        scores.append((score, name))
-    scores.sort(reverse=True)
-    if extended or a820:
+    vector = _normalized_art(sample)
+    observed = extended or detailed_art or privileged
+    sample_name, sample_score, margin = _best_equipment(vector, "observed" if observed else "standard")
+    if observed:
+        category = "privileged" if privileged else "icon"
+        name, confidence, separation = _best_equipment(vector, category)
+        if name in INDISTINGUISHABLE_EMBLEMS and confidence >= 0.85 and confidence >= sample_score - 0.01:
+            return None
+        if confidence >= 0.85 and separation >= 0.045 and confidence >= sample_score - 0.01:
+            return name
+        name, confidence, separation = _best_equipment(vector, "inventory")
+        # 中心裁切在入包动画中也能认出轮廓，只接受与稳定背包样本高度吻合的图案。
+        if confidence >= 0.95 and separation >= 0.10 and confidence >= sample_score:
+            if not privileged:
+                return name
+            return name + "·特权" if name + "·特权" in EQUIPMENT_PRIVILEGED else None
+    if privileged:
+        variant = sample_name + "·特权"
+        return variant if variant in EQUIPMENT_PRIVILEGED and sample_score >= 0.48 and margin >= 0.10 else None
+    if extended:
         # 背包与配方小图有留边，允许在固定图标格内少量缩放。
         def icon_score(patterns):
             return max(cv2.matchTemplate(sample, art, cv2.TM_CCOEFF_NORMED).max() for art in patterns)
@@ -321,7 +442,7 @@ def equipment_name(mark: np.ndarray, *, extended=False, a820=False, detailed_art
         matches = {name: icon_score(patterns) for name, patterns in icons}
         ranked = sorted(((score, name) for name, score in matches.items()), reverse=True)
         score, name = ranked[0]
-        if (score >= 0.75 and (scores[0][1] == name or score - scores[0][0] >= 0.12)
+        if (score >= 0.75 and (sample_name == name or score - sample_score >= 0.12)
                 and score - ranked[1][0] >= 0.08):
             return name
         # 放大裁切的中心图案只在原有扩展模板未确认时参与，并与两个图集的候选一起核对。
@@ -329,18 +450,22 @@ def equipment_name(mark: np.ndarray, *, extended=False, a820=False, detailed_art
             matches[name] = max(matches[name], icon_score(patterns))
         ranked = sorted(((score, name) for name, score in matches.items()), reverse=True)
         score, name = ranked[0]
-        if (score >= 0.82 and (scores[0][1] == name or score - scores[0][0] >= 0.12)
+        if (score >= 0.82 and (sample_name == name or score - sample_score >= 0.12)
                 and score - ranked[1][0] >= 0.12):
             return name
-    return scores[0][1] if scores[0][0] >= 0.48 and scores[0][0] - scores[1][0] >= 0.10 else None
+    if sample_score >= 0.48 and margin >= 0.10 and sample_name not in INDISTINGUISHABLE_EMBLEMS:
+        return sample_name
+    return None
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def scaled_equipment_templates(names, sizes):
-    atlas = template(S2_EQUIPMENT_ART_ATLAS)
-    return tuple((name, tuple(cv2.resize(atlas[row:row + 40, index * 40:(index + 1) * 40], (size, size))
-                              for row in range(0, atlas.shape[0], 40) for size in sizes))
-                 for name in names for index in (S2_EQUIPMENT_ART_NAMES.index(name),))
+    templates = []
+    for name in names:
+        art = equipment_art()[name]
+        images = (*art.detailed, art.icon) if art.icon is not None else art.detailed
+        templates.append((name, tuple(cv2.resize(image, (size, size)) for image in images for size in sizes)))
+    return tuple(templates)
 
 
 def scaled_equipment_name(tile, names, sizes, threshold, margin):
@@ -350,7 +475,8 @@ def scaled_equipment_name(tile, names, sizes, threshold, margin):
                    for art in arts)
         scores.append((best, name))
     scores.sort(reverse=True)
-    if scores and scores[0][0] >= threshold and (len(scores) == 1 or scores[0][0] - scores[1][0] >= margin):
+    if (scores and scores[0][1] not in INDISTINGUISHABLE_EMBLEMS and scores[0][0] >= threshold
+            and (len(scores) == 1 or scores[0][0] - scores[1][0] >= margin)):
         return scores[0][1]
     return None
 
@@ -1697,7 +1823,7 @@ class Frame:
         materials = []
         for dx in (-195, -90):
             tile = self.crop((x+dx-40, y-119, x+dx+40, y-39))
-            name = scaled_equipment_name(tile, S2_EQUIPMENT_ART_NAMES[:8], (34, 42, 50, 58, 66), 0.72, 0.08)
+            name = scaled_equipment_name(tile, EQUIPMENT_BASIC, (34, 42, 50, 58, 66), 0.72, 0.08)
             if not name:
                 return ()
             materials.append(name)
@@ -1843,7 +1969,7 @@ class Frame:
         # 玫红成装另验图标，避免把红色货币、货架或场景纹理当成装备。
         if magenta >= 2:
             tile = self.crop((x - 35, y - 35, x + 35, y + 35))
-            return scaled_equipment_name(tile, S2_EQUIPMENT_ART_NAMES[8:], (28, 32, 36, 40, 48, 56, 64), 0.86, 0.13) is not None
+            return scaled_equipment_name(tile, FINISHED_ART_NAMES, (28, 32, 36, 40, 48, 56, 64), 0.86, 0.13) is not None
         return False
 
     def _bag_symbol(self, point):
@@ -1865,7 +1991,7 @@ class Frame:
                 return "未唱名面具"
         if (icon_hash ^ 0xB8C2A2B2B8B8BC59).bit_count() <= 6:
             x, y = point
-            emblems = tuple(name for name in S2_EQUIPMENT_ART_NAMES if name.endswith("星徽"))
+            emblems = EQUIPMENT_EMBLEM
             tile = self.crop((x-35, y-35, x+35, y+35))
             if scaled_equipment_name(tile, emblems, (28, 32, 36, 40, 44, 48, 52, 56, 60, 64), 0.63, 0.08) == "击破星徽":
                 return "击破星徽"
@@ -1880,12 +2006,12 @@ class Frame:
                 name = self._bag_symbol((x, y))
             if name is None:
                 extra = equipment_name(mark, extended=True)
-                if (extra in (RED_DIAMOND, BLUE_DIAMOND, "天基轨道炮")
-                        or extra in S2_EQUIPMENT_ART_NAMES[8:] and self._finished_icon(x, y) == extra):
+                if (extra in (RED_DIAMOND, BLUE_DIAMOND, ROASTED_SWEET_POTATO, "天基轨道炮")
+                        or extra in FINISHED_ART_NAMES and self._finished_icon(x, y) == extra):
                     name = extra
             if name is None and not self.advanced_item_tile((x, y)):
                 tile = self.crop((x-35, y-35, x+35, y+35))
-                name = scaled_equipment_name(tile, S2_EQUIPMENT_ART_NAMES[:8], (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
+                name = scaled_equipment_name(tile, EQUIPMENT_BASIC, (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
             if name is None:
                 name = self._alternate_equipment_icon(x, y, self.alternate_equipment_art_names)
             if name is None and self.advanced_item_tile((x, y)):
@@ -1895,7 +2021,7 @@ class Frame:
 
     def _finished_icon(self, x: int, y: int) -> str | None:
         tile = self.crop((x-35, y-35, x+35, y+35))
-        name = scaled_equipment_name(tile, S2_EQUIPMENT_ART_NAMES, (28, 32, 36, 40, 48, 56, 64), 0.78, 0.10)
+        name = scaled_equipment_name(tile, (*EQUIPMENT_BASIC, *FINISHED_ART_NAMES), (28, 32, 36, 40, 48, 56, 64), 0.78, 0.10)
         if name is not None:
             return name
         mark = self.crop((x-24, y-24, x+24, y+24))
@@ -1908,7 +2034,7 @@ class Frame:
         tile = self.crop((x - 35, y - 35, x + 35, y + 35))
         if tile.std(axis=(0, 1)).max() < 24:
             return None
-        candidates = tuple(name for name in names if name in S2_EQUIPMENT_ART_NAMES)
+        candidates = tuple(name for name in names if name in OBSERVED_ITEMS)
         if name := scaled_equipment_name(tile, candidates, (32, 40, 48, 56, 64), 0.80, 0.12):
             return name
         extended = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), extended=True)
@@ -1938,15 +2064,29 @@ class Frame:
                     break
         return (*((point, self._equipment_icon(*point)) for point in positions), *expanded)
 
+    def _equipment_label_at(self, x, y) -> tuple[bool, str | None]:
+        """返回卡位是否有装备文字，以及可唯一确认的名称。"""
+        if not (self.s2_features or self.detailed_equipment_art):
+            return False, None
+        labels = self.texts((x - 37, y - 37, x + 37, y + 37))
+        names = {label.text for label in labels if label.text in OBSERVED_ITEMS
+                 or label.text.endswith("·特权") and base_equipment_name(label.text) in EQUIPMENT_ADVANCED}
+        badge = any(label.text in ("特权", "·特权") for label in labels)
+        if names:
+            if badge:
+                names = {base_equipment_name(name) + "·特权" for name in names
+                         if base_equipment_name(name) in EQUIPMENT_ADVANCED}
+            return True, names.pop() if len(names) == 1 else None
+        if badge:
+            return True, equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), privileged=True)
+        return False, None
+
     def _equipment_icon(self, x, y) -> str | None:
-        if self.detailed_equipment_art:
+        labeled, name = self._equipment_label_at(x, y)
+        if labeled:
+            return name
+        if self.detailed_equipment_art or self.s2_features and self.inventory_item_mark((x, y)) is not None:
             return self._detailed_equipment_icon(x, y)
-        if self.s2_features:
-            privileged = self.texts((x - 37, y - 37, x + 37, y + 37))
-            names = {label.text for label in privileged if label.text.endswith("·特权")
-                     and base_equipment_name(label.text) in _S2_RECIPE_RESULTS.values()}
-            if len(names) == 1:
-                return names.pop()
         name = equipment_name(self.crop((x - 24, y - 24, x + 24, y + 24)), extended=self.s2_features)
         if name is not None or not self.s2_features:
             return name
@@ -2081,12 +2221,14 @@ class Frame:
         row = 656 if y < 795 else 845
         icon = self.crop((column - 24, row - 24, column + 24, row + 24))
         recognition = dict(detailed_art=True) if self.detailed_equipment_art else dict(extended=self.s2_features)
-        name = equipment_name(icon, **recognition)
+        labeled, name = self._equipment_label_at(column, row)
+        if not labeled:
+            name = equipment_name(icon, **recognition)
         ingredients = ()
         if button.text == "合成":
             ingredients = tuple(equipment_name(self.crop((column + 48, row + dy - 11,
                                                            column + 70, row + dy + 11)), **recognition) for dy in (-19, 18))
-            if name is None and all(ingredients):
+            if not labeled and name is None and all(ingredients):
                 recipes = self.equipment_option_recipes
                 if recipes is None:
                     recipes = _S2_RECIPE_RESULTS if self.s2_features else RECIPES
@@ -2102,6 +2244,10 @@ class Frame:
                 continue
             if not self.detailed_equipment_art:
                 names.append(self._equipment_icon(x, 817))
+                continue
+            labeled, name = self._equipment_label_at(x, 817)
+            if labeled:
+                names.append(name)
                 continue
             name = equipment_name(self.crop((x - 24, 793, x + 24, 841)), detailed_art=True)
             candidates = self.equipped_name_candidates
@@ -2256,7 +2402,7 @@ class Frame:
                          "查看详情", area=(label.point[0] - 95, 354, label.point[0] + 95, 410)))
 
     def s2_consumable_reward_cards(self) -> tuple[Label, ...]:
-        names = {*S2_EQUIPMENT_ART_NAMES, *EXTRA_EQUIPMENT, *_S2_RECIPE_RESULTS.values()}
+        names = set(OBSERVED_ITEMS)
         names.update(base_equipment_name(card.text) for card in self.item_cards())
         return tuple(label for label in self.texts(ITEM_CARD_NAMES) if base_equipment_name(label.text) in names)
 
@@ -2514,7 +2660,7 @@ class Frame:
             return cache[key]
         tile = self.crop((x - 141, 605, x + 141, 820))
         found = False
-        names = S2_EQUIPMENT_ART_NAMES[:8]
+        names = EQUIPMENT_BASIC
         if name in names and tile.std() > 16:
             templates = dict(scaled_equipment_templates(names, (32, 40, 48, 56, 64)))
             for index, art in enumerate(templates[name]):
@@ -2536,10 +2682,10 @@ class Frame:
         names = known_names or names
         equipment = []
         for label in sorted(labels, key=lambda item: (item.point[1], item.point[0])):
-            if label.text in S2_EQUIPMENT_ART_NAMES:
+            if label.text in OBSERVED_ITEMS:
                 equipment.append(label.text)
             elif label.point[1] >= 595:
-                equipment.extend(name for name in S2_EQUIPMENT_ART_NAMES if name in label.text)
+                equipment.extend(EQUIPMENT_TEXT.findall(label.text))
         if not equipment:
             equipment = [label.text for label in self.texts((x - 137, 674, x + 137, 724))
                          if re.fullmatch(EMPLOYEE_NAME, label.text) and label.text not in names]

@@ -493,9 +493,7 @@ def test_front_one_can_fill_a_missing_role_and_same_row_parking_keeps_an_existin
 @pytest.mark.parametrize("scale", (64, 68, 72))
 @pytest.mark.parametrize("name", ("碎星斩舰刀", "闪光手榴弹", "很硬的甲"))
 def test_s2_crafted_products_are_recognized_in_scaled_inventory_and_detail_crops(scale, name):
-    atlas = ui.template("screen/currency_wars/s2_extra_equipment.png")
-    index = ui.EXTRA_EQUIPMENT.index(name)
-    icon = cv2.resize(atlas[:, index * 64:(index + 1) * 64], (scale, scale), interpolation=cv2.INTER_AREA)
+    icon = cv2.resize(ui.equipment_art()[name].inventory, (scale, scale), interpolation=cv2.INTER_AREA)
     start = (scale - 48) // 2
     assert ui.equipment_name(icon[start:start + 48, start:start + 48], extended=True) == name
     image = Image.new("RGB", (1920, 1080))
