@@ -42,8 +42,6 @@ A820_RECIPES = {frozenset(parts): name for parts, name in S2_RECIPES.items()} | 
     (RED_DIAMOND, "幸运星"): "小小巨人星徽",
     (BLUE_DIAMOND, "折叠小刀"): "连击星徽",
 }.items()}
-EXTRA_EQUIPMENT = tuple(sorted((set(A820_RECIPES.values()) - {*ITEMS, DREAM_EMBLEM, "永动机", "冷笑话引擎"})
-                               | {*A820_EMBLEMS, "治疗星徽"}))
 A820_CORE_GEAR = ("火力风暴潮", "反螺旋舞步")
 A820_CORE_RECIPES = {item: Counter(parts) for parts, item in A820_RECIPES.items() if item in A820_CORE_GEAR}
 A820_GUIDE_LOADOUT = (

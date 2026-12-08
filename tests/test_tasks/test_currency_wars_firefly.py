@@ -1866,7 +1866,7 @@ def test_shared_visible_inventory_reads_expanded_columns_once(monkeypatch):
     usable = {(1844, 248): "轮滑鞋", (1766, 248): "和平手枪", (1688, 248): "光能电池"}
     monkeypatch.setattr(frame, "inventory_items", lambda: ((1844, 248),))
     monkeypatch.setattr(frame, "_inventory_column", lambda x: ((x, 248),) if x != 1610 else ())
-    monkeypatch.setattr(frame, "_equipment_icon", lambda x, y: usable.get((x, y)))
+    monkeypatch.setattr(frame, "equipment_icon", lambda x, y: usable.get((x, y)))
     monkeypatch.setattr(frame, "inventory_equipment", Mock(side_effect=AssertionError("重复扫描背包列")))
     assert frame.visible_inventory_equipment() == tuple(usable.items())
 
@@ -2124,9 +2124,8 @@ def test_firefly_injector_goes_to_an_ally_targeting_support():
 
 
 def test_gear_emblems_are_identifiable_and_do_not_fill_the_firefly_damage_slot():
-    atlas = ui.template(ui.S2_EQUIPMENT_ART_ATLAS)
-    x = ui.S2_EQUIPMENT_ART_NAMES.index("追击星徽") * 40
-    assert ui.equipment_name(atlas[:40, x:x + 40], detailed_art=True) == "追击星徽"
+    icon = ui.equipment_art()["追击星徽"][1]
+    assert ui.equipment_name(icon, detailed_art=True) == "追击星徽"
     assert not policy.RUNNER._spare_finished_item(None, None, "追击星徽")
     assert policy.RUNNER._spare_finished_item(None, None, "杀红眼")
 
@@ -3991,7 +3990,7 @@ def test_privileged_perpetual_motion_reaches_a_deployed_ultimate_user():
     image = CANVAS.copy()
     with Image.open(tile) as crop:
         image.paste(crop, (1844 - 35, 402 - 35))
-    assert Frame(image, ())._equipment_icon(1844, 402) == "永动机"
+    assert Frame(image, ()).equipment_icon(1844, 402) == "永动机"
     dahlia = slot("back", 0, replace(CORE, name="大丽花"))
     sparkle = slot("front", 1, replace(CORE, name="花火"))
     fugue = slot("back", 1, replace(CORE, name="忘归人"))
@@ -4027,8 +4026,8 @@ def test_live_kinetic_sword_is_recognized_in_advanced_inventory():
     with Image.open(tile) as crop:
         image.paste(crop, (1844 - 35, 248 - 35))
     frame = Frame(image, ())
-    assert frame._equipment_icon(1844, 248) == "动能激发剑"
-    assert frame._equipment_icon(1844, 325) is None
+    assert frame.equipment_icon(1844, 248) == "动能激发剑"
+    assert frame.equipment_icon(1844, 325) is None
 
 
 def test_supply_beheading_operation_fits_snow_before_the_next_elite():
@@ -4036,7 +4035,7 @@ def test_supply_beheading_operation_fits_snow_before_the_next_elite():
     with Image.open(Path(__file__).with_name("fixtures") / "firefly_bag_beheading_operation.png") as icon:
         image.paste(icon, (1844 - 35, 325 - 35))
     frame = Frame(image, ())
-    assert frame._equipment_icon(1844, 325) == "斩首行动"
+    assert frame.equipment_icon(1844, 325) == "斩首行动"
     snow = slot("front", 1, replace(CORE, name="雪衣", stars=1, equipment=1))
     team = board(snow, stage="3-4", used=1, capacity=1, lineup=policy.LINEUP, firefly_full_set=True)
     assert policy.xueyi_handoff_items(team, snow, ("杀红眼",), ("斩首行动", "火力风暴潮")) == ("火力风暴潮", "斩首行动")
@@ -4053,7 +4052,7 @@ def test_magenta_bag_item_is_a_finished_rifle_only_with_its_icon():
     ImageDraw.Draw(image).rectangle((1820, 224, 1868, 272), fill=(74, 40, 64))
     other = Frame(image, ())
     assert not other.advanced_item_tile((1844, 248))
-    assert other._equipment_icon(1844, 248) is None
+    assert other.equipment_icon(1844, 248) is None
 
 
 def test_live_second_row_pistol_is_a_named_basic_material():
@@ -4064,5 +4063,5 @@ def test_live_second_row_pistol_is_a_named_basic_material():
     with Image.open(tile) as crop:
         image.paste(crop, (1844 - 35, 325 - 35))
     frame = Frame(image, ())
-    assert frame._equipment_icon(1844, 325) == "和平手枪"
-    assert frame._equipment_icon(1844, 402) is None
+    assert frame.equipment_icon(1844, 325) == "和平手枪"
+    assert frame.equipment_icon(1844, 402) is None

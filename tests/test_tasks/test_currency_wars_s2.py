@@ -28,22 +28,122 @@ from utils.pause import RunStopRequested
 CANVAS = Image.new("RGB", (1920, 1080), (35, 30, 74))
 
 
-@pytest.mark.parametrize("scale", (52, 54, 56, 58, 60, 62, 64, 68, 72))
+@pytest.mark.parametrize("scale", (52, 54, 55, 56, 58, 60, 62, 64, 67, 68, 72))
 def test_s2_extra_atlas_icons_stay_distinct_in_inventory_crops(scale):
-    atlas = ui.template("screen/currency_wars/s2_extra_equipment.png")
-    for index, name in enumerate(ui.EXTRA_EQUIPMENT):
-        art = atlas[:, index * 64:(index + 1) * 64]
+    samples = ui.inventory_art()
+    assert len(samples) == 19
+    for name, art in samples.items():
         icon = cv2.resize(art, (scale, scale), interpolation=cv2.INTER_AREA)
         start = (scale - 48) // 2
-        assert ui.equipment_name(icon[start:start + 48, start:start + 48], a820=True) == name
+        assert ui.equipment_name(icon[start:start + 48, start:start + 48], extended=True) == name
+        image = CANVAS.copy()
+        image.paste(Image.fromarray(icon), (1844 - scale // 2, 248 - scale // 2))
+        for frame_type in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
+            frame = frame_type(image, ())
+            frame.s2_features = frame_type is Frame
+            assert frame.equipment_icon(1844, 248) == name
 
 
 def test_s2_inventory_templates_keep_the_standard_equipment_atlas_distinct():
-    atlas = ui.template("screen/currency_wars/s2_equipment.png")
-    for index, name in enumerate(ui.ITEMS):
-        for row in range(0, atlas.shape[0], 40):
-            icon = atlas[row:row + 40, index * 40:(index + 1) * 40]
-            assert ui.equipment_name(icon) == ui.equipment_name(icon, a820=True) == name
+    assert len(set(ui.EQUIPMENT_NAMES)) == 120
+    assert len(ui.EQUIPMENT_PRIVILEGED) == 36
+    assert "财富宝钻" in ui.EQUIPMENT_NAMES
+    for name in ui.EQUIPMENT_NAMES:
+        tiles = ui.equipment_art()[name]
+        assert len(tiles) == 3
+        for tile in tiles:
+            assert tile.shape == (40, 40, 3) and tile.any()
+            result = ui.equipment_name(tile, extended=name == "财富宝钻", privileged=name in ui.EQUIPMENT_PRIVILEGED)
+            assert result == (None if name in ui.INDISTINGUISHABLE_EMBLEMS else name)
+
+
+def test_live_inventory_column_names_and_empty_backgrounds():
+    image = CANVAS.copy()
+    with Image.open(Path(__file__).with_name("fixtures") / "currency_wars_inventory_column.png") as strip:
+        image.paste(strip, (1804, 208))
+    frame = Frame(image, ())
+    frame.s2_features = True
+    names = [frame.equipment_icon(1844, 248 + 77 * row) for row in range(6)]
+    assert names == ["轮滑鞋", "以太钻头", "武器大师", "生命之环", None, None]
+
+
+@pytest.mark.parametrize("names", (ui.EQUIPMENT_BASIC, ui.EQUIPMENT_ADVANCED, ui.EQUIPMENT_EMBLEM,
+                                   ui.EQUIPMENT_PRIVILEGED, ("财富宝钻",)))
+def test_catalog_equipment_in_both_strategy_frames(names):
+    frames = (ui.Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame)
+    for name in names:
+        art = ui.equipment_art()[name][0]
+        point = (1844, 248)
+        image = CANVAS.copy()
+        image.paste(Image.fromarray(cv2.resize(art, (48, 48), interpolation=cv2.INTER_AREA)), (1820, 224))
+        privileged = name in ui.EQUIPMENT_PRIVILEGED
+        labels = (ui.Label("特权", point),) if privileged else ()
+        for frame_type in frames:
+            frame = frame_type(image, labels)
+            frame.s2_features = frame_type is ui.Frame
+            if name in ("护盾星徽", "守护星徽"):
+                assert frame.equipment_icon(*point) is None
+                frame.labels = (Label(name, point),)
+            assert frame.equipment_icon(*point) == name
+            if privileged:
+                unlabeled = frame_type(image, ())
+                unlabeled.s2_features = frame_type is ui.Frame
+                assert unlabeled.equipment_icon(*point) == name
+
+
+@pytest.mark.parametrize("name", ("以牙还牙甲", "步步生花", "电光履", "自适应外骨骼"))
+def test_s2_retired_privileges_keep_only_the_ordinary_item(name):
+    assert name in ui.EQUIPMENT_NAMES and name + "·特权" not in ui.OBSERVED_ITEMS
+    point = (1844, 248)
+    label = Label(name, point)
+    assert ui.reward_equipment_label(label, "特权武装箱") == label
+    frame = Frame(CANVAS, (label, Label("特权", point)))
+    frame.s2_features = True
+    assert frame.equipment_icon(*point) is None
+    frame.labels = (Label(name + "·特权", point),)
+    assert frame.equipment_icon(*point) is None
+    card = Label(name, (700, 315))
+    frame.labels = (card, Label("查看详情", (700, 380)),
+                    Label(name + "·特权", (960, 315)), Label("查看详情", (960, 380)))
+    assert frame.item_cards() == frame.s2_consumable_reward_cards() == (card,)
+
+
+@pytest.mark.parametrize(("size", "point"), ((68, (1646, 817)), (70, (1844, 248))))
+def test_visible_v_confirms_privilege_at_live_slot_size(size, point):
+    name = "光速螺旋桨"
+    for expected in (name, name + "·特权"):
+        art = ui.equipment_art()[expected][0]
+        icon = Image.fromarray(cv2.resize(art, (size, size)))
+        image = CANVAS.copy()
+        image.paste(icon, (point[0] - size // 2, point[1] - size // 2))
+        frame = Frame(image, ())
+        frame.s2_features = True
+        if point[1] == 817:
+            assert frame.equipped_names() == (expected,)
+        else:
+            assert frame.equipment_icon(*point) == expected
+        frame.labels = (Label(name, point),)
+        assert frame.equipment_icon(*point) == expected
+
+
+def test_same_slot_equipment_text_disambiguates_identical_art_and_conflicts():
+    point = (1844, 248)
+    neighbor = (1844, 325)
+    frame = Frame(CANVAS, (Label("守护星徽", point), Label("特权", neighbor)))
+    frame.s2_features = True
+    assert frame.equipment_icon(*point) == "守护星徽"
+    assert frame.equipment_icon(*neighbor) is None
+    frame.labels = (Label("碎星斩舰刀", point), Label("特权", point))
+    assert frame.equipment_icon(*point) == "碎星斩舰刀·特权"
+    frame.labels += (Label("光能盾牌", point),)
+    assert frame.equipment_icon(*point) is None
+
+
+@pytest.mark.parametrize("title", ("特权武装箱", "阿哈·特权武装箱", model.PRIVILEGE_CARD, "进阶武装箱"))
+def test_equipment_reward_uses_the_visible_box_type(title):
+    card = Label("碎星斩舰刀", (906, 316), 0.9)
+    expected = card.text if title == "进阶武装箱" else "碎星斩舰刀·特权"
+    assert ui.reward_equipment_label(card, title) == replace(card, text=expected)
 
 
 @pytest.mark.parametrize(("name", "filename"), (
@@ -60,15 +160,28 @@ def test_live_s2_equipment_crops_keep_their_names(name, filename):
     assert frame.equipped_names() == (name,)
 
 
-@pytest.mark.parametrize("offset", ((-2, 0), (2, 0), (0, -2), (0, 2)))
-def test_s2_equipment_icon_checks_pure_axis_offsets(monkeypatch, offset):
-    frame = page(Page.BOARD, s2_features=True)
+@pytest.mark.parametrize("offset", ((-2, 0), (2, 0), (0, -2), (0, 2), (0, -8), (0, 8)))
+def test_equipment_icon_checks_pure_axis_offsets(offset):
+    image = CANVAS.copy()
     x, y = 1646, 817
     dx, dy = offset
-    wanted = x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24
-    monkeypatch.setattr(frame, "crop", lambda area: area)
-    monkeypatch.setattr(ui, "equipment_name", lambda area, *, extended: "闪光手榴弹" if area == wanted else None)
-    assert frame._equipment_icon(x, y) == "闪光手榴弹"
+    image.paste(Image.fromarray(cv2.resize(ui.equipment_art()["流星飞翼"][0], (48, 48))),
+                (x + dx - 24, y + dy - 24))
+    assert Frame(image, ()).equipment_icon(x, y) == "流星飞翼"
+
+
+@pytest.mark.parametrize("strategy", tuple(registry.catalog()))
+def test_each_strategy_reads_both_live_worn_propellers(strategy, monkeypatch):
+    image = CANVAS.copy()
+    with Image.open(Path(__file__).with_name("fixtures") / "currency_wars_worn_propellers.png") as pair:
+        image.paste(pair.crop((0, 0, 72, 72)), (1646 - 36, 781))
+        image.paste(pair.crop((72, 0, 144, 72)), (1819 - 36, 781))
+    runner = registry.load_strategy(strategy).RUNNER()
+    runner.configured_strategy = strategy
+    runner._set_strategy_for_mode("normal")
+    observation = task.io.Observation(image, (), 0, 0)
+    monkeypatch.setattr(task.io.CurrencyWarsIO, "read_screen", staticmethod(lambda: observation))
+    assert runner._capture().equipped_names() == ("光速螺旋桨", "光速螺旋桨")
 
 
 def test_herta_lower_craft_prompt_is_detected_without_the_stage_number():
@@ -90,7 +203,7 @@ def test_herta_inventory_uses_the_visible_left_icon_when_one_frame_edge_is_occlu
     monkeypatch.setattr(frame, "inventory_items", lambda: right)
     monkeypatch.setattr(frame, "_inventory_cell", lambda *_: False)
     monkeypatch.setattr(frame, "_inventory_cell_edges", lambda x, y: (0, 0.8) if y == 248 else (0, 0))
-    monkeypatch.setattr(frame, "_equipment_icon", lambda x, y: {(1767, 248): "星航履"}.get((x, y)))
+    monkeypatch.setattr(frame, "equipment_icon", lambda x, y: {(1767, 248): "星航履"}.get((x, y)))
     assert frame.inventory_equipment() == (*((point, None) for point in right), ((1767, 248), "星航履"))
 
 
@@ -277,7 +390,7 @@ def test_herta_live_perpetual_motion_prompt_dispatches_a_click(monkeypatch, worl
         def unreadable_icon(*_):
             pytest.fail("取消合成前不应读取装备图标")
 
-        monkeypatch.setattr(shown, "_equipment_icon", unreadable_icon)
+        monkeypatch.setattr(shown, "equipment_icon", unreadable_icon)
     else:
         _, _, recipe = shown.inventory_craft_prompt
         assert recipe.ingredients == (battery, battery)
