@@ -106,6 +106,7 @@ AUTO_RETRY_SECONDS = 12
 MAX_PREPARATION_FALLBACKS = 3
 MAX_PAGE_FAILURES = 6
 MAX_MATCH_RESTARTS = 2
+MAX_AUTONOMOUS_STEPS = 128
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
 DEFAULT_HALO_REFRESHES = 2
@@ -6845,8 +6846,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._check_budget()
         stage = stage or frame.stage or self.last_result_stage or "1-1"
         self.autonomous_steps[stage] += 1
-        if self.autonomous_steps[stage] > 64:
-            raise CurrencyWarsPageBlocked(frame, f"{stage} 自主策略达到 64 步操作上限")
+        if self.autonomous_steps[stage] > MAX_AUTONOMOUS_STEPS:
+            raise CurrencyWarsPageBlocked(frame, f"{stage} 自主策略达到 {MAX_AUTONOMOUS_STEPS} 步操作上限")
         return stage
 
     def _autonomous_deferred(self, stage):
@@ -6919,10 +6920,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return self._prepare(frame)
 
         while frame.page == Page.BOARD and frame.stage == stage:
-            if self.autonomous_steps[stage] >= 64:
+            if self.autonomous_steps[stage] >= MAX_AUTONOMOUS_STEPS:
                 if self.held_deployment is not None:
                     raise CurrencyWarsPageBlocked(frame, f"{stage} 达到备战上限，仍有暂存角色待核对")
-                log.warning(f"{stage} 自主备战达到 64 步上限，核对当前阵容后推进")
+                log.warning(f"{stage} 自主备战达到 {MAX_AUTONOMOUS_STEPS} 步上限，核对当前阵容后推进")
                 return self._advance_autonomous_board(frame)
             if self.deployment_stage != stage:
                 self.deployment_stage, self.deployment_moves, self.held_deployment = stage, (), None
@@ -6982,7 +6983,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if isinstance(action, cw.MoveUnitAction) and action.hold_step:
                 # 暂存到备战席的交接还可能需要一次立即补位。
                 remaining_steps = 1 + len(action.remaining) + int(action.target.zone == "bench")
-                if self.autonomous_steps[stage] + remaining_steps > 64:
+                if self.autonomous_steps[stage] + remaining_steps > MAX_AUTONOMOUS_STEPS:
                     log.warning(f"{stage} 备战剩余步数不足以完成换阵，保留当前站位")
                     if board.front_count:
                         self.deferred_operations.add((stage, "部署"))
@@ -7237,7 +7238,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         frame = self._settle_shop(frame)
         unavailable_columns = self.autonomous_shop_unavailable.setdefault(stage, set())
         while frame.page == Page.SHOP and frame.stage in (None, stage):
-            if self.autonomous_steps[stage] >= 63:
+            if self.autonomous_steps[stage] >= MAX_AUTONOMOUS_STEPS - 1:
                 self.deferred_operations.add((stage, "商店"))
                 return self._close_shop(frame)
             refreshes = self.stage_refreshes.get(stage, 0)
@@ -7415,7 +7416,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             key = self._autonomous_sync_key(stage, slot)
             if sync_slot is None and key in self.autonomous_equip_failed:
                 continue
-            if self.autonomous_steps[stage] >= 63:
+            if self.autonomous_steps[stage] >= MAX_AUTONOMOUS_STEPS - 1:
                 return frame
             self._autonomous_step(frame, stage)
             gear = None
@@ -7444,7 +7445,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return frame
 
         inferred_item = None
-        while self.autonomous_steps[stage] < 63:
+        while self.autonomous_steps[stage] < MAX_AUTONOMOUS_STEPS - 1:
             layout = frame.inventory_equipment()
             inventory = tuple(name for _, name in layout if name)
             pending = inferred_item if inferred_item and inferred_item[1] == layout else None
