@@ -11,7 +11,7 @@ from PIL import Image
 from utils import paths
 from module.logger import log
 from tasks.weekly.currency_wars_io import CurrencyWarsIO
-from tasks.weekly.currency_wars_s2_catalog import resolve_environment
+from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import (
     FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
@@ -20,7 +20,7 @@ from tasks.weekly.currency_wars_driver import (
 )
 from tasks.weekly.currency_wars_strategies._equipment import (
     BLUE_DIAMOND, DREAM_EMBLEM, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
-    A820_RECIPES, Equipment, ITEMS, RECIPES,
+    A820_RECIPES, Equipment, ITEMS,
 )
 from tasks.weekly.currency_wars_driver import (
     A820_COSTS, A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, S2_SUPPLY_COSTS, Offer, Point, Slot,
@@ -501,10 +501,8 @@ def scaled_equipment_name(tile, names, sizes, threshold, margin):
 
 class Frame:
     a820 = False
-    s2_features = False
     synthesis_preview_on_board = False
     recognize_reward_cleanup = True
-    recognize_fortune_reward = False
     encounter_icons_only = False
     equipment_option_recipes = None
 
@@ -790,12 +788,11 @@ class Frame:
 
     @cached_property
     def choice(self) -> str | None:
-        if self.s2_features and (label := self.find(*S2_REWARD_TOOLS, area=EQUIPMENT_REWARD_TITLE)):
+        if label := self.find(*S2_REWARD_TOOLS, area=EQUIPMENT_REWARD_TITLE):
             if self.has("请选择1个", "请选择一个", area=ITEM_SELECTION) or self.s2_consumable_reward_cards():
                 return label.text
-        reward_titles = (EQUIPMENT_REWARD, FORTUNE_REWARD) if self.recognize_fortune_reward else (EQUIPMENT_REWARD,)
-        label = self.find(*reward_titles, area=EQUIPMENT_REWARD_TITLE) or self.find(*CHOICES, area=CHOICE_TITLE)
-        if (label and (label.text in ("武装箱", "阿哈", FORTUNE_REWARD, EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
+        label = self.find(EQUIPMENT_REWARD, area=EQUIPMENT_REWARD_TITLE) or self.find(*CHOICES, area=CHOICE_TITLE)
+        if (label and (label.text in ("武装箱", "阿哈", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
                        or label.text.startswith("阿哈·"))
                 and not self.has("请选择1个", "请选择一个", area=ITEM_SELECTION)
                 and not self.has("查看详情", area=ITEM_CARD_DETAILS)):
@@ -973,7 +970,7 @@ class Frame:
                 and (self.has("选择奇美拉", area=GARDEN_SUBTITLE, contains=True)
                      or self.has("确认选择", area=BOARD_EFFECT_CONFIRM))):
             return Page.GARDEN
-        if self.s2_features and not self.synthesis_preview_on_board and self.collapsed_preparation is not None:
+        if not self.synthesis_preview_on_board and self.collapsed_preparation is not None:
             return Page.PREP_COLLAPSED
         if self.has("请选择一个骇入效果", area=EMPLOYEE_EVENT_SUBTITLE) or (
                 self.has("我来当", area=EMPLOYEE_EVENT_TITLE, contains=True)
@@ -1026,7 +1023,7 @@ class Frame:
                 and self.has("推荐装备", area=(946, 552, 1125, 637))):
             return Page.EQUIPMENT
         preparing = self.find("备战阶段", area=BOARD_STAGE)
-        separate_craft_page = self.s2_features and not self.synthesis_preview_on_board
+        separate_craft_page = not self.synthesis_preview_on_board
         if (separate_craft_page and (not preparing or not self.stage)
                 and (preparing or self.find("商店", area=BOARD_SHOP) and self.board_advance and self._board_rows_visible())
                 and not self.shop_open and self.inventory_craft_buttons):
@@ -1488,7 +1485,7 @@ class Frame:
                     beam = (pb > 174) & (pr - pg > 18) & (pb - pg > 35)
                     if rim.sum() >= 5 and core.sum() >= 17 and beam.sum() >= 8:
                         return 2
-        if self.s2_features and not self.a820:
+        if not self.a820:
             # 遮挡复核也没有找到第二颗星时，偏离中心的单颗亮点不足以确认一星。
             groups = [stars for stars in groups if len(stars) > 1 or abs(stars[0][0] - radius) <= 9]
         if len(groups) == 1:
@@ -1910,7 +1907,7 @@ class Frame:
 
     @cached_property
     def s2_consumables(self) -> tuple[Consumable, ...]:
-        if not self.s2_features or self.page != Page.BOARD:
+        if self.page != Page.BOARD:
             return ()
         tools = [Consumable(name, point, charges) for name, _, point, charges in self.employee_projectors]
         recognized = {tool.name for tool in tools}
@@ -1930,7 +1927,7 @@ class Frame:
 
     @cached_property
     def privilege_card_unlocated(self) -> bool:
-        return (self.s2_features and self.page == Page.BOARD
+        return (self.page == Page.BOARD
                 and not any(tool.name == PRIVILEGE_CARD for tool in self.s2_consumables)
                 and self.has(PRIVILEGE_CARD, area=(1465, 106, 1918, 710)))
 
@@ -2271,7 +2268,7 @@ class Frame:
                     if self.a820:
                         recipes = A820_RECIPES
                     else:
-                        recipes = _S2_RECIPE_RESULTS | _S2_EMBLEM_RESULTS if self.s2_features else RECIPES
+                        recipes = _S2_RECIPE_RESULTS | _S2_EMBLEM_RESULTS
                 name = recipes.get(frozenset(ingredients))
         return Equipment(name, ingredients, (column, row))
 
@@ -2362,9 +2359,10 @@ class Frame:
         if not title or title.text in controls or title.point[1] >= bottom:
             return None
         if self.choice == "投资环境":
-            if self.a820 and title.text in A820_ENVIRONMENT_SCORES:
-                return title
-            if self.s2_features and not self.a820 and resolve_environment(title.text):
+            if self.a820:
+                if title.text in A820_ENVIRONMENT_SCORES:
+                    return title
+            elif resolve_environment(title.text):
                 return title
         if any(label.point[1] >= title.point[1] + 24 for label in texts):
             return title
@@ -2739,8 +2737,7 @@ class Frame:
             name = names[0] if len(names) == 1 else ""
             if not name and not equipment:
                 continue
-            if self.s2_features:
-                name = _employee_name(name)
+            name = _employee_name(name)
             role = self.crop((x + 94, 304, x + 117, 326))
             front = bool((role.min(axis=2) > 210).sum() >= 70)
             cards.append((Label(name, (x, 566)), "、".join(equipment), front))
@@ -2834,7 +2831,7 @@ class Frame:
     def halo_effect(self, *, max_difficulty=0, allow_support=False, allowed=(0, 1), preferred=(),
                     effect_priority=None):
         ranked = []
-        plus = r"\s*[+＋]\s*" if self.s2_features else r"\+"
+        plus = r"\s*[+＋]\s*"
         for index, title, text in self.halo_options(allowed):
             if any(risk in text for risk in HALO_RISKS):
                 continue
@@ -2867,7 +2864,7 @@ class Frame:
 
     def halo_fallbacks(self) -> tuple[Label, ...]:
         cards = []
-        plus = r"\s*[+＋]\s*" if self.s2_features else r"\+"
+        plus = r"\s*[+＋]\s*"
         for index, (lines, point) in enumerate(zip(self.halo_effect_texts(), HALO_OPTION_POINTS)):
             text = "".join(lines)
             disruptive = any(risk in text for risk in HALO_RISKS)

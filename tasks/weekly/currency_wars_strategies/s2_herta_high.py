@@ -8,7 +8,7 @@ from itertools import count
 import re
 from typing import NamedTuple, TypeVar
 
-from tasks.weekly.currency_wars_s2_catalog import (
+from tasks.weekly.currency_wars_s2_card_catalog import (
     S2_HALOS, resolve_environment, resolve_investment, resolve_halo,
 )
 from tasks.weekly.currency_wars_strategies._workflow import AUTONOMOUS_DIALOGS, StrategyRunner
@@ -2350,12 +2350,6 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "乱成一锅粥": -1,
     "乱成一锅粥+": -1,
     "扩张的代价": -1,
-    "狸财经狸": 0,
-    "龙虎兄弟狸": 0,
-    "狸狸的早晨": 0,
-    "大变活狸": 0,
-    "狸职手续": 0,
-    "双手狸开键盘！": 0,
 }
 HERTA_HALO_SCORES: dict[str, int] = dict.fromkeys(S2_HALOS, 0)
 

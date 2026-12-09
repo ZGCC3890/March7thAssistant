@@ -1908,12 +1908,12 @@ def test_shop_and_character_detail_use_the_same_blade_name(monkeypatch, reading)
 
 
 def test_fortune_reward_uses_the_supported_popup_layout():
-    def center(area):
-        return ((area[0] + area[2]) // 2, (area[1] + area[3]) // 2)
-
-    entries = labels(("好运令牌", *center(ui.EQUIPMENT_REWARD_TITLE)), ("请选择1个", *center(ui.ITEM_SELECTION)))
-    assert Frame(CANVAS, entries).choice == ui.FORTUNE_REWARD
-    assert ui.Frame(CANVAS, entries).choice is None
+    for frame_type in (ui.Frame, Frame):
+        title = labels((ui.FORTUNE_REWARD, 960, 43))
+        assert frame_type(CANVAS, title).choice is None
+        assert frame_type(CANVAS, title + labels(("查看详情", 960, 380))).choice is None
+        for evidence in (("请选择1个", 960, 95), ("请选择一个", 960, 95), ("永动机", 960, 315)):
+            assert frame_type(CANVAS, title + labels(evidence)).choice == ui.FORTUNE_REWARD
 
 
 @pytest.mark.parametrize("buttons, expected", [(None, Page.UNKNOWN), (((1706, 711), (1821, 711)), Page.BOARD)])
@@ -4009,7 +4009,6 @@ def test_firefly_two_stars_survive_the_moving_purple_beam(frame_type):
             image.paste(strip.crop((0, y, 78, y+33)), (706, 423))
             fly = policy.Slot("front", 0, (745, 405), True)
             frame = frame_type(image, ())
-            frame.s2_features = frame_type is ui.Frame
             assert frame.card_stars(fly, separate_glow=True) == 2
 
 

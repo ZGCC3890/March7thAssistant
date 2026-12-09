@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 
 from tasks.weekly.currency_wars_strategies import _workflow as runtime
 from tasks.weekly import currency_wars_driver as cw
-from tasks.weekly import currency_wars_s2_catalog as s2_catalog
+from tasks.weekly import currency_wars_s2_card_catalog as s2_catalog
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars_io import CurrencyWarsActionUnready
 from tasks.weekly.currency_wars_strategies._workflow import CurrencyWarsPageBlocked
@@ -114,7 +114,7 @@ def test_herta_strategy_keeps_pure_driver_boundary():
     assert "tasks.weekly.currency_wars_driver" in imported
     assert imported - {
         "tasks.weekly.currency_wars_driver",
-        "tasks.weekly.currency_wars_s2_catalog",
+        "tasks.weekly.currency_wars_s2_card_catalog",
         "tasks.weekly.currency_wars_strategies._workflow",
     } <= sys.stdlib_module_names
     assert load_strategy(HIGH_HERTA).AUTONOMOUS_STRATEGY().cores == ("大黑塔",)
@@ -188,13 +188,13 @@ def test_front_lead_stays_when_owned_supports_are_benched_or_the_handoff_has_fai
     assert herta.deployment(staged, formed=True) == ((lead, rear), (sunday, herta._empty(lead)))
 
 
-@pytest.mark.parametrize("strategy_id, mode, s2_features, a820", [
-    (HIGH_HERTA, "normal", True, False), (HIGH_HERTA, "overclock", True, False),
-    ("s2_anaxa_a820", "normal", True, True), ("s2_anaxa_a820", "overclock", False, False),
-    ("default", "normal", False, False), ("s2_anaxa_high", "normal", False, False),
-    ("s2_firefly_hanya", "normal", False, False), ("s2_serval_hanya", "normal", False, False),
+@pytest.mark.parametrize("strategy_id, mode, has_lineup, a820", [
+    (HIGH_HERTA, "normal", False, False), (HIGH_HERTA, "overclock", False, False),
+    ("s2_anaxa_a820", "normal", True, True), ("s2_anaxa_a820", "overclock", True, False),
+    ("default", "normal", False, False), ("s2_anaxa_high", "normal", True, False),
+    ("s2_firefly_hanya", "normal", True, False), ("s2_serval_hanya", "normal", True, False),
 ])
-def test_capture_sets_s2_features_independently_of_a820(strategy_id, mode, s2_features, a820, monkeypatch):
+def test_capture_sets_a820_from_the_active_lineup(strategy_id, mode, has_lineup, a820, monkeypatch):
     task = CurrencyWars()
     task.configured_strategy = strategy_id
     selected = task._set_strategy_for_mode(mode)
@@ -203,9 +203,13 @@ def test_capture_sets_s2_features_independently_of_a820(strategy_id, mode, s2_fe
         ocr_result=(),
     ))
     frame = task._capture()
-    assert (frame.s2_features, frame.a820) == (s2_features, a820)
+    assert type(frame) is ui.Frame and frame.a820 is a820
+    assert selected == strategy_id
+    assert (task.lineup is not None) is has_lineup
     if strategy_id == HIGH_HERTA:
-        assert selected == HIGH_HERTA and task.lineup is None and task.autonomous_strategy
+        assert task.autonomous_strategy.strategy_id == HIGH_HERTA
+    else:
+        assert task.autonomous_strategy is None
 
 
 def test_s2_ui_detects_craft_collapsed_board_inventory_and_supply_alias(monkeypatch):
@@ -215,12 +219,10 @@ def test_s2_ui_detects_craft_collapsed_board_inventory_and_supply_alias(monkeypa
     for x, y in (*right, (1767, 248)):
         image.paste(icon, (x - 24, y - 24))
     frame = ui.Frame(image, (ui.Label("干冶·刃", (450, 566)),))
-    frame.s2_features = True
     frame.__dict__.update(stage="2-2", inventory_craft_buttons=((800, 850), (1100, 850)))
     frame.labels += (ui.Label("备战阶段", (286, 72)),)
     assert frame.page == cw.Page.INVENTORY_CRAFT
     collapsed = ui.Frame(image, ())
-    collapsed.s2_features = True
     collapsed.__dict__["collapsed_preparation"] = ui.Label("展开", (960, 720))
     assert collapsed.page == cw.Page.PREP_COLLAPSED
 
@@ -228,9 +230,7 @@ def test_s2_ui_detects_craft_collapsed_board_inventory_and_supply_alias(monkeypa
     monkeypatch.setattr(frame, "_inventory_cell", lambda x, y: (x, y) == (1767, 248))
     assert frame.inventory_equipment() == tuple((point, "永动机") for point in (*right, (1767, 248)))
     assert frame.supply_cards((450,))[0][0].text == "千冶·刃"
-    legacy = ui.Frame(image, frame.labels)
-    assert legacy.equipment_icon(1844, 248) == "永动机"
-    assert legacy.supply_cards((450,))[0][0].text == "干冶·刃"
+    assert frame.equipment_icon(1844, 248) == "永动机"
 
 
 def test_s2_ui_does_not_inherit_a820_exclusive_recognition(monkeypatch):
@@ -243,18 +243,18 @@ def test_s2_ui_does_not_inherit_a820_exclusive_recognition(monkeypatch):
             ui.Label(ui.FORTUNE_REWARD, center(ui.EQUIPMENT_REWARD_TITLE)),
             ui.Label("请选择1个", center(ui.ITEM_SELECTION)),
         ))
-        fortune.s2_features, fortune.a820 = True, a820
+        fortune.a820 = a820
         assert fortune.choice == ui.FORTUNE_REWARD
 
         investment = ui.Frame(image, ())
-        investment.s2_features, investment.a820 = True, a820
+        investment.a820 = a820
         investment.__dict__["choice"] = "投资策略"
         title = ui.Label("本金充裕+", (450, 390))
         monkeypatch.setattr(investment, "investment_card_texts", lambda _: (title,))
         assert investment.investment_card_title(0) is None
 
         shop = ui.Frame(image, (ui.Label("??", (440, 306)),))
-        shop.s2_features, shop.a820 = True, a820
+        shop.a820 = a820
         monkeypatch.setattr(shop, "shop_slot_empty", lambda _: False)
         monkeypatch.setattr(shop, "read_local", lambda _, recognition_only=False: "2" if recognition_only else "花火")
         assert tuple(offer.name for offer in shop.offers) == (("花火",) if a820 else ())
@@ -273,8 +273,6 @@ def test_s2_equipment_option_uses_extended_recipe_lookup(monkeypatch):
     monkeypatch.setattr(ui, "equipment_name", equipment_name)
     frame = ui.Frame(Image.new("RGB", (1920, 1080)), ())
     button = ui.Label("合成", (1030, 710))
-    assert frame.equipment_option(button).name is None
-    frame.s2_features = True
     assert frame.equipment_option(button).name == "永动机"
 
 
@@ -287,7 +285,6 @@ def test_a820_keeps_the_legacy_emblem_recipe_without_exposing_it_to_herta(monkey
     monkeypatch.setattr(frame, "equipment_icon", lambda x, y: None)
     monkeypatch.setattr(frame, "_visible_privileged_equipment", lambda x, y: None)
     monkeypatch.setattr(frame, "crop", lambda area: area)
-    frame.s2_features = True
     button = ui.Label("合成", (1030, 710))
     assert frame.equipment_option(button).name is None
     frame.a820 = True
@@ -300,7 +297,6 @@ def test_s2_toolbar_combines_projector_counts_token_art_and_exact_privilege_ocr(
         ui.Label("碎星斩舰刀·特权", (1820, 150)),
     ))
     intern, staff, perfect = cw.PROJECTORS
-    frame.s2_features = True
     frame.__dict__.update(page=cw.Page.BOARD, employee_projectors=((intern, 1, (1560, 151), 1),
                                                                   (staff, 3, (1610, 151), 2)),
                           good_fortune_tokens=((1710, 151),), consumable_positions={perfect: (1660, 151)})
@@ -320,14 +316,12 @@ def test_s2_privilege_choice_reads_the_base_name_and_preserves_the_suffix():
         ui.Label(cw.PRIVILEGE_CARD, (961, 43)),
         ui.Label(name, (906, 316)),
     ))
-    frame.s2_features = True
     assert frame.choice == cw.PRIVILEGE_CARD
     assert frame.s2_consumable_reward_cards() == (ui.Label(name, (906, 316)),)
     assert cw.basic_equipment_counts((name, "高周波电锯·特权", "永动机")) == {
         "折叠小刀": 3, "幸运星": 1, "光能电池": 2,
     }
     bag = ui.Frame(Image.new("RGB", (1920, 1080)), (ui.Label(name, (1835, 248)),))
-    bag.s2_features = True
     assert bag.equipment_icon(1844, 248) == name
 
 
@@ -337,7 +331,6 @@ def test_s2_fortune_reward_reads_standalone_template_and_detail_card_names():
         ui.Label(ui.FORTUNE_REWARD, (961, 43)), *cards,
         ui.Label("查看详情", (960, 380)),
     ))
-    frame.s2_features = True
     assert frame.choice == ui.FORTUNE_REWARD
     assert frame.s2_consumable_reward_cards() == cards
 
@@ -511,7 +504,6 @@ def test_s2_crafted_products_are_recognized_in_scaled_inventory_and_detail_crops
     image = Image.new("RGB", (1920, 1080))
     image.paste(Image.fromarray(icon), (1646 + 2 - scale // 2, 817 - scale // 2))
     frame = ui.Frame(image, ())
-    frame.s2_features = True
     assert frame.equipped_names() == (name,)
 
 
@@ -1783,6 +1775,9 @@ def test_autonomous_bench_deployment_rechecks_a_slow_frame(monkeypatch, invalid_
     def frame(points, used):
         return SimpleNamespace(page=cw.Page.BOARD, stage=b.stage, capacity=(used, b.capacity),
                                action_context=(cw.Page.BOARD, b.stage, None), slot_occupied=points.__contains__,
+                               card_stars=lambda card, *, separate_glow=False: (
+                                   source.unit.stars if card.point in points else None
+                               ),
                                fixed_partner=lambda _: False, locked_bench_slots=frozenset(),
                                front_markers=frozenset(), slot_mark=lambda _: np.zeros((25, 25, 3), dtype=np.uint8),
                                duplicate_deployment=lambda: False)
@@ -1862,13 +1857,13 @@ def test_failed_drag_does_not_block_a_different_unit_in_the_same_slot(monkeypatc
     "entries, resolve, entry_type, field_names, scores, count, title, canonical_name, unmatched",
     [
         (s2_catalog.S2_ENVIRONMENTS, s2_catalog.resolve_environment, s2_catalog.EnvironmentEntry,
-         ("name", "category", "bond"), herta.HERTA_ENVIRONMENT_SCORES, 72,
+         ("name", "effect"), herta.HERTA_ENVIRONMENT_SCORES, 72,
          " 银 • 金 ・ 彩 ", "银·金·彩", "银·金"),
         (s2_catalog.S2_INVESTMENTS, s2_catalog.resolve_investment, s2_catalog.InvestmentEntry,
-         ("name", "base_name", "tier", "interest_cap", "bond"), herta.HERTA_INVESTMENT_SCORES, 304,
+         ("name", "tier", "planes", "effect"), herta.HERTA_INVESTMENT_SCORES, 298,
          " 本金 充裕 ＋ ", "本金充裕+", "本金充裕++"),
         (s2_catalog.S2_HALOS, s2_catalog.resolve_halo, s2_catalog.HaloEntry,
-         ("name", "difficulty_delta"), herta.HERTA_HALO_SCORES, 82,
+         ("name", "difficulty_delta", "effect"), herta.HERTA_HALO_SCORES, 82,
          " 自我拷贝 &middot; 过载 ", "自我拷贝·过载", "获得自身的一个复制"),
     ],
 )
@@ -1877,12 +1872,25 @@ def test_s2_catalog_and_score_tables(entries, resolve, entry_type, field_names, 
     assert tuple(field.name for field in fields(entry_type)) == field_names
     assert len(entries) == count
     assert all(name == entry.name and resolve(name) is entry for name, entry in entries.items())
+    assert all(entry.effect.strip() for entry in entries.values())
     assert scores.keys() == entries.keys()
     assert all(type(value) is int and -1 <= value <= 5 for value in scores.values())
     if entry_type is s2_catalog.HaloEntry:
         assert set(scores.values()) == {0}
     assert resolve(title) is entries[canonical_name]
     assert resolve(unmatched) is None
+
+
+def test_s2_card_catalog_stores_release_planes_and_halo_difficulty():
+    investments = s2_catalog.S2_INVESTMENTS.values()
+    assert Counter(entry.tier for entry in investments) == {"silver": 76, "gold": 113, "prismatic": 109}
+    assert all(entry.planes and entry.planes == tuple(sorted(set(entry.planes)))
+               and set(entry.planes) <= {1, 2, 3} for entry in investments)
+    assert s2_catalog.resolve_investment("概率事件").planes == (1, 2)
+    assert s2_catalog.resolve_investment("本金充裕＋").planes == (3,)
+    assert Counter(entry.difficulty_delta for entry in s2_catalog.S2_HALOS.values()) == {0: 57, 3: 15, 5: 9, 8: 1}
+    assert s2_catalog.resolve_halo("三项冠军").difficulty_delta == 3
+    assert s2_catalog.resolve_halo("命定主角").difficulty_delta == 8
 
 
 def test_environment_uses_catalog_score_left_ties_and_refresh_threshold():
@@ -1901,7 +1909,6 @@ def test_investment_environment_snapshot_uses_same_verified_title_as_receipts():
         ui.Label("连 击概念股", (x, y)),
         ui.Label("未读全的环境名", (ui.INVESTMENT_CENTERS[1], y)),
     ))
-    frame.s2_features = True
     frame.__dict__.update(page=cw.Page.CHOICE, environment_refresh_remaining=1)
     task = SimCurrencyWars("normal")
     state = task._autonomous_dialog_snapshot(frame)
@@ -1922,7 +1929,6 @@ def test_investment_strategy_titles_share_paired_snapshot_and_catalog_mapping(ti
         *(ui.Label(name, (x, 550)) for x, name in zip(ui.PAIRED_INVESTMENT_CENTERS, names)),
         *(ui.Label("效果说明", (x, 630)) for x in ui.PAIRED_INVESTMENT_CENTERS),
     ))
-    frame.s2_features = True
     frame.__dict__["page"] = cw.Page.CHOICE
     task = SimCurrencyWars("normal")
     state = task._autonomous_dialog_snapshot(frame)
@@ -1941,7 +1947,6 @@ def test_autonomous_reward_snapshot_keeps_diamonds_emblems_and_privileged_names(
         ui.Label(title, (960, 60)), ui.Label("请选择1个", (960, 100)),
         *(ui.Label(name, (490 + 360 * i, 360)) for i, name in enumerate(shown)),
     ))
-    frame.s2_features = True
     frame.__dict__["page"] = cw.Page.CHOICE
 
     state = SimCurrencyWars("normal")._autonomous_dialog_snapshot(frame)
@@ -3741,30 +3746,36 @@ def test_read_board_caches_known_equipment_and_moves_it_with_the_same_unit(monke
     monkeypatch.setattr(task, "_board_layout", lambda f, **_: (f, (core,)))
     monkeypatch.setattr(task, "_settle_identities", lambda f, slots, **_: (f, slots))
     monkeypatch.setattr(task, "_purchased_slot", lambda *_: None)
-    monkeypatch.setattr(task, "_card_stars", lambda *_: 2)
+    monkeypatch.setattr(task, "_card_stars", lambda *_: 3)
     monkeypatch.setattr(task, "_open_detail", lambda *_: detail)
     _, b = CurrencyWars._read_board(task, source)
     assert task._autonomous_loadouts(b) == (((core.point, ("高周波电锯",)),), ())
     monkeypatch.setattr(source, "card_equipment", lambda _: 3)
+    monkeypatch.setattr(task, "_card_stars", lambda *_: 2)
     _, b = CurrencyWars._read_board(task, source)
+    assert b.field[0].unit.stars == 2
     assert b.field[0].unit.equipment == 1
     target = slot("front", 1)
-    task._move_autonomous_worn(b.field[0], target)
-    assert task.autonomous_worn_gear == {(target.point, core.unit.name, 2): ("高周波电锯",)}
+    landed_unit = replace(b.field[0].unit, stars=None)
+    task._move_autonomous_worn(b.field[0], target, landed_unit=landed_unit)
+    assert task.autonomous_worn_gear == {(target.point, core.unit.name, None): ("高周波电锯",)}
 
 
-@pytest.mark.parametrize("observed", (1, None))
-def test_terminal_shop_does_not_rebuy_sparkle_after_a_confirmed_two_star_mark_flickers(monkeypatch, observed):
+@pytest.mark.parametrize("observed", (2, None))
+def test_herta_board_refreshes_cached_core_stars_from_the_current_frame(monkeypatch, observed):
     task = SimCurrencyWars("normal")
     b = finalized_board(snow=True, level=9, stage="3-7", gold=66)
-    sparkle = next(s for s in b.field if s.unit.name == "花火")
+    core = next(s for s in b.field if s.unit.name == "大黑塔")
+    reserves = tuple(slot("bench", i, "大黑塔", front=True, back=False, stars=stars)
+                     for i, stars in enumerate((1, 1, 2)))
+    b = replace(b, slots=(*b.field, *reserves, slot("bench", 3)))
     task.board = b
     frame = task.screen(cw.Page.BOARD)
     frame.card_role = lambda _: (True, False)
-    frame.card_stars = lambda s, **_: observed if s == sparkle else s.unit.stars
-    for seat in b.field:
+    frame.card_stars = lambda s, **_: observed if s == core else s.unit.stars
+    for seat in (*b.field, *reserves):
         mark = frame.slot_mark(seat.point)
-        stars = 2 if seat == sparkle else seat.unit.stars
+        stars = 3 if seat == core else seat.unit.stars
         task.slot_cache[seat.zone, seat.index] = runtime.SlotIdentity(
             mark.astype(np.int16), seat.unit.name, False, mark, stars,
         )
@@ -3773,23 +3784,32 @@ def test_terminal_shop_does_not_rebuy_sparkle_after_a_confirmed_two_star_mark_fl
 
     _, observed_board = CurrencyWars._read_board(task, frame)
 
-    assert herta._owned(observed_board, "花火")[0].unit.stars == 2
-    assert "花火" not in herta._search_targets(observed_board, formed=True, opening_done=True)[0]
-    card = offer("花火", 2, front=True, back=False)
-    assert shop(observed_board, card) == cw.RefreshShopAction()
-    unread = replace(observed_board, slots=tuple(
-        replace(seat, unit=replace(seat.unit, stars=None)) if seat.point == sparkle.point else seat
-        for seat in observed_board.slots
-    ))
-    assert shop(unread, card) == cw.RefreshShopAction()
-    task.autonomous_strategy = None
-    for default in (True, False):
-        task.default_strategy = default
-        task.lineup = None if default else SimpleNamespace(a820=True)
-        assert task._card_stars(frame, sparkle) == observed
+    assert observed_board.field[0].unit.stars == observed
+    assert task.slot_cache[core.zone, core.index].stars == observed
+    assert not herta.disposable_bench(observed_board, formed=True)
+    card = offer("大黑塔", 2, front=True, back=False)
+    expected = cw.BuyShopOfferAction(card, True) if observed == 2 else cw.RefreshShopAction()
+    assert shop(observed_board, card) == expected
 
 
-def test_herta_merge_receipt_preserves_upgrade_when_the_new_star_mark_is_hidden(monkeypatch):
+def test_herta_purchased_card_uses_the_board_star_count(monkeypatch):
+    task = SimCurrencyWars("normal")
+    candidate = slot("bench", 0, "大黑塔", front=True, back=False, stars=1)
+    task.board = board(candidate)
+    frame = task.screen(cw.Page.BOARD)
+    frame.card_role = lambda _: (True, False)
+    task.unit_outputs[candidate.unit.name] = True
+    task.purchased_card = runtime.PurchasedCard(frame.stage, candidate.unit.name, frozenset({0}))
+    monkeypatch.setattr(task, "_board_layout", lambda f, **_: (f, (candidate,)))
+    monkeypatch.setattr(task, "_settle_identities", lambda f, slots, **_: (f, slots))
+
+    _, observed_board = CurrencyWars._read_board(task, frame)
+
+    assert observed_board.slots[0].unit == replace(candidate.unit, output=True)
+    assert task.slot_cache[candidate.zone, candidate.index].stars == 1
+
+
+def test_herta_merge_receipt_keeps_equipment_without_guessing_hidden_stars(monkeypatch):
     task = SimCurrencyWars("normal")
     field = slot("front", 0, "花火", front=True, back=False, equipment=1)
     component = slot("bench", 0, "花火", front=True, back=False)
@@ -3810,8 +3830,9 @@ def test_herta_merge_receipt_preserves_upgrade_when_the_new_star_mark_is_hidden(
 
     monkeypatch.setattr(task, "_wait", verify_twice)
     assert task._verify_merge(before, "花火", stars=1) is frame
-    assert task._card_stars(frame, field) == 2
-    assert task.autonomous_worn_gear == {(field.point, "花火", 2): ("蓄能帆",)}
+    assert task._card_stars(frame, field) is None
+    assert task.slot_cache[field.zone, field.index].stars is None
+    assert task.autonomous_worn_gear == {(field.point, "花火", None): ("蓄能帆",)}
 
 
 def test_unchanged_inventory_skips_and_a_new_item_immediately_reopens_equipment(monkeypatch, decision_logs):
@@ -4660,13 +4681,10 @@ def test_overflow_trace_reports_move_exp_sale_and_protections():
 def test_herta_tables_match_the_checked_html_export():
     for scores, expected in (
         (herta.HERTA_ENVIRONMENT_SCORES, "9f948e98bf5c058c2a6bfd421e4ceb2c6699ade8c33856078cdb24faa72b66da"),
-        (herta.HERTA_INVESTMENT_SCORES, "0efdbf9feef1cb7fa758062a59e1447bbd4e68b274fd0cbf17e066710e5f2c74"),
+        (herta.HERTA_INVESTMENT_SCORES, "3e579df1fef87917bfe8bb25c52415ac273fdabe9b0c57e0003fd28d775291ae"),
     ):
         serialized = json.dumps(scores, sort_keys=True, ensure_ascii=False).encode()
         assert hashlib.sha256(serialized).hexdigest() == expected
-    assert all(herta.HERTA_INVESTMENT_SCORES[name] == 0 for name in (
-        "大变活狸", "双手狸开键盘！", "狸狸的早晨", "狸财经狸", "龙虎兄弟狸", "狸职手续",
-    ))
 
 
 @pytest.mark.parametrize("members", (
@@ -4782,7 +4800,6 @@ def test_s2_emblem_atlas_recognizes_inventory_and_worn_icon(name):
     for (x, y), icon in (((1844, 248), bag_icon), ((1646, 817), detail_icon)):
         image.paste(Image.fromarray(cv2.resize(icon, (48, 48))), (x - 24, y - 24))
     frame = ui.Frame(image, ())
-    frame.s2_features = True
     assert frame.equipment_icon(1844, 248) == name
     assert frame.equipped_names() == (name,)
 

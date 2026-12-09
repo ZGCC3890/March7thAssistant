@@ -3138,7 +3138,6 @@ def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=
 class Frame(ui.Frame):
     synthesis_preview_on_board = True
     recognize_reward_cleanup = False
-    recognize_fortune_reward = True
     encounter_icons_only = True
     equipment_option_recipes = BASE_RECIPES
 
@@ -7473,6 +7472,8 @@ class FireflyExecutor(SharedExecutor):
 
     def _choose(self, frame, *, token_loadout=None):
         title = frame.choice
+        if title == ui.PRIVILEGE_CARD:
+            return self._choose_s2_consumable_reward(frame)
         if title == "遭遇节点":
             frame = self._prepare_encounter(frame)
             if frame.page != Page.CHOICE or frame.choice != title:

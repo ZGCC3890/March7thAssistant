@@ -40,7 +40,6 @@ def test_s2_extra_atlas_icons_stay_distinct_in_inventory_crops(scale):
         image.paste(Image.fromarray(icon), (1844 - scale // 2, 248 - scale // 2))
         for frame_type in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
             frame = frame_type(image, ())
-            frame.s2_features = frame_type is Frame
             assert frame.equipment_icon(1844, 248) == name
 
 
@@ -62,7 +61,6 @@ def test_live_inventory_column_names_and_empty_backgrounds():
     with Image.open(Path(__file__).with_name("fixtures") / "currency_wars_inventory_column.png") as strip:
         image.paste(strip, (1804, 208))
     frame = Frame(image, ())
-    frame.s2_features = True
     names = [frame.equipment_icon(1844, 248 + 77 * row) for row in range(6)]
     assert names == ["轮滑鞋", "以太钻头", "武器大师", "生命之环", None, None]
 
@@ -80,14 +78,12 @@ def test_catalog_equipment_in_both_strategy_frames(names):
         labels = (ui.Label("特权", point),) if privileged else ()
         for frame_type in frames:
             frame = frame_type(image, labels)
-            frame.s2_features = frame_type is ui.Frame
             if name in ("护盾星徽", "守护星徽"):
                 assert frame.equipment_icon(*point) is None
                 frame.labels = (Label(name, point),)
             assert frame.equipment_icon(*point) == name
             if privileged:
                 unlabeled = frame_type(image, ())
-                unlabeled.s2_features = frame_type is ui.Frame
                 assert unlabeled.equipment_icon(*point) == name
 
 
@@ -98,7 +94,6 @@ def test_s2_retired_privileges_keep_only_the_ordinary_item(name):
     label = Label(name, point)
     assert ui.reward_equipment_label(label, "特权武装箱") == label
     frame = Frame(CANVAS, (label, Label("特权", point)))
-    frame.s2_features = True
     assert frame.equipment_icon(*point) is None
     frame.labels = (Label(name + "·特权", point),)
     assert frame.equipment_icon(*point) is None
@@ -117,7 +112,6 @@ def test_visible_v_confirms_privilege_at_live_slot_size(size, point):
         image = CANVAS.copy()
         image.paste(icon, (point[0] - size // 2, point[1] - size // 2))
         frame = Frame(image, ())
-        frame.s2_features = True
         if point[1] == 817:
             assert frame.equipped_names() == (expected,)
         else:
@@ -130,7 +124,6 @@ def test_same_slot_equipment_text_disambiguates_identical_art_and_conflicts():
     point = (1844, 248)
     neighbor = (1844, 325)
     frame = Frame(CANVAS, (Label("守护星徽", point), Label("特权", neighbor)))
-    frame.s2_features = True
     assert frame.equipment_icon(*point) == "守护星徽"
     assert frame.equipment_icon(*neighbor) is None
     frame.labels = (Label("碎星斩舰刀", point), Label("特权", point))
@@ -156,7 +149,6 @@ def test_live_s2_equipment_crops_keep_their_names(name, filename):
     image = CANVAS.copy()
     image.paste(Image.fromarray(icon), (1646 - icon.shape[1] // 2, 817 - icon.shape[0] // 2))
     frame = Frame(image, ())
-    frame.s2_features = True
     assert frame.equipped_names() == (name,)
 
 
@@ -191,14 +183,13 @@ def test_herta_lower_craft_prompt_is_detected_without_the_stage_number():
         draw.rectangle((x - 46, 790, x + 46, 830), fill=(240, 240, 240))
         draw.rectangle((x - 10, 802, x + 10, 818), fill=color)
     frame = Frame(image, (Label("备战阶段", (286, 72)),))
-    frame.s2_features = True
     assert frame.stage is None
     assert frame.page == Page.INVENTORY_CRAFT
     assert frame.inventory_craft_prompt[:2] == ((1600, 810), (1717, 810))
 
 
 def test_herta_inventory_uses_the_visible_left_icon_when_one_frame_edge_is_occluded(monkeypatch):
-    frame = page(Page.BOARD, s2_features=True)
+    frame = page(Page.BOARD)
     right = tuple((1844, 248 + 77 * i) for i in (0, 1, 3, 4, 5))
     monkeypatch.setattr(frame, "inventory_items", lambda: right)
     monkeypatch.setattr(frame, "_inventory_cell", lambda *_: False)
@@ -377,7 +368,6 @@ def test_herta_live_perpetual_motion_prompt_dispatches_a_click(monkeypatch, worl
 
     def modal(stage_text):
         frame = Frame(image, labels(("备战阶段", 469, 45), (stage_text, 469, 77)))
-        frame.s2_features = True
         assert frame.page == Page.INVENTORY_CRAFT
         return frame
 
@@ -2985,9 +2975,44 @@ def test_item_box_chooses_a_reward_and_continues_after_returning_to_board(monkey
     assert state.clicks == [(Page.CHOICE, (1465, 336) if read_card_name else (1474, 230))]
 
 
-@pytest.mark.parametrize(("title", "y"), (("选择装备", 40), ("为阿哈选择1件简易装备", 61)))
+@pytest.mark.parametrize(("title", "y"), (
+    (ui.EQUIPMENT_REWARD, 40), (ui.AHA_EQUIPMENT_REWARD, 61),
+    (ui.FORTUNE_REWARD, 43), (ui.PRIVILEGE_CARD, 43),
+))
 def test_equipment_reward_title_alone_is_not_a_choice(title, y):
     assert Frame(CANVAS, labels((title, 1028, y))).choice is None
+
+
+@pytest.mark.parametrize(("title", "card_point"), (
+    (ui.FORTUNE_REWARD, (700, 220)), (ui.PRIVILEGE_CARD, (700, 315)),
+))
+def test_non_autonomous_consumable_reward_selects_a_visible_card(monkeypatch, world, title, card_point):
+    confirm = (960, 984)
+    entries = labels((title, 960, 43), ("永动机", 1140, 315), ("光速螺旋桨", 700, 315), ("确认", *confirm))
+    reward = Frame(CANVAS, entries)
+    selected_image = CANVAS.copy()
+    ImageDraw.Draw(selected_image).rectangle((900, 973, 1020, 996), fill=(235, 235, 235))
+    selected = Frame(selected_image, entries)
+    ready = page(Page.BOARD)
+
+    def select(state, point):
+        if point == card_point:
+            state.frame = selected
+        elif point == confirm and state.frame is selected:
+            state.frame = ready
+
+    state = drive(monkeypatch, world, reward, select)
+    assert world.war._choose(reward) is ready
+    assert state.clicks == [(Page.CHOICE, card_point), (Page.CHOICE, confirm)]
+
+
+def test_non_autonomous_consumable_reward_waits_for_a_readable_card(monkeypatch, world):
+    reward = Frame(CANVAS, labels((ui.PRIVILEGE_CARD, 960, 43), ("请选择一个", 960, 95),
+                                  ("加载中", 960, 315), ("确认", 960, 984)))
+    state = drive(monkeypatch, world, reward)
+    with pytest.raises(task.CurrencyWarsActionUnready, match=ui.PRIVILEGE_CARD):
+        world.war._choose(reward)
+    assert state.clicks == []
 
 
 @pytest.mark.parametrize(("reading", "targets"), (
@@ -9781,12 +9806,10 @@ def test_herta_star_read_does_not_treat_an_off_center_surviving_star_as_one_star
                       (position, y + 44), (position - 6, y + 38)], fill=(150, 223, 255))
     candidate = model.Slot("front", 1, (x, y), True)
     full = Frame(image, ())
-    full.s2_features = True
     assert full.card_stars(candidate, separate_glow=True) == 2
     covered = image.copy()
     ImageDraw.Draw(covered).rectangle((x - 25, y + 26, x, y + 50), fill=(35, 30, 74))
     frame = Frame(covered, ())
-    frame.s2_features = True
     assert frame.card_stars(candidate, separate_glow=True) is None
     frame.a820 = True
     assert frame.card_stars(candidate, separate_glow=True) == 1

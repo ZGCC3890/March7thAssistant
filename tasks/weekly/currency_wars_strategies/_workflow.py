@@ -238,7 +238,6 @@ class PurchasedCard:
     stage: str
     name: str
     empty_bench: frozenset[int]
-    stars: int | None = None
 
 
 @dataclass(frozen=True)
@@ -285,7 +284,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.autonomous_shop_unavailable: dict[str, set[int]] = {}
         self.autonomous_failed_moves = set()
         self.autonomous_equip_done = set()
-        self.autonomous_worn_gear: dict[tuple[cw.Point, str, int], tuple[str, ...]] = {}
+        self.autonomous_worn_gear: dict[tuple[cw.Point, str, int | None], tuple[str, ...]] = {}
         self.autonomous_inherited_gear: dict[str, list[str]] = {}
         self.autonomous_equip_inventory: Counter | None = None
         self._consumable_reward: _ConsumableReward | None = None
@@ -384,11 +383,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.autonomous_supply_selected: set[int] = set()
 
     @staticmethod
-    def _capture_frame(frame_type, *, a820=False, s2_features=False):
+    def _capture_frame(frame_type, *, a820=False):
         observation = io.CurrencyWarsIO.read_screen()
         frame = frame_type.from_ocr(observation.image, observation.labels)
         frame.a820 = a820
-        frame.s2_features = s2_features
         if frame.dance_overlay:
             frame.dance_observation = f"截图 {observation.capture_seconds:.2f} 秒，OCR {observation.ocr_seconds:.2f} 秒"
             log.debug(f"梦境交织共舞{frame.dance_observation}")
@@ -415,7 +413,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _capture(self):
         a820 = bool(self.lineup and self.lineup.a820)
-        return self._capture_frame(ui.Frame, a820=a820, s2_features=a820 or self.autonomous_strategy is not None)
+        return self._capture_frame(ui.Frame, a820=a820)
 
     @classmethod
     def game_screen_ready(cls):
@@ -1257,12 +1255,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _card_stars(self, frame, slot):
         if self.default_strategy or self.lineup or self.autonomous_strategy is not None:
-            stars = frame.card_stars(slot, separate_glow=True)
-            if self.autonomous_strategy is not None and (slot.zone, slot.index) in self.slot_cache:
-                identity = self._cached_identity(frame, slot)
-                if isinstance(identity, SlotIdentity) and identity.stars is not None:
-                    return max(stars or 0, identity.stars)
-            return stars
+            return frame.card_stars(slot, separate_glow=True)
         return frame.card_stars(slot)
 
     def _board_layout(self, frame, *, bench_only=False):
@@ -1378,13 +1371,13 @@ class StrategyRunner(io.CurrencyWarsIO):
         if card is None or card.stage != frame.stage:
             return None
         output = self.unit_outputs.get(card.name)
-        if output is None and card.stars is None:
+        if output is None:
             return None
         fresh = [slot for slot in slots if slot.zone == "bench" and slot.occupied and not slot.blocked
                  and slot.index in card.empty_bench]
         if len(fresh) != 1:
             return None
-        return ("bench", fresh[0].index), card.name, output, card.stars
+        return ("bench", fresh[0].index), card.name, output
 
     def _read_board(self, frame, *, front_only=False, bench_only=False):
         frame, slots = self._board_layout(frame, bench_only=bench_only)
@@ -1420,10 +1413,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._forget_autonomous_worn(slot.point)
             if previous is not None:
                 name, output = previous[1], previous[2]
-            elif bought is not None and bought[0] == key and bought[2] is not None and (front or back):
+            elif bought is not None and bought[0] == key and (front or back):
                 # 站位和认过的卡一样取卡面标记。
                 name, output = bought[1], bought[2]
-                self.slot_cache[key] = SlotIdentity(portrait, name, output, mark.copy(), bought[3])
+                self.slot_cache[key] = SlotIdentity(portrait, name, output, mark.copy())
                 log.debug(f"{frame.stage}备战席第 {slot.index + 1} 格是刚买下的{name}，沿用商店里的姓名，不再打开详情")
             elif front or back or a820 or autonomous is not None:
                 try:
@@ -1493,18 +1486,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                 front, back = (True, True) if name == cw.BACK_LEAD else self.a820_roles.get(name, (front, back))
             equipped = frame.card_equipment(slot) if named or name == cw.CORE else None
             if autonomous is not None:
-                # 已核对的同一张牌只会升星。光环、落位动画和收店转场会临时遮住星标。
+                # 装备可按已确认的同一张卡沿用，星级随当前棋盘读数更新。
                 identity = self._cached_identity(frame, slot)
                 confirmed = self.autonomous_worn_gear.get((slot.point, name, stars))
                 if isinstance(identity, SlotIdentity):
-                    stars = max(stars or 0, identity.stars or 0) or None
                     if confirmed is None:
                         confirmed = self.autonomous_worn_gear.get((slot.point, name, identity.stars))
                     if stars != identity.stars:
-                        self.slot_cache[key] = identity._replace(stars=stars)
-                if bought and bought[0] == key and bought[3] is not None and name == ui._employee_name(bought[1]):
-                    stars = max(stars or 0, bought[3])
-                    if isinstance(identity, SlotIdentity):
                         self.slot_cache[key] = identity._replace(stars=stars)
                 if detail_gear and all(detail_gear):
                     confirmed = detail_gear
@@ -1774,6 +1762,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             updated = self._drag_to(frame, available, moved, message)
         if updated.page not in (Page.BOARD, frame.page):
             return updated
+        autonomous = self.autonomous_strategy is not None
+        landed_stars = self._card_stars(updated, destination) if autonomous else None
         if not self.default_strategy:
             self.slot_cache.pop((source.zone, source.index), None)
             before = cv2.resize(frame.slot_mark(source.point), (12, 12)).astype(np.int16)
@@ -1784,12 +1774,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             if named and (not updated.slot_occupied(source.point) or np.abs(before - after).mean() < 32
                           or updated.slot_portrait_matches(destination.point, portrait)):
                 entry = SlotIdentity(after, source.unit.name, source.unit.output,
-                                     updated.slot_mark(destination.point).copy(),
-                                     source.unit.stars if self.autonomous_strategy is not None else None)
+                                     updated.slot_mark(destination.point).copy(), landed_stars)
                 self.slot_cache[key] = entry
                 self.moved_identities[key] = board.stage, entry
-        if self.autonomous_strategy is not None and updated.stage == board.stage:
-            self._move_autonomous_worn(source, destination)
+        if autonomous and updated.stage == board.stage:
+            self._move_autonomous_worn(source, destination, landed_unit=replace(source.unit, stars=landed_stars))
         if overflow_deploy:
             self.preparation_progress += 1
         log.info(f"{source.unit.name}已移动到{destination.zone}第 {destination.index + 1} 格")
@@ -2430,8 +2419,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._remember_catalog(before, board.stage, offers, refreshes, sold=offer)
             if not merge_pair and not self.default_strategy:
                 self.purchased_card = PurchasedCard(board.stage, offer.name,
-                                                    frozenset(slot.index for slot in board.empty_bench),
-                                                    offer.stars if self.autonomous_strategy is not None else None)
+                                                    frozenset(slot.index for slot in board.empty_bench))
         if confirmed and merge_pair and frame.page == Page.BOARD:
             if self.autonomous_strategy is not None:
                 frame = self._verify_merge(board, offer.name, stars=offer.stars)
@@ -2477,14 +2465,14 @@ class StrategyRunner(io.CurrencyWarsIO):
                     retained = None
                     if settled.slot_occupied(slot.point):
                         entry = self._cached_identity(settled, slot)
+                        observed_stars = self._card_stars(settled, slot)
                         if isinstance(entry, SlotIdentity) and (slot == previous_survivor
-                                or (self._card_stars(settled, slot) or 0) > stars):
-                            upgraded = max(entry.stars or 0, stars + 1)
-                            self.slot_cache[slot.zone, slot.index] = entry._replace(stars=upgraded)
+                                or (observed_stars or 0) > stars):
+                            self.slot_cache[slot.zone, slot.index] = entry._replace(stars=observed_stars)
                             if all(other.unit.equipment == 0 for other in copies if other != slot):
                                 gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, stars))
                                 if gear is not None:
-                                    retained = replace(slot, unit=replace(slot.unit, stars=upgraded)), gear
+                                    retained = replace(slot, unit=replace(slot.unit, stars=observed_stars)), gear
                     self._forget_autonomous_worn(slot.point)
                     if retained is not None:
                         self._remember_autonomous_worn(*retained)
@@ -5106,6 +5094,22 @@ class StrategyRunner(io.CurrencyWarsIO):
         log.info(f"A820 遭遇已免费刷新，剩余次数 {count} → {count - 1}")
         return updated
 
+    def _choose_s2_consumable_reward(self, frame):
+        self._reset_supply()
+        title = frame.choice
+
+        def option(f, _):
+            card = min(f.s2_consumable_reward_cards(), key=lambda label: label.point[0], default=None)
+            if card is not None and title == ui.FORTUNE_REWARD:
+                return ui.Label(card.text, (card.point[0], 220))
+            return card
+
+        return self._choose_single(
+            frame, option, lambda f: ui.point(f.choice_confirm()),
+            lambda f: f.page in ACTIVE_PAGES and (f.page != Page.CHOICE or f.choice != title),
+            f"「{title}」未确认装备选择完成",
+        )
+
     def _choose(self, frame):
         if self.autonomous_strategy is not None:
             return self._run_autonomous_dialog(frame)
@@ -5113,6 +5117,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         a820 = bool(self.lineup and self.lineup.a820)
         if a820 and title == ui.FORTUNE_REWARD:
             return self._choose_a820_fortune_reward(frame)
+        if title in ui.S2_REWARD_TOOLS:
+            return self._choose_s2_consumable_reward(frame)
         if title == "遭遇节点" and a820:
             frame = self._prepare_a820_encounter(frame)
             if frame.page != Page.CHOICE or frame.choice != title:
@@ -7304,12 +7310,12 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._forget_autonomous_worn(slot.point)
         self.autonomous_worn_gear[slot.point, slot.unit.name, slot.unit.stars] = tuple(gear)
 
-    def _move_autonomous_worn(self, source, destination):
+    def _move_autonomous_worn(self, source, destination, *, landed_unit=None):
         gear = self.autonomous_worn_gear.get((source.point, source.unit.name, source.unit.stars))
         self._forget_autonomous_worn(source.point)
         self._forget_autonomous_worn(destination.point)
         if gear is not None:
-            self._remember_autonomous_worn(replace(destination, unit=source.unit), gear)
+            self._remember_autonomous_worn(replace(destination, unit=landed_unit or source.unit), gear)
 
     def _autonomous_loadouts(self, board, *, include_bench=False, include_confirmed=False, inventory=()):
         worn, unsynced = [], []
