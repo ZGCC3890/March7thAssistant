@@ -194,8 +194,9 @@ def test_herta_inventory_uses_the_visible_left_icon_when_one_frame_edge_is_occlu
     monkeypatch.setattr(frame, "inventory_items", lambda: right)
     monkeypatch.setattr(frame, "_inventory_cell", lambda *_: False)
     monkeypatch.setattr(frame, "_inventory_cell_edges", lambda x, y: (0, 0.8) if y == 248 else (0, 0))
-    monkeypatch.setattr(frame, "equipment_icon", lambda x, y: {(1767, 248): "星航履"}.get((x, y)))
+    monkeypatch.setattr(frame, "equipment_icon", lambda x, y: "星航履" if x in (1766, 1767) and y == 248 else None)
     assert frame.inventory_equipment() == (*((point, None) for point in right), ((1767, 248), "星航履"))
+    assert frame.visible_inventory_equipment() == (*((point, None) for point in right), ((1766, 248), "星航履"))
 
 
 def labels(*entries):

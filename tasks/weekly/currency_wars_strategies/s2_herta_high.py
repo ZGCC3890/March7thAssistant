@@ -42,7 +42,7 @@ AOE_CHAIN = ("千冶·刃", "赛飞儿", "瓦尔特")
 SUPPORT_CHAIN = ("昔涟", "知更鸟")
 SUSTAIN_ORDER = ("风堇", "白露")
 COMBO_CHAIN = ("寒鸦", "星期日")
-RETAINED_RESERVES = ("星期日", "赛飞儿", "瓦尔特")
+RETAINED_RESERVES = ("星期日", "瓦尔特")
 REPLACEMENT_CHAINS = (AOE_CHAIN, SUPPORT_CHAIN, SUSTAIN_ORDER, COMBO_CHAIN)
 PREDECESSORS = {name: chain[:i] for chain in REPLACEMENT_CHAINS for i, name in enumerate(chain) if i}
 BOSS_SLOTS = ((CORE,), ("花火",), (BACK_LEAD,), COMBO_CHAIN, AOE_CHAIN, SUSTAIN_ORDER)
@@ -291,7 +291,7 @@ def _can_use_zone(unit: Unit, zone: Zone) -> bool:
     name = _name(unit.name)
     if zone == "front":
         return unit.front or name in HERTA_LINEUP.guide_front
-    return zone == "back" and name != CORE and (unit.back or name in RETAINED_RESERVES)
+    return zone == "back" and name != CORE and (unit.back or name in RETAINED_RESERVES or name == "赛飞儿")
 
 
 def _can_move(board: Board, source: Slot, target: Slot, *, same_name_upgrade=False, lead_handoff=False, population_fill=False) -> bool:
@@ -1371,12 +1371,10 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False,
             reason = "保留，特殊角色"
         elif unit.has_halo:
             reason = "保留，光环保护"
-        elif unit.equipment is None or unit.stars not in (1, 2, 3):
-            reason = "保留，星级或装备数量未核对"
+        elif unit.stars not in (1, 2, 3):
+            reason = "保留，星级未核对"
         elif early_sale:
-            if unit.equipment:
-                reason = "保留，装备保护"
-            elif name in TRANSITION | LINEUP_CANDIDATES:
+            if name in TRANSITION | LINEUP_CANDIDATES:
                 reason = "保留，开局过渡或主力阵容所需"
             else:
                 reason = "可卖，开局阵容外角色"
@@ -1395,11 +1393,9 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False,
         elif _successor(board, name, names):
             reason = "可卖，已有同位置上位成员"
             candidates.append(slot)
-        elif unit.equipment:
-            reason = "保留，装备保护"
         elif name in PREDECESSORS:
             best = max(_owned(board, name), key=lambda s: (
-                s.unit.stars or 0, s.zone != "bench", bool(s.unit.equipment or s.unit.has_halo), -s.index,
+                s.unit.stars or 0, s.zone != "bench", s.unit.has_halo, -s.index,
             ))
             if (best.unit.stars or 0) < 2:
                 reason = "保留，尚未被替换的阶段主力追2★"
@@ -1443,7 +1439,7 @@ def _field_replacement_sale(board: Board, formed: bool, blocked: frozenset[Point
         if name == "缇宝" and _final_flex(board) == "星期日":
             successor = "雪衣" if (board.level or board.capacity) == 8 and "雪衣" in names else "星期日"
         if (not successor or victim.point in blocked or unit.has_halo or not _can_fill_population(board, victim)
-                or unit.stars not in (1, 2, 3) or unit.equipment is None):
+                or unit.stars not in (1, 2, 3)):
             continue
         vacancy = _empty(victim)
         reduced = replace(board, used=board.used - 1,
@@ -2704,7 +2700,7 @@ class HertaAutonomousStrategy:
                     return trace.choose(SellUnitAction(sale, allow_equipped=True),
                                         f"出售{_slot_text(sale)}", "连击星徽阵容已由星期日接替")
                 return trace.choose(SellUnitAction(sale, allow_equipped=True, inherit_to=successor),
-                                    f"核对穿戴并出售{_slot_text(sale)}", f"由{successor}接替并继承装备")
+                                    f"出售{_slot_text(sale)}", f"由{successor}接替，优先继承已核实装备")
             reason = ("阵容成型后立刻售卖阵容外角色或多余副本" if formed
                       else "过渡期立刻售卖无缺口用途的候补，回笼金币")
             return trace.choose(SellUnitAction(sale), f"出售{_slot_text(sale)}", reason)
@@ -3273,9 +3269,9 @@ class HertaAutonomousStrategy:
         if sales:
             sale = sales[0]
             successor = None if early_sale else _successor(board, _name(sale.unit.name), _names(board.slots))
-            return trace.choose(OverflowSellAction(sale, allow_equipped=bool(successor or sale.unit.equipment),
+            return trace.choose(OverflowSellAction(sale, allow_equipped=bool(successor),
                                                    inherit_to=successor),
-                                f"出售{_slot_text(sale)}", "为上位成员腾位并继承装备" if successor else "卖出最低保留顺位候补")
+                                f"出售{_slot_text(sale)}", "为上位成员腾位，优先继承已核实装备" if successor else "卖出最低保留顺位候补")
         reason = "备战席已满，未确认可以安全出售的候补角色"
         return trace.choose(OverflowAbortAction(reason), "中止腾位", reason)
 
@@ -3284,6 +3280,12 @@ class HertaAutonomousStrategy:
 
 class HertaRunner(StrategyRunner):
     include_large_reward_orbs = True
+    expanded_inventory = True
+
+    def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
+                      allow_equipped=False, inherit_to=None):
+        gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars), ()) if slot.unit else ()
+        return self._force_sell_reserve(frame, slot, minimum_price=minimum_price, inheritance=(inherit_to, gear))
 
     def _advance_existing_team(self):
         if self.autonomous_strategy is None:

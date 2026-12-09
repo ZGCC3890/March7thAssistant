@@ -1057,7 +1057,7 @@ def test_stage_substitutes_buy_and_keep_copies_until_two_stars_or_a_successor(le
     for stopped in (capped, covered):
         assert shop(stopped, card) == shop(stopped, two_star) == cw.CloseShopAction()
     assert herta.disposable_bench(capped, formed=True) == (duplicate,)
-    protected = {reserve} if lower in (*herta.RETAINED_RESERVES, "白露") else set()
+    protected = {reserve} if lower in ("星期日", "瓦尔特", "白露") else set()
     assert set(herta.disposable_bench(covered, formed=True)) == {reserve, duplicate} - protected
 
     on_field = replace(reserve, zone="back", point=slot("back", 0).point)
@@ -1556,7 +1556,7 @@ def test_geared_welt_requires_a_detail_read_before_the_replacement():
     assert isinstance(move, cw.MoveUnitAction) and move.source == geared and move.hold_step
 
 
-def test_formed_sale_protects_unreplaced_bench_roles_and_equipped_cards():
+def test_formed_sale_protects_unreplaced_bench_roles_but_sells_equipped_outsiders():
     policy = herta.HertaAutonomousStrategy()
     early = opening_team()
     shop(early, policy=policy)
@@ -1568,7 +1568,7 @@ def test_formed_sale_protects_unreplaced_bench_roles_and_equipped_cards():
     b = board(*field, bailu, healer, dot, geared, capacity=len(field))
     state = cw.OverflowSnapshot(b.stage, b)
     assert policy.decide_overflow(state) == cw.OverflowSellAction(dot)
-    assert isinstance(policy.decide_overflow(replace(state, blocked_points=frozenset({dot.point}))), cw.OverflowAbortAction)
+    assert policy.decide_overflow(replace(state, blocked_points=frozenset({dot.point}))) == cw.OverflowSellAction(geared)
     hyacine = slot("back", 2, "风堇", front=False, back=True)
     b = board(*field, hyacine, healer, geared, capacity=len(field) + 1)
     assert policy.decide_prep(prep(b)) == cw.SellUnitAction(healer)
@@ -1591,9 +1591,10 @@ def test_opening_sells_outsiders_immediately_but_protects_deployment_and_upgrade
     b = board(*field, *needed, junk, locked, slot("bench", 9), stage="1-2", level=3, capacity=4, gold=8)
     policy = herta.HertaAutonomousStrategy()
     assert b.has_bench_space
-    assert herta.disposable_bench(b, formed=False) == (junk,)
+    assert herta.disposable_bench(b, formed=False) == (junk, needed[4])
     assert policy.decide_prep(prep(b)) == cw.SellUnitAction(junk)
-    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}))) == cw.BuyExpAction()
+    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}))) == cw.SellUnitAction(needed[4])
+    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point, needed[4].point}))) == cw.BuyExpAction()
 
 
 @pytest.mark.parametrize("stage", ("1-1", "1-2", "1-3"))
@@ -2545,7 +2546,7 @@ class SimFrame:
         self.reforge_charges = task.furnace_charges
         self.s2_consumables = task.tools if page == cw.Page.BOARD else ()
         self.detail_slot = detail_slot
-        self.items = tuple(((1844 if i < 6 else 1767, 248 + i % 6 * 77), name)
+        self.items = tuple((((1844, 1767, 1688, 1610, 1532)[i // 6], 248 + i % 6 * 77), name)
                            for i, name in enumerate(task.inventory))
         self.inventory_craft_prompt = ((800, 850), (1100, 850), task.recipe) if task.recipe else None
         self.inventory_craft_buttons = self.inventory_craft_prompt[:2] if self.inventory_craft_prompt else None
@@ -2587,6 +2588,9 @@ class SimFrame:
 
     def inventory_equipment(self):
         return self.items
+
+    def visible_inventory_equipment(self):
+        return self.inventory_equipment()
 
     def card_equipment(self, slot):
         return next(s.unit.equipment for s in self.task.board.slots if s.point == slot.point)
@@ -2799,7 +2803,7 @@ class SimCurrencyWars(CurrencyWars):
             self.wrench = None
             self.screen(cw.Page.BOARD)
             return
-        stock = dict(frame.inventory_equipment())
+        stock = dict(frame.visible_inventory_equipment())
         if start == frame.reforge_tool():
             item = stock[end]
             assert item in cw.REFORGEABLE
@@ -3101,7 +3105,7 @@ def test_driver_transfers_equipment_to_the_correct_successor(lower, upper, gear,
     assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
 
     checked = task.events.index(("detail", lower))
-    kept = lower != "知更鸟"
+    kept = lower in ("白露", "星期日")
     transferred = task.events.index(("disassemble" if kept else "sell", lower))
     assert task.events.count(("sale-detail", lower)) == int(not kept)
     inherited = [event for event in task.events[transferred + 1:] if isinstance(event, tuple) and event[0] == "equip"]
@@ -3116,8 +3120,8 @@ def test_driver_transfers_equipment_to_the_correct_successor(lower, upper, gear,
 
 
 @pytest.mark.parametrize("page", (cw.Page.BOARD, cw.Page.BENCH_FULL))
-@pytest.mark.parametrize("readable", (False, True))
-def test_full_bench_equipped_sale_requires_detail_and_credits_the_returned_items(page, readable, monkeypatch):
+@pytest.mark.parametrize("known_gear", (False, True))
+def test_full_bench_forced_sale_uses_only_previously_confirmed_gear(page, known_gear, monkeypatch):
     task = SimCurrencyWars("normal")
     stage = "2-2"
     task.mode_confirmed = True
@@ -3125,42 +3129,33 @@ def test_full_bench_equipped_sale_requires_detail_and_credits_the_returned_items
     blade = next(s for s in initial.field if s.unit.name == "千冶·刃")
     names = ("千冶·刃", "大黑塔", "花火", "昔涟")
     reserves = tuple(slot("bench", i, name, front=True, back=True) for i, name in enumerate(names))
-    victim = replace(blade, unit=replace(blade.unit, name="赛飞儿", equipment=2))
+    victim = replace(blade, unit=replace(blade.unit, name="赛飞儿", equipment=2 if known_gear else None))
     task.board = replace(initial, slots=(*(victim if s == blade else s for s in initial.field), *reserves))
     task.inventory = []
     task.loadouts = {"赛飞儿": ["追逐星辰", "翻飞之币"]}
+    if known_gear:
+        task._remember_autonomous_worn(victim, task.loadouts["赛飞儿"])
     task.autonomous_equip_done.add(stage)
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
-    if not readable:
-        names_read = SimFrame.equipped_names
-        monkeypatch.setattr(SimFrame, "equipped_names", lambda f: (
-            (None,) if f.employee_name() == "赛飞儿" else names_read(f)
-        ))
-        monkeypatch.setattr(task, "_wait", lambda *args, **kwargs: None)
+
+    def unexpected_read(_frame):
+        pytest.fail("出售期间不应重新读取装备")
 
     frame = task.screen(page)
-    if page == cw.Page.BOARD:
-        policy = task.autonomous_strategy
-        action = policy.decide_prep(prep(task.board))
-        assert action == cw.SellUnitAction(victim, allow_equipped=True, inherit_to="千冶·刃")
-        frame = task._execute_autonomous_prep(frame, task.board, action)
-        if not readable:
-            blocked = task._autonomous_sale_blocks(frame, task.board, allow_equipped=True)
-            assert victim.point in blocked
-            assert policy.decide_prep(prep(task.board, blocked_sales=blocked)) != action
-            assert ("sell", "赛飞儿") not in task.events
-            return
-    else:
-        frame = task._run_autonomous_overflow(frame)
-        if not readable:
-            assert task.board.gold == initial.gold and task.loadouts["赛飞儿"] == ["追逐星辰", "翻飞之币"]
-            assert (stage, victim.point) in task.default_sale_skips
-            assert ("sell", "赛飞儿") not in task.events and not task.reserve_sales
-            return
+    with monkeypatch.context() as sale_only:
+        sale_only.setattr(SimFrame, "equipped_names", unexpected_read)
+        sale_only.setattr(SimFrame, "equipped_slots", unexpected_read)
+        if page == cw.Page.BOARD:
+            action = task.autonomous_strategy.decide_prep(prep(task.board))
+            assert action == cw.SellUnitAction(victim, allow_equipped=True, inherit_to="千冶·刃")
+            frame = task._execute_autonomous_prep(frame, task.board, action)
+        else:
+            frame = task._run_autonomous_overflow(frame)
 
     assert ("sell", "赛飞儿") in task.events and task.board.gold == initial.gold + 2
     assert task.inventory == ["追逐星辰"]
-    assert task._autonomous_inheritance() == (("千冶·刃", ("追逐星辰",)),)
+    expected_inheritance = (("千冶·刃", ("追逐星辰",)),) if known_gear else ()
+    assert task._autonomous_inheritance() == expected_inheritance
     assert stage not in task.autonomous_equip_done and not task.reserve_sales
     assert task._run_autonomous_prepare(frame).page == cw.Page.BATTLE
     assert task.loadouts["千冶·刃"] == ["追逐星辰"] and not task.inventory
@@ -3173,6 +3168,7 @@ def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_on
     target = slot("front", 0, "昔涟", front=True, back=False)
     task.board = board(victim, target, level=7, gold=24)
     task.loadouts = {"知更鸟": ["永动机"]}
+    task._remember_autonomous_worn(victim, task.loadouts["知更鸟"])
     task.inventory = []
     original_action = task._action
 
@@ -3191,6 +3187,7 @@ def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_on
     assert task._autonomous_inheritance() == () and len(task.reserve_sales) == 1
     task._autonomous_sale_blocks(stale, task.board, allow_equipped=True)
     assert task._autonomous_inheritance() == ()
+    assert task._sell_reserve(stale, victim, inherit_to="昔涟") == (stale, False)
 
     fresh = task.screen(cw.Page.BOARD)
     for _ in range(2):
@@ -3421,6 +3418,7 @@ def test_benched_cipher_sells_on_one_detail_visit_and_transfers_gear_to_blade_al
                                           cipher, slot("bench", 5)))
     task.inventory = []
     task.loadouts = {"赛飞儿": ["追逐星辰"]}
+    task._remember_autonomous_worn(cipher, ("追逐星辰", "翻飞之币"))
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
     monkeypatch.setattr(task, "_observe", lambda: SimFrame(task, task.frame.page, detail_slot=task.frame.detail_slot))
     frame = task.screen(cw.Page.BOARD)
@@ -3833,6 +3831,34 @@ def test_herta_merge_receipt_keeps_equipment_without_guessing_hidden_stars(monke
     assert task._card_stars(frame, field) is None
     assert task.slot_cache[field.zone, field.index].stars is None
     assert task.autonomous_worn_gear == {(field.point, "花火", None): ("蓄能帆",)}
+
+
+def test_forced_sale_rejects_a_different_detail_identity(monkeypatch):
+    task = SimCurrencyWars("normal")
+    victim = slot("bench", 0, "赛飞儿", front=False, back=True, equipment=None)
+    task.board = board(victim)
+    before = task.screen(cw.Page.BOARD)
+    monkeypatch.setattr(SimFrame, "employee_name", lambda f, **kwargs: "瓦尔特")
+
+    with pytest.raises(CurrencyWarsActionUnready, match="未出售赛飞儿"):
+        task._sell_reserve(before, victim)
+
+    assert task.events == [("sale-detail", "赛飞儿")]
+    assert not task.reserve_sales
+
+
+def test_herta_equips_from_the_third_inventory_column(monkeypatch):
+    task = SimCurrencyWars("normal")
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    task.deferred_operations.add((task.board.stage, "商店"))
+    task.inventory = [None] * 12 + ["高周波电锯"]
+    monkeypatch.setattr(SimFrame, "inventory_equipment", lambda f: f.items[:12])
+    monkeypatch.setattr(SimFrame, "visible_inventory_equipment", lambda f: f.items)
+
+    assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
+    assert task.loadouts["大黑塔"] == ["高周波电锯"]
+    assert task.inventory == [None] * 12
+    assert not task.autonomous_equip_failed
 
 
 def test_unchanged_inventory_skips_and_a_new_item_immediately_reopens_equipment(monkeypatch, decision_logs):
@@ -4725,18 +4751,20 @@ def test_population_guard_protects_outsider_until_distinct_deployable_reserve_ar
 def test_protected_reserves_fill_back_row_in_priority_order():
     b = finalized_board(snow=True, level=9)
     out = {"花火", "刻律德菈", "缇宝"}
-    reserves = tuple(slot("bench", i, name, front=False, back=True) for i, name in enumerate(herta.RETAINED_RESERVES))
+    reserves = tuple(slot("bench", i, name, front=False, back=True)
+                     for i, name in enumerate(("赛飞儿", "瓦尔特", "星期日")))
     b = board(*(herta._empty(s) if s.unit and s.unit.name in out else s for s in b.slots if s.zone != "bench"),
               *reserves, slot("bench", 3), stage="2-3", level=9, capacity=9)
     policy = herta.HertaAutonomousStrategy()
     assert not herta.disposable_bench(b, formed=True, carriers=frozenset(("白露",)))
-    # Three reserves can fill three vacancies by shifting a dual-role unit. Check direct back fills first.
+    assert herta._retained_reserves(b, herta._names(b.slots)) == {reserves[1].point, reserves[2].point}
+    # 赛飞儿仍受卖后人口检查约束，但不属于退役优先补位名单。
     actions = []
     for _ in range(2):
         action = policy.decide_prep(prep(b, deferred_ops=frozenset({"商店"})))
         actions.append(action)
         b = herta._after_move(b, action.source, action.target)
-    assert [(a.source.unit.name, a.target.zone) for a in actions] == [("星期日", "back"), ("赛飞儿", "back")]
+    assert [(a.source.unit.name, a.target.zone) for a in actions] == [("星期日", "back"), ("瓦尔特", "back")]
 
 
 def test_combo_emblem_army_uses_only_confirmed_loadout_for_shops_and_supply():

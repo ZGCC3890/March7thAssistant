@@ -2154,18 +2154,32 @@ class Frame:
         return tuple(items)
 
     def visible_inventory_equipment(self) -> tuple[tuple[Point, str | None], ...]:
-        items = [(point, self.equipment_icon(*point)) for point in self.inventory_items()]
+        return self._visible_inventory_equipment
+
+    @cached_property
+    def _visible_inventory_equipment(self) -> tuple[tuple[Point, str | None], ...]:
+        right = self.inventory_items()
+        items = [(point, self.equipment_icon(*point)) for point in right]
         columns = EXPANDED_INVENTORY_COLUMNS
         by_column = {x: set() for x in columns}
         by_column[columns[0]].update(y for (_, y), _ in items)
-        for x, y in self.spare_inventory_items():
+        expanded = dict.fromkeys(self.spare_inventory_items())
+        bottom = right[-1][1] if right else 0
+        if len(right) == 6 or bottom >= 248 + 77 * 5:
+            for y in range(bottom - 77 * 5, bottom + 1, 77):
+                point = columns[1], y
+                # 第二列边框可能被遮住，沿用单侧边框和装备图标共同确认的规则。
+                if (point not in expanded and max(self._inventory_cell_edges(*point)) >= 0.65
+                        and (name := self.equipment_icon(*point))):
+                    expanded[point] = name
+        for x, y in sorted(expanded, key=lambda point: (-point[0], point[1])):
             if y in by_column[x]:
                 continue
             column = columns.index(x)
             previous_full = len(by_column[columns[column - 1]]) == 6
             if column >= 3 and not previous_full:
                 continue
-            name = self.equipment_icon(x, y)
+            name = expanded[x, y] or self.equipment_icon(x, y)
             if name or previous_full and self.advanced_item_tile((x, y)):
                 items.append(((x, y), name))
                 by_column[x].add(y)
