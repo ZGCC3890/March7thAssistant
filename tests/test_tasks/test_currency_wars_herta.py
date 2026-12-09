@@ -1446,6 +1446,34 @@ def test_lead_fills_an_open_front_slot_when_a_higher_priority_member_is_missing(
     assert herta._owned(built, "刻律德菈")[0].zone == "front"
 
 
+@pytest.mark.parametrize("welt_zone", ("bench", "back"))
+@pytest.mark.parametrize("lead_available", (False, True))
+def test_welt_fills_an_open_front_slot_after_lead(welt_zone, lead_available):
+    vacancy = slot("front", 3)
+    welt = slot(welt_zone, 3, "瓦尔特", front=True, back=True)
+    lead = slot("bench", 1, "刻律德菈", front=False, back=True) if lead_available else slot("bench", 1)
+    b = board(
+        slot("front", 0, "大黑塔", front=True, back=False),
+        slot("front", 1, "花火", front=True, back=True),
+        slot("front", 2, "昔涟", front=True, back=False),
+        vacancy,
+        slot("back", 0, "千冶·刃", front=False, back=True),
+        slot("back", 1, "白露", front=False, back=True),
+        slot("back", 2),
+        lead, welt, level=7, capacity=7,
+    )
+    expected = lead if lead_available else welt
+    assert herta._required_front(b)[-1] == expected.unit.name
+    assert herta.deployment(b, formed=True) == ((expected, vacancy),)
+
+
+def test_combo_front_counts_sunday_once_before_welt():
+    b = replace(opening_team(stage="2-1", level=7, capacity=7), lineup=herta.COMBO_LINEUP)
+    lead = herta._owned(b, "刻律德菈")[0]
+    b = replace(b, used=b.used - 1, slots=tuple(herta._empty(s) if s == lead else s for s in b.slots))
+    assert herta._required_front(b) == ("大黑塔", "花火", "星期日", "瓦尔特")
+
+
 @pytest.mark.parametrize("support", ["知更鸟", "昔涟"])
 @pytest.mark.parametrize("hanya", [False, True])
 def test_level_seven_deploys_support_and_moves_lead_to_fill_sundays_gap(support, hanya):
@@ -3845,6 +3873,29 @@ def test_forced_sale_rejects_a_different_detail_identity(monkeypatch):
 
     assert task.events == [("sale-detail", "赛飞儿")]
     assert not task.reserve_sales
+
+
+@pytest.mark.parametrize(("name", "sellable"), (
+    ("佩佩", False), ("姵姵", False), ("叽米", False),
+    ("砂金·戏浪", True), ("白厄", True), ("丹恒·饮月", True),
+    ("星神★阿哈", True), ("星神☆阿哈", True),
+))
+def test_herta_name_filter_for_overflow_and_forced_sales(name, sellable, monkeypatch):
+    task = SimCurrencyWars("normal")
+    victim = slot("bench", 0, name, front=False, back=True)
+    complete = finalized_board()
+    task.board = replace(complete, slots=(*complete.field, victim))
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    monkeypatch.setattr(task, "_observe", lambda: SimFrame(task, task.frame.page, detail_slot=task.frame.detail_slot))
+
+    action = task.autonomous_strategy.decide_overflow(cw.OverflowSnapshot(task.board.stage, task.board))
+    assert isinstance(action, cw.OverflowSellAction if sellable else cw.OverflowAbortAction)
+    if sellable:
+        assert action.slot == victim
+
+    _, sold = task._sell_reserve(task.screen(cw.Page.BOARD), victim)
+    assert sold == sellable
+    assert task.events == ([("sale-detail", name), ("sell", name)] if sellable else [])
 
 
 def test_herta_equips_from_the_third_inventory_column(monkeypatch):

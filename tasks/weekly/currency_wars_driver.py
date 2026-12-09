@@ -15,6 +15,7 @@ SUSTAIN = HEALERS | {"符玄", "砂金", "杰帕德"}
 HIGH_HEALERS = HEALERS | {"真珠"}
 HIGH_SUSTAIN = SUSTAIN | HIGH_HEALERS | {"丹恒·腾荒"}
 SPECIAL = frozenset(("白厄", "丹恒·饮月", "星神★阿哈", "星神☆阿哈", "佩佩", "姵姵", "叽米"))
+NON_CHARACTERS = frozenset(("佩佩", "姵姵", "叽米"))
 S2_EMPLOYEE_ALIASES = {
     "瓦尔特杨": "瓦尔特",
     "千冶刃": "千冶·刃",

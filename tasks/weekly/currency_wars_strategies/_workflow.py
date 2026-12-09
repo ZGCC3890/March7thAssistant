@@ -3905,10 +3905,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             frame = self._close_shop(frame)
         return frame, False
 
-    def _force_sell_reserve(self, frame, slot, *, minimum_price=None, inheritance=(None, ())):
+    def _force_sell_reserve(self, frame, slot, *, excluded_names: frozenset[str],
+                            minimum_price=None, inheritance=(None, ())):
         stage = frame.stage
         if (not stage or frame.page not in BOARD_PAGES or slot.blocked or not slot.unit
-                or slot.unit.has_halo or ui._employee_name(slot.unit.name) in cw.SPECIAL | {"砂金·戏浪"}
+                or slot.unit.has_halo or ui._employee_name(slot.unit.name) in excluded_names
                 or slot.zone == "front" and frame.assigned_halo(slot.point)):
             return frame, False
         key = stage, slot.point

@@ -13,7 +13,8 @@ from tasks.weekly.currency_wars_s2_card_catalog import (
 )
 from tasks.weekly.currency_wars_strategies._workflow import AUTONOMOUS_DIALOGS, StrategyRunner
 from tasks.weekly.currency_wars_driver import (
-    BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, DREAM_EMBLEM, FLEET_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
+    BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, DREAM_EMBLEM, FLEET_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP,
+    NON_CHARACTERS, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
     RED_DIAMOND, S2_EMBLEM_RECIPES, S2_EMPLOYEE_ALIASES, S2_RECIPES, SPECIAL,
     AdvanceBoardAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
     ClickDialogPointAction, CloseShopAction, CollectRewardsAction, DecisionTrace, DialogAction, DialogCard,
@@ -277,7 +278,9 @@ def _required_front(board: Board) -> tuple[str, ...]:
         final_flex = _final_flex(board)
         flex = ("雪衣", final_flex) if level == 7 or "雪衣" not in names else ("雪衣",)
         order = (*OPENING_FRONT[:2], *support, *flex, *sunday, BACK_LEAD)
-    return tuple(name for name in order if name in names)[:seats]
+    if any(slot.unit.front for slot in _owned(board, "瓦尔特")):
+        order = (*order, "瓦尔特")
+    return tuple(dict.fromkeys(name for name in order if name in names))[:seats]
 
 
 def _front_ready(board: Board) -> bool:
@@ -310,10 +313,11 @@ def _can_move(board: Board, source: Slot, target: Slot, *, same_name_upgrade=Fal
     final_flex = _final_flex(board)
     successor = _successor(board, name, names)
     retained = name in RETAINED_RESERVES and successor is not None
+    welt_front_fill = target.zone == "front" and name == "瓦尔特" and name in _required_front(board)
     if name == CORE and target.zone != "front":
         return False
     if not population_fill and level >= 6 and (
-            target.zone == "front" and name in (*AOE_CHAIN, *SUSTAIN_ORDER, "寒鸦")
+            target.zone == "front" and name in (*AOE_CHAIN, *SUSTAIN_ORDER, "寒鸦") and not welt_front_fill
             or target.zone == "back" and (name in ("花火", *SUPPORT_CHAIN, "雪衣")
                                           or name == "星期日" and not (retained or name == final_flex))):
         return False
@@ -323,7 +327,7 @@ def _can_move(board: Board, source: Slot, target: Slot, *, same_name_upgrade=Fal
         if name == final_flex and level == 8 and "雪衣" in names:
             return False
         if source.zone == "bench":
-            if successor and not (retained and target.zone == "back" and successor in _names(board.field)):
+            if successor and not (welt_front_fill or retained and target.zone == "back" and successor in _names(board.field)):
                 return False
             if level == 6 and name in EARLY_RESERVES and _boss_coverage(names) == 6:
                 return False
@@ -1367,8 +1371,8 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False,
             reason = "被 blocked_points 排除，界面未确认可安全出售或已有操作失败"
         elif slot.blocked or unit is None:
             reason = "保留，卡位锁定或角色未识别"
-        elif name in SPECIAL or name == "砂金·戏浪":
-            reason = "保留，特殊角色"
+        elif name in NON_CHARACTERS:
+            reason = "保留，非角色"
         elif unit.has_halo:
             reason = "保留，光环保护"
         elif unit.stars not in (1, 2, 3):
@@ -1435,6 +1439,8 @@ def _field_replacement_sale(board: Board, formed: bool, blocked: frozenset[Point
     for victim in _identified(board.field):
         unit = victim.unit
         name = _name(unit.name)
+        if name in NON_CHARACTERS:
+            continue
         successor = _successor(board, name, names)
         if name == "缇宝" and _final_flex(board) == "星期日":
             successor = "雪衣" if (board.level or board.capacity) == 8 and "雪衣" in names else "星期日"
@@ -3285,7 +3291,8 @@ class HertaRunner(StrategyRunner):
     def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
                       allow_equipped=False, inherit_to=None):
         gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars), ()) if slot.unit else ()
-        return self._force_sell_reserve(frame, slot, minimum_price=minimum_price, inheritance=(inherit_to, gear))
+        return self._force_sell_reserve(frame, slot, excluded_names=NON_CHARACTERS,
+                                        minimum_price=minimum_price, inheritance=(inherit_to, gear))
 
     def _advance_existing_team(self):
         if self.autonomous_strategy is None:
