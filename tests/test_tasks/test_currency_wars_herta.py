@@ -4014,7 +4014,7 @@ def test_driver_does_not_park_sparkle_if_the_step_limit_would_leave_her_on_bench
     task.board = before = board(first, core, slot("bench", 0), stage="1-3", level=5, capacity=2)
     task.autonomous_strategy.formation_reached = True
     task.pointer_parked_stage = before.stage
-    task.autonomous_steps[before.stage] = 62
+    task.autonomous_steps[before.stage] = runtime.MAX_AUTONOMOUS_STEPS - 2
     task.shop_catalog = catalog(before, price=None)
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
 
@@ -4247,8 +4247,12 @@ def test_opening_reaches_combat_after_two_undispatched_drags(monkeypatch):
 
 def test_hard_step_limit_and_dynamic_guide_restore(monkeypatch):
     task = SimCurrencyWars("overclock")
-    task.autonomous_steps[task.board.stage] = 64
-    with pytest.raises(CurrencyWarsPageBlocked, match="64"):
+    limit = runtime.MAX_AUTONOMOUS_STEPS
+    stage = task.board.stage
+    task.autonomous_steps[stage] = limit - 1
+    assert task._autonomous_step(task.frame) == stage
+    assert task.autonomous_steps[stage] == limit
+    with pytest.raises(CurrencyWarsPageBlocked, match=rf"达到 {limit} 步操作上限"):
         task._autonomous_step(task.frame)
 
     fresh = cw.Lineup(("花火",), ("花火",), (), (), frozenset())
