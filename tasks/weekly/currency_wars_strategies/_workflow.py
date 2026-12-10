@@ -261,6 +261,8 @@ class HaloSelection:
     cards: tuple[tuple[cw.Slot, np.ndarray], ...]
     selected_face: np.ndarray | None = None
     board: cw.Board | None = None
+    rear_points: tuple[tuple[int, int], ...] = ()
+    target: cw.Slot | None = None
 
     def same_face(self, frame):
         return (self.selected_face is not None
@@ -1307,7 +1309,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 zone_name = {"front": "前台", "back": "后台", "bench": "备战席"}[slot.zone]
                 unit = cw.Unit(f"{zone_name}第 {slot.index + 1} 格角色", front, back, stars,
                                      equipment=frame.card_equipment(slot),
-                                     has_halo=slot.zone == "front" and frame.assigned_halo(slot.point),
+                                      has_halo=self._halo_field_slot(slot) and frame.assigned_halo(slot.point),
                                      cost=frame.card_cost(slot))
                 slot = replace(slot, unit=unit)
             scanned.append(slot)
@@ -1329,11 +1331,14 @@ class StrategyRunner(io.CurrencyWarsIO):
             return entry
         return None
 
+    def _halo_field_slot(self, slot):
+        return slot.zone == "front" or self.autonomous_strategy is not None and slot.zone == "back"
+
     def _settle_identities(self, frame, slots, *, front_only=False, bench_only=False):
         """认过的卡位暂时对不上时先看新画面。收起商店等转场结束后，同一张卡不必重开详情。"""
         stale = [slot for slot in slots
                  if slot.occupied and not slot.blocked and (slot.zone, slot.index) in self.slot_cache
-                 and (not front_only or slot.zone == "front" and not frame.assigned_halo(slot.point))
+                 and (not front_only or self._halo_field_slot(slot) and not frame.assigned_halo(slot.point))
                  and self._cached_identity(frame, slot) is None]
         if not stale:
             return frame, slots
@@ -1413,7 +1418,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         named = self.lineup is not None or autonomous is not None
         scanned = []
         for slot in slots:
-            if front_only and (slot.zone != "front" or frame.assigned_halo(slot.point)):
+            if front_only and (not self._halo_field_slot(slot) or frame.assigned_halo(slot.point)):
                 scanned.append(slot)
                 continue
             if slot.blocked or not slot.occupied:
@@ -1531,7 +1536,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             scanned.append(identified)
         # 读详情会多次切换画面，统一从返回棋盘后的同一帧确认光环。
         scanned = [replace(slot, unit=replace(slot.unit, has_halo=True))
-                   if slot.zone == "front" and slot.unit and frame.assigned_halo(slot.point) else slot
+                   if self._halo_field_slot(slot) and slot.unit and frame.assigned_halo(slot.point) else slot
                    for slot in scanned]
         hp = frame.squad_health if named else frame.number(ui.BOARD_HP, 150)
         board = cw.Board(
@@ -1620,7 +1625,7 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _move(self, frame, board, source, destination, *, restore=False, replacement=None, named=True, action=None):
         sends_to_bench = destination.zone == "bench"
         held = self.held_deployment
-        restores_halo = bool(held and source.zone == "bench" and destination.zone == "front"
+        restores_halo = bool(held and source.zone == "bench" and self._halo_field_slot(destination)
                              and held[0].unit.has_halo and held[0].unit.name == source.unit.name
                              and held[0].point == destination.point)
 
@@ -1699,13 +1704,17 @@ class StrategyRunner(io.CurrencyWarsIO):
             last_blocker = reason
             return None
 
+        source_has_halo = source.unit.has_halo
+
         def available(f):
-            nonlocal last_blocker
+            nonlocal source_has_halo, last_blocker
             if self.default_strategy and (f.preparation_banner or f.shop_open):
                 return None
-            if (sends_to_bench and source.zone == "front" and not replacing_same_name
-                    and f.assigned_halo(source.point)):
-                return None
+            if self._halo_field_slot(source) and (sends_to_bench or self.autonomous_strategy is not None):
+                source_has_halo = f.assigned_halo(source.point) or (
+                    self.autonomous_strategy is not None and source.unit.has_halo)
+                if sends_to_bench and not replacing_same_name and source_has_halo:
+                    return not_ready("来源卡位持有主角光环")
             if withdraw_core and f.card_equipment(source) != 0:
                 return not_ready("核心撤回前未确认装备栏为空")
             if replacement:
@@ -1741,10 +1750,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             if (not board_visible or f.stage != board.stage or f.capacity != (wanted, board.capacity)
                     or not f.slot_occupied(destination.point)):
                 return False
-            if restores_halo and not f.assigned_halo(destination.point):
+            keeps_halo = self.autonomous_strategy is not None and source_has_halo and self._halo_field_slot(destination)
+            if (restores_halo or keeps_halo) and not f.assigned_halo(destination.point):
                 return False
             if not f.slot_occupied(source.point):
-                return not (restore or restores_halo) or f.slot_portrait_matches(destination.point, portrait)
+                return not (restore or restores_halo or keeps_halo) or f.slot_portrait_matches(destination.point, portrait)
             if source.zone != "bench" or cv2.absdiff(f.slot_mark(source.point), portrait).mean() <= 27:
                 return False
             # 原备战位可能马上被候补角色或占位图案填入。普通棋盘还要复核目标格的肖像。
@@ -3790,7 +3800,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         if allow_equipped and (not identified or slot.blocked or not slot.unit
                                or slot.unit.has_halo or slot.unit.name in cw.SPECIAL
                                or slot.unit.equipment is None
-                               or slot.zone == "front" and frame.assigned_halo(slot.point)):
+                               or self._halo_field_slot(slot) and frame.assigned_halo(slot.point)):
             return frame, False
         previous = self.reserve_sales.get(key)
         if previous is not None:
@@ -3918,7 +3928,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         stage = frame.stage
         if (not stage or frame.page not in BOARD_PAGES or slot.blocked or not slot.unit
                 or slot.unit.has_halo or ui._employee_name(slot.unit.name) in excluded_names
-                or slot.zone == "front" and frame.assigned_halo(slot.point)):
+                or self._halo_field_slot(slot) and frame.assigned_halo(slot.point)):
             return frame, False
         key = stage, slot.point
         if key in self.reserve_sales:
@@ -5524,6 +5534,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         stage = selection.stage
         readings = " / ".join(f"{score:.3f}" for score in scores) or "未取得"
         name = f"「{target.unit.name}」" if target.unit else ""
+        if self.autonomous_strategy is not None:
+            zone = "前台" if target.zone == "front" else "后台"
+            raise CurrencyWarsPageBlocked(
+                frame, f"{stage} 未确认{zone}第 {target.index + 1} 格{name}：{reason}，肖像相似度 {readings}，已暂停授予光环")
         log.warning(f"{stage} 前台第 {target.index + 1} 格{name}{reason}，前台相似度 {readings}")
         attempts = self.halo_identity_retries.get(stage, 0)
         if target.unit is None or attempts >= MAX_HALO_IDENTITY_RETRIES:
@@ -5593,7 +5607,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         if selection.same_face(frame):
             return frame
         target, portrait = selection.cards[0]
-        source = ui.HALO_FRONT[target.index]
+        points = (*ui.HALO_FRONT, *selection.rear_points)
+        index = target.index + (len(ui.HALO_FRONT) if target.zone == "back" else 0)
+        source = points[index]
         scores = ()
 
         def portrait_matches(f):
@@ -5601,9 +5617,9 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def source_matches(f):
             nonlocal scores
-            scores = f.halo_portrait_scores(ui.HALO_FRONT, portrait)
-            score = scores[target.index]
-            other = max(value for index, value in enumerate(scores) if index != target.index)
+            scores = f.halo_portrait_scores(points, portrait)
+            score = scores[index]
+            other = max(value for i, value in enumerate(scores) if i != index)
             return score >= ui.HALO_PORTRAIT_MIN_SCORE and score - other >= ui.HALO_PORTRAIT_MIN_GAP
 
         def ready(f):
@@ -5612,7 +5628,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return f.halo_target_present() or portrait_matches(f) or source_matches(f)
 
         try:
-            frame = self._expect(ready, 8, "未能核对主角选择页的前台角色")
+            frame = self._expect(ready, 8, "未能核对主角选择页的目标角色")
         except CurrencyWarsReadTimeout as error:
             return self._recover_halo_identity(self.frame, scores, str(error))
         if frame.page != Page.HALO:
@@ -5630,7 +5646,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                         frame, matches = self._inspect_halo_target(frame, target.unit.name)
                     except CurrencyWarsRecoverable as error:
                         return self._recover_halo_identity(self.frame, scores, str(error))
-                    if matches or (matches is None and placed_target):
+                    if matches or (matches is None and placed_target and self.autonomous_strategy is None):
                         break
             if attempt:
                 return self._recover_halo_identity(frame, scores, "光环详情未确认角色")
@@ -5778,12 +5794,12 @@ class StrategyRunner(io.CurrencyWarsIO):
 
 
     def _settle_halo_confirmation(self, frame):
-        if frame.page != Page.HALO_REPLACE:
-            self.halo_candidate = None
         if frame.page == Page.BOARD:
             # 授予光环后的备战画面可能只是过渡。确认已生效，静候「从师」等后续页面。
-            return self._wait(lambda f: f.page in HALO_EXIT_PAGES - {Page.BOARD},
-                              HALO_FOLLOWUP_SECONDS) or self.frame
+            frame = self._wait(lambda f: f.page in HALO_EXIT_PAGES - {Page.BOARD},
+                               HALO_FOLLOWUP_SECONDS) or self.frame
+        if frame.page != Page.HALO_REPLACE:
+            self.halo_candidate = None
         return frame
 
     def _halo_mentor(self, frame):
@@ -6285,13 +6301,21 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise
 
     def _cancel_halo_replacement(self, frame):
-        if self.halo_candidate is not None:
+        selection = self.halo_candidate
+        if self.autonomous_strategy is not None:
+            if selection is not None and (target := selection.target) is not None:
+                self.halo_excluded.add((selection.stage, target.point))
+                self.halo_candidate = replace(selection, target=None, selected_face=None,
+                                              cards=tuple(pair for pair in selection.cards if pair[0].point != target.point))
+                name = target.unit.name if target.unit else target.point
+                log.info(f"{selection.stage} 取消替换主角光环，本节点排除卡位 {name} 并重新评估")
+        elif selection is not None:
             target, _ = self.halo_candidate.cards[0]
             if target.unit is None:
                 self.halo_excluded.add((self.halo_candidate.stage, target.point))
             else:
                 self.halo_excluded.add(target.point if self.default_strategy else target.unit.name)
-        self.halo_candidate = None
+            self.halo_candidate = None
         return self._dismiss_event_overlay(
             frame, lambda f: ui.point(f.find("取消", area=(552, 631, 930, 720))),
             lambda f: f.page == Page.HALO, "未取消主角光环替换提示",
@@ -7693,19 +7717,18 @@ class StrategyRunner(io.CurrencyWarsIO):
         raise TypeError(f"未知自主溢出动作 {action!r}")
 
     def _enter_autonomous_halo(self, frame, board):
-        available = tuple(s for s in board.slots if s.zone == "front" and s.occupied and not s.blocked
-                          and (board.stage, s.point) not in self.halo_excluded
-                          and not frame.assigned_halo(s.point))
-        valid = tuple(s for s in available if s.unit and s.unit.name not in self.halo_excluded)
-        fallback = tuple(s for s in available if s.unit is None and frame.slot_occupied(s.point))
-        action = self.autonomous_strategy.decide_halo_target(cw.HaloTargetSnapshot(board.stage, board, valid, fallback))
-        self._emit_autonomous_trace()
-        if action is None:
-            raise CurrencyWarsActionUnready("主角光环节点未核对到可用前台角色")
-        target = action.slot
+        assigned = {s.point for s in board.field if (s.unit and s.unit.has_halo) or frame.assigned_halo(s.point)}
+        board = replace(board, slots=tuple(
+            replace(s, unit=replace(s.unit, has_halo=True)) if s.point in assigned and s.unit else s
+            for s in board.slots
+        ))
+        available = tuple(s for s in board.field if not s.blocked and s.point not in assigned
+                          and s.point not in self.halo_excluded and (board.stage, s.point) not in self.halo_excluded
+                          and (s.unit.name not in self.halo_excluded if s.unit else frame.slot_occupied(s.point)))
+        rear = sorted((s for s in board.slots if s.zone == "back"), key=lambda s: s.index)
         self.halo_candidate = HaloSelection(
-            board.stage, tuple((s, frame.slot_mark(s.point).copy()) for s in (target,)),
-            board=board,
+            board.stage, tuple((s, frame.slot_mark(s.point).copy()) for s in available),
+            board=board, rear_points=tuple((round(960 + (s.point[0] - 960) * 0.694), 760) for s in rear),
         )
         return self._click_to(
             frame, lambda f: ui.point(f.find("返回主角选择", area=ui.TEA_RETURN)
@@ -7714,14 +7737,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         )
 
     def _run_autonomous_halo(self, frame):
-        if self.halo_candidate is None:
-            return self._return_halo_board(frame)
-        frame = self._select_halo_target(frame)
-        if frame.page != Page.HALO:
-            if frame.page not in (Page.HALO_DETAIL, Page.HALO_REPLACE):
-                self.halo_candidate = None
-            return frame
         selection = self.halo_candidate
+        if selection is None:
+            return self._return_halo_board(frame)
         stage = selection.stage
         options = frame.halo_effect_texts()
         if not any(options):
@@ -7729,23 +7747,25 @@ class StrategyRunner(io.CurrencyWarsIO):
             if frame.page != Page.HALO:
                 return frame
             options = frame.halo_effect_texts()
+
         refresh = frame.halo_refresh_status()
-        key = stage, selection.cards[0][0].point
         price, remaining = refresh if refresh is not None else (None, None)
         if (stage, "光环刷新") in self.deferred_operations:
             remaining = 0
+        candidates = tuple(s for s, _ in selection.cards)
         state = cw.HaloSnapshot(
-            stage, selection.board, frame.halo_gold, selection.cards[0][0], price, remaining,
-            tuple(cw.HaloOptionCard(i, frame.halo_title(i) or "", "".join(lines),
-                                    frame.halo_uses_extra_capacity(i), ui.HALO_OPTION_POINTS[i])
-                  for i, lines in enumerate(options)),
-            can_skip=bool(frame.halo_skip()), attempt_round=self.autonomous_halo_refreshes[key],
+            stage, selection.board, frame.halo_gold, refresh_price=price, refresh_remaining=remaining,
+            options=tuple(cw.HaloOptionCard(i, frame.halo_title(i) or "", "".join(lines),
+                                           frame.halo_uses_extra_capacity(i), ui.HALO_OPTION_POINTS[i])
+                          for i, lines in enumerate(options)),
+            can_skip=bool(frame.halo_skip()), attempt_round=self.autonomous_halo_refreshes[stage],
+            candidates=candidates,
         )
         self._autonomous_step(frame, stage)
         action = self.autonomous_strategy.decide_halo_option(state)
         self._emit_autonomous_trace()
         if isinstance(action, cw.RefreshHaloAction):
-            self.autonomous_halo_refreshes[key] += 1
+            self.autonomous_halo_refreshes[stage] += 1
             try:
                 return self._refresh_halo(frame, refresh, action.index)
             except CurrencyWarsRecoverable as error:
@@ -7753,7 +7773,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return self._recover_play_step(frame, error)
 
         def advanced(f):
-            return f.page in PLAY_PAGES - {Page.HALO} and (f.page != Page.BOARD or not f.halo_preview())
+            return (f.page in PLAY_PAGES - {Page.HALO, Page.HALO_DETAIL, Page.HALO_REPLACE}
+                    and (f.page != Page.BOARD or not f.halo_preview()))
 
         if isinstance(action, cw.SkipHaloAction):
             if not state.can_skip:
@@ -7761,8 +7782,34 @@ class StrategyRunner(io.CurrencyWarsIO):
             updated = self._click_to(frame, lambda f: ui.point(f.halo_skip()), advanced,
                                      "跳过主角光环后未确认转场", seconds=8, attempts=1)
         elif isinstance(action, cw.SelectHaloOptionAction):
+            target = action.target
+            if target is None:
+                named = tuple(s for s in candidates if s.unit)
+                unidentified = tuple(s for s in candidates if s.unit is None)
+                choice = self.autonomous_strategy.decide_halo_target(
+                    cw.HaloTargetSnapshot(stage, selection.board, named, unidentified))
+                self._emit_autonomous_trace()
+                target = choice.slot if choice else None
+            if target is None or target not in candidates:
+                raise CurrencyWarsPageBlocked(frame, f"{stage} 光环词条已选定，未核对到可授予的角色")
+
+            if selection.target != target:
+                chosen = next(pair for pair in selection.cards if pair[0] == target)
+                selection = replace(selection, target=target, selected_face=None,
+                                    cards=(chosen, *(pair for pair in selection.cards if pair[0] != target)))
+                self.halo_candidate = selection
+            frame = self._select_halo_target(frame)
+            if frame.page == Page.HALO_REPLACE:
+                return self._cancel_halo_replacement(frame)
+            if frame.page != Page.HALO:
+                if frame.page != Page.HALO_DETAIL:
+                    self.halo_candidate = None
+                return frame
+
+            selection = self.halo_candidate
             title = state.options[action.index].title
             effect = options[action.index]
+            confirm_sent = False
 
             def option(f, _):
                 if (selection.same_face(f) and f.halo_title(action.index) == (title or None)
@@ -7775,13 +7822,24 @@ class StrategyRunner(io.CurrencyWarsIO):
                     return ui.point(f.find("确认", area=ui.HALO_CONFIRM)) or (969, 954)
                 return None
 
-            updated = self._choose_single(frame, option, confirm, advanced, "主角光环点选并确认后未转场",
-                                          ready_confirm=confirm)
+            def mark_confirm(_):
+                nonlocal confirm_sent
+                confirm_sent = True
+
+            updated = self._choose_single(
+                frame, option, confirm, lambda f: f.page == Page.HALO_REPLACE or advanced(f),
+                "主角光环点选并确认后未转场", ready_confirm=confirm, on_confirm=mark_confirm,
+            )
             updated = self._settle_halo_confirmation(updated)
+            if updated.page == Page.HALO_REPLACE:
+                return self._cancel_halo_replacement(updated)
+            if confirm_sent and advanced(updated):
+                self.autonomous_strategy.record_halo_selection(stage, target)
         else:
             raise TypeError(f"未知自主光环动作 {action!r}")
-        if updated.page not in (Page.HALO, Page.HALO_DETAIL, Page.HALO_REPLACE):
+        if advanced(updated):
             self.halo_candidate = None
+            self.autonomous_halo_refreshes.pop(stage, None)
         return updated
 
     @staticmethod

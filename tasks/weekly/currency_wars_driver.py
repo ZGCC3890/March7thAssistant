@@ -541,13 +541,14 @@ class HaloSnapshot:
     stage: str
     board: Board | None
     gold: int | None
-    target_slot: Slot | None
-    refresh_price: int | None
-    refresh_remaining: int | None
-    options: tuple[HaloOptionCard, ...]
+    target: Slot | None = None
+    refresh_price: int | None = None
+    refresh_remaining: int | None = None
+    options: tuple[HaloOptionCard, ...] = ()
     can_skip: bool = False
     attempt_round: int = 0
     refresh_limit: int = 10
+    candidates: tuple[Slot, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -724,6 +725,7 @@ HaloTargetAction = SelectHaloTargetAction | None
 @dataclass(frozen=True)
 class SelectHaloOptionAction:
     index: int
+    target: Slot | None = None
 
 
 @dataclass(frozen=True)
@@ -788,6 +790,7 @@ class AutonomousStrategy(Protocol):
     def decide_dialog(self, state: DialogSnapshot) -> DialogAction: ...
     def decide_halo_target(self, state: HaloTargetSnapshot) -> HaloTargetAction: ...
     def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction: ...
+    def record_halo_selection(self, stage: str, target: Slot) -> None: ...
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction: ...
 
 

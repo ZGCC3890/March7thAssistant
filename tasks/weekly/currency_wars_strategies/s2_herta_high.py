@@ -8,9 +8,7 @@ from itertools import count
 import re
 from typing import NamedTuple, TypeVar
 
-from tasks.weekly.currency_wars_s2_card_catalog import (
-    S2_HALOS, resolve_environment, resolve_investment, resolve_halo,
-)
+from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment, resolve_investment, resolve_halo
 from tasks.weekly.currency_wars_strategies._workflow import AUTONOMOUS_DIALOGS, StrategyRunner
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, DREAM_EMBLEM, FLEET_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP,
@@ -2353,7 +2351,155 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "乱成一锅粥+": -1,
     "扩张的代价": -1,
 }
-HERTA_HALO_SCORES: dict[str, int] = dict.fromkeys(S2_HALOS, 0)
+HERTA_HALO_SCORES: dict[str, int] = {
+    "高傲巨人": -1,
+    "乱披风拳法": -1,
+    "意志传承": -1,
+    "闭关": -1,
+    "枯海行者": -1,
+    "替罪羊": -1,
+    "风眼骑士": -1,
+    "救世主": -1,
+    "未来增援": 0,
+    "枪炮收藏家": 0,
+    "战技点奖池": 0,
+    "终结火铳": 0,
+    "渐冻寒潮": 0,
+    "伤痕击破者": 0,
+    "后台专家": 0,
+    "花团锦簇": 0,
+    "从师": 0,
+    "连携追击": 0,
+    "四维狂潮": 0,
+    "蚁群效应": 1,
+    "一瞬提拔": 1,
+    "三项冠军": 1,
+    "集气勇者": 1,
+    "共生战衣": 1,
+    "疾行派对客": 1,
+    "涡轮增压": 1,
+    "如履添翼": 1,
+    "守阵者": 1,
+    "速度专家": 1,
+    "普攻精英": 1,
+    "靴履收藏家": 1,
+    "自我拷贝·过载": 1,
+    "苦战寻宝": 1,
+    "仰卧起坐": 1,
+    "五冕之王": 2,
+    "光环辐射": 2,
+    "社交达人": 2,
+    "自我拷贝": 2,
+    "与死神赛跑": 2,
+    "全勤底薪": 2,
+    "脆弱杀手": 2,
+    "虚弱猎手": 2,
+    "飞速进场": 2,
+    "追忆回唤者": 2,
+    "终结精英": 2,
+    "重甲护卫": 2,
+    "天才医师": 2,
+    "薪火相传": 2,
+    "收割者": 2,
+    "弑君王储": 2,
+    "心灵激励师": 2,
+    "社交大师": 2,
+    "天可汗": 3,
+    "全阶共鸣": 3,
+    "刷新视界": 3,
+    "战场学者": 3,
+    "刷新视界·进阶": 3,
+    "囤金勇者": 3,
+    "狂热连胜": 3,
+    "邀请函": 3,
+    "天选幸运儿": 3,
+    "星狩誓言": 3,
+    "富翁的梦泡": 3,
+    "命定主角": 3,
+    "战场学者·精英": 4,
+    "炼金术": 4,
+    "信心激励": 4,
+    "毒药专家": 4,
+    "遇强则强": 4,
+    "强化激素": 4,
+    "黑洞引力": 4,
+    "闪耀蓝星": 4,
+    "双数跃迁": 5,
+    "领猎人": 5,
+    "纳米改件": 5,
+    "刀具收藏家": 5,
+    "前台专家": 5,
+    "战技精英": 5,
+    "双数成阵": 5,
+    "逐日": 5,
+    "幸运勇者": 5,
+    "灵魂打击者": 5,
+}
+HERTA_HALO_ROLES: dict[str, tuple[str, ...]] = {
+    "蚁群效应": (CORE,),
+    "一瞬提拔": ("刻律德菈",),
+    "双数跃迁": (CORE,),
+    "三项冠军": (CORE,),
+    "五冕之王": (CORE,),
+    "光环辐射": ("千冶·刃",),
+    "集气勇者": (CORE,),
+    "天可汗": (CORE,),
+    "全阶共鸣": (CORE,),
+    "刷新视界": ("花火",),
+    "社交达人": ("刻律德菈",),
+    "战场学者": ("花火",),
+    "战场学者·精英": ("花火",),
+    "自我拷贝": (CORE,),
+    "领猎人": ("昔涟", "千冶·刃", "风堇", "寒鸦", "缇宝"),
+    "刷新视界·进阶": ("花火",),
+    "与死神赛跑": ("花火",),
+    "囤金勇者": (CORE,),
+    "炼金术": (CORE,),
+    "狂热连胜": (CORE,),
+    "全勤底薪": ("花火",),
+    "纳米改件": (CORE,),
+    "邀请函": ("刻律德菈",),
+    "共生战衣": ("花火",),
+    "脆弱杀手": ("刻律德菈",),
+    "虚弱猎手": ("花火",),
+    "信心激励": ("花火",),
+    "飞速进场": ("昔涟",),
+    "刀具收藏家": (CORE,),
+    "疾行派对客": ("花火",),
+    "追忆回唤者": (CORE,),
+    "毒药专家": ("千冶·刃",),
+    "天选幸运儿": (CORE,),
+    "涡轮增压": ("花火",),
+    "遇强则强": (CORE,),
+    "前台专家": (CORE,),
+    "如履添翼": ("花火",),
+    "终结精英": (CORE,),
+    "重甲护卫": ("花火",),
+    "天才医师": ("风堇",),
+    "守阵者": ("风堇",),
+    "速度专家": ("花火",),
+    "薪火相传": ("花火",),
+    "强化激素": ("花火",),
+    "普攻精英": (CORE,),
+    "战技精英": (CORE,),
+    "收割者": (CORE,),
+    "星狩誓言": (CORE,),
+    "黑洞引力": ("花火",),
+    "双数成阵": (CORE,),
+    "富翁的梦泡": (CORE,),
+    "弑君王储": (CORE,),
+    "靴履收藏家": ("花火",),
+    "逐日": (CORE,),
+    "心灵激励师": ("花火",),
+    "闪耀蓝星": (CORE,),
+    "自我拷贝·过载": (CORE,),
+    "社交大师": ("刻律德菈",),
+    "幸运勇者": (CORE,),
+    "苦战寻宝": ("风堇",),
+    "灵魂打击者": (CORE,),
+    "命定主角": ("刻律德菈",),
+    "仰卧起坐": (CORE,),
+}
 
 INVESTMENT_RESTRICTIONS = ("全员晋升", "只有3个备战", "节省工位", "无法合成", "钻石商人", "长线空头", "奋斗协议")
 EVENT_RISKS = ("失去", "消耗", "出售", "替换", "变为", "无法上场", "随机移除", "敌人难度", "扣除", "损失")
@@ -2383,6 +2529,8 @@ HALO_DAMAGE = ("前台强度", "前/后台强度", "前后台强度", "伤害增
                "速度增幅", "额外伤害", "真实伤害", "幸运一击", "商店刷2星", "商店内概率刷出2星",
                "自身复制", "自身的一个复制", "任一羁绊相同", "金币")
 HALO_SUPPORT = ("治疗", "护盾", "回复生命", "延后倒计时", "倒计时延后", "减伤")
+HALO_OUTPUT_HAZARDS = ("薪火相传", "共生战衣", "熄火", "卸下所有装备")
+HALO_CAPACITY = r"占用([2-9二两三四五六七八九])(?:个)?(?:团队规模|人口|上阵位置)"
 
 
 def _index(order: tuple[str, ...], value: str) -> int:
@@ -2400,9 +2548,24 @@ def _risk_matches(text: str, words: tuple[str, ...], pattern: str) -> list[str]:
     return matches
 
 
-def _halo_entry_score(card: HaloOptionCard) -> int:
-    entry = resolve_halo(card.title)
-    return HERTA_HALO_SCORES.get(entry.name, 0) if entry else 0
+def _halo_capacity_available(card: HaloOptionCard, board: Board | None, text: str) -> bool:
+    match = re.search(HALO_CAPACITY, text)
+    if not card.uses_extra_capacity and match is None:
+        return True
+    total = 2
+    if match:
+        number = match[1].replace("两", "二")
+        total = int(number) if number.isdecimal() else "一二三四五六七八九".index(number) + 1
+    return board is not None and board.capacity - board.used >= total - 1
+
+
+def _halo_output(slot: Slot) -> bool:
+    return slot.unit.is_output or _name(slot.unit.name) in OUTPUTS
+
+
+def _halo_candidate(slot: Slot) -> bool:
+    return (slot.zone in ("front", "back") and slot.occupied and not slot.blocked
+            and (slot.unit is None or not slot.unit.has_halo and _name(slot.unit.name) not in SPECIAL))
 
 
 def _investment_score(text: str, hp: int | None, *, exclusions: list[str]) -> int | None:
@@ -2532,6 +2695,22 @@ class HertaAutonomousStrategy:
         self._last_trace: _Decision | None = None
         self._last_prep_view: tuple[str, str, bool] | None = None
         self._last_shop_stage: str | None = None
+        self._first_halo_on_core: bool | None = None
+
+    def record_halo_selection(self, stage: str, target: Slot) -> None:
+        if stage.startswith("1-"):
+            self._first_halo_on_core = _name(target.unit.name) == CORE if target.unit else None
+
+    def _required_halo_on_core(self, state: HaloSnapshot) -> bool | None:
+        if not state.stage.startswith("2-"):
+            return None
+        field = state.board.field if state.board else ()
+        assigned = {_name(s.unit.name) == CORE for s in field if s.unit and s.unit.has_halo}
+        if len(assigned) == 1:
+            return not next(iter(assigned))
+        if not assigned and self._first_halo_on_core is not None:
+            return not self._first_halo_on_core
+        return None
 
     def consume_decision_trace(self) -> DecisionTrace | None:
         trace, self._last_trace = self._last_trace, None
@@ -2669,6 +2848,13 @@ class HertaAutonomousStrategy:
             return trace.choose(consumable, f"对{consumable.slot.unit.name}使用{consumable.item}",
                                 "打开选装，领取特权装备")
         if sales and _progress(board) in EARLY_SALE_STAGES:
+            if not board.front_count:
+                opening_moves = deployment(board, formed=formed, failed_moves=state.failed_moves, debug=trace.debug)
+                if any(target.zone == "front" for _, target in opening_moves):
+                    source, target = opening_moves[0]
+                    return trace.choose(MoveUnitAction(source, target, hold_step=len(opening_moves) == 2,
+                                                       remaining=opening_moves[1:]),
+                                        _plan_text(opening_moves), "前台无人，清仓前先确保有角色可出战")
             sale = sales[0]
             return trace.choose(SellUnitAction(sale), f"出售{_slot_text(sale)}", "开局出售阵容外角色，回笼金币")
         worn = dict(state.worn_gear)
@@ -3130,92 +3316,95 @@ class HertaAutonomousStrategy:
         trace = self._begin(state.stage, "光环角色")
         board = replace(state.board, lineup=HERTA_LINEUP)
         trace.info.append(f"授予对象候选 {_items(_slot_text(s) for s in (*state.candidates, *state.fallback_unidentified))}")
-        options = tuple(s for s in state.candidates if s.unit and s.zone == "front" and s.occupied and not s.blocked
-                        and not s.unit.has_halo and s.point not in state.excluded and _name(s.unit.name) not in SPECIAL)
+        options = tuple(s for s in state.candidates if s.unit and _halo_candidate(s) and s.point not in state.excluded)
 
         def rank(s: Slot) -> tuple:
             return (s.unit.name == board.core, _name(s.unit.name) == "千冶·刃",
-                    s.unit.is_output or s.unit.name in OUTPUTS, _slot_priority(board, s.unit, "front"), -s.index)
+                    _halo_output(s), _slot_priority(board, s.unit, s.zone), s.zone == "front", -s.index)
 
         for slot in state.candidates:
             if slot in options:
                 trace.debug.append(f"{_slot_text(slot)}，光环角色排序键={rank(slot)}")
             else:
-                trace.debug.append(f"{_slot_text(slot)}，排除：已授予、非可用前台、特殊角色或处于排除清单")
+                trace.debug.append(f"{_slot_text(slot)}，排除：已授予、非可用在场卡位、特殊角色或处于排除清单")
         fallbacks = tuple(s for s in state.fallback_unidentified if s.point not in state.excluded
-                          and s.zone == "front" and s.occupied and not s.blocked)
+                          and _halo_candidate(s))
         trace.debug.extend(f"{_slot_text(s)}，{'占位已核对，可兜底' if s in fallbacks else '排除：卡位不可用'}"
                            for s in state.fallback_unidentified)
         if options:
             best = max(options, key=rank)
-            core, blade, output, _, _ = rank(best)
+            core, blade, output, *_ = rank(best)
             reason = ("优先核心" if core else "核心不可用，优先千冶·刃" if blade else
-                      "按前台输出顺位授予" if output else "按可用前台角色顺位授予")
+                      "按输出顺位授予" if output else "按可用角色顺位授予")
             return trace.choose(SelectHaloTargetAction(best), _slot_text(best), reason)
         if fallbacks:
             return trace.choose(SelectHaloTargetAction(fallbacks[0]), _slot_text(fallbacks[0]),
-                                "未识别到可用角色，使用已核对占位的前台兜底")
-        return trace.choose(None, "暂不授予光环", "未核对到尚可授予光环的前台角色")
+                                "未识别到可用角色，使用已核对占位的在场卡位兜底")
+        return trace.choose(None, "暂不授予光环", "未核对到尚可授予光环的在场角色")
 
     def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction:
         trace = self._begin(state.stage, "光环词条")
+        required = self._required_halo_on_core(state)
+        provided = state.candidates or ((state.target,) if state.target else ())
+        candidates = tuple(s for s in provided if _halo_candidate(s))
+        roles = "任选" if required is None else "主 C" if required else "辅助"
 
         def title(card: HaloOptionCard) -> str:
             return f"{card.index + 1}:{card.title or '未识别'}"
 
+        def select(card, target, reason):
+            return trace.choose(SelectHaloOptionAction(card.index, target), f"{title(card)} → {_slot_text(target)}", reason)
+
         trace.info.append("光环卡 " + _items(
             f"{title(c)}（{'占额外人口' if c.uses_extra_capacity else '不占额外人口'}）" for c in state.options
         ) + f"；刷新报价 {_known(state.refresh_price)}，余次 {_known(state.refresh_remaining)}，"
-            f"光环金币 {_known(state.gold)}，可跳过={'是' if state.can_skip else '否'}")
-
-        def capacity_available(card: HaloOptionCard) -> bool:
-            if not card.uses_extra_capacity or state.board is None:
-                return True
-            digits = "一二三四五六七八九"
-            match = re.search(r"占用([2-9二两三四五六七八九])(?:个)?(?:团队规模|人口|上阵位置)", card.effect_text)
-            total = 2
-            if match:
-                number = match[1].replace("两", "二")
-                total = int(number) if number.isdecimal() else digits.index(number) + 1
-            return state.board.capacity - state.board.used >= total - 1
+            f"光环金币 {_known(state.gold)}，可跳过={'是' if state.can_skip else '否'}，本位面要求 {roles}")
+        trace.debug.append(f"授予对象候选 {_items(_slot_text(s) for s in candidates)}")
 
         ranked = []
-        fallback = []
+        refreshable = []
+        forced_cards = []
         for card in state.options:
-            entry_score = _halo_entry_score(card)
-            if entry_score < 0:
-                trace.debug.append(f"{title(card)}，排除理由=策略禁用（{entry_score} 分）")
+            entry = resolve_halo(card.title)
+            name = entry.name if entry else card.title
+            score = HERTA_HALO_SCORES[name] if entry else 0
+            if score < 0:
+                trace.debug.append(f"{title(card)}，排除理由=策略禁用（{score} 分）")
+                refreshable.append(((False,), card))
                 continue
-            text = re.sub(r"\s|[*＊]", "", f"{card.title}。{card.effect_text}")
-            risks = _risk_matches(text, HALO_RISKS, HALO_RISK_PATTERN)
-            difficulty = _halo_difficulty(text)
-            damage = sum(word in text for word in HALO_DAMAGE)
-            support = sum(word in text for word in HALO_SUPPORT)
-            has_space = capacity_available(card)
+
+            allowed_names = HERTA_HALO_ROLES.get(name, ())
+            plane_ok = not allowed_names or required is None or (allowed_names == (CORE,)) == required
+            effect = re.sub(r"\s|[*＊]", "", f"{card.effect_text}。{entry.effect if entry else ''}")
+            text = f"{name}。{effect}"
+            has_space = _halo_capacity_available(card, state.board, effect)
+            can_pay = "炼金术" not in name or state.gold is not None and state.gold >= 20
+            output_hazard = any(term in text for term in HALO_OUTPUT_HAZARDS)
+            eligible = (s for s in candidates if s.unit and _name(s.unit.name) in allowed_names
+                        and not (output_hazard and _halo_output(s)))
+            target = min(eligible, key=lambda s: (
+                allowed_names.index(_name(s.unit.name)), -(s.unit.stars or 0), s.zone != "front", s.index,
+            ), default=None)
             exclusions = [reason for excluded, reason in (
+                (score <= 0, "图鉴未匹配或评分不为正"),
+                (not plane_ok, f"位面要求{roles}光环"),
+                (target is None, "推荐角色没有可用卡位"),
                 (not has_space, "额外人口不足"),
-                (not card.effect_text.strip(), "效果正文未识别"),
-                (difficulty is None or difficulty > 5, "敌人难度未知或超过 5"),
-                (not (damage or support or entry_score), "未命中正向效果"),
+                (not can_pay, "炼金术至少需要 20 金币"),
             ) if excluded]
-            exclusions.extend(risks)
-            score = None
+            trace.debug.append(f"{title(card)} 效果={card.effect_text or '未读到'}，策略评分={score}，"
+                               f"对象={_slot_text(target) if target else '无'}，排除理由={_items(exclusions)}")
             if not exclusions:
-                score = (2 if damage and not difficulty else 1, damage * 10 + support - difficulty)
-                ranked.append((entry_score, score, -card.index, card))
-            fallback_key = not has_space, bool(risks), difficulty if difficulty is not None else 99, -damage - support, card.index
-            fallback.append((fallback_key, card))
-            entry_detail = f"策略评分={entry_score}，" if entry_score else ""
-            trace.debug.append(f"{title(card)} 效果={card.effect_text or '未读到'}，风险={_items(risks)}，"
-                               f"敌人难度={_known(difficulty)}，评分={_known(score)}，{entry_detail}"
-                               f"排除理由={_items(exclusions)}，兜底排序键={fallback_key}")
-        best = max(ranked, default=None)
-        if best and best[0] > 0:
-            return trace.choose(SelectHaloOptionAction(best[-1].index), title(best[-1]),
-                                f"安全词条策略评分最高（{best[0]} 分）")
-        if best and best[1][0] == 2:
-            return trace.choose(SelectHaloOptionAction(best[-1].index), title(best[-1]),
-                                "有输出增益且不提高敌人难度，安全词条评分最高")
+                ranked.append((score, card, target))
+            if card.title:
+                refreshable.append(((True, plane_ok, has_space and can_pay, target is not None, score), card))
+                if has_space and can_pay and (entry or card.effect_text.strip()):
+                    forced_cards.append((card, entry, score, text, output_hazard))
+
+        if ranked:
+            score, card, target = max(ranked, key=lambda item: (item[0], -item[1].index))
+            return select(card, target, f"可选词条中评分最高（{score} 分），立即停止刷新")
+
         limit = min(10, state.refresh_limit)
         if state.attempt_round >= limit:
             refresh_block = f"已达刷新上限 {limit}"
@@ -3225,24 +3414,44 @@ class HertaAutonomousStrategy:
             refresh_block = "刷新报价或光环金币未核对"
         elif state.refresh_price > state.gold:
             refresh_block = "光环金币不足"
+        elif refreshable:
+            _, card = min(refreshable, key=lambda item: (item[0], item[1].index != state.attempt_round % 2))
+            return trace.choose(RefreshHaloAction(card.index), f"刷新 {title(card)}",
+                                "两侧均不可选，优先刷新潜力较低的一侧")
         else:
-            order = state.attempt_round % 2, 1 - state.attempt_round % 2
-            trace.debug.append(f"刷新轮次={state.attempt_round}，刷新栏顺序={order}")
-            for index in order:
-                if card := next((c for c in state.options if c.index == index and c.title), None):
-                    return trace.choose(RefreshHaloAction(index), f"刷新 {title(card)}", "未命中顶档安全词条，继续寻找输出增益")
             refresh_block = "没有核对到可刷新的卡标题"
         trace.debug.append(f"本轮停止刷新：{refresh_block}")
-        if best:
-            return trace.choose(SelectHaloOptionAction(best[-1].index), title(best[-1]),
-                                f"{refresh_block}，选现有安全词条中评分最高的一张")
-        if state.can_skip or not fallback:
-            reason = "没有核对到安全可用的词条" if fallback or not state.options else "当前光环词条均已被策略禁用"
-            return trace.choose(SkipHaloAction(), "跳过光环" if state.can_skip else "停止点选",
-                                f"{refresh_block}，{reason}")
-        best_fallback = min(fallback, key=lambda entry: entry[0])[1]
-        return trace.choose(SelectHaloOptionAction(best_fallback.index), title(best_fallback),
-                            f"{refresh_block}且不可跳过兜底，依次比较人口、风险、难度和增益")
+        if state.can_skip:
+            return trace.choose(SkipHaloAction(), "跳过光环", f"{refresh_block}，没有可选词条")
+
+        fallback = []
+        for card, entry, score, text, output_hazard in forced_cards:
+            risks = _risk_matches(text, HALO_RISKS, HALO_RISK_PATTERN)
+            transfer_risks = any(word in text for word in ("不可脱下", "不可修改", "重选主角光环"))
+            difficulty = _halo_difficulty(re.sub(r"\s|[*＊]", "", card.effect_text))
+            if entry:
+                difficulty = max(difficulty or 0, entry.difficulty_delta)
+            benefits = sum(word in text for word in (*HALO_DAMAGE, *HALO_SUPPORT))
+            safe = not risks and difficulty is not None and difficulty <= 5 and (entry or benefits)
+            tier = (0 if entry and score == 0 and safe else
+                    1 if score > 0 and safe and difficulty == 0 and not transfer_risks else 2)
+            for target in candidates:
+                if target.unit is None:
+                    if required is not None or tier != 0:
+                        continue
+                elif ((required is not None and (_name(target.unit.name) == CORE) != required)
+                      or output_hazard and _halo_output(target)):
+                    continue
+                key = (tier, len(risks), difficulty if difficulty is not None else 99, -score, -benefits, card.index,
+                       target.unit is None, target.unit is not None and _name(target.unit.name) == CORE,
+                       target.unit is not None and _halo_output(target), target.index)
+                fallback.append((key, card, target))
+            trace.debug.append(f"{title(card)} 兜底档={tier}，风险={_items(risks)}，敌人难度={_known(difficulty)}")
+
+        if fallback:
+            _, card, target = min(fallback, key=lambda item: item[0])
+            return select(card, target, f"{refresh_block}且不可跳过，按安全优先级兜底")
+        return trace.choose(SkipHaloAction(), "停止点选", f"{refresh_block}且不可跳过，没有允许授予的词条与角色")
 
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction:
         trace = self._begin(state.stage, "备战席溢出")
