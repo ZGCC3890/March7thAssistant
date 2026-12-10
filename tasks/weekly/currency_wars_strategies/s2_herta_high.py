@@ -2458,6 +2458,11 @@ def _decide_investment(state: DialogSnapshot, trace: _Decision) -> DialogAction:
 
     indices = cards.keys() | {index for group in groups for index in group}
     trace.info.append("单卡评分 " + _items(map(score_text, sorted(indices))))
+    if is_environment:
+        missing = tuple(index for index in range(3) if index not in readable)
+        if missing:
+            trace.debug.append(f"投资环境未识别栏位 {missing}")
+            return trace.choose(SkipDialogAction(), "等待重读投资环境", "三栏卡名尚未读齐")
     ranked = []
     for group in groups:
         if not all(index in readable for index in group):

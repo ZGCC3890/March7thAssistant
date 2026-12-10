@@ -2,6 +2,7 @@ import ast
 import hashlib
 import json
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import fields, replace
 from pathlib import Path
 import sys
@@ -1947,7 +1948,7 @@ def test_investment_environment_snapshot_uses_same_verified_title_as_receipts():
     assert titles[0] and s2_catalog.resolve_environment(titles[0]).name == "连击概念股"
     assert titles[1:] == (None, None)
     assert state.refresh_available and not state.refreshable_groups
-    assert task.autonomous_strategy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
+    assert task.autonomous_strategy.decide_dialog(state) == cw.SkipDialogAction()
 
 
 @pytest.mark.parametrize("title", ui.INVESTMENT_CHOICES)
@@ -4666,10 +4667,10 @@ def test_investment_trace_includes_groups_scores_and_refresh_choice():
     policy = herta.HertaAutonomousStrategy()
     state = dialog("投资环境", cw.DialogCard(0, "战争边疆"), cw.DialogCard(1, "连击概念股", uncollected=True),
                    groups=((0,), (1,), (2,)), catalog_first=True, refresh_available=True)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    assert policy.decide_dialog(state) == cw.SkipDialogAction()
     info, _ = trace_text(policy)
     assert "0:战争边疆=-1 分、1:连击概念股（未收录）=2 分、2:未完整识别" in info
-    assert "查表最高分 2 分" in info
+    assert "三栏卡名尚未读齐" in info
 
     cards = (cw.DialogCard(0, "本金充裕＋"), cw.DialogCard(1, "全员晋升"), cw.DialogCard(2, "天降救兵"))
     for title in ui.INVESTMENT_CHOICES:
@@ -4910,6 +4911,186 @@ def _investment_screen(task, title, titles, groups, counts, *, selected=False):
     frame.investment_confirm = lambda *, enabled_only: ui.Label("确认", (960, 984)) if selected else None
     frame.choice_confirm = lambda: None
     return frame
+
+
+def _replay_opening_environment(monkeypatch, task, readings):
+    screenshots = iter(readings)
+    events = []
+    now = 0.0
+
+    def observe():
+        reading = next(screenshots)
+        if reading is None:
+            return task.screen(cw.Page.BOARD)
+        titles, quota, selected = reading
+        frame = _investment_screen(task, "投资环境", titles, ((0,), (1,), (2,)), (quota,), selected=selected)
+        frame.same_control = lambda point, previous, old_point: point == old_point
+        return frame
+
+    def tap(frame, point, *, before_click=None, mark_sent=None, **kwargs):
+        assert frame is task.frame
+        if mark_sent is not None:
+            mark_sent()
+        if before_click is not None:
+            before_click()
+        events.append(point)
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(runtime, "input_wait_limit", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(task, "_action", runtime.StrategyRunner._action.__get__(task))
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_tap", tap)
+    return observe(), events
+
+
+@pytest.fixture
+def opening_environment_with_high_card(monkeypatch):
+    task = SimCurrencyWars("normal")
+    strategy = sys.modules[type(task.autonomous_strategy).__module__]
+    monkeypatch.setitem(strategy.HERTA_ENVIRONMENT_SCORES, "长线利好", 5)
+    return task
+
+
+@pytest.mark.parametrize("extra_misses", (0, 3))
+def test_opening_environment_rereads_whole_frames_before_scoring(
+    monkeypatch, decision_logs, opening_environment_with_high_card, extra_misses,
+):
+    task = opening_environment_with_high_card
+    complete = ("战力提升", "光环采购", "长线利好")
+    missing_middle = (("战力提升", None, "长线利好"), 1, False)
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        (("战力提升", "光环采购", None), 1, False),
+        *((missing_middle,) * (1 + extra_misses)),
+        (complete, 1, False),
+        (complete, 1, False),
+        (complete, 1, True),
+        None,
+    ))
+    assert task._play_step(frame).page == cw.Page.BOARD
+    assert events == [(1460, 490), (960, 984)]
+    info = "\n".join(decision_logs.info)
+    assert "首读：左=战力提升，中=光环采购，右=未识别；剩余刷新=1" in info
+    assert "整屏重读 1/5：右栏未识别" in info
+    assert "重读 1/5 结果：左=战力提升，中=未识别，右=长线利好" in info
+    assert "整屏重读 2/5：中栏未识别" in info
+    assert info.index(f"重读 {2 + extra_misses}/5 结果") < info.index("单卡评分")
+    assert "免费重选投资环境" not in info
+
+
+@pytest.mark.parametrize("missing_quota", (False, True))
+def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(monkeypatch, decision_logs, missing_quota):
+    task = SimCurrencyWars("normal")
+    missing = ("战争边疆", "蓝海", None)
+    complete = ("战争边疆", "蓝海", "白银时代")
+    review = (complete, None, False) if missing_quota else (missing, 1, False)
+    unread = "剩余刷新次数" if missing_quota else "右栏"
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        *(((missing, 1, False),) * 4),
+        (complete, 1, False),
+        review,
+        review,
+    ))
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match=f"重读 5 次后仍未识别{unread}，已保留当前现场") as exc:
+        task._play_step(frame)
+    assert not isinstance(exc.value, CurrencyWarsPageBlocked)
+    assert events == []
+    assert task.frame.investment_titles() == review[0]
+    assert task.frame.environment_refresh_remaining == review[1]
+    info = "\n".join(decision_logs.info)
+    assert "刷新前复核：左=战争边疆，中=蓝海" in info
+    assert info.count("整屏重读 ") == 5
+    assert f"整屏重读 5/5：{unread}未识别" in info
+    assert "重读 5/5 结果" in info
+
+
+@pytest.mark.parametrize("missing_quota", (False, True))
+def test_opening_environment_confirmation_rereads_without_selecting_twice(
+    monkeypatch, decision_logs, opening_environment_with_high_card, missing_quota,
+):
+    task = opening_environment_with_high_card
+    complete = ("战力提升", "光环采购", "长线利好")
+    review = (complete, None, True) if missing_quota else (("战力提升", None, "长线利好"), 1, True)
+    unread = "剩余刷新次数" if missing_quota else "中栏"
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        (complete, 1, False),
+        (complete, 1, False),
+        review,
+        (complete, 1, True),
+        (complete, 1, True),
+        None,
+    ))
+    assert task._play_step(frame).page == cw.Page.BOARD
+    assert events == [(1460, 490), (960, 984)]
+    info = "\n".join(decision_logs.info)
+    assert f"整屏重读 1/5：{unread}未识别" in info
+
+
+def test_opening_environment_replans_before_click_when_complete_titles_change(
+    monkeypatch, decision_logs, opening_environment_with_high_card,
+):
+    task = opening_environment_with_high_card
+    low = ("战争边疆", "蓝海", "白银时代")
+    high = ("战争边疆", "蓝海", "长线利好")
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        (low, 1, False),
+        (high, 1, False),
+        (high, 1, False),
+        (high, 1, True),
+        None,
+    ))
+    assert task._play_step(frame).page == cw.Page.BOARD
+    assert events == [(1460, 490), (960, 984)]
+    info = "\n".join(decision_logs.info)
+    assert "牌面已变化，按新牌面重新评分" in info
+    assert "整屏重读" not in info
+
+
+@pytest.mark.parametrize("initial_quota", (None, 0))
+def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision_logs, initial_quota):
+    task = SimCurrencyWars("normal")
+    low = ("蓝海", "白银时代", "战争边疆")
+    refreshed = ("三星佩佩", "蓝海", "战争边疆")
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        (low, initial_quota, False),
+        (low, 1, False),
+        (low, 1, False),
+        (refreshed, 0, False),
+        (refreshed, 0, False),
+        (refreshed, 0, False),
+        (refreshed, 0, True),
+        None,
+    ))
+    assert task._play_step(frame).page == cw.Page.BOARD
+    assert events == [ui.ENVIRONMENT_REFRESH, (460, 490), (960, 984)]
+    info = "\n".join(decision_logs.info)
+    if initial_quota is None:
+        assert "整屏重读 1/5：剩余刷新次数未识别" in info
+        assert info.index("重读 1/5 结果") < info.index("单卡评分")
+    else:
+        assert "剩余刷新次数已变化（0 → 1），重新决策" in info
+        assert "整屏重读" not in info
+    assert "免费刷新组 (0, 1, 2)，次数 1 → 0" in info
+
+
+def test_opening_environment_selects_when_refresh_review_reads_zero(monkeypatch, decision_logs):
+    task = SimCurrencyWars("normal")
+    low = ("蓝海", "白银时代", "战争边疆")
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        (low, 1, False),
+        (low, 0, False),
+        (low, 0, False),
+        (low, 0, True),
+        None,
+    ))
+    assert task._play_step(frame).page == cw.Page.BOARD
+    assert events == [(460, 490), (960, 984)]
+    info = "\n".join(decision_logs.info)
+    assert "剩余刷新次数已变化（1 → 0），重新决策" in info
+    assert "整屏重读" not in info
 
 
 @pytest.mark.parametrize("count", (1, 2))

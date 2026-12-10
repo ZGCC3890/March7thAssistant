@@ -58,6 +58,13 @@ class CurrencyWarsEquipmentReplan(CurrencyWarsActionUnready):
     """装备回执期间棋盘已变化，先重新读取阵容。"""
 
 
+class _InvestmentEnvironmentReplan(CurrencyWarsError):
+    def __init__(self, frame, reading):
+        super().__init__("投资环境点击前的卡名或剩余刷新次数需要重新核对")
+        self.frame = frame
+        self.reading = reading
+
+
 class CurrencyWarsDuplicateUnit(CurrencyWarsRecoverable):
     """游戏已明确拒绝同名角色上阵。"""
 
@@ -107,6 +114,7 @@ MAX_PREPARATION_FALLBACKS = 3
 MAX_PAGE_FAILURES = 6
 MAX_MATCH_RESTARTS = 2
 MAX_AUTONOMOUS_STEPS = 128
+MAX_ENVIRONMENT_REREADS = 5
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
 DEFAULT_HALO_REFRESHES = 2
@@ -627,7 +635,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                         delivered = send(frame, *target, mark_sent=mark_sent)
                     if delivered is False and dispatched:
                         log.debug("输入后端报告中断，继续核对画面回执")
-                except CurrencyWarsTerminalError:
+                except (CurrencyWarsTerminalError, _InvestmentEnvironmentReplan):
                     raise
                 except Exception as error:
                     state = "输入回执待核对" if dispatched else "暂未发送输入"
@@ -7924,8 +7932,9 @@ class StrategyRunner(io.CurrencyWarsIO):
 
             cards = tuple(investment_card(index, group[0]) for group in groups for index in group)
             if title == "投资环境":
-                refresh = ((stage, "投资环境免费重选") not in self.deferred_operations
-                           and (frame.environment_refresh_remaining or 0) > 0)
+                remaining = frame.environment_refresh_remaining
+                refresh = (remaining is not None and remaining > 0
+                           and (stage, "投资环境免费重选") not in self.deferred_operations)
             elif (stage, "投资刷新") not in self.deferred_operations:
                 refreshable_groups = tuple(group for group, point in zip(groups, frame.investment_refresh_points)
                                            if (frame.investment_refresh_count(point) or 0) > 0)
@@ -8017,7 +8026,95 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.info(f"{source.stage} {source.item}已确认{observed}入包")
         return updated
 
+    def _run_opening_environment(self, frame):
+        stage = frame.stage or self.last_result_stage or "1-1"
+        columns = ("左", "中", "右")
+        rereads = 0
+        selected = None
+
+        def same_popup(f):
+            return f.page == Page.CHOICE and f.choice == "投资环境" and f.stage in (None, stage)
+
+        def record(f, phase):
+            if not same_popup(f):
+                log.info(f"{stage} 投资环境{phase}：当前页面为{f.choice or f.page.value}")
+                return (None,) * len(columns), None
+            titles = f.investment_titles()
+            cards = "，".join(f"{column}={name or '未识别'}" for column, name in zip(columns, titles))
+            count = f.environment_refresh_remaining
+            quota = count if count is not None else "未识别"
+            log.info(f"{stage} 投资环境{phase}：{cards}；剩余刷新={quota}")
+            return titles, count
+
+        def review(f, phase, expected=None):
+            reading = record(f, phase)
+            if expected is None or reading == expected or (not same_popup(f) and f.page in ACTIVE_PAGES):
+                return
+            titles, count = reading
+            if all(titles) and count is not None:
+                old_titles, old_count = expected
+                if titles != old_titles:
+                    log.info(f"{stage} 投资环境牌面已变化，按新牌面重新评分")
+                if count != old_count:
+                    log.info(f"{stage} 投资环境剩余刷新次数已变化（{old_count} → {count}），重新决策")
+            raise _InvestmentEnvironmentReplan(f, reading)
+
+        titles, remaining = record(frame, "首读")
+        while True:
+            while not all(titles) or remaining is None:
+                missing_columns = "、".join(column for column, name in zip(columns, titles) if not name)
+                unread = [f"{missing_columns}栏"] if missing_columns else []
+                if remaining is None:
+                    unread.append("剩余刷新次数")
+                missing = "、".join(unread)
+                if rereads >= MAX_ENVIRONMENT_REREADS:
+                    raise CurrencyWarsUnavailable(
+                        f"{stage} 投资环境整屏重读 {rereads} 次后仍未识别{missing}，已保留当前现场"
+                    )
+                rereads += 1
+                attempt = f"{rereads}/{MAX_ENVIRONMENT_REREADS}"
+                log.info(f"{stage} 投资环境整屏重读 {attempt}：{missing}未识别")
+                try:
+                    frame = self._observe()
+                except CurrencyWarsPageBlocked as error:
+                    raise CurrencyWarsUnavailable(f"{stage} 投资环境整屏重读 {attempt} 失败：{error}") from error
+                titles, remaining = record(frame, f"重读 {attempt} 结果")
+                if not same_popup(frame) and frame.page in ACTIVE_PAGES:
+                    return frame
+
+            state = self._autonomous_dialog_snapshot(frame)
+            self._autonomous_step(frame, stage)
+            action = self.autonomous_strategy.decide_dialog(state)
+            self._emit_autonomous_trace()
+
+            def remember_selection():
+                nonlocal selected
+                selected = (titles, action.indices)
+
+            try:
+                if isinstance(action, cw.RefreshDialogAction):
+                    frame = self._refresh_autonomous_investment(frame, state, action, review=review)
+                    if not same_popup(frame):
+                        return frame
+                    titles = frame.investment_titles()
+                    remaining = frame.environment_refresh_remaining
+                    selected = None
+                else:
+                    if not isinstance(action, cw.SelectDialogIndicesAction):
+                        raise CurrencyWarsUnavailable(f"{stage} 投资环境未确认可选卡牌，已保留当前现场")
+                    return self._submit_autonomous_investment(
+                        frame, state, action, review=review, selected=selected == (titles, action.indices),
+                        on_select=remember_selection,
+                    )
+            except _InvestmentEnvironmentReplan as error:
+                frame = error.frame
+                titles, remaining = error.reading
+            except CurrencyWarsRecoverable as error:
+                raise CurrencyWarsUnavailable(f"{stage} 投资环境操作未完成，已保留当前现场：{error}") from error
+
     def _run_autonomous_dialog(self, frame):
+        if frame.choice == "投资环境":
+            return self._run_opening_environment(frame)
         if frame.choice == "补给阶段" and frame.stage and self.supply_stage not in (None, frame.stage):
             self._reset_supply()
         state = self._autonomous_dialog_snapshot(frame)
@@ -8136,7 +8233,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         if not isinstance(action, (cw.SelectDialogIndicesAction, cw.ClickDialogPointAction)):
             raise TypeError(f"未知自主弹窗动作 {action!r}")
 
-        if title == "投资环境" or title in ui.INVESTMENT_CHOICES:
+        if title in ui.INVESTMENT_CHOICES:
             return self._submit_autonomous_investment(frame, state, action)
 
         preferred = next((c for c in state.cards if isinstance(action, cw.SelectDialogIndicesAction)
@@ -8215,7 +8312,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._credit_autonomous_equipment((selected_item,))
         return updated
 
-    def _refresh_autonomous_investment(self, frame, state, action):
+    def _refresh_autonomous_investment(self, frame, state, action, *, review=None):
         environment = state.title == "投资环境"
         key = state.stage, "投资环境免费重选" if environment else "投资刷新"
 
@@ -8260,7 +8357,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         def changed(f):
             nonlocal previous
             if not dispatched:
+                if review is not None:
+                    review(f, "刷新前复核", (titles, count))
                 return False
+            if review is not None:
+                review(f, "刷新回执复核")
             if not same_popup(f):
                 previous = None
                 return f.page in PLAY_PAGES - {Page.CHOICE}
@@ -8284,13 +8385,13 @@ class StrategyRunner(io.CurrencyWarsIO):
         log.info(f"{state.stage} {state.title}免费刷新组 {group}，次数 {count} → {count - 1}")
         return updated
 
-    def _submit_autonomous_investment(self, frame, state, action):
+    def _submit_autonomous_investment(self, frame, state, action, *, review=None, selected=False, on_select=None):
         if not isinstance(action, cw.SelectDialogIndicesAction) or not action.indices:
             raise CurrencyWarsActionUnready("未确认可提交的投资组")
         group = action.indices
         original = frame.investment_titles()
+        original_count = frame.environment_refresh_remaining if review is not None else None
         submitted = previous_titles = None
-        selected = False
 
         def option(f, _):
             if submitted is None and f.investment_titles() == original and group in f.investment_groups:
@@ -8300,6 +8401,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         def remember_selection(f, _):
             nonlocal selected
             selected = f.investment_titles() == original
+            if selected and on_select is not None:
+                on_select()
 
         def remember_confirmation(f):
             nonlocal submitted
@@ -8312,6 +8415,11 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def advanced(f):
             nonlocal previous_titles
+            if review is not None:
+                if submitted is None:
+                    review(f, "点击前复核", (original, original_count))
+                else:
+                    review(f, "提交回执复核")
             if f.page not in PLAY_PAGES:
                 return False
             if f.page != Page.CHOICE or f.choice != state.title or f.stage not in (None, state.stage):
