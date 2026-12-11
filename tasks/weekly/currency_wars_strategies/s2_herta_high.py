@@ -1488,6 +1488,7 @@ MATERIAL_CHAINS = {
     for material in dict.fromkeys(part for parts in GEAR_RECIPES.values() for part in parts)
 }
 BASIC_EQUIPMENT_ORDER = ("光能电池", "轮滑鞋", "和平手枪", "生命之花", "量产型装甲", "幸运星", "折叠小刀", "以太钻头")
+SUPPLY_EQUIPMENT_ICONS = ("折叠小刀", "幸运星", "光能电池")
 SUPPLY_ITEMS = tuple(dict.fromkeys((*(item for _, item in GEAR_ORDER), FLAG, *BASIC_EQUIPMENT_ORDER)))
 REWARD_ITEMS = (
     "火力风暴潮", "高周波电锯", "反螺旋舞步", "痛觉阻断芯片", "永动机", "电磁弹射器",
@@ -1495,12 +1496,6 @@ REWARD_ITEMS = (
     "生命之环", "信心注入器", "绝对热量", "反卫星狙击枪", *BASIC_EQUIPMENT_ORDER,
 )
 BOX_EQUIPMENT_ORDER = tuple(dict.fromkeys((*(item for item in REWARD_ITEMS if item not in BASIC), *SUPPLY_ITEMS)))
-
-
-def _acquired_counts(reported, inventory, worn_gear) -> Counter[str]:
-    if reported is not None:
-        return Counter(dict(reported))
-    return basic_equipment_counts((*inventory, *(item for _, gear in worn_gear for item in gear)))
 
 
 def _acquired_text(counts: Counter[str]) -> str:
@@ -1659,7 +1654,8 @@ def _gear_missing(loadouts: dict[str, tuple[str, ...]], stock: Counter, *,
     return missing
 
 
-def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision) -> InventoryEquipAction:
+def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
+                          acquired: Counter[str], inherited_gear: dict[str, list[str]]) -> InventoryEquipAction:
     raw_stock = Counter(item for item in state.inventory if item)
     stock = _equipment_totals(state.inventory, ())
     gear = dict(state.worn_gear)
@@ -1686,7 +1682,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision) -> In
                 core_can_prepare = True
                 loadouts[name] = ("",) * slot.unit.equipment
     trace.debug.append(f"已穿戴 {loadouts}，闲置背包 {dict(stock)}")
-    trace.info.append(_acquired_text(_acquired_counts(state.acquired_basic_counts, state.inventory, state.worn_gear)))
+    trace.info.append(_acquired_text(acquired))
     core_slot = targets.get(CORE) or next((s for s in verified if _name(s.unit.name) == CORE
                       and tuple(map(base_equipment_name, verified[s])) == loadouts.get(CORE)), None)
     def equip(slot, item):
@@ -1714,7 +1710,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision) -> In
     field = tuple(s for s in _identified(state.board.field) if _name(s.unit.name) not in SPECIAL)
     flexible = tuple((s, _flex_room(_name(s.unit.name), tuple(map(base_equipment_name, verified[s]))))
                      for s in field if s in verified and HertaAutonomousStrategy.emblem_wearer(s))
-    for name, items in state.inherited_gear:
+    for name, items in inherited_gear.items():
         wearer = loadouts.get(name, ())
         badges = tuple(item for item in items if item.endswith("星徽") and item not in CORE_EMBLEMS)
         items = tuple(item for item in items if not item.endswith("星徽") or name == CORE and item in CORE_EMBLEMS)
@@ -1851,11 +1847,10 @@ def _equipment_boss(stage: str, mode: str, mode_confirmed: bool, is_boss_stage=F
     return any(stage in stages for stages in BOSS_STAGES.values())
 
 
-def _blocked_loadout(state: PrepSnapshot, board: Board) -> Slot | None:
+def _blocked_loadout(state: PrepSnapshot, board: Board, transfers: dict[str, list[str]]) -> Slot | None:
     stock = _equipment_totals(state.inventory_items, ())
     privileged_core_stock = any(map(_privileged_core_item, state.inventory_items))
     gear = dict(state.worn_gear)
-    transfers = dict(state.inherited_gear)
     field = _identified(board.field)
     core_slots = _owned(board, CORE)
     bench_cores = ()
@@ -2681,7 +2676,6 @@ class HertaAutonomousStrategy:
     strategy_id = HIGH_HERTA
     display_name = "连击大黑塔"
     cores = HERTA_LINEUP.cores
-    equipment_targets = EQUIPMENT_TARGETS
     allow_dual_output = True
 
     def __init__(self) -> None:
@@ -2696,6 +2690,78 @@ class HertaAutonomousStrategy:
         self._last_prep_view: tuple[str, str, bool] | None = None
         self._last_shop_stage: str | None = None
         self._first_halo_on_core: bool | None = None
+        self.inherited_gear: dict[str, list[str]] = {}
+        self.basic_acquired: Counter[str] = Counter()
+        self.basic_spent: Counter[str] = Counter()
+        self._inventory_observed = False
+        self.reset_supply()
+
+    def should_read_equipment(self, slot: Slot, inventory: tuple[str, ...]) -> bool:
+        if _name(slot.unit.name) in EQUIPMENT_TARGETS:
+            return True
+        return (slot.unit.equipment in (0, 1, 2) and self.emblem_wearer(slot)
+                and any(item and item.endswith("星徽") and item not in CORE_EMBLEMS for item in inventory))
+
+    def record_sale(self, name: str, successor: str | None, gear: tuple[str, ...]) -> None:
+        returned = tuple(item for item in gear if item != "翻飞之币")
+        items = (*returned, *self.inherited_gear.pop(_name(name), ()))
+        if successor and items:
+            self.inherited_gear.setdefault(successor, []).extend(items)
+
+    def record_disassembly(self, successor: str, items: tuple[str, ...]) -> None:
+        self.inherited_gear.setdefault(successor, []).extend(items)
+
+    def is_inherited_equipment(self, name: str, item: str) -> bool:
+        return item in self.inherited_gear.get(_name(name), ())
+
+    def record_equipped(self, name: str, item: str) -> None:
+        owner = _name(name)
+        items = self.inherited_gear.get(owner)
+        if items and item in items:
+            items.remove(item)
+            if not items:
+                del self.inherited_gear[owner]
+
+    def observe_inventory(self, inventory, worn_gear) -> None:
+        physical = basic_equipment_counts((*inventory, *(item for _, gear in worn_gear for item in gear)))
+        self.basic_acquired |= physical + self.basic_spent
+        self._inventory_observed = True
+
+    def _acquired_counts(self, inventory, worn_gear) -> Counter[str]:
+        # 接管前没有已核对的库存时，只按本次可见物品估算。预选的奖励不计入历史。
+        if not self._inventory_observed and not self.basic_acquired:
+            return basic_equipment_counts((*inventory, *(item for _, gear in worn_gear for item in gear)))
+        return self.basic_acquired.copy()
+
+    def record_equipment_reward(self, items) -> None:
+        self.basic_acquired.update(basic_equipment_counts(items))
+
+    def record_reforge(self, item: str) -> None:
+        self.basic_spent[item] += 1
+
+    def reset_supply(self) -> None:
+        self.supply_items: dict[int, str] = {}
+        self.supply_selected: set[int] = set()
+
+    def prepare_supply(self, cards, attempted) -> None:
+        if not attempted and not self.supply_selected and not any(c.selected for c in cards):
+            self.supply_items.clear()
+
+    def restore_supply_cards(self, cards: tuple[DialogCard, ...]) -> tuple[DialogCard, ...]:
+        # 已选卡可能被遮住，只补回当前弹窗已识别过的装备。
+        return tuple(replace(c, supply_item=self.supply_items[c.index])
+                     if not c.supply_item and c.index in self.supply_items else c for c in cards)
+
+    def remember_supply_items(self, cards: tuple[DialogCard, ...]) -> None:
+        self.supply_items.update((c.index, c.supply_item) for c in cards if c.supply_item)
+
+    def record_supply_selection(self, indices) -> None:
+        self.supply_selected.update(indices)
+
+    def finish_supply(self) -> None:
+        self.record_equipment_reward(item for x in self.supply_selected
+                                     for item in self.supply_items.get(x, "").split("、"))
+        self.reset_supply()
 
     def record_halo_selection(self, stage: str, target: Slot) -> None:
         if stage.startswith("1-"):
@@ -2804,8 +2870,7 @@ class HertaAutonomousStrategy:
             f"背包={_items(state.inventory_items)}，光环={'待选' if state.halo_preview else '无预览'}，"
             f"推进={state.advance_text or '待核对'}"
         )
-        trace.info.append(_acquired_text(_acquired_counts(state.acquired_basic_counts, state.inventory_items,
-                                                          state.worn_gear)))
+        trace.info.append(_acquired_text(self._acquired_counts(state.inventory_items, state.worn_gear)))
         reserve = _exp_reserve(board, formed=formed)
         trace.debug.append(f"经验报价={_known(state.experience_cost)}，经验保留金币={_known(reserve)}，"
                            f"延后操作={_items(sorted(deferred))}，待完成调位={_plan_text(state.pending_moves) or '无'}")
@@ -2867,7 +2932,7 @@ class HertaAutonomousStrategy:
                     and COMBO_EMBLEM in state.inventory_items and COMBO_EMBLEM not in core_gear):
                 if _core_emblem_equip(core, core_gear, state.inventory_items, state.unavailable_equip_actions):
                     return trace.choose(RunEquipAction(), "穿戴大黑塔专属星徽", "先确认阵容再调位或清仓")
-                if state.disassembly_tool_ready and _blocked_loadout(state, board) == core:
+                if state.disassembly_tool_ready and _blocked_loadout(state, board, self.inherited_gear) == core:
                     return trace.choose(DisassembleAction(core), "腾出大黑塔星徽栏", "穿上连击星徽后重新核对阵容")
         if state.disassembly_tool_ready:
             for slot in (*_owned(board, "白露"), *(
@@ -2955,18 +3020,17 @@ class HertaAutonomousStrategy:
                     and core_slot.unit.equipment == 3 and _known_worn(core_slot, worn) is None
                     and f"穿戴核对:{core_slot.point}" not in deferred):
                 return trace.choose(RunEquipAction(core_slot), f"核对{_slot_text(core_slot)}穿戴", "判断是否可换上特权核心装备")
-            if (state.disassembly_tool_ready and (state.inherited_gear or can_requip or any(item in CORE_EMBLEMS for item in state.inventory_items))
-                    and (blocked_loadout := _blocked_loadout(state, board))):
+            if (state.disassembly_tool_ready and (self.inherited_gear or can_requip or any(item in CORE_EMBLEMS for item in state.inventory_items))
+                    and (blocked_loadout := _blocked_loadout(state, board, self.inherited_gear))):
                 return trace.choose(DisassembleAction(blocked_loadout), f"卸下{_slot_text(blocked_loadout)}的装备",
                                     "已有可用核心装备，腾出满载的穿戴栏后重新配装")
             equipment = InventoryEquipSnapshot(
                 board, state.inventory_items, state.worn_gear, mode=state.mode, fast_mode=state.fast_mode,
                 unavailable_actions=state.unavailable_equip_actions, reforge_charges=state.reforge_charges,
-                mode_confirmed=state.mode_confirmed, acquired_basic_counts=state.acquired_basic_counts,
-                inherited_gear=state.inherited_gear,
+                mode_confirmed=state.mode_confirmed,
             )
             equipment_trace = _Decision(state.stage, "背包配装")
-            planned = _inventory_equip_plan(equipment, equipment_trace)
+            planned = self._plan_equipment(equipment, equipment_trace)
             trace.debug.extend(equipment_trace.debug)
             if not isinstance(planned, SkipEquipAction) and (
                     not isinstance(planned, ReforgeItemAction)
@@ -3086,8 +3150,12 @@ class HertaAutonomousStrategy:
             return trace.choose(CloseShopAction(), "关闭商店", f"刷新后预算不足，至少需 {minimum} 金（{budget}）")
         return trace.choose(RefreshShopAction(), "刷新商店", f"当前阶段继续搜 {_items(sorted(targets))}")
 
+    def _plan_equipment(self, state: InventoryEquipSnapshot, trace: _Decision) -> InventoryEquipAction:
+        return _inventory_equip_plan(state, trace, acquired=self._acquired_counts(state.inventory, state.worn_gear),
+                                     inherited_gear=self.inherited_gear)
+
     def decide_inventory_equip(self, state: InventoryEquipSnapshot) -> InventoryEquipAction:
-        return _inventory_equip_plan(state, self._begin(state.stage, "背包配装"))
+        return self._plan_equipment(state, self._begin(state.stage, "背包配装"))
 
     def decide_dialog(self, state: DialogSnapshot) -> DialogAction:
         title, page = state.title, state.page
@@ -3181,7 +3249,7 @@ class HertaAutonomousStrategy:
                         and (c.supply_item or _name(c.title) in order)]
             observed = [c for c in state.cards if c.selected or c.index in state.attempted_indices]
             supplied_items = tuple(item for c in observed for item in c.supply_item.split("、") if item)
-            acquired = _acquired_counts(state.acquired_basic_counts, state.inventory_items, state.worn_gear)
+            acquired = self._acquired_counts(state.inventory_items, state.worn_gear)
             acquired.update(basic_equipment_counts(supplied_items))
             trace.info.append(_acquired_text(acquired))
             late_plane = state.stage.startswith("3-") or bool(state.board and (state.board.level or 0) >= 8)
@@ -3276,7 +3344,7 @@ class HertaAutonomousStrategy:
             return select((c for c in cards if c.title), reward_rank,
                           f"优先选择 {_items(priorities)}，缺少时按武装箱顺位和可识别候选选择")
         if title in ITEM_CHOICES or "武装箱" in title or "阿哈" in title:
-            acquired = _acquired_counts(state.acquired_basic_counts, state.inventory_items, state.worn_gear)
+            acquired = self._acquired_counts(state.inventory_items, state.worn_gear)
             acquired.update(basic_equipment_counts(c.title for c in state.cards
                                                    if c.selected or c.index in state.attempted_indices))
             trace.info.append(_acquired_text(acquired))
@@ -3501,6 +3569,10 @@ class HertaAutonomousStrategy:
 class HertaRunner(StrategyRunner):
     include_large_reward_orbs = True
     expanded_inventory = True
+
+    @staticmethod
+    def _autonomous_supply_cards(frame, layout):
+        return frame.supply_cards(layout, detailed=True, equipment_icons=SUPPLY_EQUIPMENT_ICONS)
 
     def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
                       allow_equipped=False, inherit_to=None):

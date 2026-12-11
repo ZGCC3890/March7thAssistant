@@ -427,8 +427,6 @@ class PrepSnapshot:
     reforge_charges: int = 0
     equip_sync_needed: bool = False
     unavailable_equip_actions: frozenset[tuple[str, ...]] = frozenset()
-    acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
-    inherited_gear: tuple[tuple[str, tuple[str, ...]], ...] = ()
     consumables: tuple[Consumable, ...] = ()
 
     @property
@@ -470,8 +468,6 @@ class InventoryEquipSnapshot:
     unavailable_actions: frozenset[tuple[str, ...]] = frozenset()
     reforge_charges: int = 0
     mode_confirmed: bool = True
-    acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
-    inherited_gear: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def stage(self) -> str:
@@ -512,7 +508,6 @@ class DialogSnapshot:
     fallback_point: Point | None = None
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
-    acquired_basic_counts: tuple[tuple[str, int], ...] | None = None
     consumable_item: str | None = None
     consumable_target: str | None = None
     refreshable_groups: tuple[tuple[int, ...], ...] = ()
@@ -780,9 +775,9 @@ class AutonomousStrategy(Protocol):
     display_name: str
     cores: tuple[str, ...]
     allow_dual_output: bool
-    equipment_targets: frozenset[str]
 
     def reset_match(self) -> None: ...
+    def should_read_equipment(self, slot: Slot, inventory: tuple[str, ...]) -> bool: ...
     def consume_decision_trace(self) -> DecisionTrace | None: ...
     def decide_prep(self, state: PrepSnapshot) -> PrepAction: ...
     def decide_shop(self, state: ShopSnapshot) -> ShopAction: ...

@@ -311,11 +311,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.autonomous_failed_moves = set()
         self.autonomous_equip_done = set()
         self.autonomous_worn_gear: dict[tuple[cw.Point, str, int | None], tuple[str, ...]] = {}
-        self.autonomous_inherited_gear: dict[str, list[str]] = {}
         self.autonomous_equip_inventory: Counter | None = None
         self._consumable_reward: _ConsumableReward | None = None
-        self.autonomous_basic_acquired: Counter[str] = Counter()
-        self.autonomous_basic_spent: Counter[str] = Counter()
         self.autonomous_equip_failed: set[tuple[str, ...]] = set()
         self.autonomous_halo_refreshes = Counter()
         self._last_autonomous_prep_prompt: cw.PrepSnapshot | None = None
@@ -405,8 +402,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.supply_attempted.clear()
         self.supply_stage = None
         self.supply_layout = None
-        self.autonomous_supply_items: dict[int, str] = {}
-        self.autonomous_supply_selected: set[int] = set()
+        if reset := getattr(self.autonomous_strategy, "reset_supply", None):
+            reset()
 
     @staticmethod
     def _capture_frame(frame_type, *, a820=False):
@@ -3363,7 +3360,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         def record_reforge(f):
             added = Counter(name for _, name in self._inventory_equipment(f)) - original
             result = (next(iter(added)) or "待识别装备") if added else "武装箱"
-            self.autonomous_basic_spent[item] += 1
+            if record := getattr(self.autonomous_strategy, "record_reforge", None):
+                record(item)
             log.info(f"{board.stage} {label} 冶金炉 {charges} → {f.reforge_charges} 次，{item} → {result}")
             return f, True
 
@@ -3381,7 +3379,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     fresh = self._wait(receipt, 3)
                     if fresh is not None and fresh.page == Page.BOARD:
                         return record_reforge(fresh)
-                    self.autonomous_basic_spent[item] += 1
+                    if record := getattr(self.autonomous_strategy, "record_reforge", None):
+                        record(item)
                     log.warning(f"{board.stage} {label} 冶金炉已扣次 {charges} → {frame.reforge_charges}，"
                                 f"已收走{item}，新装备待核对")
                     return (fresh if fresh is not None else frame), False
@@ -6751,11 +6750,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.autonomous_failed_moves.clear()
         self.autonomous_equip_done.clear()
         self.autonomous_worn_gear.clear()
-        self.autonomous_inherited_gear.clear()
         self.autonomous_equip_inventory = None
         self._consumable_reward = None
-        self.autonomous_basic_acquired.clear()
-        self.autonomous_basic_spent.clear()
         self.autonomous_equip_failed.clear()
         self.autonomous_halo_refreshes.clear()
         self._last_autonomous_prep_prompt = None
@@ -6991,11 +6987,8 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _confirm_autonomous_sale(self, key, receipt):
         stage, point = key
-        successor, gear = receipt.inheritance
-        returned = tuple(item for item in gear if item != "翻飞之币")
-        items = (*returned, *self.autonomous_inherited_gear.pop(ui._employee_name(receipt.unit), ()))
-        if successor and items:
-            self.autonomous_inherited_gear.setdefault(successor, []).extend(items)
+        if record := getattr(self.autonomous_strategy, "record_sale", None):
+            record(receipt.unit, *receipt.inheritance)
         self.reserve_sales.pop(key)
         self._forget_autonomous_worn(point)
         self.autonomous_equip_done.discard(stage)
@@ -7093,8 +7086,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 reforge_charges=(frame.reforge_charges or 0)
                 if "冶炼" not in deferred and not cw.REFORGEABLE.isdisjoint(inventory) else 0,
                 unavailable_equip_actions=frozenset(self.autonomous_equip_failed),
-                acquired_basic_counts=self._autonomous_acquired_counts(),
-                inherited_gear=self._autonomous_inheritance(),
                 consumables=frame.s2_consumables,
             )
             action = self.autonomous_strategy.decide_prep(state)
@@ -7177,7 +7168,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     settled = updated if returned(updated) else self._wait(returned, 2)
                     if settled is not None:
                         updated = settled
-                        self.autonomous_inherited_gear.setdefault(action.inherit_to, []).extend(items)
+                        if record := getattr(self.autonomous_strategy, "record_disassembly", None):
+                            record(action.inherit_to, items)
                     else:
                         log.warning(f"{stage} {action.slot.unit.name}已拆装，装备入包未完全核对，延后向{action.inherit_to}转移")
                         updated = self.frame or updated
@@ -7442,18 +7434,12 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _autonomous_loadouts(self, board, *, include_bench=False, include_confirmed=False, inventory=()):
         worn, unsynced = [], []
-        emblem_wearer = getattr(self.autonomous_strategy, "emblem_wearer", None)
-        flexible_emblem = emblem_wearer is not None and any(
-            item and item.endswith("星徽") and item not in (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, cw.DREAM_EMBLEM)
-            for item in inventory
-        )
         for slot in board.slots if include_bench else board.field:
             unit = slot.unit
             if not unit or slot.blocked or unit.name in cw.SPECIAL:
                 continue
             gear = self.autonomous_worn_gear.get((slot.point, unit.name, unit.stars))
-            targeted = (ui._employee_name(unit.name) in self.autonomous_strategy.equipment_targets
-                        or flexible_emblem and unit.equipment in (0, 1, 2) and emblem_wearer(slot))
+            targeted = self.autonomous_strategy.should_read_equipment(slot, inventory)
             if not targeted and not (include_confirmed and gear):
                 continue
             if unit.equipment == 0:
@@ -7464,16 +7450,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 unsynced.append(slot)
         return tuple(worn), tuple(unsynced)
 
-    def _autonomous_acquired_counts(self):
-        return tuple((item, self.autonomous_basic_acquired[item]) for item in cw.ITEMS[:8])
-
-    def _reconcile_autonomous_acquisitions(self, inventory, worn_gear):
-        physical = cw.basic_equipment_counts((*inventory, *(item for _, gear in worn_gear for item in gear)))
-        self.autonomous_basic_acquired |= physical + self.autonomous_basic_spent
-
-    def _credit_autonomous_equipment(self, items):
-        self.autonomous_basic_acquired.update(cw.basic_equipment_counts(items))
-
     def _retry_autonomous_item_actions(self):
         # 背包变动可让合成或穿戴重试。同一角色的详情识别则按卡位、星级和件数单独限次。
         self.autonomous_equip_failed.intersection_update(
@@ -7481,7 +7457,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         )
 
     def _observe_autonomous_inventory(self, stage, inventory, worn_gear):
-        self._reconcile_autonomous_acquisitions(inventory, worn_gear)
+        if observe := getattr(self.autonomous_strategy, "observe_inventory", None):
+            observe(inventory, worn_gear)
         stock = Counter(inventory)
         previous = self.autonomous_equip_inventory
         if previous != stock:
@@ -7489,17 +7466,13 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._retry_autonomous_item_actions()
             added = stock if previous is None else stock - previous
             if added:
-                acquired = "、".join(f"{item}×{count}" for item, count in self._autonomous_acquired_counts())
-                log.info(f"{stage} 检测到新装备：{'、'.join(added.elements())}，重新评估背包配装，本局简易获取：{acquired}")
+                log.info(f"{stage} 检测到新装备：{'、'.join(added.elements())}，重新评估背包配装")
         self.autonomous_equip_inventory = stock
 
     @staticmethod
     def _autonomous_sync_key(stage, slot):
         unit = slot.unit
         return "sync", stage, str(slot.point), unit.name, str(unit.stars), str(unit.equipment)
-
-    def _autonomous_inheritance(self):
-        return tuple((name, tuple(items)) for name, items in self.autonomous_inherited_gear.items())
 
     @staticmethod
     def _autonomous_detail_gear(frame, stage, name):
@@ -7581,7 +7554,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             inferred_item = None
             available = (*inventory, pending[0]) if pending else inventory
             worn, _ = self._autonomous_loadouts(board, include_bench=True, include_confirmed=True, inventory=available)
-            self._reconcile_autonomous_acquisitions(available, worn)
+            if observe := getattr(self.autonomous_strategy, "observe_inventory", None):
+                observe(available, worn)
             state = cw.InventoryEquipSnapshot(
                 board, available, worn,
                 mode=self.mode, fast_mode=cfg.currencywars_fast_mode,
@@ -7590,8 +7564,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 reforge_charges=(frame.reforge_charges or 0)
                 if (stage, "冶炼") not in self.deferred_operations and not cw.REFORGEABLE.isdisjoint(inventory) else 0,
                 mode_confirmed=self.mode_confirmed,
-                acquired_basic_counts=self._autonomous_acquired_counts(),
-                inherited_gear=self._autonomous_inheritance(),
             )
             action = self.autonomous_strategy.decide_inventory_equip(state)
             self._emit_autonomous_trace()
@@ -7611,18 +7583,15 @@ class StrategyRunner(io.CurrencyWarsIO):
             elif isinstance(action, cw.EquipInventoryItemAction):
                 slot = action.slot
                 gear = () if slot.unit.equipment == 0 else dict(worn)[slot.point]
-                owner = ui._employee_name(slot.unit.name)
-                inherited = self.autonomous_inherited_gear.get(owner, [])
+                inherited = getattr(self.autonomous_strategy, "is_inherited_equipment", None)
                 frame, applied, _ = self._inventory_equipment_action(
                     frame, board, cw.Equipment(action.item), slot=slot, worn=gear, autonomous=True,
                     inferred_item=pending[1:] if pending and action.item == pending[0] else None,
-                    inheriting=action.item in inherited,
+                    inheriting=inherited is not None and inherited(slot.unit.name, action.item),
                 )
                 if applied:
-                    if action.item in inherited:
-                        inherited.remove(action.item)
-                        if not inherited:
-                            del self.autonomous_inherited_gear[owner]
+                    if record := getattr(self.autonomous_strategy, "record_equipped", None):
+                        record(slot.unit.name, action.item)
                     equipped_slot = replace(slot, unit=replace(slot.unit, equipment=len(gear) + 1))
                     self._remember_autonomous_worn(equipped_slot, (*gear, action.item))
             elif isinstance(action, cw.ReforgeItemAction):
@@ -7652,7 +7621,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 replace(slot, unit=replace(slot.unit, equipment=frame.card_equipment(slot)))
                 if slot.unit and not slot.blocked and slot.zone != "bench"
                 and slot.point not in confirmed_gear
-                and ui._employee_name(slot.unit.name) in self.autonomous_strategy.equipment_targets else slot
+                and self.autonomous_strategy.should_read_equipment(slot, ()) else slot
                 for slot in board.slots
             ))
         return frame
@@ -7847,7 +7816,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     @staticmethod
     def _autonomous_supply_cards(frame, layout):
-        return frame.supply_cards(layout, detailed=True, equipment_icons=("折叠小刀", "幸运星", "光能电池"))
+        return frame.supply_cards(layout, detailed=True)
 
     def _run_supply_refresh(self, frame, stage, layout, *, read_cards, should_refresh):
         key = stage, "补给刷新"
@@ -8068,14 +8037,15 @@ class StrategyRunner(io.CurrencyWarsIO):
             entries = supply_cards if supply_cards is not None else self._autonomous_supply_cards(frame, layout)
             cards = tuple(
                 cw.DialogCard(x, card.text, point=card.point,
-                              supply_item=item or self.autonomous_supply_items.get(x, ""), supply_front=front,
+                              supply_item=item, supply_front=front,
                               selected=x in selected)
                 for card, item, front in entries if (x := min(layout, key=lambda n: abs(n - card.point[0])))
             )
             found = {c.index for c in cards}
-            cards += tuple(cw.DialogCard(x, point=(x, 566), supply_item=self.autonomous_supply_items.get(x, ""),
-                                         selected=x in selected)
+            cards += tuple(cw.DialogCard(x, point=(x, 566), selected=x in selected)
                            for x in layout if x not in found)
+            if restore := getattr(self.autonomous_strategy, "restore_supply_cards", None):
+                cards = restore(cards)
         elif title == "投资环境" or title in ui.INVESTMENT_CHOICES:
             groups = frame.investment_groups
             uncollected = frame.uncollected_investment_columns
@@ -8135,7 +8105,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             inventory_items=tuple(inventory.elements()) if equipment_context and inventory is not None else (),
             worn_gear=self._autonomous_loadouts(board, include_bench=True, include_confirmed=True)[0]
             if equipment_context and board is not None else (),
-            acquired_basic_counts=self._autonomous_acquired_counts() if equipment_context else None,
             consumable_item=source.item if source else None, consumable_target=source.target if source else None,
             refreshable_groups=refreshable_groups,
         )
@@ -8146,7 +8115,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.autonomous_equip_done.clear()
         if source is None or frame.page != Page.BOARD:
             # 接管时可能没有拖放前的背包，按已确认转场的选装结果记账。
-            self._credit_autonomous_equipment((item,))
+            if record := getattr(self.autonomous_strategy, "record_equipment_reward", None):
+                record((item,))
             return frame
 
         expected = cw.base_equipment_name(item)
@@ -8176,7 +8146,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.deferred_operations.add((source.stage, source.item))
             log.warning(f"{source.stage} {source.item}已退出选装，但未核对到扣次和{item}入包，本节点暂停使用该道具")
             return updated or self.frame or frame
-        self._credit_autonomous_equipment((observed,))
+        if record := getattr(self.autonomous_strategy, "record_equipment_reward", None):
+            record((observed,))
         if source.item == cw.PRIVILEGE_CARD and observed == expected:
             log.warning(f"{source.stage} {item}已入包，背包图标仅识别为{expected}，暂无法按特权装备重新配装")
         else:
@@ -8301,8 +8272,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 current = self._autonomous_dialog_snapshot(f, supply_cards=cards)
                 return isinstance(decide(replace(current, refresh_available=True)), cw.RefreshDialogAction)
 
-            if not self.supply_attempted and not self.autonomous_supply_selected and not any(c.selected for c in state.cards):
-                self.autonomous_supply_items.clear()
+            if prepare := getattr(policy, "prepare_supply", None):
+                prepare(state.cards, self.supply_attempted)
             frame = self._run_supply_refresh(frame, stage, self.supply_layout,
                                              read_cards=self._autonomous_supply_cards, should_refresh=should_refresh)
             if frame.page != Page.CHOICE or frame.choice != title or frame.stage not in (None, stage):
@@ -8314,22 +8285,22 @@ class StrategyRunner(io.CurrencyWarsIO):
             if count is not None:
                 self.supply_required = count[1]
 
-            def remember_items(current):
-                self.autonomous_supply_items.update((card.index, card.supply_item) for card in current.cards
-                                                    if card.supply_item)
+            remember = getattr(policy, "remember_supply_items", None)
 
             def choose_centers(f, attempted):
                 current = self._autonomous_dialog_snapshot(f, attempted=frozenset(attempted))
-                remember_items(current)
+                if remember:
+                    remember(current.cards)
                 result = decide(replace(current, refresh_available=False))
                 return result.indices if isinstance(result, cw.SelectDialogIndicesAction) else ()
 
-            remember_items(state)
+            if remember:
+                remember(state.cards)
             updated = self._choose_supply(frame, count, layout, select_centers=choose_centers,
-                                          on_selected=self.autonomous_supply_selected.update)
+                                          on_selected=getattr(policy, "record_supply_selection", None))
             if updated.page in ACTIVE_PAGES and updated.choice != title:
-                self._credit_autonomous_equipment(item for x in self.autonomous_supply_selected
-                                                  for item in self.autonomous_supply_items.get(x, "").split("、"))
+                if finish := getattr(policy, "finish_supply", None):
+                    finish()
                 self._reset_supply()
             return updated
 
@@ -8471,7 +8442,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         if selected_item:
             if consumable_reward:
                 return self._finish_autonomous_consumable_reward(updated, selected_item)
-            self._credit_autonomous_equipment((selected_item,))
+            if record := getattr(self.autonomous_strategy, "record_equipment_reward", None):
+                record((selected_item,))
         return updated
 
     def _refresh_autonomous_investment(self, frame, state, action, *, review=None):

@@ -2466,7 +2466,7 @@ def test_global_basic_reward_order_and_generic_box_product_priority():
         assert tuple(item for item in order if item in cw.BASIC) == herta.BASIC_EQUIPMENT_ORDER
     for title in ("武装箱", "完整武装箱", "进阶武装箱", "特权武装箱", "选择装备"):
         state = dialog(title, cw.DialogCard(0, "高周波电锯"), cw.DialogCard(1, "火力风暴潮"),
-                       cw.DialogCard(2, "光能电池"), acquired_basic_counts=(("轮滑鞋", 0),))
+                       cw.DialogCard(2, "光能电池"))
         assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
 
 
@@ -2477,24 +2477,26 @@ def test_simple_equipment_rewards_use_acquisition_counts_and_global_ties(title, 
     cards = tuple(cw.DialogCard(i, "白露", supply_item=item) if title == "补给阶段" else cw.DialogCard(i, item)
                   for i, item in enumerate(names))
     acquired = (("轮滑鞋", 4), ("和平手枪", 2), ("生命之花", 2), ("幸运星", 3), ("光能电池", 9))
-    state = dialog(title, *cards, stage=stage, acquired_basic_counts=acquired)
-    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
-    assert POLICY.decide_dialog(replace(state, cards=cards[2:])) == cw.SelectDialogIndicesAction((5,))
-    assert POLICY.decide_dialog(replace(state, cards=cards[2:], inventory_items=("幸运星",) * 3)) == (
+    policy = herta.HertaAutonomousStrategy()
+    policy.record_equipment_reward(Counter(dict(acquired)).elements())
+    state = dialog(title, *cards, stage=stage)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    assert policy.decide_dialog(replace(state, cards=cards[2:])) == cw.SelectDialogIndicesAction((5,))
+    assert policy.decide_dialog(replace(state, cards=cards[2:], inventory_items=("幸运星",) * 3)) == (
         cw.SelectDialogIndicesAction((6,))
     )
     full = replace(state, inventory_items=("碎星斩舰刀",) * 3)
-    assert POLICY.decide_dialog(full) == cw.SelectDialogIndicesAction((6,))
+    assert policy.decide_dialog(full) == cw.SelectDialogIndicesAction((6,))
     if title == "补给阶段":
         saw_vs_battery = replace(full, cards=(
             cw.DialogCard(0, "大黑塔", supply_item="高周波电锯"),
             cw.DialogCard(1, "白露", supply_item="光能电池"),
         ))
-        assert POLICY.decide_dialog(saw_vs_battery) == cw.SelectDialogIndicesAction((1,))
-    assert POLICY.decide_dialog(replace(full, cards=cards[:-1])) == cw.SelectDialogIndicesAction((3,))
-    assert POLICY.decide_dialog(replace(full, cards=cards[:2])) == cw.SelectDialogIndicesAction((1,))
+        assert policy.decide_dialog(saw_vs_battery) == cw.SelectDialogIndicesAction((1,))
+    assert policy.decide_dialog(replace(full, cards=cards[:-1])) == cw.SelectDialogIndicesAction((3,))
+    assert policy.decide_dialog(replace(full, cards=cards[:2])) == cw.SelectDialogIndicesAction((1,))
     enough_parts = replace(state, inventory_items=("折叠小刀",) * 6, cards=cards[:-1])
-    assert POLICY.decide_dialog(enough_parts) == cw.SelectDialogIndicesAction((3,))
+    assert policy.decide_dialog(enough_parts) == cw.SelectDialogIndicesAction((3,))
 
 
 def test_early_reward_counts_unverified_core_slots_and_falls_back_to_decomposed_stock():
@@ -2508,23 +2510,28 @@ def test_early_reward_counts_unverified_core_slots_and_falls_back_to_decomposed_
     info, _ = trace_text(POLICY)
     assert all(item in info for item in herta.BASIC_EQUIPMENT_ORDER)
     assert "轮滑鞋×2" in info and "和平手枪×1" in info
-    assert POLICY.decide_dialog(replace(state, acquired_basic_counts=())) == cw.SelectDialogIndicesAction((0,))
+    policy = herta.HertaAutonomousStrategy()
+    policy.observe_inventory((), ())
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
 
 
-@pytest.mark.parametrize("reported", (None, ()))
-def test_multi_supply_balances_provisional_selected_and_attempted_cards_once(reported):
+@pytest.mark.parametrize("observed", (False, True))
+def test_multi_supply_balances_provisional_selected_and_attempted_cards_once(observed):
+    policy = herta.HertaAutonomousStrategy()
+    if observed:
+        policy.observe_inventory((), ())
     first = cw.DialogCard(605, "白露", supply_item="轮滑鞋")
     same = cw.DialogCard(960, "白露", supply_item="轮滑鞋")
     other = cw.DialogCard(1315, "白露", supply_item="和平手枪")
-    state = dialog("补给阶段", first, same, other, selection_count=2, acquired_basic_counts=reported)
-    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((605, 1315))
+    state = dialog("补给阶段", first, same, other, selection_count=2)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((605, 1315))
     for chosen, attempted in ((replace(first, selected=True), frozenset()), (first, frozenset({605})),
                               (replace(first, selected=True), frozenset({605}))):
-        assert POLICY.decide_dialog(replace(state, cards=(chosen, same, other), attempted_indices=attempted,
+        assert policy.decide_dialog(replace(state, cards=(chosen, same, other), attempted_indices=attempted,
                                            refresh_available=True)) == (
             cw.SelectDialogIndicesAction((1315,))
         )
-        assert "轮滑鞋×1" in trace_text(POLICY)[0]
+        assert "轮滑鞋×1" in trace_text(policy)[0]
 
 
 @pytest.mark.parametrize("stage", ["1-4", "2-2", "3-2"])
@@ -2664,7 +2671,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         clicks.append((chosen, 566))
         on_selected((chosen,))
         if scenario in ("new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read") and len(clicks) == 2:
-            assert task.autonomous_supply_items == dict(zip(layout, fresh))
+            assert task.autonomous_strategy.supply_items == dict(zip(layout, fresh))
         return SimpleNamespace(page=cw.Page.BOARD, choice=None)
 
     initial = {"fifth-read": unknown_button, "no-button": unknown_button, "partial-no-button": partial_no_button,
@@ -2674,7 +2681,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     if scenario == "attempted":
         task.supply_attempted[layout[0]] = count
     if scenario in ("new-cards", "button-gone", "debit-before-cards", "same-cards", "fifth-read", "timeout"):
-        task.autonomous_supply_items[layout[1]] = "光能电池"
+        task.autonomous_strategy.supply_items[layout[1]] = "光能电池"
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
     monkeypatch.setattr(runtime, "input_wait_limit", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(task, "_observe", observe)
@@ -3141,18 +3148,18 @@ def test_consumable_reward_confirms_delivery_counts_and_equips(item, title, rewa
     assert frame.page == cw.Page.CHOICE and task.events == [("use", item, owner)]
     popup = task._autonomous_dialog_snapshot(frame)
     assert (popup.consumable_item, popup.consumable_target) == (item, owner)
-    assert not task.autonomous_basic_acquired and not task.autonomous_inherited_gear
+    assert not task.autonomous_strategy.basic_acquired and not task.autonomous_strategy.inherited_gear
     frame = task._play_step(frame)
     assert task.events == [("use", item, owner), ("select", gear), ("confirm", gear)]
     assert task.selection_point[1] == (220 if title == ui.FORTUNE_REWARD else 317)
     assert task._consumable_reward is None and not task.autonomous_equip_done
-    assert task.autonomous_basic_acquired == {"折叠小刀": 2}
+    assert task.autonomous_strategy.basic_acquired == {"折叠小刀": 2}
     assert task._run_autonomous_inventory_equip(frame, task.board).page == cw.Page.BOARD
     assert task.loadouts[owner] == [gear]
-    assert task.autonomous_basic_acquired == {"折叠小刀": 2}
-    assert not task.autonomous_inherited_gear
+    assert task.autonomous_strategy.basic_acquired == {"折叠小刀": 2}
+    assert not task.autonomous_strategy.inherited_gear
     task._reset_match_state()
-    assert not task.autonomous_basic_acquired and not task.autonomous_basic_spent
+    assert not task.autonomous_strategy.basic_acquired and not task.autonomous_strategy.basic_spent
 
 
 @pytest.mark.parametrize("zone", ("front", "bench"))
@@ -3174,15 +3181,16 @@ def test_full_core_uses_privilege_then_disassembles_and_equips_from_inventory(zo
     popup = task._execute_autonomous_prep(task.screen(cw.Page.BOARD), task.board, use_card)
     assert task.events == [("use", cw.PRIVILEGE_CARD, herta.CORE)]
     frame = task._play_step(popup)
-    assert task.inventory == [blade] and not task.autonomous_inherited_gear
+    assert task.inventory == [blade] and not task.autonomous_strategy.inherited_gear
     state = replace(state, consumables=(), inventory_items=tuple(task.inventory), deferred_ops=frozenset(("部署",)))
     disassemble = task.autonomous_strategy.decide_prep(state)
     assert disassemble == cw.DisassembleAction(core)
     frame = task._execute_autonomous_prep(frame, task.board, disassemble)
-    assert herta._blocked_loadout(replace(state, deferred_ops=task._autonomous_deferred(task.board.stage)), state.board) is None
+    deferred = replace(state, deferred_ops=task._autonomous_deferred(task.board.stage))
+    assert herta._blocked_loadout(deferred, state.board, task.autonomous_strategy.inherited_gear) is None
     assert task._run_autonomous_inventory_equip(frame, task.board).page == cw.Page.BOARD
     assert task.loadouts[herta.CORE] == [blade, saw, saw]
-    assert task.inventory == [saw] and not task.autonomous_inherited_gear
+    assert task.inventory == [saw] and not task.autonomous_strategy.inherited_gear
 
 
 def test_full_privileged_core_does_not_disassemble():
@@ -3190,7 +3198,7 @@ def test_full_privileged_core_does_not_disassemble():
     b = board(core)
     state = prep(b, inventory_items=("碎星斩舰刀·特权",), disassembly_tool_ready=True,
                  worn_gear=((core.point, ("高周波电锯·特权", "碎星斩舰刀·特权", "星航履·特权")),))
-    assert herta._blocked_loadout(state, b) is None
+    assert herta._blocked_loadout(state, b, {}) is None
 
 
 def test_privilege_reported_as_existing_normal_variant_never_creates_inheritance(decision_logs):
@@ -3201,8 +3209,8 @@ def test_privilege_reported_as_existing_normal_variant_never_creates_inheritance
     popup = task._execute_autonomous_prep(task.screen(cw.Page.BOARD), task.board,
                                          cw.UseConsumableAction(cw.PRIVILEGE_CARD, core))
     assert task._play_step(popup).page == cw.Page.BOARD
-    assert task.inventory == [blade, blade] and not task.autonomous_inherited_gear
-    assert task.autonomous_basic_acquired == {"折叠小刀": 2}
+    assert task.inventory == [blade, blade] and not task.autonomous_strategy.inherited_gear
+    assert task.autonomous_strategy.basic_acquired == {"折叠小刀": 2}
     assert any("暂无法按特权装备重新配装" in line for line in decision_logs.warning)
 
 
@@ -3215,8 +3223,8 @@ def test_recovers_consumable_reward_without_original_drag(item, rewards, expecte
     task.tools = ()
     assert task._play_step(task.screen(cw.Page.CHOICE, choice=item)).page == cw.Page.BOARD
     assert task.events == [("select", expected), ("confirm", expected)]
-    assert task.inventory == [expected] and task.autonomous_basic_acquired == {"折叠小刀": 2}
-    assert task._consumable_reward is None and not task.autonomous_inherited_gear
+    assert task.inventory == [expected] and task.autonomous_strategy.basic_acquired == {"折叠小刀": 2}
+    assert task._consumable_reward is None and not task.autonomous_strategy.inherited_gear
 
 
 @pytest.mark.parametrize("item, rewards, chosen", [
@@ -3243,7 +3251,7 @@ def test_consumable_without_preferred_rewards_falls_back_and_confirms_delivery(i
     assert updated.page == cw.Page.BOARD
     assert task.events == [("use", item, target.unit.name), ("select", chosen), ("confirm", chosen)]
     assert task.inventory[-1] == chosen and not task.tools
-    assert task.autonomous_basic_acquired == cw.basic_equipment_counts((chosen,))
+    assert task.autonomous_strategy.basic_acquired == cw.basic_equipment_counts((chosen,))
 
 
 def test_consumable_without_any_readable_reward_stops_at_the_popup(monkeypatch):
@@ -3255,7 +3263,7 @@ def test_consumable_without_any_readable_reward_stops_at_the_popup(monkeypatch):
     with pytest.raises(CurrencyWarsPageBlocked, match="未稳定识别到任何可选装备"):
         task._play_step(frame)
     assert task.events == [("use", cw.FORTUNE_TOKEN, target.unit.name)]
-    assert not task.autonomous_basic_acquired
+    assert not task.autonomous_strategy.basic_acquired
 
 
 def test_unconfirmed_tool_does_not_credit_and_is_deferred(monkeypatch):
@@ -3265,7 +3273,7 @@ def test_unconfirmed_tool_does_not_credit_and_is_deferred(monkeypatch):
     monkeypatch.setattr(task, "_wait", lambda *args: None)
     frame = task._execute_autonomous_prep(task.screen(cw.Page.BOARD), task.board, action)
     assert task._play_step(frame).page == cw.Page.BOARD
-    assert not task.autonomous_basic_acquired and not task.inventory
+    assert not task.autonomous_strategy.basic_acquired and not task.inventory
     assert (task.board.stage, cw.FORTUNE_TOKEN) in task.deferred_operations
     assert task.events.count(("use", cw.FORTUNE_TOKEN, "大黑塔")) == 1
 
@@ -3326,7 +3334,7 @@ def test_driver_transfers_equipment_to_the_correct_successor(lower, upper, gear,
     assert upper in herta._names(task.board.field)
     assert (lower in herta._names(task.board.slots)) == kept
     assert task.loadouts[upper] == list(gear) and not task.inventory
-    assert not task.autonomous_inherited_gear and not task.reserve_sales
+    assert not task.autonomous_strategy.inherited_gear and not task.reserve_sales
     assert all(name != lower or lower == "赛飞儿" for _, name, _ in task.autonomous_worn_gear)
 
 
@@ -3365,12 +3373,12 @@ def test_full_bench_forced_sale_uses_only_previously_confirmed_gear(page, known_
 
     assert ("sell", "赛飞儿") in task.events and task.board.gold == initial.gold + 2
     assert task.inventory == ["追逐星辰"]
-    expected_inheritance = (("千冶·刃", ("追逐星辰",)),) if known_gear else ()
-    assert task._autonomous_inheritance() == expected_inheritance
+    expected_inheritance = {"千冶·刃": ["追逐星辰"]} if known_gear else {}
+    assert task.autonomous_strategy.inherited_gear == expected_inheritance
     assert stage not in task.autonomous_equip_done and not task.reserve_sales
     assert task._run_autonomous_prepare(frame).page == cw.Page.BATTLE
     assert task.loadouts["千冶·刃"] == ["追逐星辰"] and not task.inventory
-    assert not task.autonomous_inherited_gear
+    assert not task.autonomous_strategy.inherited_gear
 
 
 def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_once(monkeypatch):
@@ -3395,20 +3403,20 @@ def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_on
     action = cw.SellUnitAction(victim, allow_equipped=True, inherit_to="昔涟")
     stale = task._execute_autonomous_prep(before, task.board, action)
     assert stale.gold == 24 and task.inventory == ["永动机"]
-    assert task._autonomous_inheritance() == () and len(task.reserve_sales) == 1
+    assert not task.autonomous_strategy.inherited_gear and len(task.reserve_sales) == 1
     task._autonomous_sale_blocks(stale, task.board, allow_equipped=True)
-    assert task._autonomous_inheritance() == ()
+    assert not task.autonomous_strategy.inherited_gear
     assert task._sell_reserve(stale, victim, inherit_to="昔涟") == (stale, False)
 
     fresh = task.screen(cw.Page.BOARD)
     for _ in range(2):
         task._autonomous_sale_blocks(fresh, task.board, allow_equipped=True)
-        assert task._autonomous_inheritance() == (("昔涟", ("永动机",)),)
+        assert task.autonomous_strategy.inherited_gear == {"昔涟": ["永动机"]}
     assert not task.reserve_sales and task.events.count(("sell", "知更鸟")) == 1
     monkeypatch.setattr(task, "_action", original_action)
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
     task._run_autonomous_inventory_equip(fresh, task.board)
-    assert task.loadouts["昔涟"] == ["永动机"] and not task.autonomous_inherited_gear
+    assert task.loadouts["昔涟"] == ["永动机"] and not task.autonomous_strategy.inherited_gear
 
 
 @pytest.mark.parametrize("lower, upper, product", [
@@ -3420,9 +3428,10 @@ def test_gear_already_at_the_same_position_is_neither_recrafted_nor_reassigned(l
     target, predecessor = state.board.field
     assert POLICY.decide_inventory_equip(state) == cw.SkipEquipAction()
     assert POLICY.decide_inventory_equip(replace(state, worn_gear=())) == cw.SkipEquipAction()
-    inherited = replace(state, board=replace(state.board, slots=(target, herta._empty(predecessor))),
-                        inherited_gear=((upper, (product,)),))
-    assert POLICY.decide_inventory_equip(inherited) == cw.EquipInventoryItemAction(target, product)
+    inherited = replace(state, board=replace(state.board, slots=(target, herta._empty(predecessor))))
+    policy = herta.HertaAutonomousStrategy()
+    policy.record_sale(lower, upper, (product,))
+    assert policy.decide_inventory_equip(inherited) == cw.EquipInventoryItemAction(target, product)
 
 
 @pytest.mark.parametrize("stage, mode", [("1-9", "normal"), ("1-6", "overclock")])
@@ -3541,8 +3550,8 @@ def test_driver_crafts_equips_and_reforges_without_recommendations(monkeypatch, 
     ]
     assert task.autonomous_worn_gear[core.point, "大黑塔", 2] == ("高周波电锯", "碎星斩舰刀", "高周波电锯")
     assert task.autonomous_equip_inventory == Counter({"以太钻头": 1, "光能电池": 1})
-    assert task.autonomous_basic_spent == Counter({"以太钻头": 1})
-    assert task.autonomous_basic_acquired == Counter({"以太钻头": 2, "光能电池": 1, "折叠小刀": 4, "幸运星": 2})
+    assert task.autonomous_strategy.basic_spent == Counter({"以太钻头": 1})
+    assert task.autonomous_strategy.basic_acquired == Counter({"以太钻头": 2, "光能电池": 1, "折叠小刀": 4, "幸运星": 2})
     assert task.board.stage in task.autonomous_equip_done
     assert all("None" not in line for line in decision_logs.debug if "闲置背包" in line)
     assert any("以太钻头×2" in line and "幸运星×2" in line for line in decision_logs.info)
@@ -3638,7 +3647,7 @@ def test_benched_cipher_sells_on_one_detail_visit_and_transfers_gear_to_blade_al
 
     updated = task._execute_autonomous_prep(frame, task.board, action)
     assert task.events == [("sale-detail", "赛飞儿"), ("sell", "赛飞儿")]
-    assert updated.gold == 26 and task._autonomous_inheritance() == (("千冶·刃", ("追逐星辰",)),)
+    assert updated.gold == 26 and task.autonomous_strategy.inherited_gear == {"千冶·刃": ["追逐星辰"]}
     task._run_autonomous_inventory_equip(updated, task.board)
     assert not task.inventory and task.loadouts["千冶刃"] == ["追逐星辰"]
 
@@ -3673,7 +3682,7 @@ def test_driver_syncs_crafts_and_equips_non_core_targets_in_either_row(monkeypat
         assert (before_drag is None) if attempts == 2 else callable(before_drag)
         assert arguments == dict(track_control=False, require_same_points=True, duration=0.7, end_pause=0.35,
                                  seconds=9, attempts=attempts)
-    assert task.autonomous_basic_acquired == cw.basic_equipment_counts((*initial_gear, product))
+    assert task.autonomous_strategy.basic_acquired == cw.basic_equipment_counts((*initial_gear, product))
 
 
 def test_basic_acquisition_high_water_survives_equipping_disassembly_and_transient_reads():
@@ -3692,16 +3701,16 @@ def test_basic_acquisition_high_water_survives_equipping_disassembly_and_transie
     worn, unsynced = task._autonomous_loadouts(board(upgraded))
     assert not worn and unsynced == (upgraded,)
     task._observe_autonomous_inventory("2-7", ("以太钻头",), worn)
-    assert task.autonomous_basic_acquired == Counter({"光能电池": 2, "以太钻头": 2})
+    assert task.autonomous_strategy.basic_acquired == Counter({"光能电池": 2, "以太钻头": 2})
     task._observe_autonomous_inventory("2-7", ("永动机", "以太钻头", "以太钻头"), ())
-    assert task.autonomous_basic_acquired == Counter({"光能电池": 2, "以太钻头": 2})
-    task.autonomous_basic_spent["以太钻头"] += 1
+    assert task.autonomous_strategy.basic_acquired == Counter({"光能电池": 2, "以太钻头": 2})
+    task.autonomous_strategy.record_reforge("以太钻头")
     task._observe_autonomous_inventory("2-7", ("永动机", "以太钻头", "生命之花"), ())
-    assert dict(task._autonomous_acquired_counts()) == {
+    assert {item: task.autonomous_strategy.basic_acquired[item] for item in cw.BASIC} == {
         item: {"光能电池": 2, "以太钻头": 2, "生命之花": 1}.get(item, 0) for item in cw.BASIC
     }
     task._reset_match_state()
-    assert not task.autonomous_basic_acquired and not task.autonomous_basic_spent
+    assert not task.autonomous_strategy.basic_acquired and not task.autonomous_strategy.basic_spent
 
 
 @pytest.mark.parametrize("fault", (
@@ -3881,7 +3890,7 @@ def test_driver_reforge_counts_deducted_charge_if_new_icon_is_unreadable(compone
     frame = task.screen(cw.Page.BOARD)
     result, applied = task._autonomous_reforge(frame, task.board, frame.inventory_equipment()[0])
     assert applied and result.reforge_charges == 0 and task.events == [("reforge", component)]
-    assert task.autonomous_basic_spent == {component: 1}
+    assert task.autonomous_strategy.basic_spent == {component: 1}
 
 
 @pytest.mark.parametrize(("diamond", "converted"), ((cw.RED_DIAMOND, cw.BLUE_DIAMOND),
@@ -3919,7 +3928,7 @@ def test_driver_reforge_confirms_an_ordinary_equipment_box_in_a_new_bench_slot(m
     result, applied = task._autonomous_reforge(frame, task.board, frame.inventory_equipment()[0])
 
     assert applied and result.reforge_charges == 0 and not result.inventory_equipment()
-    assert task.autonomous_basic_spent == {"以太钻头": 1}
+    assert task.autonomous_strategy.basic_spent == {"以太钻头": 1}
 
 
 def test_driver_stops_using_furnace_for_the_stage_if_receipt_is_unconfirmed(monkeypatch):
@@ -3939,7 +3948,7 @@ def test_driver_stops_using_furnace_for_the_stage_if_receipt_is_unconfirmed(monk
     task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)
     assert len(calls) == 1
     assert (task.board.stage, "冶炼") in task.deferred_operations
-    assert not task.autonomous_basic_spent
+    assert not task.autonomous_strategy.basic_spent
 
 
 def test_read_board_caches_known_equipment_and_moves_it_with_the_same_unit(monkeypatch):
@@ -5220,6 +5229,54 @@ def test_s2_emblem_atlas_recognizes_inventory_and_worn_icon(name):
     frame = ui.Frame(image, ())
     assert frame.equipment_icon(1844, 248) == name
     assert frame.equipped_names() == (name,)
+
+
+def test_shared_loadouts_follow_the_active_strategy_for_core_emblems():
+    task = runtime.StrategyRunner()
+    wearer = slot("front", 0, "青雀", front=True, back=False, equipment=1)
+    b = board(wearer)
+    task.autonomous_strategy = herta.HertaAutonomousStrategy()
+    assert task._autonomous_loadouts(b, inventory=herta.CORE_EMBLEMS) == ((), ())
+    assert task._autonomous_loadouts(b, inventory=("群攻星徽",)) == ((), (wearer,))
+
+    task.autonomous_strategy = SimpleNamespace(
+        should_read_equipment=lambda s, inventory: s == wearer and cw.COMBO_EMBLEM in inventory,
+    )
+    assert task._autonomous_loadouts(b, inventory=(cw.COMBO_EMBLEM,)) == ((), (wearer,))
+    assert task._autonomous_loadouts(b, inventory=("群攻星徽",)) == ((), ())
+    task._observe_autonomous_inventory(b.stage, (cw.COMBO_EMBLEM,), ())
+    task._reset_supply()
+
+
+def test_extra_supply_icons_are_specific_to_the_herta_runner():
+    frame = SimpleNamespace(supply_cards=lambda layout, *, detailed, equipment_icons=(): (layout, detailed, equipment_icons))
+    layout = (605, 960, 1315)
+    assert runtime.StrategyRunner._autonomous_supply_cards(frame, layout) == (layout, True, ())
+    assert CurrencyWars._autonomous_supply_cards(frame, layout) == (layout, True, ("折叠小刀", "幸运星", "光能电池"))
+
+
+def test_herta_equipment_history_is_private_to_each_match():
+    policy = herta.HertaAutonomousStrategy()
+    other = herta.HertaAutonomousStrategy()
+    policy.record_sale("赛飞儿", "瓦尔特", ("翻飞之币", "追逐星辰"))
+    policy.record_sale("瓦尔特", "千冶·刃", ("追逐星辰",))
+    assert policy.inherited_gear == {"千冶·刃": ["追逐星辰", "追逐星辰"]}
+    policy.record_equipped("千冶·刃", "追逐星辰")
+    assert policy.inherited_gear == {"千冶·刃": ["追逐星辰"]}
+    policy.record_reforge("以太钻头")
+    policy.observe_inventory(("轮滑鞋",), ())
+    policy.remember_supply_items((cw.DialogCard(605, supply_item="幸运星"),))
+    policy.record_supply_selection((605,))
+    assert not other.inherited_gear and not other.basic_acquired and not other.basic_spent
+    assert not other.supply_items and not other.supply_selected
+    policy.finish_supply()
+    assert policy.basic_acquired == {"以太钻头": 1, "轮滑鞋": 1, "幸运星": 1}
+    assert not policy.supply_items and not policy.supply_selected
+    policy.remember_supply_items((cw.DialogCard(960, supply_item="光能电池"),))
+    policy.record_supply_selection((960,))
+    policy.reset_match()
+    assert not policy.inherited_gear and not policy.basic_acquired and not policy.basic_spent
+    assert not policy.supply_items and not policy.supply_selected
 
 
 def test_other_badges_retry_non_sustain_with_free_gear_after_conflict():

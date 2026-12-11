@@ -480,13 +480,13 @@ def test_autonomous_consecutive_boxes_credit_each_reward_before_the_board_return
     snapshot = war._autonomous_dialog_snapshot(second)
     assert snapshot.stage == stage and snapshot.inventory_items == ("暗月之匙",)
     assert snapshot.worn_gear == ((core.point, worn),)
-    assert dict(snapshot.acquired_basic_counts)["轮滑鞋"] == 1
+    assert war.autonomous_strategy.basic_acquired["轮滑鞋"] == 1
     assert war._run_autonomous_dialog(second) is restored
     assert state.clicks == [(Page.CHOICE, (590, 336)), (Page.CHOICE, (880, 336))]
-    before = war._autonomous_acquired_counts()
+    before = war.autonomous_strategy.basic_acquired.copy()
     for _ in range(2):
         war._observe_autonomous_inventory(stage, ("轮滑鞋", second_item), ((core.point, worn),))
-        assert war._autonomous_acquired_counts() == before
+        assert war.autonomous_strategy.basic_acquired == before
 
 
 @pytest.mark.parametrize("world", [HIGH_HERTA], indirect=True)
@@ -520,11 +520,11 @@ def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypa
     assert state.clicks == [(Page.CHOICE, p) for p in routes]
     assert len(snapshots) == 2 and snapshots[-1].attempted_indices == frozenset({605})
     assert next(card for card in snapshots[-1].cards if card.index == 605).supply_item == "轮滑鞋"
-    acquired = dict(war._autonomous_acquired_counts())
+    acquired = war.autonomous_strategy.basic_acquired.copy()
     assert acquired["轮滑鞋"] == acquired["和平手枪"] == 1
     war._observe_autonomous_inventory(stage, (), ())
     war._observe_autonomous_inventory(stage, ("电磁弹射器",), ())
-    assert dict(war._autonomous_acquired_counts()) == acquired
+    assert war.autonomous_strategy.basic_acquired == acquired
 
 
 @pytest.mark.parametrize("count", (6, 7, 8, 9))
