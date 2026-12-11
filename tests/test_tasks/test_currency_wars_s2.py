@@ -6833,6 +6833,32 @@ def test_supply_layout_can_use_equipment_text_when_card_edges_are_unreadable(cen
     assert [card[0].point for card in f.supply_cards()] == [(x, 566)]
 
 
+@pytest.mark.parametrize("text", ("免费刷新", "刷新", "刷新补给", "剩余次数：1", "刷新次数9次", "剩余刷新次数1次"))
+def test_supply_refresh_button_accepts_legacy_labels(text):
+    control = ui.Label(text, (1420, 984))
+    assert ui.Frame(CANVAS, (control,)).supply_refresh_button() == control
+
+
+def test_supply_refresh_button_uses_first_match_in_panel():
+    quota = ui.Label("剩余刷新次数1次", (1420, 984))
+    button = ui.Label("免费刷新", (950, 975))
+    assert ui.Frame(CANVAS, (quota, button)).supply_refresh_button() == quota
+    assert ui.Frame(CANVAS, (button, quota)).supply_refresh_button() == button
+
+
+@pytest.mark.parametrize("text", ("剩余刷新次数0次", "说明：剩余次数：0次", "剩余次数：00"))
+def test_supply_refresh_button_rejects_exhausted_quota(text):
+    exhausted = ui.Label(text, (1420, 984))
+    button = ui.Label("免费刷新", (950, 975))
+    assert ui.Frame(CANVAS, (button, exhausted)).supply_refresh_button() is None
+
+
+def test_supply_refresh_button_rejects_labels_outside_panel_and_partial_matches():
+    header = ui.Label("免费刷新", (950, 500))
+    unrelated_text = ui.Label("下一次刷新补给", (1420, 984))
+    assert ui.Frame(CANVAS, (header, unrelated_text)).supply_refresh_button() is None
+
+
 def test_supply_with_incomplete_or_temporarily_unreadable_count_waits_to_confirm(monkeypatch, world):
     header = ("补给阶段", 961, 162)
     partial = Frame(CANVAS, labels(header, ("已选择1/2", 1683, 924)))
@@ -8165,6 +8191,22 @@ def test_event_overlay_tries_escape_once_when_safe_close_has_no_receipt(
             world.war._play_step(overlay)
     assert state.clicks == [(kind, close_point)] * 2
     assert state.keys == [(kind, "esc")]
+
+
+@pytest.mark.parametrize("role", ("前台", "后台", "前后台", "日前台", "日后台", "日前后台"))
+def test_halo_detail_accepts_role_with_icon_text(role):
+    frame = Frame(CANVAS, labels(("刻律德菈", 876, 205), (role, 868, 243), ("角色详情", 960, 966)))
+    assert frame.page == Page.HALO_DETAIL
+
+
+@pytest.mark.parametrize("entries", (
+    (("日后台", 868, 243),),
+    (("日后台", 868, 243), ("角色详情", 147, 954)),
+    (("日后台", 868, 243), ("查看角色详情", 960, 966)),
+    (("辅助", 868, 243), ("角色详情", 960, 966)),
+))
+def test_halo_detail_requires_role_and_centered_button(entries):
+    assert Frame(CANVAS, labels(*entries)).page != Page.HALO_DETAIL
 
 
 @pytest.mark.parametrize("from_fallback", (False, True))

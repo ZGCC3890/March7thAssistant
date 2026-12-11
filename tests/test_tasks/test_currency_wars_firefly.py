@@ -360,17 +360,84 @@ def settle_deployment(current):
     raise AssertionError("部署没有收敛")
 
 
-def test_supply_waits_for_equipment_after_characters_appear(world, monkeypatch):
-    layout = (250, 605)
-    frames = [page(Page.CHOICE, stage="2-3", choice="补给阶段") for _ in range(3)]
-    items = [("", ""), ("", "折叠小刀"), ("轮滑鞋", "折叠小刀")]
-    for frame, pair in zip(frames, items):
-        cards = [(Label(name, (x, 566)), item, True) for name, x, item in zip(("风堇","流萤"), layout, pair)]
-        monkeypatch.setattr(frame, "supply_cards", lambda _, cards=cards, **kwargs: cards)
-    def wait(ready, seconds):
-        return next((f for f in frames[1:] if ready(f)), None)
-    monkeypatch.setattr(world.war, "_wait", wait)
-    assert world.war._settle_firefly_supply(frames[0], layout) is frames[-1]
+@pytest.mark.parametrize("scenario", (
+    "late-shoes", "late-core", "button-late", "new-cards", "quota-only", "no-refresh-partial",
+))
+def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(world, monkeypatch, scenario):
+    war = world.war
+    war.lineup = policy.LINEUP
+    stage = "1-5"
+    layout = ui.SUPPLY_FOUR_CENTERS
+    button_point = (940, 980)
+    quota_point = (1420, 984)
+    original = (("风堇", "生命之花"), ("白露", "折叠小刀"),
+                ("寒鸦", "光能电池"), ("瓦尔特", "幸运星"))
+
+    def supply(cards, *, button=True, remaining="1"):
+        words = [("已选择0/1", 1670, 910)]
+        if button:
+            words.append(("免费刷新", *button_point))
+        if remaining is not None:
+            words.append((f"剩余刷新次数{remaining}次", *quota_point))
+        for x, (name, item) in zip(layout, cards):
+            words.append((name, x, 566))
+            if item:
+                words.append((item, x, 698))
+        return page(Page.CHOICE, *words, stage=stage, choice="补给阶段", supply_layout=layout)
+
+    old = supply(original)
+    initial = old
+    before = []
+    after = [supply(original[:1] + (("雪衣", "生命之花"),) + original[2:], button=False, remaining="0")] * 2
+    expected = "雪衣"
+    if scenario == "late-shoes":
+        before = [supply(original[:1] + (("白露", ""),) + original[2:]),
+                  *[supply(original[:1] + (("白露", "轮滑鞋"),) + original[2:])] * 2]
+        expected = "白露"
+    if scenario == "late-core":
+        fly = policy.Unit("流萤", True, False, 1)
+        war.last_board = board(slot("front", 0, fly), slot("bench", 0, fly), stage=stage,
+                               lineup=war.lineup, recent_loss=2)
+        before = [supply(original[:1] + (("流萤", "折叠小刀"),) + original[2:])] * 2
+        expected = "风堇"  # 看到可合成的流萤时不刷新，选卡仍优先补当前缺少的生存位。
+    if scenario == "button-late":
+        initial = supply(original, button=False, remaining=None)
+        before = [old, old]
+    if scenario == "quota-only":
+        initial = supply(original, button=False)
+    if scenario == "no-refresh-partial":
+        initial = supply(original[:1] + (("白露", ""),) + original[2:], button=False, remaining=None)
+        expected = "风堇"
+
+    clicks = []
+    picks = []
+
+    def observe(*, until=None):
+        world.now[0] += 1
+        frames = after if clicks else before
+        if frames:
+            war.frame = frames.pop(0)
+        return war.frame
+
+    def click(point, *, press_duration):
+        clicks.append(point)
+        return True
+
+    def choose_supply(frame, count, centers):
+        assert centers == layout and count == (0, 1)
+        picks.append(war._firefly_supply(frame)[0].text)
+        return page(Page.BOARD, stage=stage)
+
+    war.frame = initial
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_choose_supply", choose_supply)
+    world.auto.click_element_with_pos.side_effect = click
+    assert war._choose(initial).page == Page.BOARD
+    expected_clicks = {"new-cards": [button_point], "button-late": [button_point], "quota-only": [quota_point]}
+    assert clicks == expected_clicks.get(scenario, [])
+    assert picks == [expected]
+    if scenario == "no-refresh-partial":
+        assert world.now[0] == 5
 
 
 def test_firefly_supply_reads_character_and_equipment_for_each_card(world):

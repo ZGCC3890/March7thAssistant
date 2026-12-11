@@ -3315,7 +3315,6 @@ class FireflyExecutor(SharedExecutor):
         self.supply_attempted.clear()
         self.supply_stage = None
         self.supply_layout = None
-        self.supply_refresh_sent = False
 
     @staticmethod
     def _capture():
@@ -6858,73 +6857,15 @@ class FireflyExecutor(SharedExecutor):
         cards = (card for card in firefly_supply_cards(frame, self.supply_layout) if card[0].text not in SPECIAL)
         return [card[0] for card in sorted(cards, key=priority, reverse=True)]
 
-    def _settle_firefly_supply(self, frame, layout):
-        # 翻牌动画先显示角色，后显示携带装备。只比较同一排整帧读数。
-        best = frame
-        seen = sum(bool(item) for _, item, _ in firefly_supply_cards(frame, layout))
-        if seen == len(layout):
-            return frame
-
-        def ready(f):
-            nonlocal best, seen
-            if f.page != Page.CHOICE or f.choice != "补给阶段" or f.stage != frame.stage:
-                return True
-            count = sum(bool(item) for _, item, _ in firefly_supply_cards(f, layout))
-            if count > seen:
-                best, seen = f, count
-            return count == len(layout)
-
-        return self._wait(ready, 3) or best
-
-    def _refresh_firefly_supply(self, frame, layout):
-        if self.supply_attempted:
-            return frame
-        frame = self._settle_firefly_supply(frame, layout)
-        if self.supply_refresh_sent or frame.page != Page.CHOICE or frame.choice != "补给阶段":
-            return frame
-        cards = firefly_supply_cards(frame, layout)
-        count = frame.supply_selection()
+    def _should_refresh_firefly_supply(self, _frame, cards):
         board = self.last_board
         if board and _first_plane(board) and board.recent_loss and any(label.text == board.core for label, _, _ in cards):
             copies = _owned(board, board.core)
             if not copies or not board.core_upgraded and _merge_ready(copies):
                 # 前一战已掉血，首张流萤或当场能合二星的流萤有确定收益。
-                return frame
-        if (len(cards) != len(layout) or count and count[0] > 0
-                or any(frame.supply_card_selected(x) for x in layout)
-                or any(label.text in {"雪衣", "翡翠"} or "轮滑鞋" in item.split("、")
+                return False
+        return not any(label.text in {"雪衣", "翡翠"} or "轮滑鞋" in item.split("、")
                        or not self.supply_finishing_items.isdisjoint(item.split("、")) for label, item, _ in cards)
-                or not frame.supply_refresh_button()):
-            return frame
-
-        def signature(f):
-            return tuple((label.text, item) for label, item, _ in firefly_supply_cards(f, layout))
-
-        before = signature(frame)
-        def locate(f):
-            if f.page == Page.CHOICE and f.choice == "补给阶段" and signature(f) == before:
-                label = f.supply_refresh_button()
-                return (label.point,) if label else None
-            return None
-
-        def refresh(f, point, *, mark_sent):
-            def sent():
-                self.supply_refresh_sent = True
-            return self._tap(f, point, mark_sent=mark_sent, before_click=sent)
-
-        try:
-            updated = self._action(frame, locate, refresh,
-                lambda f: f.page != Page.CHOICE or f.choice != "补给阶段"
-                or len(firefly_supply_cards(f, layout)) == len(layout) and signature(f) != before,
-                "补给刷新后未确认新候选", seconds=6, attempts=1)
-        except CurrencyWarsRecoverable:
-            updated = self.frame or frame
-        if self.supply_refresh_sent and updated.page == Page.CHOICE and updated.choice == "补给阶段":
-            updated = self._settle_firefly_supply(updated, layout)
-            if (updated.page == Page.CHOICE and updated.choice == "补给阶段" and signature(updated) != before
-                    and len(firefly_supply_cards(updated, layout)) == len(layout)):
-                log.info("补给已刷新一次，按新货架重选")
-        return updated
 
     def _remember_supply_sale(self, frame, x):
         if not self.lineup or self.lineup.core != "流萤" or self.last_board is None:
@@ -7489,9 +7430,12 @@ class FireflyExecutor(SharedExecutor):
             self.supply_layout = frame.supply_layout or self.supply_layout
             supply_layout = self.supply_layout or ui.SUPPLY_CENTERS
             if self.lineup and self.lineup.core == "流萤":
-                frame = self._refresh_firefly_supply(frame, supply_layout)
-                if frame.page != Page.CHOICE or frame.choice != title:
+                stage = self.supply_stage or self.last_result_stage
+                frame = self._run_supply_refresh(frame, stage, supply_layout, read_cards=firefly_supply_cards,
+                                                 should_refresh=self._should_refresh_firefly_supply)
+                if frame.page != Page.CHOICE or frame.choice != title or frame.stage not in (None, stage):
                     return frame
+                supply_layout = self.supply_layout or supply_layout
                 offers = {label.point[0]: (label.text, item) for label, item, _ in firefly_supply_cards(frame, supply_layout)}
                 ordered = [offers[label.point[0]] for label in self._firefly_supply(frame)]
                 if ordered:

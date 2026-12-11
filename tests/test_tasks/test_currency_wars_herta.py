@@ -2570,15 +2570,19 @@ def test_third_plane_supply_picks_snow_then_equipment_that_is_still_needed():
     assert POLICY.decide_dialog(replace(state, board=b, worn_gear=())) == cw.SelectDialogIndicesAction((450,))
 
 
-@pytest.mark.parametrize("scenario", ("new-cards", "button-gone", "timeout", "late-equipment",
-                                      "selected", "selection-count", "attempted", "no-button"))
-def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monkeypatch, scenario):
+@pytest.mark.parametrize("scenario", ("new-cards", "quota-only", "button-gone", "debit-before-cards", "same-cards",
+                                      "timeout", "late-equipment", "fifth-read", "late-node",
+                                      "selected", "selection-count", "attempted", "no-button",
+                                      "partial-no-button", "exhausted", "unknown-layout", "unconfirmed-partial"))
+def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monkeypatch, decision_logs, scenario):
     task = CurrencyWars()
     task.autonomous_strategy = herta.HertaAutonomousStrategy()
     task.last_result_stage = "1-3"
     stage = "1-4"
     layout = ui.SUPPLY_CENTERS
     button = ui.Label("免费刷新", (125, 912))
+    quota_point = (1420, 984)
+    image = Image.new("RGB", (1, 1))
     original = ("轮滑鞋", "和平手枪", "生命之花", "量产型装甲", "以太钻头")
     fresh = original[:1] + ("折叠小刀",) + original[2:]
     selected = {layout[0]} if scenario == "selected" else set()
@@ -2586,74 +2590,146 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         count = (1, 2)
     else:
         count = (0, 2 if scenario == "attempted" else 1)
-    next_frames = iter(())
+    now = [0.0]
+    reads = []
     clicks = []
 
-    def supply_frame(items, *, refresh=True, frame_stage=stage):
+    def supply_frame(items, *, refresh=True, remaining=None, frame_stage=stage, known_layout=True):
         def supply_cards(centers, *, detailed, equipment_icons):
             assert centers == layout and detailed
             assert {"折叠小刀", "幸运星", "光能电池"} <= set(equipment_icons)
             return tuple((ui.Label("白露", (x, 566)), item, False) for x, item in zip(centers, items))
 
+        labels = (button,) if refresh and scenario != "quota-only" else ()
+        if remaining is not None:
+            labels += (ui.Label(f"剩余次数：{remaining}", quota_point),)
+        controls = ui.Frame(image, labels)
         return SimpleNamespace(
             page=cw.Page.CHOICE, choice="补给阶段", stage=frame_stage, gold=0, squad_health=None,
-            supply_layout=layout, supply_cards=supply_cards, choice_confirm=lambda: None, find=lambda *a, **k: None,
+            supply_layout=layout if known_layout else None,
+            supply_cards=supply_cards, choice_confirm=lambda: None, find=lambda *a, **k: None,
             supply_selection=lambda: count, supply_card_selected=selected.__contains__,
-            supply_refresh_button=lambda: button if refresh else None,
+            supply_refresh_button=controls.supply_refresh_button,
+            supply_refresh_remaining=controls.supply_refresh_remaining,
+            same_control=lambda point, older, old_point: point == old_point,
         )
 
+    original_frame = supply_frame(original, remaining=1)
+    unread_node = supply_frame(original, remaining=1, frame_stage=None)
+    unknown_button = supply_frame(original, refresh=False)
+    incomplete = supply_frame(original[:1] + ("",) + original[2:])
+    partial_no_button = supply_frame(("", *fresh[1:]), refresh=False)
+    new_frame = supply_frame(fresh, refresh=False, remaining=0, frame_stage=None)
+    pre_click = {
+        "late-equipment": [incomplete, supply_frame(fresh, remaining=1), supply_frame(fresh, remaining=1)],
+        "fifth-read": [unknown_button, incomplete, unknown_button, original_frame, original_frame],
+    }.get(scenario, [])
+    post_click = [new_frame, new_frame]
+    if scenario == "button-gone":
+        post_click = [unknown_button, unknown_button, *post_click]
+    spent = supply_frame(original, refresh=False, remaining=0)
+    if scenario == "debit-before-cards":
+        post_click = [spent, spent, *post_click]
+    if scenario == "same-cards":
+        post_click = [spent, spent]
+    if scenario == "late-node":
+        post_click = [original_frame, original_frame]
+    if scenario == "timeout":
+        post_click = [unknown_button]
+    if scenario == "unconfirmed-partial":
+        post_click = [partial_no_button]
+
     def observe(*, until=None):
-        task.frame = next(next_frames, task.frame)
+        now[0] += 1
+        reads.append(bool(clicks))
+        frames = post_click if clicks else pre_click
+        if frames:
+            task.frame = frames.pop(0)
         return task.frame
 
-    def run_refresh(frame, locate, receipt, message, *, attempts, same_view, **kwargs):
-        nonlocal next_frames
-        assert scenario in ("new-cards", "button-gone", "timeout")
-        assert attempts == 1 and same_view(frame)
-        assert locate(frame) == button.point and not receipt(frame)
-        assert (stage, "补给刷新") in task.deferred_operations
-        assert not task.autonomous_supply_items
-        clicks.append(button.point)
-        if scenario == "timeout":
-            raise runtime.CurrencyWarsReceiptTimeout(message)
-        task.frame = supply_frame(original if scenario == "button-gone" else fresh,
-                                  refresh=scenario == "new-cards", frame_stage=None)
-        assert receipt(task.frame)
-        if scenario == "button-gone":
-            next_frames = iter((task.frame, supply_frame(fresh, refresh=False, frame_stage=None)))
-        return task.frame
+    def tap(frame, point, *, mark_sent=None, before_click=None, **kwargs):
+        assert frame is task.frame
+        clicks.append(point)
+        if mark_sent is not None:
+            mark_sent()
+        if before_click is not None:
+            before_click()
 
     def choose_supply(frame, received_count, received_layout, *, select_centers, on_selected):
         assert received_layout == layout and received_count == count
         attempted = task.supply_attempted
         state = task._autonomous_dialog_snapshot(frame, attempted=frozenset(attempted))
-        assert not state.refresh_available or scenario == "late-equipment"
+        assert not state.refresh_available or scenario in ("late-equipment", "selected", "attempted")
         chosen = select_centers(frame, attempted)[0]
         clicks.append((chosen, 566))
         on_selected((chosen,))
-        if scenario in ("new-cards", "button-gone"):
+        if scenario in ("new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read") and len(clicks) == 2:
             assert task.autonomous_supply_items == dict(zip(layout, fresh))
         return SimpleNamespace(page=cw.Page.BOARD, choice=None)
 
-    initial_items = original[:1] + ("",) + original[2:] if scenario == "late-equipment" else original
-    task.frame = supply_frame(initial_items, refresh=scenario != "no-button")
-    if scenario == "late-equipment":
-        next_frames = iter((supply_frame(fresh),))
+    initial = {"fifth-read": unknown_button, "no-button": unknown_button, "partial-no-button": partial_no_button,
+               "exhausted": supply_frame((), refresh=False), "late-node": unread_node,
+               "unknown-layout": supply_frame(("", *fresh[1:]), refresh=False, known_layout=False)}
+    task.frame = initial.get(scenario, original_frame)
     if scenario == "attempted":
         task.supply_attempted[layout[0]] = count
-    if scenario in ("new-cards", "button-gone", "timeout"):
-        task.autonomous_supply_items[999] = "光能电池"
+    if scenario in ("new-cards", "button-gone", "debit-before-cards", "same-cards", "fifth-read", "timeout"):
+        task.autonomous_supply_items[layout[1]] = "光能电池"
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
+    monkeypatch.setattr(runtime, "input_wait_limit", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(task, "_observe", observe)
-    monkeypatch.setattr(task, "_click_to", run_refresh)
+    monkeypatch.setattr(task, "_tap", tap)
     monkeypatch.setattr(task, "_choose_supply", choose_supply)
 
+    if scenario in ("exhausted", "unknown-layout"):
+        for _ in range(2):
+            with pytest.raises(CurrencyWarsPageBlocked):
+                task._run_autonomous_dialog(task.frame)
+        assert not clicks and reads == [False] * 5
+        return
+    if scenario == "unconfirmed-partial":
+        with pytest.raises(CurrencyWarsPageBlocked, match="回执未确认"):
+            task._run_autonomous_dialog(task.frame)
+        assert clicks == [button.point]
+        return
+    if scenario == "late-node":
+        current = task._run_autonomous_dialog(task.frame)
+        assert current.stage == stage and clicks == [button.point]
+        task.frame = original_frame
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert clicks == [button.point, (layout[0], 566)]
+        return
+
     assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
-    refreshed = scenario in ("new-cards", "button-gone", "timeout")
-    expected_center = layout[1] if scenario in ("new-cards", "button-gone", "late-equipment") else (
+    refreshed = scenario in (
+        "new-cards", "quota-only", "button-gone", "debit-before-cards", "same-cards", "fifth-read", "timeout"
+    )
+    refresh_point = quota_point if scenario == "quota-only" else button.point
+    expected_center = layout[1] if scenario in (
+        "new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read", "late-equipment", "partial-no-button"
+    ) else (
         layout[1] if scenario in ("selected", "attempted") else layout[0]
     )
-    assert clicks == ([button.point] if refreshed else []) + [(expected_center, 566)]
-    assert ((stage, "补给刷新") in task.deferred_operations) == refreshed
+    assert clicks == ([refresh_point] if refreshed else []) + [(expected_center, 566)]
+    assert reads.count(False) <= 5
+    if scenario == "fifth-read":
+        assert reads.count(False) == 5
+    if scenario in ("no-button", "partial-no-button"):
+        assert reads == [False] * 5
+        assert any("跳过本节点刷新" in line for line in decision_logs.info)
+        task.frame = original_frame
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert reads == [False] * 5
+        assert len(clicks) == 2 and clicks[-1] in {(x, 566) for x in layout}
+    if scenario == "timeout":
+        assert any("已发出" in line and "回执" in line for line in decision_logs.warning)
+        assert not any("补给已刷新一次" in line for line in decision_logs.info)
+    if scenario == "same-cards":
+        assert any("已核对扣次" in line for line in decision_logs.info)
+    if scenario in ("new-cards", "quota-only"):
+        task.frame = original_frame
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert clicks == [refresh_point, (layout[1], 566), (layout[0], 566)]
 
 
 class SimFrame:
@@ -5255,18 +5331,53 @@ def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(mon
         (complete, 1, False),
         review,
         review,
+        *(((complete, 1, False), (complete, None, True), None) if missing_quota else ()),
     ))
-    with pytest.raises(runtime.CurrencyWarsUnavailable, match=f"重读 5 次后仍未识别{unread}，已保留当前现场") as exc:
-        task._play_step(frame)
-    assert not isinstance(exc.value, CurrencyWarsPageBlocked)
-    assert events == []
-    assert task.frame.investment_titles() == review[0]
-    assert task.frame.environment_refresh_remaining == review[1]
+    if missing_quota:
+        assert task._play_step(frame).page == cw.Page.BOARD
+        assert events == [(960, 490), (960, 984)]
+        assert any("跳过本节点刷新" in line for line in decision_logs.info)
+    else:
+        with pytest.raises(runtime.CurrencyWarsUnavailable, match=f"重读 5 次后仍未识别{unread}，已保留当前现场") as exc:
+            task._play_step(frame)
+        assert not isinstance(exc.value, CurrencyWarsPageBlocked)
+        assert events == []
+        assert task.frame.investment_titles() == review[0]
+        assert task.frame.environment_refresh_remaining == review[1]
     info = "\n".join(decision_logs.info)
     assert "刷新前复核：左=战争边疆，中=蓝海" in info
     assert info.count("整屏重读 ") == 5
     assert f"整屏重读 5/5：{unread}未识别" in info
     assert "重读 5/5 结果" in info
+
+
+def test_opening_environment_without_unlocked_refresh_continues_after_five_reads(monkeypatch, decision_logs):
+    task = SimCurrencyWars("normal")
+    titles = ("蓝海", "白银时代", "战争边疆")
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        *((titles, None, False),) * 7,
+        (titles, None, True),
+        None,
+    ))
+    assert task._play_step(frame).page == cw.Page.BOARD
+    assert events == [(460, 490), (960, 984)]
+    assert sum("投资环境整屏重读 " in line for line in decision_logs.info) == 5
+
+
+def test_opening_environment_rechecks_changed_cards_after_skipping_refresh(monkeypatch, decision_logs):
+    task = SimCurrencyWars("normal")
+    before = ("蓝海", "白银时代", "战争边疆")
+    after = ("战争边疆", "蓝海", "白银时代")
+    frame, events = _replay_opening_environment(monkeypatch, task, (
+        *((before, None, False),) * 6,
+        (after, 1, False),
+        (after, 1, False),
+        (after, None, True),
+        None,
+    ))
+    assert task._play_step(frame).page == cw.Page.BOARD
+    assert events == [(960, 490), (960, 984)]
+    assert any("牌面已变化，按新牌面重新评分" in line for line in decision_logs.info)
 
 
 @pytest.mark.parametrize("missing_quota", (False, True))
@@ -5311,13 +5422,14 @@ def test_opening_environment_replans_before_click_when_complete_titles_change(
     assert "整屏重读" not in info
 
 
-@pytest.mark.parametrize("initial_quota", (None, 0))
-def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision_logs, initial_quota):
+@pytest.mark.parametrize(("initial_quota", "extra_misses"), ((None, 0), (None, 4), (0, 0)))
+def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision_logs, initial_quota, extra_misses):
     task = SimCurrencyWars("normal")
     low = ("蓝海", "白银时代", "战争边疆")
     refreshed = ("三星佩佩", "蓝海", "战争边疆")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         (low, initial_quota, False),
+        *((low, initial_quota, False),) * extra_misses,
         (low, 1, False),
         (low, 1, False),
         (refreshed, 0, False),
@@ -5331,7 +5443,8 @@ def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision
     info = "\n".join(decision_logs.info)
     if initial_quota is None:
         assert "整屏重读 1/5：剩余刷新次数未识别" in info
-        assert info.index("重读 1/5 结果") < info.index("单卡评分")
+        assert info.count("投资环境整屏重读 ") == 1 + extra_misses
+        assert info.index(f"重读 {1 + extra_misses}/5 结果") < info.index("单卡评分")
     else:
         assert "剩余刷新次数已变化（0 → 1），重新决策" in info
         assert "整屏重读" not in info

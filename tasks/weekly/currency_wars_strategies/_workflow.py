@@ -115,6 +115,9 @@ MAX_PAGE_FAILURES = 6
 MAX_MATCH_RESTARTS = 2
 MAX_AUTONOMOUS_STEPS = 128
 MAX_ENVIRONMENT_REREADS = 5
+MAX_SUPPLY_REREADS = 5
+SUPPLY_REFRESH_REVIEW_SECONDS = 18
+SUPPLY_REFRESH_RECEIPT_SECONDS = 10
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
 DEFAULT_HALO_REFRESHES = 2
@@ -7846,68 +7849,164 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _autonomous_supply_cards(frame, layout):
         return frame.supply_cards(layout, detailed=True, equipment_icons=("折叠小刀", "幸运星", "光能电池"))
 
-    def _settle_autonomous_supply(self, frame, layout, same_popup, *, before_refresh=()):
-        # 翻牌时先读到角色，再读到装备。等两帧完整卡面一致，超时则采用读得最全的一帧。
-        best = frame
-        previous = self._autonomous_supply_cards(frame, layout)
+    def _run_supply_refresh(self, frame, stage, layout, *, read_cards, should_refresh):
+        key = stage, "补给刷新"
+        blocked = stage, "补给卡面待核对"
+        if self.supply_attempted:
+            return frame
+        if blocked in self.deferred_operations:
+            raise CurrencyWarsPageBlocked(frame, f"{stage} 补给卡面仍待核对，已保留现场")
+        if key in self.deferred_operations:
+            return frame
 
-        def completeness(cards):
-            signature = tuple((label, item) for label, item, _ in cards)
-            new_row = len(cards) == len(layout) and signature != before_refresh
-            return new_row, sum(bool(label.text) + bool(item) for label, item in signature)
+        def same_popup(f):
+            return f.page == Page.CHOICE and f.choice == "补给阶段" and f.stage in (None, stage)
 
-        seen = completeness(previous)
+        def advanced(f):
+            if f.page == Page.CHOICE:
+                return bool(f.choice) and not same_popup(f)
+            return f.page in ACTIVE_PAGES | REWARD_PAGES
 
-        def ready(f):
-            nonlocal best, previous, seen
+        def read_row(f):
+            nonlocal layout
             if not same_popup(f):
-                return True
-            cards = self._autonomous_supply_cards(f, layout)
-            count = completeness(cards)
-            if count >= seen:
-                best, seen = f, count
-            stable = cards == previous and count == (True, 2 * len(layout))
-            previous = cards
-            return stable
+                return (), ()
+            layout = f.supply_layout or layout
+            self.supply_layout = layout
+            cards = read_cards(f, layout)
+            identified = {label.point[0]: (label.text, item) for label, item, _ in cards if label.text and item}
+            if len(cards) != len(layout) or identified.keys() != set(layout):
+                return cards, ()
+            return cards, tuple((x, *identified[x]) for x in layout)
 
-        return self._wait(ready, 3, until=time.monotonic() + 3) or best
+        def finish_unconfirmed(f, *, sent, stable, reason):
+            status = "已发出，回执未确认" if sent else "未发出"
+            if stable and same_popup(f):
+                log.warning(f"{stage} 补给刷新{status}：{reason}。已核对当前候选，继续选卡")
+                return f
+            self.deferred_operations.add((stage, "补给卡面待核对"))
+            raise CurrencyWarsPageBlocked(f, f"{stage} 补给刷新{status}：{reason}。候选未核对，已保留现场")
 
-    def _refresh_autonomous_supply(self, frame, stage, layout, same_popup):
-        def signature(f):
-            return tuple((label, item) for label, item, _ in self._autonomous_supply_cards(f, layout))
+        review_end = time.monotonic() + SUPPLY_REFRESH_REVIEW_SECONDS
+        if self.deadline is not None:
+            review_end = min(review_end, self.deadline)
+        previous_frame, previous_row, previous_point, previous_remaining = None, (), None, None
+        decision = None
+        stable = False
+        stage_verified = False
+        for rereads in range(MAX_SUPPLY_REREADS + 1):
+            if advanced(frame):
+                return frame
+            stage_verified = stage_verified or (same_popup(frame) and frame.stage is not None)
+            cards, row = read_row(frame)
+            count = frame.supply_selection() if same_popup(frame) else None
+            if same_popup(frame) and ((count and count[0]) or any(frame.supply_card_selected(x) for x in layout)):
+                return frame
 
-        before = signature(frame)
+            remaining = frame.supply_refresh_remaining if same_popup(frame) else None
+            button = frame.supply_refresh_button() if same_popup(frame) else None
+            point = ui.point(button)
+            stable = bool(row) and row == previous_row
+            selectable = stable or (same_popup(frame) and frame.supply_layout == layout
+                                    and any(label.point[0] in layout and label.text not in cw.SPECIAL
+                                            and (label.text or item) for label, item, _ in cards))
+            reading = row, count, remaining, point
+            if reading != decision:
+                wants_refresh = bool(row and point) and remaining != 0 and should_refresh(frame, cards)
+                if decision and row and decision[0] and row != decision[0]:
+                    log.info(f"{stage} 补给候选已变化，按新牌面重新决策")
+                decision = reading
+            if (remaining == 0 and selectable) or (stable and point and not wants_refresh):
+                self.deferred_operations.add(key)
+                return frame
+            if (stage and wants_refresh and stable and point and previous_point and remaining == previous_remaining
+                    and frame.same_control(point, previous_frame, previous_point)
+                    and time.monotonic() < review_end):
+                break
 
-        def button(f):
-            if not same_popup(f) or any(f.supply_card_selected(x) for x in layout):
-                return None
-            count = f.supply_selection()
-            if (count and count[0]) or signature(f) != before:
-                return None
-            return ui.point(f.supply_refresh_button())
+            if not same_popup(frame) or not stage:
+                reason = "补给弹层或节点未核对"
+            elif not row:
+                seen = {label.point[0] for label, item, _ in cards if label.text and item}
+                missing = "、".join(str(i) for i, x in enumerate(layout, 1) if x not in seen)
+                reason = f"第 {missing} 栏候选角色或装备未读齐" if missing else "候选栏位识别不一致"
+            elif not point:
+                reason = "刷新按钮未核对"
+            else:
+                reason = "候选、余次或刷新控件还未稳定"
+            if rereads == MAX_SUPPLY_REREADS or time.monotonic() >= review_end:
+                self.deferred_operations.add(key)
+                if selectable:
+                    log.info(f"{stage} {reason}，跳过本节点刷新，继续选卡")
+                    return frame
+                return finish_unconfirmed(frame, sent=False, stable=stable, reason=reason)
+
+            previous_frame, previous_row, previous_point, previous_remaining = frame, row, point, remaining
+            log.info(f"{stage} 补给整屏重读 {rereads + 1}/{MAX_SUPPLY_REREADS}：{reason}，"
+                     f"余次={remaining if remaining is not None else '未识别'}，按钮={point or '未识别'}")
+            try:
+                frame = self._observe(until=review_end)
+            except CurrencyWarsReadTimeout:
+                self.deferred_operations.add(key)
+                return finish_unconfirmed(self.frame or frame, sent=False, stable=False, reason="点击前读盘超时")
+
+        dispatched = False
+
+        def mark_sent(_=None):
+            nonlocal dispatched
+            dispatched = True
+            self.deferred_operations.add(key)
+
+        try:
+            with input_wait_limit(review_end - time.monotonic(), deadline=review_end):
+                self._tap(frame, point, mark_sent=mark_sent)
+        except CurrencyWarsTerminalError:
+            raise
+        except Exception as error:
+            log.warning(f"{stage} 补给刷新{'已发出，等待回执' if dispatched else '未发出'}：{error}")
+        if not dispatched:
+            self.deferred_operations.add(key)
+            return finish_unconfirmed(frame, sent=False, stable=stable, reason="输入未派发")
+
+        before, previous_row = row, ()
+        stable = False
+        debited = previous_debit = False
 
         def refreshed(f):
-            if not same_popup(f):
-                return f.page in ACTIVE_PAGES
-            cards = signature(f)
-            return (f.supply_refresh_button() is None
-                    or len(cards) == len(layout) and cards != before)
+            nonlocal stage, stage_verified, previous_row, stable, debited, previous_debit
+            # 刷新不推进节点。弹层迟读到节点号时，把已发出的刷新沿用到该节点。
+            if not stage_verified and f.page == Page.CHOICE and f.choice == "补给阶段" and f.stage is not None:
+                stage = self.supply_stage = f.stage
+                stage_verified = True
+                self.deferred_operations.add((stage, "补给刷新"))
+            if advanced(f):
+                return True
+            _, row = read_row(f)
+            debit = same_popup(f) and remaining is not None and f.supply_refresh_remaining == remaining - 1
+            debited = debited or debit and previous_debit
+            previous_debit = debit
+            stable = bool(row) and row == previous_row
+            previous_row = row
+            return stable and row != before
 
-        self.deferred_operations.add((stage, "补给刷新"))
-        self.autonomous_supply_items.clear()
-        before_refresh = before
-        try:
-            updated = self._click_to(frame, button, refreshed, "补给刷新后未确认新候选",
-                                     seconds=6, attempts=1, same_view=same_popup, until=time.monotonic() + 10)
-        except CurrencyWarsRecoverable as error:
-            log.warning(f"{stage} 补给刷新未确认：{error}。若仍在补给阶段，按当前候选选卡")
-            updated = self.frame or frame
-            before_refresh = ()
-        if same_popup(updated):
-            return self._settle_autonomous_supply(updated, layout, same_popup, before_refresh=before_refresh)
-        return updated
+        receipt_end = time.monotonic() + SUPPLY_REFRESH_RECEIPT_SECONDS
+        if self.deadline is not None:
+            receipt_end = min(receipt_end, self.deadline)
+        updated = self._wait(refreshed, SUPPLY_REFRESH_RECEIPT_SECONDS, until=receipt_end)
+        if updated is not None:
+            if same_popup(updated):
+                log.info(f"{stage} 补给已刷新一次，已核对当前候选")
+            else:
+                log.info(f"{stage} 补给刷新已发出，画面已转场")
+            return updated
+        latest = self.frame or frame
+        # 扣次可能先于翻牌显示。若牌面始终相同，等回执窗口结束再用已稳定的当前候选。
+        if debited and stable and same_popup(latest):
+            log.info(f"{stage} 补给刷新已核对扣次，当前候选已稳定")
+            return latest
+        return finish_unconfirmed(latest, sent=True, stable=stable, reason="未核对到扣次或稳定的新候选")
 
-    def _autonomous_dialog_snapshot(self, frame, *, attempted=frozenset()):
+    def _autonomous_dialog_snapshot(self, frame, *, attempted=frozenset(), supply_cards=None):
         page = frame.page
         title = frame.choice or page.value
         supply_stage = self.supply_stage if title == "补给阶段" else None
@@ -7966,7 +8065,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             refresh = ((stage, "补给刷新") not in self.deferred_operations
                        and not self.supply_attempted and not attempted and not selected
                        and (not count or count[0] == 0) and frame.supply_refresh_button() is not None)
-            entries = self._autonomous_supply_cards(frame, layout)
+            entries = supply_cards if supply_cards is not None else self._autonomous_supply_cards(frame, layout)
             cards = tuple(
                 cw.DialogCard(x, card.text, point=card.point,
                               supply_item=item or self.autonomous_supply_items.get(x, ""), supply_front=front,
@@ -8086,6 +8185,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _run_opening_environment(self, frame):
         stage = frame.stage or self.last_result_stage or "1-1"
+        refresh_skipped = (stage, "投资环境跳过刷新")
         columns = ("左", "中", "右")
         rereads = 0
         selected = None
@@ -8109,23 +8209,28 @@ class StrategyRunner(io.CurrencyWarsIO):
             if expected is None or reading == expected or (not same_popup(f) and f.page in ACTIVE_PAGES):
                 return
             titles, count = reading
-            if all(titles) and count is not None:
-                old_titles, old_count = expected
-                if titles != old_titles:
-                    log.info(f"{stage} 投资环境牌面已变化，按新牌面重新评分")
-                if count != old_count:
-                    log.info(f"{stage} 投资环境剩余刷新次数已变化（{old_count} → {count}），重新决策")
+            old_titles, old_count = expected
+            if refresh_skipped in self.deferred_operations and titles == old_titles:
+                return
+            if all(titles) and titles != old_titles:
+                log.info(f"{stage} 投资环境牌面已变化，按新牌面重新评分")
+            if all(titles) and count is not None and count != old_count and refresh_skipped not in self.deferred_operations:
+                log.info(f"{stage} 投资环境剩余刷新次数已变化（{old_count} → {count}），重新决策")
             raise _InvestmentEnvironmentReplan(f, reading)
 
         titles, remaining = record(frame, "首读")
         while True:
-            while not all(titles) or remaining is None:
+            while not all(titles) or (remaining is None and refresh_skipped not in self.deferred_operations):
                 missing_columns = "、".join(column for column, name in zip(columns, titles) if not name)
                 unread = [f"{missing_columns}栏"] if missing_columns else []
-                if remaining is None:
+                if remaining is None and refresh_skipped not in self.deferred_operations:
                     unread.append("剩余刷新次数")
                 missing = "、".join(unread)
                 if rereads >= MAX_ENVIRONMENT_REREADS:
+                    if all(titles):
+                        self.deferred_operations.add(refresh_skipped)
+                        log.info(f"{stage} 投资环境重读 {rereads} 次后仍未核对刷新余次，跳过本节点刷新，继续选卡")
+                        break
                     raise CurrencyWarsUnavailable(
                         f"{stage} 投资环境整屏重读 {rereads} 次后仍未识别{missing}，已保留当前现场"
                     )
@@ -8141,6 +8246,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     return frame
 
             state = self._autonomous_dialog_snapshot(frame)
+            if refresh_skipped in self.deferred_operations:
+                state = replace(state, refresh_available=False)
             self._autonomous_step(frame, stage)
             action = self.autonomous_strategy.decide_dialog(state)
             self._emit_autonomous_trace()
@@ -8189,22 +8296,19 @@ class StrategyRunner(io.CurrencyWarsIO):
         if title == "补给阶段":
             self.supply_stage = stage
             self.supply_layout = frame.supply_layout or self.supply_layout or ui.SUPPLY_CENTERS
+
+            def should_refresh(f, cards):
+                current = self._autonomous_dialog_snapshot(f, supply_cards=cards)
+                return isinstance(decide(replace(current, refresh_available=True)), cw.RefreshDialogAction)
+
+            if not self.supply_attempted and not self.autonomous_supply_selected and not any(c.selected for c in state.cards):
+                self.autonomous_supply_items.clear()
+            frame = self._run_supply_refresh(frame, stage, self.supply_layout,
+                                             read_cards=self._autonomous_supply_cards, should_refresh=should_refresh)
+            if frame.page != Page.CHOICE or frame.choice != title or frame.stage not in (None, stage):
+                return frame
             layout = self.supply_layout
-
-            def same_popup(f):
-                return (f.page == Page.CHOICE and f.choice == title
-                        and f.stage in (None, stage) and f.supply_layout in (None, layout))
-
-            if state.refresh_available:
-                frame = self._settle_autonomous_supply(frame, layout, same_popup)
-                if not same_popup(frame):
-                    return frame
-                state = self._autonomous_dialog_snapshot(frame)
-                if state.refresh_available and isinstance(decide(state), cw.RefreshDialogAction):
-                    frame = self._refresh_autonomous_supply(frame, stage, layout, same_popup)
-                    if not same_popup(frame):
-                        return frame
-                    state = self._autonomous_dialog_snapshot(frame)
+            state = self._autonomous_dialog_snapshot(frame)
 
             count = frame.supply_selection()
             if count is not None:

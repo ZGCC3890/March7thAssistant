@@ -1000,8 +1000,9 @@ class Frame:
             return Page.HALO_REPLACE
         if self.find("选择一个角色获得主角光环", area=HALO_HEADER):
             return Page.HALO
+        # 站位图标可能与文字合并为「日后台」，用底部按钮和站位区域共同确认详情页。
         if (self.has("角色详情", area=(788, 925, 1132, 1015))
-                and self.has("前台", "后台", "前后台", area=(815, 228, 1030, 264))):
+                and self.has("前台", "后台", "前后台", area=(815, 228, 1030, 264), contains=True)):
             return Page.HALO_DETAIL
         if (
             self.value(r"[^-]{0,2}[1-3]-[1-9]\d?", (825, 16, 938, 84)) and (
@@ -2685,14 +2686,21 @@ class Frame:
         )]
         return matches[0] if len(matches) == 1 else None
 
+    @cached_property
+    def supply_refresh_remaining(self) -> int | None:
+        counts = {int(match[1]) for label in self.texts((15, 758, 1900, 1052))
+                  if (match := re.fullmatch(r"(?:剩余刷新次数|剩余次数|刷新次数|剩余)[:：]?(\d+)次?", label.text))}
+        return 0 if 0 in counts else next(iter(counts)) if len(counts) == 1 else None
+
     def supply_refresh_button(self) -> Label | None:
-        # 只点补给面板的刷新控件，忽略候选卡说明。次数耗尽的页面不再发出点击。
-        area = (15, 758, 1900, 1052)
-        labels = self.texts(area)
-        if any(re.search(r"(?:剩余次数|刷新次数|剩余刷新次数|剩余)[:：]?0(?:次|$)", lab.text) for lab in labels):
+        if self.supply_refresh_remaining == 0:
             return None
-        return next((lab for lab in labels if re.fullmatch(
-            r"(?:免费刷新|刷新(?:补给)?|(?:剩余次数|刷新次数|剩余刷新次数)[:：]?[1-9]次?)", lab.text)), None)
+        labels = self.texts((15, 758, 1900, 1052))
+        if any(re.search(r"(?:剩余次数|刷新次数|剩余刷新次数|剩余)[:：]?0(?:次|$)", label.text) for label in labels):
+            return None
+        # 补给刷新可能只显示图标，沿用旧版的正数次数标签定位。
+        return next((label for label in labels if re.fullmatch(
+            r"(?:免费刷新|刷新(?:补给)?|(?:剩余次数|刷新次数|剩余刷新次数)[:：]?[1-9]次?)", label.text)), None)
 
     def _supply_equipment_icon(self, x: int, name: str) -> bool:
         cache = self.__dict__.setdefault("_supply_equipment_icons", {})
