@@ -291,7 +291,9 @@ class StrategyRunner(io.CurrencyWarsIO):
     formation = formation
     shop_rules = shop_rules
     include_large_reward_orbs = False
+    strict_deployment_recovery = False
     expanded_inventory = False
+    craft_confirmation_attempts = 2
 
     def _strategy_rules(self):
         lineup = vars(self).get("lineup")
@@ -3206,33 +3208,59 @@ class StrategyRunner(io.CurrencyWarsIO):
                         return frame, False, None
                 frame = self._click_to(frame, confirmed_recipe, receipt, f"未确认背包合成{action.name}扣料",
                                        track_control=False, seconds=AUTONOMOUS_CRAFT_SECONDS if autonomous else 6,
-                                       attempts=2,
+                                       attempts=self.craft_confirmation_attempts if autonomous else 2,
                                        before_click=mark_recipe_confirmation if autonomous else None)
         except (CurrencyWarsActionUnready, CurrencyWarsReceiptTimeout) as error:
             if not autonomous and isinstance(error, CurrencyWarsActionUnready):
                 return self._recover_equipment_menu(board.stage), False, None
             if autonomous:
                 log.info(f"{board.stage} {label} 背包{action.name} {source} → {destination}：{error}")
-            frame = self._recover_equipment_menu(board.stage)
+            strict_receipt = confirming_recipe and self.craft_confirmation_attempts == 1
+            if strict_receipt:
+                log.warning(f"{board.stage} 合成已点击，{action.ingredients} → {action.name}，原背包{layout}")
+                self._save_failure()
+            try:
+                frame = self._recover_equipment_menu(board.stage)
+            except CurrencyWarsError as recovery:
+                if not strict_receipt or isinstance(recovery, CurrencyWarsTerminalError):
+                    raise
+                raise CurrencyWarsUnavailable(
+                    f"{board.stage} 合成{action.name}后页面无法确认，停止本次任务，原因是{recovery}"
+                ) from recovery
+            if strict_receipt:
+                observed = self._inventory_equipment(frame) if same_board(frame) else None
+                log.info(f"{board.stage} 合成复核页面{frame.page}，背包{observed}")
             recovered_stock = receipt_stock(frame)
             if (autonomous and action.ingredients and not reverse_recipe and not confirming_recipe and same_board(frame)
                     and self._inventory_equipment(frame) == layout):
                 return self._inventory_equipment_action(
                     frame, board, action, reverse_recipe=True, autonomous=True,
                 )
-            if confirming_recipe and recovered_stock == unreadable_stock:
+            if strict_receipt and same_board(frame):
+                # 恢复后用独立的两帧核对，允许扣料或成品图标晚到。
+                previous = pending_product = None
+                receipt(frame)
+                settled = self._wait(receipt, 3)
+                if settled is None:
+                    log.warning(f"{board.stage} {action.name}合成结果仍不明确，本节点暂停该配方")
+                    if self.frame.page not in PREP_OVERLAYS and not same_board(self.frame):
+                        raise CurrencyWarsUnavailable(f"{board.stage} 合成{action.name}后丢失备战页，停止本次任务")
+                    return self.frame, False, None
+                frame, recovered_stock = settled, receipt_stock(settled)
+            elif confirming_recipe and recovered_stock == unreadable_stock:
                 settled = frame if receipt(frame) else self._wait(receipt, 3)
                 if settled is not None:
                     frame, recovered_stock = settled, receipt_stock(settled)
             if action.ingredients and recovered_stock == unreadable_stock and inferred_point is None:
                 log.warning(f"{board.stage} {label} {action.name}材料已经扣除，成品待识别，继续核对其他配装")
                 return frame, False, None
-            if inferred_point is None and (action.ingredients or autonomous) and matches_stock(recovered_stock) and not receipt(frame):
+            if (not strict_receipt and inferred_point is None and (action.ingredients or autonomous)
+                    and matches_stock(recovered_stock) and not receipt(frame)):
                 settled = self._wait(receipt, 3)
                 if settled is None:
                     recovered_stock = None
                 else:
-                    frame = settled
+                    frame, recovered_stock = settled, receipt_stock(settled)
             if inferred_point is None and not matches_stock(recovered_stock):
                 if (not same_board(frame) or self._inventory_equipment(frame) != layout
                         or not action.ingredients and frame.card_equipment(slot) != worn_count):
@@ -3246,7 +3274,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.equipment_deferred_stage = board.stage
             return frame, False, None
         if refused:
-            log.info(f"{board.stage} {label} 游戏拒绝{slot.unit.name}穿戴{action.name}，本轮跳过该组合")
+            if (len(worn) < 3 and action.name not in worn and frame.card_equipment(slot) == len(worn)
+                    and receipt_stock(frame) == before
+                    and (record := getattr(self.autonomous_strategy, "record_emblem_conflict", None))):
+                record(slot.unit.name, action.name)
+            log.info(f"{board.stage} {label} 游戏拒绝{slot.unit.name}穿戴{action.name}，跳过该组合")
             return frame, False, None
         if action.ingredients:
             log.info(f"{board.stage} {label} 已在背包合成{action.name}")
@@ -3926,7 +3958,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame, False
 
     def _force_sell_reserve(self, frame, slot, *, excluded_names: frozenset[str],
-                            minimum_price=None, inheritance=(None, ())):
+                            minimum_price=None, inheritance=(None, ()), require_empty=False):
         stage = frame.stage
         if (not stage or frame.page not in BOARD_PAGES or slot.blocked or not slot.unit
                 or slot.unit.has_halo or ui._employee_name(slot.unit.name) in excluded_names
@@ -3947,12 +3979,22 @@ class StrategyRunner(io.CurrencyWarsIO):
         if detail.page != Page.DETAIL:
             return detail, False
 
+        if require_empty and detail.equipped_names():
+            return self._close_detail(detail), False
+        if not inheritance[0] and slot.unit.equipment and not inheritance[1]:
+            detail, actual = self._read_autonomous_detail_gear(detail, slot, stage)
+            if actual is None:
+                log.warning(f"{stage} {name}出售前未核实穿戴，取消出售")
+                return (self._close_detail(detail) if detail.page == Page.DETAIL else detail), False
+            inheritance = inheritance[0], actual
+
         def same_detail(f):
             return f.page == Page.DETAIL and f.stage in (None, stage)
 
         def sell(f):
             if (not same_detail(f) or ui._employee_name(f.employee_name(local=True)) != name
-                    or f.preparation_banner or f.shop_open or f.employee_deployment_locked()):
+                    or f.preparation_banner or f.shop_open or f.employee_deployment_locked()
+                    or require_empty and f.equipped_names()):
                 return None
             if minimum_price is not None and (before.gold is None or (f.sell_price or 0) < minimum_price):
                 return None
@@ -7315,9 +7357,14 @@ class StrategyRunner(io.CurrencyWarsIO):
             try:
                 return self._move(frame, actual, source, target, restore=True, action=action)
             except CurrencyWarsRecoverable as error:
+                if original.unit.equipment and self.strict_deployment_recovery:
+                    raise CurrencyWarsUnavailable(f"{board.stage} {original.unit.name}调位失败，无法确认带装回场") from error
                 return self._recover_preparation(board.stage, "部署", error)
             finally:
                 self.held_deployment = None
+        if (self.strict_deployment_recovery and original.unit.equipment and source and source.unit
+                and source.unit.name == original.unit.name and (not target or not target.occupied)):
+            raise CurrencyWarsUnavailable(f"{board.stage} {original.unit.name}暂存后未能核对回场条件，停止部署")
         self.held_deployment = None
         return frame
 
@@ -7536,6 +7583,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             if gear is not None:
                 confirmed = replace(slot, unit=replace(slot.unit, equipment=len(gear)))
                 self._remember_autonomous_worn(confirmed, gear)
+                if synced := getattr(self.autonomous_strategy, "record_loadout_sync", None):
+                    synced(confirmed)
                 board = replace(board, slots=tuple(confirmed if s.point == slot.point else s for s in board.slots))
             else:
                 self.autonomous_equip_failed.add(key)
@@ -7578,6 +7627,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 frame, applied, inferred_point = self._inventory_equipment_action(
                     frame, board, cw.Equipment(action.result, action.ingredients), autonomous=True,
                 )
+                if not applied and (defer := getattr(self.autonomous_strategy, "defer_recipe", None)):
+                    defer(stage, action.result)
                 if applied and inferred_point is not None:
                     inferred_item = action.result, self._inventory_equipment(frame), inferred_point
             elif isinstance(action, cw.EquipInventoryItemAction):
@@ -7993,7 +8044,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         consumable_reward = source is not None or title in ui.S2_REWARD_TOOLS
         stage = frame.stage or (source.stage if source else None) or supply_stage or self.last_result_stage or "1-1"
         equipment_reward = consumable_reward or title in ui.ITEM_CHOICES or "武装箱" in title or "阿哈" in title
-        equipment_context = title == "补给阶段" or equipment_reward
+        equipment_context = title in ("补给阶段", "星徽秘典") or equipment_reward
         inventory = source.inventory if source else self.autonomous_equip_inventory
         board = self.last_board
         if board is not None and frame.squad_health is not None:

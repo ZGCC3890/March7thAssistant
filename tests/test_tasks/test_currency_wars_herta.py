@@ -473,7 +473,7 @@ def test_herta_moves_directly_to_front_one_and_only_yields_it_to_a_stronger_copy
     assert landed.slots[0].unit == high.unit
 
 
-@pytest.mark.parametrize("first_name, gear, halo", (("灵砂", 0, False), ("花火", 1, False), ("花火", 0, True)))
+@pytest.mark.parametrize("first_name, gear, halo", (("灵砂", 0, False), ("花火", 0, True)))
 def test_herta_leaves_first_in_place_without_a_safe_parking_slot(first_name, gear, halo):
     first = slot("front", 0, first_name, front=True, back=False, equipment=gear, halo=halo)
     core = slot("front", 1, "大黑塔", front=True, back=False)
@@ -3772,6 +3772,8 @@ def test_driver_equips_a_uniquely_inferred_craft_product(monkeypatch, fault):
         del frame.inventory_equipment
 
     def action(frame, locate, send, after, message, **kwargs):
+        if frame.page == cw.Page.INVENTORY_CRAFT:
+            assert kwargs["attempts"] == 1
         if fault == "moved_before_drag" and product in task.inventory:
             task.inventory.reverse()
             frame = task.screen(cw.Page.BOARD)
@@ -3796,10 +3798,16 @@ def test_driver_equips_a_uniquely_inferred_craft_product(monkeypatch, fault):
     monkeypatch.setattr(task, "_tap", tap_recipe)
     monkeypatch.setattr(task, "_drag", drag_item)
     monkeypatch.setattr(task, "_action", action)
-    monkeypatch.setattr(task, "_recover_equipment_menu", lambda stage: task.frame)
+    recovery = []
+    monkeypatch.setattr(task, "_save_failure", lambda: recovery.append("screenshot"))
+    monkeypatch.setattr(task, "_recover_equipment_menu", lambda stage: recovery.append("recover") or task.frame)
     monkeypatch.setattr(task, "_wait", wait_for_receipt)
     task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)
 
+    if fault in {"late_receipt", "stock_changed"}:
+        assert recovery[:2] == ["screenshot", "recover"]
+    if fault == "stock_changed":
+        assert (task.board.stage, product) in task.autonomous_strategy.pending_recipes
     if fault in {"six_to_five", "cross_column", "late_receipt"}:
         core = task.board.slots[0]
         assert task.events == [("craft", product), ("equip", "大黑塔", product)]
@@ -3989,11 +3997,11 @@ def test_read_board_caches_known_equipment_and_moves_it_with_the_same_unit(monke
     monkeypatch.setattr(task, "_purchased_slot", lambda *_: None)
     monkeypatch.setattr(task, "_card_stars", lambda *_: 3)
     monkeypatch.setattr(task, "_open_detail", lambda *_: detail)
-    _, b = CurrencyWars._read_board(task, source)
+    _, b = runtime.StrategyRunner._read_board(task, source)
     assert task._autonomous_loadouts(b) == (((core.point, ("高周波电锯",)),), ())
     monkeypatch.setattr(source, "card_equipment", lambda _: 3)
     monkeypatch.setattr(task, "_card_stars", lambda *_: 2)
-    _, b = CurrencyWars._read_board(task, source)
+    _, b = runtime.StrategyRunner._read_board(task, source)
     assert b.field[0].unit.stars == 2
     assert b.field[0].unit.equipment == 1
     target = slot("front", 1)
@@ -5309,7 +5317,7 @@ def test_other_badges_retry_non_sustain_with_free_gear_after_conflict():
     sunday = herta._owned(state.board, "星期日")[0]
     first = cw.EquipInventoryItemAction(qingque, "群攻星徽")
     second = cw.EquipInventoryItemAction(sunday, "群攻星徽")
-    assert POLICY.decide_inventory_equip(state) == first
+    assert POLICY.decide_inventory_equip(state) in (first, second)
     assert POLICY.decide_inventory_equip(replace(state, unavailable_actions=frozenset({first.key}))) == second
     assert POLICY.decide_inventory_equip(replace(state, unavailable_actions=frozenset({first.key, second.key}))) == cw.SkipEquipAction()
 
@@ -5718,3 +5726,163 @@ def test_replaced_armed_reserve_is_disassembled_before_leaving_its_position(weak
     assert policy.decide_prep(state) == cw.DisassembleAction(armed, inherit_to=strong)
     no_tool = policy.decide_prep(replace(state, disassembly_tool_ready=False))
     assert isinstance(no_tool, cw.MoveUnitAction) and no_tool.source == armed
+
+
+@pytest.mark.parametrize("level", (6, 8, 9))
+def test_equipped_filler_can_yield_to_required_front(level):
+    b = opening_team(stage="1-9") if level == 6 else finalized_board(snow=True, level=level)
+    index = 1 if level == 6 else 2
+    filler = "知更鸟" if level == 6 else "银狼LV.999"
+    target = b.slots[index].unit.name
+    slots = list(b.slots)
+    slots[index] = slot("front", index, filler, front=True, back=False, equipment=1)
+    slots[-1] = slot("bench", slots[-1].index, target, front=True, back=True, stars=2)
+    b = replace(b, slots=tuple(slots))
+    result, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), b)
+    assert target in herta._names(result.field)
+    assert filler not in herta._names(result.field)
+    assert result.used == level
+
+
+@pytest.mark.parametrize("name", ("知更鸟", "花火"))
+def test_equipped_front_one_can_park_and_return(name):
+    first = slot("front", 0, name, front=True, back=False, equipment=1)
+    core = slot("front", 1, "大黑塔", front=True, back=False)
+    b = board(first, core, slot("bench", 0), capacity=2)
+    moves = herta.deployment(b, formed=True)
+    assert moves == ((first, b.slots[2]), (core, herta._empty(first)))
+    after, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), b)
+    assert after.slots[0].unit == core.unit
+    assert after.slots[1].unit == first.unit
+
+
+def test_spare_emblems_do_not_fill_core_slots_or_repeat_book():
+    policy = herta.HertaAutonomousStrategy()
+    loadouts = {"大黑塔": (cw.COMBO_EMBLEM,)}
+    stock = Counter({cw.COMBO_EMBLEM: 2})
+    assert herta._core_supply_needs(loadouts, stock) == (2, 0, 0)
+    assert "折叠小刀" in herta._supply_gear_order(loadouts, stock)
+    assert ("大黑塔", "高周波电锯") in herta._gear_missing(loadouts, stock)
+    assert herta._core_supply_needs({}, stock) == (2, 0, 0)
+    assert herta._core_supply_needs(loadouts, Counter({"碎星斩舰刀": 2})) == (0, 0, 0)
+    cards = tuple(cw.DialogCard(i, item) for i, item in enumerate((*herta.CORE_EMBLEMS, "追击星徽")))
+    state = dialog("星徽秘典", *cards, worn_gear=(((1, 2), (cw.COMBO_EMBLEM,)),),
+                   inventory_items=(cw.FLEET_EMBLEM,), can_skip=True)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    full = replace(state, inventory_items=(cw.FLEET_EMBLEM, cw.DREAM_EMBLEM))
+    assert policy.decide_dialog(full) == cw.SkipDialogAction()
+    assert policy.decide_dialog(replace(full, can_skip=False)) == cw.SelectDialogIndicesAction((3,))
+
+
+def test_bench_core_sync_precedes_emblem_recipe():
+    policy = herta.HertaAutonomousStrategy()
+    core = slot("bench", 0, "大黑塔", front=True, back=False, equipment=1)
+    b = board(core, stage="1-2", level=4, capacity=4)
+    parts = (cw.BLUE_DIAMOND, "折叠小刀")
+    state = prep(b, inventory_items=parts, deferred_ops=frozenset({"部署", "商店", "经验"}))
+    assert policy.decide_prep(state) == cw.RunEquipAction(core)
+    equip = cw.InventoryEquipSnapshot(b, parts, (), reforge_charges=1)
+    assert policy.decide_inventory_equip(equip) == cw.SkipEquipAction()
+    known = replace(equip, worn_gear=((core.point, (cw.COMBO_EMBLEM,)),))
+    assert policy.decide_inventory_equip(known) == cw.ReforgeItemAction(cw.BLUE_DIAMOND)
+
+
+@pytest.mark.parametrize("duplicate", (True, False))
+def test_inherited_badge_released_to_other_wearer(duplicate):
+    policy = herta.HertaAutonomousStrategy()
+    badge = "追击星徽"
+    state = equip_state((badge,), ("千冶·刃", (badge,) if duplicate else ()), ("青雀", ()))
+    policy.record_sale("赛飞儿", "千冶·刃", (badge,))
+    if not duplicate:
+        policy.record_emblem_conflict("千冶·刃", badge)
+    assert policy.decide_inventory_equip(state) == cw.EquipInventoryItemAction(state.board.field[1], badge)
+    assert not policy.inherited_gear
+    policy.reset_match()
+    assert not policy.emblem_conflicts
+
+
+def test_herta_three_star_check_and_sale_require_separate_live_copy(monkeypatch):
+    task = SimCurrencyWars("normal")
+    core = slot("front", 0, "大黑塔", front=True, back=False, stars=3)
+    spare = slot("bench", 0, "大黑塔", front=True, back=False)
+    b = board(core, spare, stage="3-7", level=9, capacity=9)
+    task.board = b
+    monkeypatch.setattr(runtime.StrategyRunner, "_read_board", lambda self, f, **kw: (f, task.board))
+    monkeypatch.setattr(task, "_observe", lambda: task.screen(cw.Page.BOARD))
+    monkeypatch.setattr(task, "_cached_identity", lambda *_: SimpleNamespace(name="大黑塔"))
+    observed = 2
+    monkeypatch.setattr(task, "_card_stars", lambda f, s: observed if s.point == core.point else 1)
+    frame, uncertain = CurrencyWars._read_board(task, task.screen(cw.Page.BOARD))
+    assert not task._core_sale_ready(frame, spare)
+    assert not herta._needs_upgrade(uncertain, "大黑塔")
+    assert not herta.disposable_bench(uncertain, formed=True)
+    observed = 3
+    frame, task.last_board = CurrencyWars._read_board(task, frame)
+    assert task._core_sale_ready(frame, spare)
+    assert not task._core_sale_ready(frame, core)
+    observed = 2
+    assert not task._core_sale_ready(frame, spare)
+    task.board = replace(b, slots=(replace(core, unit=replace(core.unit, stars=2)), spare))
+    _, uncertain = CurrencyWars._read_board(task, frame)
+    assert "大黑塔" not in herta._search_targets(uncertain, True, True)[0]
+    task.autonomous_strategy.reset_match()
+    assert not task.autonomous_strategy.core_three_confirmed
+
+
+def test_unconfirmed_recipe_stays_deferred_until_next_stage():
+    policy = herta.HertaAutonomousStrategy()
+    state = equip_state(("折叠小刀", "幸运星"), ("大黑塔", ()))
+    action = policy.decide_inventory_equip(state)
+    assert isinstance(action, cw.CraftEquipmentAction)
+    policy.defer_recipe(state.stage, action.result)
+    assert policy.decide_inventory_equip(state) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(replace(state, board=replace(state.board, stage="2-3"))) == action
+    policy.reset_match()
+    assert policy.decide_inventory_equip(state) == action
+
+
+@pytest.mark.parametrize("old_toast, changed", [(False, False), (True, False), (False, True)])
+def test_only_new_refusal_with_unchanged_inventory_blocks_badge(monkeypatch, old_toast, changed):
+    task = SimCurrencyWars("normal")
+    badge = "追击星徽"
+    task.inventory = [badge]
+    target = task.board.slots[1]
+    initial = task.screen(cw.Page.BOARD)
+    initial.equipment_refused = lambda: old_toast
+
+    def drag(frame, locate, receipt, *args, **kwargs):
+        if changed:
+            task.inventory.clear()
+        after = task.screen(cw.Page.BOARD)
+        after.equipment_refused = lambda: True
+        if not receipt(after):
+            raise runtime.CurrencyWarsReceiptTimeout("未确认穿戴")
+        return after
+
+    monkeypatch.setattr(task, "_drag_to", drag)
+    monkeypatch.setattr(task, "_recover_equipment_menu", lambda stage: task.frame)
+    _, applied, _ = task._inventory_equipment_action(
+        initial, task.board, cw.Equipment(badge), slot=target, autonomous=True,
+    )
+    assert not applied
+    task._retry_autonomous_item_actions()
+    assert task.autonomous_strategy.emblem_conflicts == (set() if old_toast or changed else {("花火", badge)})
+
+
+def test_equipped_merge_checks_detail_even_when_card_shows_zero(monkeypatch):
+    task = SimCurrencyWars("normal")
+    core = slot("front", 0, "大黑塔", front=True, back=False, equipment=1)
+    monkeypatch.setattr(runtime.StrategyRunner, "_verify_merge", lambda *args, **kwargs: task.frame)
+    task._verify_merge(board(core), "大黑塔", stars=1)
+    merged = task.board.slots[0]
+    policy = task.autonomous_strategy
+    assert policy.decide_prep(prep(task.board)) == cw.RunEquipAction(merged)
+    policy.record_loadout_sync(merged)
+    assert not policy.pending_core_merge
+
+
+def test_transition_badge_skips_final_members():
+    state = equip_state(("仙舟星徽",), ("花火", ()), ("青雀", ()))
+    state = replace(state, board=replace(state.board, stage="1-2"))
+    action = herta.HertaAutonomousStrategy().decide_inventory_equip(state)
+    assert action == cw.EquipInventoryItemAction(state.board.field[1], "仙舟星徽")
