@@ -54,9 +54,11 @@ HERTA_COSTS = {
     CORE: 2, "花火": 2, "知更鸟": 2, BACK_LEAD: 1, "星期日": 2, "白露": 2, "寒鸦": 4,
     "昔涟": 4, "风堇": 4, "缇宝": 4, "千冶·刃": 4, "雪衣": 5, "瓦尔特": 1, "赛飞儿": 3,
     "那刻夏": 1, "长夜月": 1, "万敌": 2, "海瑟音": 2, "阿格莱雅": 5,
+    "景元": 1, "镜流": 3, "刃": 4, "丹恒·饮月": 5,
 }
 DOT = frozenset(("黑天鹅", "桂乃芬", "娜塔莎", "海瑟音", "椒丘", "希露瓦", "卡芙卡"))
 MONSTER_GARDEN = frozenset(("那刻夏", "长夜月", "万敌", "海瑟音", "赛飞儿", "风堇", "阿格莱雅"))
+QUINTET = frozenset(("景元", "白露", "镜流", "刃", "丹恒·饮月"))
 FLEET = frozenset(("桂乃芬", "灵砂", "云璃", "椒丘", "飞霄", "寒鸦", "雪衣"))
 EXPRESS = frozenset(("瓦尔特", "三月七", "星期日", "开拓者", "姬子", "丹恒·饮月"))
 SUSTAINS = frozenset((*SUSTAIN_ORDER, "灵砂", "真珠", "娜塔莎", "罗刹", "符玄", "藿藿", "砂金"))
@@ -65,12 +67,21 @@ AOE_ORDER = (CORE, *AOE_CHAIN, "翡翠")
 AOE = frozenset(AOE_ORDER)
 COMBO_ORDER = ("寒鸦", BACK_LEAD, "白露", "星期日")
 COMBO = frozenset((*COMBO_ORDER, "那刻夏", "镜流", "阿格莱雅"))
-TRANSITION = DOT | MONSTER_GARDEN | FLEET | EXPRESS | SUSTAINS
+FORMATION_AOE = frozenset((CORE, *AOE_CHAIN))
+FORMATION_COMBO = frozenset(COMBO_ORDER)
+TRANSITION = DOT | MONSTER_GARDEN | QUINTET | FLEET | EXPRESS | SUSTAINS
 EARLY_SALE_STAGES = ((1, 1), (1, 2))
 PURCHASE_ONLY = (STAR_TARGETS.keys() | PREDECESSORS.keys()) - TRANSITION
-# 入画奇航羁绊图鉴的分级人数，按策略已知成员和当前人口计算可达档位。
-TRANSITION_BONDS = ((DOT, (3, 5, 7, 9)), (MONSTER_GARDEN, (3,)),
-                    (FLEET, (2, 4, 6, 9)), (EXPRESS, (2, 4, 6, 8, 10)))
+# 每个羁绊只取达到的最高分值，未列出更高档时沿用上一档。
+TRANSITION_RULES = {
+    "持续伤害": (DOT, {3: 3, 5: 5}),
+    "奇兽花园": (MONSTER_GARDEN, {3: 2}),
+    "云上五骁": (QUINTET, {2: 2, 3: 4, 4: 7}),
+    "仙舟舰队": (FLEET, {2: 1, 4: 2}),
+    "开拓银轨": (EXPRESS, {2: 1}),
+}
+TRANSITION_BONDS = tuple(TRANSITION_RULES.values())
+TRANSITION_TAGS = tuple(members for members, _ in TRANSITION_BONDS) + (SUSTAINS, AOE, COMBO)
 LINEUP_CANDIDATES = STAR_TARGETS.keys() | PREDECESSORS.keys() | AOE | COMBO
 TRANSITION_DEPLOYABLE = TRANSITION | (LINEUP_CANDIDATES - PURCHASE_ONLY)
 ROLE_GOALS = ((SUSTAINS, SUSTAIN_ORDER, 1), (AOE, AOE_ORDER, 2), (COMBO, COMBO_ORDER, 2))
@@ -468,14 +479,17 @@ def _slot_priority(board: Board, unit: Unit, zone: Zone,
 
 @lru_cache(maxsize=512)
 def _transition_score(counts: tuple[int, ...], capacity: int) -> tuple:
+    points = 0
     tiers, progress = [], []
     for count, (members, thresholds) in zip(counts, TRANSITION_BONDS):
         limit = min(capacity, len(members))
         ceiling = max((threshold for threshold in thresholds if threshold <= limit), default=limit)
         progress.append(min(count, ceiling))
-        tiers.append(sum(threshold <= progress[-1] for threshold in thresholds))
+        reached = [score for threshold, score in thresholds.items() if threshold <= progress[-1]]
+        points += max(reached, default=0)
+        tiers.append(len(reached))
     active = tuple(tier > 0 for tier in tiers)
-    return sum(active), active, sum(tiers), tuple(tiers), (sum(progress), tuple(progress))
+    return points, active, sum(tiers), tuple(tiers), (sum(progress), tuple(progress))
 
 
 def _transition_value(names: set[str], capacity: int) -> tuple:
@@ -510,19 +524,21 @@ def _transition_roster_value(board: Board, names: set[str]) -> tuple:
     sustainable = [counts for _, counts, sustain in states if sustain >= required_sustain and sustain > 0]
     eligible = (None if in_transition else sustainable) or [counts for _, counts, _ in states]
     values = (_transition_score(counts, capacity) for counts in eligible)
-    *activation, progress = max(_dot_first(value) if in_transition else value for value in values)
+    *activation, progress = max(values)
     # 尚未上齐的高顺位羁绊可以继续攒首档拼图，即使当前最优阵容暂时上不了这些卡。
-    active = tuple(len(field & members) >= thresholds[0] for members, thresholds in TRANSITION_BONDS)
+    active = tuple(len(field & members) >= min(thresholds) for members, thresholds in TRANSITION_BONDS)
     first_tier_progress = tuple(
-        0 if active[index] else min(thresholds[0], max(counts[index] for counts in eligible))
+        0 if active[index] else min(min(thresholds), max(counts[index] for counts in eligible))
         for index, (_, thresholds) in enumerate(TRANSITION_BONDS)
     )
     return *activation, (*progress, first_tier_progress)
 
 
-def _opening_bond_triggers(names: set[str]) -> tuple[bool, bool]:
-    return len(names & DOT) >= 3, sum(len(names & members) >= thresholds[0]
-                                      for members, thresholds in TRANSITION_BONDS[1:]) >= 2
+def _opening_threshold(board: Board) -> int | None:
+    plane, node = _progress(board)
+    if plane == 1 and 3 <= node < _opening_nodes(board)[0]:
+        return 4 if node == 6 else 3
+    return None
 
 
 def _transition_fixed(slot: Slot) -> bool:
@@ -545,26 +561,21 @@ def _transition_move_allowed(board: Board, source: Slot, target: Slot, *, fallba
     return _can_use_zone(source.unit, target.zone)
 
 
-def _dot_first(value: tuple) -> tuple:
-    count, (dot, garden, fleet, express), *details = value
-    return (dot or garden + fleet + express >= 2, dot), (count, garden, fleet, express), *details
-
-
 class _TransitionRank(NamedTuple):
     front: bool
-    opening_goal: tuple[bool, bool]
-    secondary: tuple[int, bool, bool, bool]
+    points: int
     has_sustain: bool
+    used: int
+    active: tuple[bool, ...]
     tiers: int
     bond_tiers: tuple[int, ...]
-    used: int
     progress: tuple[int, tuple[int, ...]]
     sustain_rank: int
 
 
 def _transition_rank(front: bool, used: int, counts: tuple[int, ...], sustain: int, capacity: int) -> _TransitionRank:
-    dot, secondary, tiers, bond_tiers, progress = _dot_first(_transition_score(counts, capacity))
-    return _TransitionRank(front, dot, secondary, bool(sustain), tiers, bond_tiers, used, progress, sustain)
+    points, active, tiers, bond_tiers, progress = _transition_score(counts, capacity)
+    return _TransitionRank(front, points, bool(sustain), used, active, tiers, bond_tiers, progress, sustain)
 
 
 def _transition_goal(board: Board) -> _TransitionRank:
@@ -805,9 +816,11 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
     if _opening_transition(board, formed):
         moves, target = _transition_plan(board, failed_moves, overflow=overflow)
         if debug is not None:
-            debug.append(f"过渡目标={_items(sorted(target))}，部署结果 {_plan_text(moves) or '保持原阵'}")
-            if searching_opening and any(_opening_bond_triggers(target)):
-                debug.append("过渡目标可满足开局停搜条件")
+            points = _transition_value(target, board.capacity)[0]
+            threshold = _opening_threshold(board) if searching_opening else None
+            goal = f"，停搜要求 {threshold} 分" if threshold else ""
+            debug.append(f"过渡目标={_items(sorted(target))}，可达 {points} 分{goal}，"
+                         f"部署结果 {_plan_text(moves) or '保持原阵'}")
         return moves or _population_plan(board, failed_moves, overflow=overflow)
     field = _identified(board.field)
     bench = tuple(s for s in _identified(board.slots) if s.zone == "bench")
@@ -1158,9 +1171,10 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
                 priority = (1, -2, merges, offer.stars, -offer.cost)
             elif opening_transition and name not in EARLY_RESERVES:
                 next_transition = _transition_roster_value(board, names | {name})
-                tags = sum(name in members for members in (DOT, MONSTER_GARDEN, FLEET, EXPRESS, SUSTAINS, AOE, COMBO))
-                priority = (1, name in SUSTAINS and not names & SUSTAINS, next_transition, role_gain > 0, tags, -offer.cost)
-                reason += f"，过渡羁绊新增档位 {next_transition[2] - transition[2]:+d}、标签 {tags} 项"
+                tags = sum(name in members for members in TRANSITION_TAGS)
+                priority = (1, next_transition[0], name in SUSTAINS and not names & SUSTAINS,
+                            next_transition, role_gain > 0, tags, -offer.cost)
+                reason += f"，过渡羁绊得分 {next_transition[0] - transition[0]:+d}、标签 {tags} 项"
             else:
                 priority = (2, False, name not in EARLY_RESERVES, role_gain, merges, offer.stars, -offer.cost)
         else:
@@ -1173,8 +1187,9 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
             if opening_transition and name in TRANSITION and name not in names:
                 next_transition = _transition_roster_value(board, names | {name})
             needs_sustain = name in SUSTAINS and not names & SUSTAINS
-            needs_opening_role = opening_formation and (name in AOE and len((names & AOE) | {CORE}) < 2
-                                                        or name in COMBO and len(names & COMBO) < 2)
+            needs_opening_role = opening_formation and (
+                name in FORMATION_AOE and len((names & FORMATION_AOE) | {CORE}) < 2
+                or name in FORMATION_COMBO and len(names & FORMATION_COMBO) < 2)
             if ((first_boss or saving_population or opening_formation)
                     and not (opening_transition or needs_sustain or needs_opening_role)):
                 record(offer, "有过渡人选或正在攒钱，金币留给目标阵容与经验")
@@ -1200,12 +1215,13 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
             else:
                 reason = "开局过渡补员"
             if opening_transition:
-                cross_tags = sum(name in members for members in (DOT, MONSTER_GARDEN, FLEET, EXPRESS, SUSTAINS, AOE, COMBO))
+                cross_tags = sum(name in members for members in TRANSITION_TAGS)
                 tier_gain = next_transition[2] - transition[2]
                 progress_gain = next_transition[-1][0] - transition[-1][0]
-                reason += f"，过渡羁绊新增档位 {tier_gain:+d}、凑数进度 {progress_gain:+d}、标签 {cross_tags} 项"
+                reason += (f"，过渡羁绊新增档位 {tier_gain:+d}、凑数进度 {progress_gain:+d}、标签 {cross_tags} 项"
+                           f"，得分 {next_transition[0] - transition[0]:+d}")
                 first_sustain = name in SUSTAINS and not names & SUSTAINS
-                priority = (1, first_sustain, next_transition, helps_role, cross_tags, -offer.cost)
+                priority = (1, next_transition[0], first_sustain, next_transition, helps_role, cross_tags, -offer.cost)
             else:
                 priority = (1, role_gain, -offer.cost)
         record(offer, f"{reason}，可直接合成" if merges else reason, (priority, -offer.column))
@@ -1235,10 +1251,10 @@ def _search_targets(board: Board, formed: bool, opening_done: bool) -> tuple[set
         return set(), 0
     names = _names(board.slots)
     plane, node = _progress(board)
-    formation_node, first_boss = _opening_nodes(board)
+    _, first_boss = _opening_nodes(board)
     if plane == 1:
         replaced = {name for name in PREDECESSORS if _successor(board, name, names)}
-        if 3 <= node < formation_node and not (formed or opening_done):
+        if _opening_threshold(board) and not (formed or opening_done):
             return (TRANSITION | LINEUP_CANDIDATES) - names - replaced - SPECIAL, OPENING_RESERVE
         if node == first_boss and (board.level or 0) >= 6 and not _boss_team_ready(board):
             # 已有对应角色时由棋盘部署，刷新只解决实际缺卡。
@@ -2709,6 +2725,7 @@ class HertaAutonomousStrategy:
     def reset_match(self) -> None:
         self.formation_reached = False
         self.opening_search_done = False
+        self._search_threshold: int | None = None
         self._last_trace: _Decision | None = None
         self._last_prep_view: tuple[str, str, bool] | None = None
         self._last_shop_stage: str | None = None
@@ -2862,24 +2879,31 @@ class HertaAutonomousStrategy:
 
     def _sync(self, board: Board, trace: _Decision) -> None:
         names = _names(board.slots)
-        if (not self.formation_reached and {CORE, "花火"} <= names
-                and (len(names & AOE) >= 2 or len(names & COMBO) >= 2)):
+        aoe, combo = names & FORMATION_AOE, names & FORMATION_COMBO
+        if not self.formation_reached and {CORE, "花火"} <= names and (len(aoe) >= 2 or len(combo) >= 2):
             self.formation_reached = True
-            trace.info.append(f"开局过渡 -> 阵容成型，已集齐大黑塔、花火、群攻组件 {_items(sorted(names & AOE))}"
-                              f" 与连击组件 {_items(sorted(names & COMBO))}")
-        if not self.opening_search_done and _progress(board) >= (1, 3):
+            trace.info.append(f"开局过渡 -> 阵容成型，已集齐大黑塔、花火、群攻组件 {_items(sorted(aoe))}"
+                              f" 与连击组件 {_items(sorted(combo))}")
+        threshold = _opening_threshold(board)
+        if threshold and threshold != self._search_threshold:
+            self._search_threshold = threshold
+            self.opening_search_done = False
+        if self.opening_search_done or _progress(board) < (1, 3):
+            return
+        if self.formation_reached:
+            reason = "阵容成型"
+        elif threshold and board.front_count:
             field = _names(board.field)
-            dot_ready, secondary_ready = _opening_bond_triggers(field)
-            triggers = [reason for enabled, reason in (
-                (dot_ready, f"3持续伤害（{_items(sorted(field & DOT))}）"),
-                (secondary_ready, _items(label for label, (members, thresholds) in zip(
-                    ("3奇兽花园", "2仙舟舰队", "2开拓银轨"), TRANSITION_BONDS[1:])
-                    if len(field & members) >= thresholds[0] and not field.isdisjoint(members))),
-                (self.formation_reached, "阵容成型"),
-            ) if enabled]
-            if triggers:
-                self.opening_search_done = True
-                trace.info.append(f"opening_search_done 锁定，命中 {_items(triggers)}")
+            points = _transition_value(field, board.capacity)[0]
+            if points < threshold:
+                return
+            bonds = _items(f"{len(field & members)}{label}" for label, (members, tiers) in TRANSITION_RULES.items()
+                           if len(field & members) >= min(tiers))
+            reason = f"{bonds}，羁绊总分 {points} ≥ {threshold}"
+        else:
+            return
+        self.opening_search_done = True
+        trace.info.append(f"opening_search_done 锁定，命中 {reason}")
 
     def decide_prep(self, state: PrepSnapshot) -> PrepAction:
         trace = self._begin(state.stage, "备战")
@@ -2998,8 +3022,7 @@ class HertaAutonomousStrategy:
         moves = None
         deploy = "部署" not in deferred or not board.front_count or board.used < board.capacity
         if in_transition and deploy:
-            _, node = _progress(board)
-            searching_opening = 3 <= node < _opening_nodes(board)[0] and not opening_done
+            searching_opening = _opening_threshold(board) is not None and not opening_done
             moves = deployment(board, formed=formed, searching_opening=searching_opening,
                                failed_moves=state.failed_moves, debug=trace.debug)
             if moves:
@@ -3040,7 +3063,7 @@ class HertaAutonomousStrategy:
                 withdraw_core = in_transition and _name(source.unit.name) == CORE and target.zone == "bench"
                 if in_transition:
                     reason = ("前台无人，先补可上阵角色" if not board.front_count
-                              else "调整过渡阵容，优先激活持续伤害并兼顾其他羁绊")
+                              else "按可达羁绊总分调整过渡阵容，同分优先保留生存位")
                 else:
                     reason = _move_reason(moves, upgrade)
                 return trace.choose(MoveUnitAction(source, target, upgrade, len(moves) == 2, moves[1:],
@@ -3188,13 +3211,12 @@ class HertaAutonomousStrategy:
                                 evaluated[buy.column][0])
         if mandatory:
             return trace.choose(CloseShopAction(), "关闭商店", f"备战满且 {mandatory.name} 无法直接合成，返回棋盘腾位")
-        plane, node = _progress(board)
-        if not (formed or opening_done) and plane == 1 and 3 <= node < _opening_nodes(board)[0]:
+        if not (formed or opening_done) and (threshold := _opening_threshold(board)):
             _, target = _transition_plan(board, state.failed_moves)
-            dot_ready, combo_ready = _opening_bond_triggers(target)
-            if dot_ready or combo_ready:
-                bond = "3持续伤害" if dot_ready else "奇兽花园、仙舟舰队、开拓银轨中的两项"
-                return trace.choose(CloseShopAction(), "关闭商店", f"返回棋盘激活 {bond}")
+            points = _transition_value(target, board.capacity)[0]
+            trace.debug.append(f"过渡可达阵容 {_items(sorted(target))}，羁绊总分 {points}，停搜要求 {threshold}")
+            if points >= threshold:
+                return trace.choose(CloseShopAction(), "关闭商店", f"返回棋盘激活 {points} 分羁绊")
         if minimum is None:
             return trace.choose(CloseShopAction(), "关闭商店", budget)
         if board.gold < minimum:
