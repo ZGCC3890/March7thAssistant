@@ -518,7 +518,9 @@ def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypa
     monkeypatch.setattr(war.autonomous_strategy, "decide_dialog", track)
     assert war._run_autonomous_dialog(initial) is result
     assert state.clicks == [(Page.CHOICE, p) for p in routes]
-    assert len(snapshots) == 2 and snapshots[-1].attempted_indices == frozenset({605})
+    # 先评估刷新需求，随后两次选卡都禁用刷新。
+    assert [snapshot.refresh_available for snapshot in snapshots] == [True, False, False]
+    assert snapshots[-1].attempted_indices == frozenset({605})
     assert next(card for card in snapshots[-1].cards if card.index == 605).supply_item == "轮滑鞋"
     acquired = war.autonomous_strategy.basic_acquired.copy()
     assert acquired["轮滑鞋"] == acquired["和平手枪"] == 1
@@ -6831,6 +6833,22 @@ def test_supply_layout_can_use_equipment_text_when_card_edges_are_unreadable(cen
     f = Frame(CANVAS, labels(("补给阶段", 961, 162), ("那刻夏", x - 85, 566), ("轮滑鞋", x + 10, 698)))
     assert f.supply_layout == centers
     assert [card[0].point for card in f.supply_cards()] == [(x, 566)]
+
+
+@pytest.mark.parametrize("centers", (ui.SUPPLY_FOUR_CENTERS, ui.SUPPLY_CENTERS))
+def test_double_supply_reads_shifted_names_and_roles_without_cost_table_match(centers):
+    x, y = centers[:2]
+    image = CANVAS.copy()
+    image.paste("white", (x + 97, 258, x + 114, 274))
+    frame = ui.Frame(image, labels(
+        ("开拓银轨", x - 30, 475), ("无名氏", x - 78, 515),
+        ("生命之花", x + 8, 646), ("以太钻头", x + 8, 750),
+        ("三月七", y - 79, 515), ("轮滑鞋", y - 9, 646), ("光能电池", y + 5, 750),
+    ))
+    assert frame.supply_layout == centers
+    assert [(label.text, item, front) for label, item, front in frame.supply_cards(detailed=True)] == [
+        ("无名氏", "生命之花、以太钻头", True), ("三月七", "轮滑鞋、光能电池", False),
+    ]
 
 
 @pytest.mark.parametrize("text", ("免费刷新", "刷新", "刷新补给", "剩余次数：1", "刷新次数9次", "剩余刷新次数1次"))

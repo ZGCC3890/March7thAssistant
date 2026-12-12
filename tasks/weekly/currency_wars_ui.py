@@ -2666,6 +2666,12 @@ class Frame:
         return bool((border.min(axis=2) > 210).mean(axis=1).max() > 0.65)
 
     @cached_property
+    def _double_supply_equipment_x(self) -> tuple[int, ...]:
+        # 双装备卡的两行文字中心约为 646、750。只用装备证据判断，避免把羁绊当作角色名。
+        return tuple(label.point[0] for label in self.texts((100, 621, 1830, 776))
+                     if not 674 <= label.point[1] < 724 and label.text in OBSERVED_ITEMS)
+
+    @cached_property
     def supply_layout(self) -> tuple[int, ...] | None:
         layouts = (SUPPLY_FOUR_CENTERS, SUPPLY_CENTERS)
 
@@ -2681,6 +2687,7 @@ class Frame:
         # 装备文字靠近卡片中心，角色名左对齐。漏读一张卡不会改变布局。
         equipment = [label.point[0] for label in self.texts((100, 674, 1830, 724))
                      if re.fullmatch(EMPLOYEE_NAME, label.text)]
+        equipment.extend(self._double_supply_equipment_x)
         matches = [centers for centers in layouts if any(
             abs(x - center) <= 65 for x in equipment for center in centers
         )]
@@ -2744,7 +2751,9 @@ class Frame:
         """详细扫描允许空角色名，仍返回有装备证据的卡位。"""
         cards = []
         for x in centers or self.supply_layout or SUPPLY_CENTERS:
-            names = [label.text for label in self.texts((x - 129, 545, x + 129, 586))
+            # 双装备卡的姓名条和前后台标记同步上移，点击位置仍在卡内。
+            shift = 51 if detailed and any(abs(px - x) <= 65 for px in self._double_supply_equipment_x) else 0
+            names = [label.text for label in self.texts((x - 129, 545 - shift, x + 129, 586 - shift))
                      if re.fullmatch(EMPLOYEE_NAME, label.text)]
             if detailed:
                 names, equipment = self._detailed_supply_card_text(x, names)
@@ -2760,7 +2769,7 @@ class Frame:
             if not name and not equipment:
                 continue
             name = _employee_name(name)
-            role = self.crop((x + 94, 304, x + 117, 326))
+            role = self.crop((x + 94, 304 - shift, x + 117, 326 - shift))
             front = bool((role.min(axis=2) > 210).sum() >= 70)
             cards.append((Label(name, (x, 566)), "、".join(equipment), front))
         return tuple(cards)

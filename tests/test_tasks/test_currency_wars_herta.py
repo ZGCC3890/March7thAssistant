@@ -2580,6 +2580,8 @@ def test_third_plane_supply_picks_snow_then_equipment_that_is_still_needed():
 @pytest.mark.parametrize("scenario", ("new-cards", "quota-only", "button-gone", "debit-before-cards", "same-cards",
                                       "timeout", "late-equipment", "fifth-read", "late-node",
                                       "selected", "selection-count", "attempted", "no-button",
+                                      "target-no-button", "review-timeout", "partial-timeout", "unsafe-timeout",
+                                      "review-expired", "advanced-timeout",
                                       "partial-no-button", "exhausted", "unknown-layout", "unconfirmed-partial"))
 def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monkeypatch, decision_logs, scenario):
     task = CurrencyWars()
@@ -2630,6 +2632,8 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     pre_click = {
         "late-equipment": [incomplete, supply_frame(fresh, remaining=1), supply_frame(fresh, remaining=1)],
         "fifth-read": [unknown_button, incomplete, unknown_button, original_frame, original_frame],
+        "partial-timeout": [unknown_button, partial_no_button],
+        "unsafe-timeout": [unknown_button, supply_frame((), refresh=False)],
     }.get(scenario, [])
     post_click = [new_frame, new_frame]
     if scenario == "button-gone":
@@ -2647,8 +2651,16 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         post_click = [partial_no_button]
 
     def observe(*, until=None):
-        now[0] += 1
+        now[0] += 8.65 if scenario == "no-button" else 1
         reads.append(bool(clicks))
+        if not clicks and len(reads) == 3:
+            if scenario in ("review-timeout", "partial-timeout", "unsafe-timeout", "advanced-timeout"):
+                if scenario == "advanced-timeout":
+                    task.frame = SimpleNamespace(page=cw.Page.BOARD, choice=None)
+                now[0] = until
+                raise runtime.CurrencyWarsReadTimeout("点击前读盘超时")
+            if scenario == "review-expired":
+                now[0] = until
         frames = post_click if clicks else pre_click
         if frames:
             task.frame = frames.pop(0)
@@ -2675,6 +2687,9 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         return SimpleNamespace(page=cw.Page.BOARD, choice=None)
 
     initial = {"fifth-read": unknown_button, "no-button": unknown_button, "partial-no-button": partial_no_button,
+               "target-no-button": supply_frame(fresh, refresh=False), "review-timeout": unknown_button,
+               "partial-timeout": unknown_button, "unsafe-timeout": unknown_button,
+               "review-expired": unknown_button, "advanced-timeout": unknown_button,
                "exhausted": supply_frame((), refresh=False), "late-node": unread_node,
                "unknown-layout": supply_frame(("", *fresh[1:]), refresh=False, known_layout=False)}
     task.frame = initial.get(scenario, original_frame)
@@ -2688,11 +2703,15 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     monkeypatch.setattr(task, "_tap", tap)
     monkeypatch.setattr(task, "_choose_supply", choose_supply)
 
-    if scenario in ("exhausted", "unknown-layout"):
+    if scenario == "advanced-timeout":
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert not clicks and reads == [False] * 3
+        return
+    if scenario in ("exhausted", "unknown-layout", "unsafe-timeout"):
         for _ in range(2):
             with pytest.raises(CurrencyWarsPageBlocked):
                 task._run_autonomous_dialog(task.frame)
-        assert not clicks and reads == [False] * 5
+        assert not clicks and reads == [False] * (3 if scenario == "unsafe-timeout" else 5)
         return
     if scenario == "unconfirmed-partial":
         with pytest.raises(CurrencyWarsPageBlocked, match="回执未确认"):
@@ -2713,7 +2732,8 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     )
     refresh_point = quota_point if scenario == "quota-only" else button.point
     expected_center = layout[1] if scenario in (
-        "new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read", "late-equipment", "partial-no-button"
+        "new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read", "late-equipment",
+        "partial-no-button", "target-no-button", "partial-timeout"
     ) else (
         layout[1] if scenario in ("selected", "attempted") else layout[0]
     )
@@ -2721,12 +2741,15 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     assert reads.count(False) <= 5
     if scenario == "fifth-read":
         assert reads.count(False) == 5
-    if scenario in ("no-button", "partial-no-button"):
-        assert reads == [False] * 5
+    if scenario == "target-no-button":
+        assert reads == [False]
+    if scenario in ("no-button", "partial-no-button", "review-timeout", "partial-timeout", "review-expired"):
+        expected_reads = 5 if scenario in ("no-button", "partial-no-button") else 3
+        assert reads == [False] * expected_reads
         assert any("跳过本节点刷新" in line for line in decision_logs.info)
         task.frame = original_frame
         assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
-        assert reads == [False] * 5
+        assert reads == [False] * expected_reads
         assert len(clicks) == 2 and clicks[-1] in {(x, 566) for x in layout}
     if scenario == "timeout":
         assert any("已发出" in line and "回执" in line for line in decision_logs.warning)

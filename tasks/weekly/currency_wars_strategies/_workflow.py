@@ -116,7 +116,7 @@ MAX_MATCH_RESTARTS = 2
 MAX_AUTONOMOUS_STEPS = 128
 MAX_ENVIRONMENT_REREADS = 5
 MAX_SUPPLY_REREADS = 5
-SUPPLY_REFRESH_REVIEW_SECONDS = 18
+SUPPLY_REFRESH_REVIEW_SECONDS = 60
 SUPPLY_REFRESH_RECEIPT_SECONDS = 10
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
@@ -7853,8 +7853,19 @@ class StrategyRunner(io.CurrencyWarsIO):
             if stable and same_popup(f):
                 log.warning(f"{stage} 补给刷新{status}：{reason}。已核对当前候选，继续选卡")
                 return f
-            self.deferred_operations.add((stage, "补给卡面待核对"))
+            self.deferred_operations.add(blocked)
             raise CurrencyWarsPageBlocked(f, f"{stage} 补给刷新{status}：{reason}。候选未核对，已保留现场")
+
+        def finish_review(reason):
+            self.deferred_operations.add(key)
+            latest = self.frame or frame
+            if advanced(latest):
+                return latest
+            # 读盘超时只沿用最后一次核对过的同一帧，不能把旧候选套到新画面上。
+            if latest is frame and same_popup(frame) and selectable:
+                log.info(f"{stage} {reason}，跳过本节点刷新，继续选卡")
+                return frame
+            return finish_unconfirmed(latest, sent=False, stable=False, reason=reason)
 
         review_end = time.monotonic() + SUPPLY_REFRESH_REVIEW_SECONDS
         if self.deadline is not None:
@@ -7873,22 +7884,21 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return frame
 
             remaining = frame.supply_refresh_remaining if same_popup(frame) else None
-            button = frame.supply_refresh_button() if same_popup(frame) else None
-            point = ui.point(button)
             stable = bool(row) and row == previous_row
             selectable = stable or (same_popup(frame) and frame.supply_layout == layout
                                     and any(label.point[0] in layout and label.text not in cw.SPECIAL
                                             and (label.text or item) for label, item, _ in cards))
-            reading = row, count, remaining, point
+            reading = row, count, remaining
             if reading != decision:
-                wants_refresh = bool(row and point) and remaining != 0 and should_refresh(frame, cards)
+                wants_refresh = bool(row) and remaining != 0 and should_refresh(frame, cards)
                 if decision and row and decision[0] and row != decision[0]:
                     log.info(f"{stage} 补给候选已变化，按新牌面重新决策")
                 decision = reading
-            if (remaining == 0 and selectable) or (stable and point and not wants_refresh):
+            if (remaining == 0 and selectable) or (stable and not wants_refresh):
                 self.deferred_operations.add(key)
                 return frame
-            if (stage and wants_refresh and stable and point and previous_point and remaining == previous_remaining
+            point = ui.point(frame.supply_refresh_button()) if wants_refresh else None
+            if (stage and stable and point and previous_point and remaining == previous_remaining
                     and frame.same_control(point, previous_frame, previous_point)
                     and time.monotonic() < review_end):
                 break
@@ -7899,25 +7909,23 @@ class StrategyRunner(io.CurrencyWarsIO):
                 seen = {label.point[0] for label, item, _ in cards if label.text and item}
                 missing = "、".join(str(i) for i, x in enumerate(layout, 1) if x not in seen)
                 reason = f"第 {missing} 栏候选角色或装备未读齐" if missing else "候选栏位识别不一致"
+            elif not wants_refresh:
+                reason = "当前候选无需刷新，复核牌面"
             elif not point:
                 reason = "刷新按钮未核对"
             else:
                 reason = "候选、余次或刷新控件还未稳定"
             if rereads == MAX_SUPPLY_REREADS or time.monotonic() >= review_end:
-                self.deferred_operations.add(key)
-                if selectable:
-                    log.info(f"{stage} {reason}，跳过本节点刷新，继续选卡")
-                    return frame
-                return finish_unconfirmed(frame, sent=False, stable=stable, reason=reason)
+                return finish_review(reason)
 
             previous_frame, previous_row, previous_point, previous_remaining = frame, row, point, remaining
+            button_status = point or ("未识别" if wants_refresh else "未检查")
             log.info(f"{stage} 补给整屏重读 {rereads + 1}/{MAX_SUPPLY_REREADS}：{reason}，"
-                     f"余次={remaining if remaining is not None else '未识别'}，按钮={point or '未识别'}")
+                     f"余次={remaining if remaining is not None else '未识别'}，按钮={button_status}")
             try:
                 frame = self._observe(until=review_end)
             except CurrencyWarsReadTimeout:
-                self.deferred_operations.add(key)
-                return finish_unconfirmed(self.frame or frame, sent=False, stable=False, reason="点击前读盘超时")
+                return finish_review("点击前读盘超时")
 
         dispatched = False
 

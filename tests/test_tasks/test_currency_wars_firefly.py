@@ -362,6 +362,7 @@ def settle_deployment(current):
 
 @pytest.mark.parametrize("scenario", (
     "late-shoes", "late-core", "button-late", "new-cards", "quota-only", "no-refresh-partial",
+    "no-button-shoes", "review-timeout", "receipt-timeout",
 ))
 def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(world, monkeypatch, scenario):
     war = world.war
@@ -408,12 +409,25 @@ def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(wo
     if scenario == "no-refresh-partial":
         initial = supply(original[:1] + (("白露", ""),) + original[2:], button=False, remaining=None)
         expected = "风堇"
+    if scenario == "no-button-shoes":
+        initial = supply(original, button=False, remaining=None)
+        before = [supply(original[:1] + (("白露", "轮滑鞋"),) + original[2:], button=False, remaining=None)] * 2
+        expected = "白露"
+    if scenario == "review-timeout":
+        initial = supply(original, button=False, remaining=None)
+        expected = "风堇"
 
     clicks = []
     picks = []
 
     def observe(*, until=None):
         world.now[0] += 1
+        if scenario == "review-timeout" and world.now[0] == 3:
+            assert until == 60
+            world.now[0] = until
+            raise task.CurrencyWarsReadTimeout("读取补给超时")
+        if scenario == "receipt-timeout" and clicks:
+            raise task.CurrencyWarsReadTimeout("等待回执超时")
         frames = after if clicks else before
         if frames:
             war.frame = frames.pop(0)
@@ -432,12 +446,21 @@ def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(wo
     monkeypatch.setattr(war, "_observe", observe)
     monkeypatch.setattr(war, "_choose_supply", choose_supply)
     world.auto.click_element_with_pos.side_effect = click
+    if scenario == "receipt-timeout":
+        with pytest.raises(task.CurrencyWarsPageBlocked, match="已发出，回执未确认"):
+            war._choose(initial)
+        assert clicks == [button_point] and not picks
+        return
     assert war._choose(initial).page == Page.BOARD
     expected_clicks = {"new-cards": [button_point], "button-late": [button_point], "quota-only": [quota_point]}
     assert clicks == expected_clicks.get(scenario, [])
     assert picks == [expected]
     if scenario == "no-refresh-partial":
         assert world.now[0] == 5
+    if scenario == "no-button-shoes":
+        assert world.now[0] == 2
+    if scenario == "review-timeout":
+        assert world.now[0] == 60
 
 
 def test_firefly_supply_reads_character_and_equipment_for_each_card(world):
