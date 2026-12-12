@@ -239,9 +239,11 @@ BLUE_DIAMOND = "蓝钻"
 DREAM_EMBLEM = "梦境交织星徽"
 COMBO_EMBLEM = "连击星徽"
 FLEET_EMBLEM = "仙舟舰队星徽"
+SUMMON_EMBLEM = "召唤星徽"
 S2_EMBLEM_RECIPES = {
     (BLUE_DIAMOND, "折叠小刀"): COMBO_EMBLEM,
     (RED_DIAMOND, "折叠小刀"): FLEET_EMBLEM,
+    (BLUE_DIAMOND, "生命之花"): SUMMON_EMBLEM,
 }
 
 

@@ -8044,7 +8044,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         consumable_reward = source is not None or title in ui.S2_REWARD_TOOLS
         stage = frame.stage or (source.stage if source else None) or supply_stage or self.last_result_stage or "1-1"
         equipment_reward = consumable_reward or title in ui.ITEM_CHOICES or "武装箱" in title or "阿哈" in title
-        equipment_context = title in ("补给阶段", "星徽秘典") or equipment_reward
+        equipment_context = title in ("补给阶段", "星徽秘典", "4费聘用书") or equipment_reward
         inventory = source.inventory if source else self.autonomous_equip_inventory
         board = self.last_board
         if board is not None and frame.squad_health is not None:

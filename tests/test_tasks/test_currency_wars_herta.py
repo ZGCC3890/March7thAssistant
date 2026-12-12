@@ -5210,7 +5210,7 @@ def test_investment_trace_includes_groups_scores_and_refresh_choice():
                    groups=((0,), (1,), (2,)), catalog_first=True, refresh_available=True)
     assert policy.decide_dialog(state) == cw.SkipDialogAction()
     info, _ = trace_text(policy)
-    assert "0:战争边疆=-1 分、1:连击概念股（未收录）=2 分、2:未完整识别" in info
+    assert "0:战争边疆=-1 分、1:连击概念股（未收录）=1 分、2:未完整识别" in info
     assert "三栏卡名尚未读齐" in info
 
     cards = (cw.DialogCard(0, "本金充裕＋"), cw.DialogCard(1, "全员晋升"), cw.DialogCard(2, "天降救兵"))
@@ -5299,8 +5299,8 @@ def test_overflow_trace_reports_move_exp_sale_and_protections():
 
 def test_herta_tables_match_the_checked_html_export():
     for scores, expected in (
-        (herta.HERTA_ENVIRONMENT_SCORES, "9f948e98bf5c058c2a6bfd421e4ceb2c6699ade8c33856078cdb24faa72b66da"),
-        (herta.HERTA_INVESTMENT_SCORES, "3e579df1fef87917bfe8bb25c52415ac273fdabe9b0c57e0003fd28d775291ae"),
+        (herta.HERTA_ENVIRONMENT_SCORES, "2da164c0602db5a7c3591b086602bc629cf1be10dade86eb62916934bf1079b0"),
+        (herta.HERTA_INVESTMENT_SCORES, "b5abdbb5cee22faac2cd64230c5d72bb009d66f3ef287b4c113ed9b7328b3200"),
     ):
         serialized = json.dumps(scores, sort_keys=True, ensure_ascii=False).encode()
         assert hashlib.sha256(serialized).hexdigest() == expected
@@ -5391,20 +5391,109 @@ def test_core_emblems_outrank_both_standard_output_items_even_in_fast_mode(item)
 
 
 def test_dream_emblem_is_an_ordinary_badge():
-    assert herta.CORE_EMBLEMS == (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM)
+    assert herta.CORE_EMBLEMS == (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, cw.SUMMON_EMBLEM)
     assert herta._core_supply_needs({"大黑塔": (cw.DREAM_EMBLEM,)}, Counter([cw.DREAM_EMBLEM])) == (3, 0, 0)
     state = equip_state((cw.DREAM_EMBLEM,), ("花火", ()), ("大黑塔", ()))
     assert POLICY.decide_inventory_equip(state) == cw.EquipInventoryItemAction(
         herta._owned(state.board, "花火")[0], cw.DREAM_EMBLEM)
 
 
-def test_emblem_book_prefers_combo_then_fleet_and_skips_other_badges():
+def test_emblem_book_prefers_combo_then_fleet_then_summon_and_skips_other_badges():
     cards = tuple(cw.DialogCard(i, title) for i, title in enumerate(("群攻星徽", cw.DREAM_EMBLEM, *reversed(herta.CORE_EMBLEMS))))
     state = dialog("星徽秘典", *cards, can_skip=True)
-    for stock, index in ((cards, 3), (cards[:3], 2)):
+    for stock, index in ((cards, 4), (cards[:4], 3), (cards[:3], 2)):
         assert POLICY.decide_dialog(replace(state, cards=stock)) == cw.SelectDialogIndicesAction((index,))
     assert POLICY.decide_dialog(replace(state, cards=cards[:2])) == cw.SkipDialogAction()
     assert POLICY.decide_dialog(replace(state, cards=cards[:1], can_skip=False)) == cw.SelectDialogIndicesAction((0,))
+
+
+def test_summon_emblem_shares_blue_diamond_and_reserves_flower():
+    policy = herta.HertaAutonomousStrategy()
+    parts = (cw.BLUE_DIAMOND, "生命之花")
+    craft = cw.CraftEquipmentAction(parts, cw.SUMMON_EMBLEM)
+    assert policy.decide_inventory_equip(equip_state(parts, ("大黑塔", ()))) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(equip_state((*parts, cw.BLUE_DIAMOND), ("大黑塔", ()))) == craft
+    worn = ("大黑塔", (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM))
+    assert policy.decide_inventory_equip(equip_state(parts, worn)) == craft
+    assert policy.decide_inventory_equip(equip_state((cw.RED_DIAMOND,), worn, reforge_charges=1)) == (
+        cw.ReforgeItemAction(cw.RED_DIAMOND))
+    assert policy.decide_inventory_equip(equip_state((*parts, "量产型装甲"), worn, ("白露", ()),
+                                                    unavailable_actions=frozenset({craft.key}))) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(equip_state((cw.RED_DIAMOND,), ("大黑塔", herta.CORE_EMBLEMS),
+                                                    reforge_charges=1)) == cw.SkipEquipAction()
+
+
+@pytest.mark.parametrize("title", ("补给阶段", *herta.SIMPLE_ITEM_CHOICES))
+def test_emblem_material_priority_follows_available_diamonds(title):
+    policy = herta.HertaAutonomousStrategy()
+    items = ("生命之花", "折叠小刀", "光能电池")
+    cards = tuple(cw.DialogCard(i, "白露", supply_item=n) if title == "补给阶段" else cw.DialogCard(i, n)
+                  for i, n in enumerate(items))
+    stock = ("高周波电锯",) * 3 + (cw.BLUE_DIAMOND, cw.BLUE_DIAMOND, cw.RED_DIAMOND, "折叠小刀")
+    state = dialog(title, *cards, inventory_items=stock)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    stock += ("永动机",)
+    assert policy.decide_dialog(replace(state, inventory_items=stock)) == cw.SelectDialogIndicesAction((1,))
+    assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀",))) == cw.SelectDialogIndicesAction((0,))
+    assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀", "生命之花"))) == (
+        cw.SelectDialogIndicesAction((2,)))
+    assert policy.decide_dialog(replace(state, inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM,
+                                                              cw.BLUE_DIAMOND))) == cw.SelectDialogIndicesAction((0,))
+
+
+def test_supply_emblem_shortage_beats_recruits_and_recalculates_after_dual_reward():
+    state = dialog("补给阶段", cw.DialogCard(0, "千冶·刃"), cw.DialogCard(1, "白露", supply_item="光能电池"),
+                   cw.DialogCard(2, "花火", supply_item="轮滑鞋、生命之花"),
+                   cw.DialogCard(3, "知更鸟", supply_item="生命之花"),
+                   board=board(), selection_count=2, refresh_available=True,
+                   inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, "碎星斩舰刀", cw.BLUE_DIAMOND))
+    policy = herta.HertaAutonomousStrategy()
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2, 0))
+    assert policy.decide_dialog(replace(state, cards=state.cards[2:])) == cw.RefreshDialogAction()
+
+
+def test_emblem_reward_only_uses_confirmed_reforge_charges_in_this_match():
+    policy = herta.HertaAutonomousStrategy()
+    state = dialog("简易武装箱", cw.DialogCard(0, "光能电池"), cw.DialogCard(1, "生命之花"),
+                   inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, cw.RED_DIAMOND, "高周波电锯"))
+    policy.decide_inventory_equip(equip_state((cw.RED_DIAMOND,), ("大黑塔", ()), reforge_charges=1))
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    policy.reset_match()
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
+
+
+def test_four_cost_recruitment_snapshot_passes_confirmed_combo_to_policy():
+    task = CurrencyWars()
+    task.autonomous_strategy = herta.HertaAutonomousStrategy()
+    core = slot("front", 0, "大黑塔", front=True, back=False, equipment=1)
+    task.last_board = board(core, slot("bench", 0, "寒鸦", front=False, back=True))
+    task.autonomous_worn_gear[(core.point, core.unit.name, core.unit.stars)] = (cw.COMBO_EMBLEM,)
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), (
+        ui.Label("4费聘用书", (1024, 61)), ui.Label("请选择1个", (1024, 99)),
+        ui.Label("缇宝", (530, 382)), ui.Label("寒鸦", (840, 382))))
+    state = task._autonomous_dialog_snapshot(frame)
+    assert state.worn_gear and state.title == "4费聘用书"
+    assert task.autonomous_strategy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    assert task.autonomous_strategy.decide_dialog(replace(state, worn_gear=())) == cw.SelectDialogIndicesAction((0,))
+
+
+def test_four_cost_recruitment_prioritizes_missing_then_upgrades_then_fallback():
+    policy = herta.HertaAutonomousStrategy()
+    names = ("缇宝", "风堇", "寒鸦", "昔涟", "千冶·刃")
+    cards = tuple(cw.DialogCard(i, n) for i, n in enumerate(names))
+    members = tuple(slot("bench", i, n, front=False, back=True) for i, n in enumerate(names))
+    for i in range(5):
+        state = dialog("4费聘用书", *cards, board=board(*members[i + 1:]))
+        assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((i,))
+    state = dialog("4费聘用书", *cards, board=board(*members))
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((4,))
+    full = slot("front", 0, "千冶·刃", front=True, back=False, stars=2)
+    assert policy.decide_dialog(replace(state, board=board(full, *members[:4]))) == cw.SelectDialogIndicesAction((3,))
+    core = slot("front", 0, "大黑塔", front=True, back=False, equipment=1)
+    combo = replace(state, board=board(core, *members[1:], level=7), worn_gear=((core.point, (cw.COMBO_EMBLEM,)),))
+    assert policy.decide_dialog(combo) == cw.SelectDialogIndicesAction((4,))
+    assert policy.decide_dialog(replace(combo, cards=(cards[0], cw.DialogCard(5, "砂金")))) == (
+        cw.SelectDialogIndicesAction((5,)))
 
 
 def test_emblem_recipe_order_and_diamond_reversal():
@@ -5422,7 +5511,7 @@ def test_emblem_recipe_order_and_diamond_reversal():
     assert POLICY.decide_inventory_equip(done) == cw.SkipEquipAction()
 
 
-@pytest.mark.parametrize("name", (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, "追击星徽", "仙舟星徽"))
+@pytest.mark.parametrize("name", (*herta.CORE_EMBLEMS, "追击星徽", "仙舟星徽"))
 def test_s2_emblem_atlas_recognizes_inventory_and_worn_icon(name):
     image = Image.new("RGB", (1920, 1080))
     _, detail_icon, bag_icon = ui.equipment_art()[name]
@@ -5454,7 +5543,7 @@ def test_extra_supply_icons_are_specific_to_the_herta_runner():
     frame = SimpleNamespace(supply_cards=lambda layout, *, detailed, equipment_icons=(): (layout, detailed, equipment_icons))
     layout = (605, 960, 1315)
     assert runtime.StrategyRunner._autonomous_supply_cards(frame, layout) == (layout, True, ())
-    assert CurrencyWars._autonomous_supply_cards(frame, layout) == (layout, True, ("折叠小刀", "幸运星", "光能电池"))
+    assert CurrencyWars._autonomous_supply_cards(frame, layout) == (layout, True, ("折叠小刀", "幸运星", "光能电池", "生命之花"))
 
 
 def test_herta_equipment_history_is_private_to_each_match():
@@ -5582,7 +5671,7 @@ def test_opening_environment_rereads_whole_frames_before_scoring(
 def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(monkeypatch, decision_logs, missing_quota):
     task = SimCurrencyWars("normal")
     missing = ("战争边疆", "蓝海", None)
-    complete = ("战争边疆", "蓝海", "白银时代")
+    complete = ("战争边疆", "蓝海", "黄金时代")
     review = (complete, None, False) if missing_quota else (missing, 1, False)
     unread = "剩余刷新次数" if missing_quota else "右栏"
     frame, events = _replay_opening_environment(monkeypatch, task, (
@@ -5612,7 +5701,7 @@ def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(mon
 
 def test_opening_environment_without_unlocked_refresh_continues_after_five_reads(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
-    titles = ("蓝海", "白银时代", "战争边疆")
+    titles = ("蓝海", "黄金时代", "战争边疆")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         *((titles, None, False),) * 7,
         (titles, None, True),
@@ -5625,8 +5714,8 @@ def test_opening_environment_without_unlocked_refresh_continues_after_five_reads
 
 def test_opening_environment_rechecks_changed_cards_after_skipping_refresh(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
-    before = ("蓝海", "白银时代", "战争边疆")
-    after = ("战争边疆", "蓝海", "白银时代")
+    before = ("蓝海", "黄金时代", "战争边疆")
+    after = ("战争边疆", "蓝海", "黄金时代")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         *((before, None, False),) * 6,
         (after, 1, False),
@@ -5665,7 +5754,7 @@ def test_opening_environment_replans_before_click_when_complete_titles_change(
     monkeypatch, decision_logs, opening_environment_with_high_card,
 ):
     task = opening_environment_with_high_card
-    low = ("战争边疆", "蓝海", "白银时代")
+    low = ("战争边疆", "蓝海", "黄金时代")
     high = ("战争边疆", "蓝海", "长线利好")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         (low, 1, False),
@@ -5684,7 +5773,7 @@ def test_opening_environment_replans_before_click_when_complete_titles_change(
 @pytest.mark.parametrize(("initial_quota", "extra_misses"), ((None, 0), (None, 4), (0, 0)))
 def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision_logs, initial_quota, extra_misses):
     task = SimCurrencyWars("normal")
-    low = ("蓝海", "白银时代", "战争边疆")
+    low = ("蓝海", "黄金时代", "战争边疆")
     refreshed = ("三星佩佩", "蓝海", "战争边疆")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         (low, initial_quota, False),
@@ -5712,7 +5801,7 @@ def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision
 
 def test_opening_environment_selects_when_refresh_review_reads_zero(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
-    low = ("蓝海", "白银时代", "战争边疆")
+    low = ("蓝海", "黄金时代", "战争边疆")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         (low, 1, False),
         (low, 0, False),
@@ -5732,7 +5821,7 @@ def test_driver_environment_rerolls_once_then_selects_even_when_more_charges_rem
     task = SimCurrencyWars("normal")
     groups = ((0,), (1,), (2,))
     title = "投资环境"
-    low = ("战争边疆", "蓝海", "白银时代")
+    low = ("战争边疆", "蓝海", "黄金时代")
     newer = ("三星佩佩", "蓝海", "战争边疆")
     frame = _investment_screen(task, title, low, groups, (count,))
     events = []
@@ -5818,6 +5907,16 @@ def test_driver_diamond_only_prep_and_inventory_snapshot_allow_conversion(monkey
     assert task.events.index(("reforge", cw.RED_DIAMOND)) < task.events.index("advance")
 
 
+def test_driver_crafts_and_wears_all_three_emblems_before_ordinary_output(monkeypatch):
+    task = SimCurrencyWars("normal")
+    task.inventory = [cw.BLUE_DIAMOND, cw.RED_DIAMOND, cw.BLUE_DIAMOND, "折叠小刀", "折叠小刀", "生命之花",
+                      "折叠小刀", "幸运星"]
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
+    actions = [e for e in task.events if isinstance(e, tuple) and e[0] in ("craft", "equip")]
+    assert actions == [event for item in herta.CORE_EMBLEMS for event in (("craft", item), ("equip", "大黑塔", item))]
+
+
 def test_driver_crafts_and_wears_both_emblems_before_an_ordinary_output_item(monkeypatch):
     task = SimCurrencyWars("normal")
     task.inventory = [cw.BLUE_DIAMOND, cw.RED_DIAMOND, "折叠小刀", "折叠小刀", "折叠小刀", "幸运星"]
@@ -5864,7 +5963,7 @@ def test_driver_combo_lineup_retires_tibao_then_stows_sunday_and_uses_ninth_slot
 def test_driver_blocks_unconfirmed_environment_refresh_without_clicking_an_option(monkeypatch):
     task = SimCurrencyWars("normal")
     title = "投资环境"
-    frame = _investment_screen(task, title, ("蓝海", "白银时代", "战争边疆"), ((0,), (1,), (2,)), (1,))
+    frame = _investment_screen(task, title, ("蓝海", "黄金时代", "战争边疆"), ((0,), (1,), (2,)), (1,))
     events = []
 
     def timeout(f, locate, send, after, message, **kwargs):
@@ -5939,10 +6038,10 @@ def test_spare_emblems_do_not_fill_core_slots_or_repeat_book():
     cards = tuple(cw.DialogCard(i, item) for i, item in enumerate((*herta.CORE_EMBLEMS, cw.DREAM_EMBLEM, "追击星徽")))
     state = dialog("星徽秘典", *cards, worn_gear=(((1, 2), (cw.COMBO_EMBLEM,)),),
                    inventory_items=(cw.FLEET_EMBLEM,), can_skip=True)
-    assert policy.decide_dialog(state) == cw.SkipDialogAction()
-    full = replace(state, inventory_items=(cw.FLEET_EMBLEM, cw.DREAM_EMBLEM))
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    full = replace(state, inventory_items=(cw.FLEET_EMBLEM, cw.SUMMON_EMBLEM, cw.DREAM_EMBLEM))
     assert policy.decide_dialog(full) == cw.SkipDialogAction()
-    assert policy.decide_dialog(replace(full, can_skip=False)) == cw.SelectDialogIndicesAction((3,))
+    assert policy.decide_dialog(replace(full, can_skip=False)) == cw.SelectDialogIndicesAction((4,))
 
 
 def test_bench_core_sync_precedes_emblem_recipe():
