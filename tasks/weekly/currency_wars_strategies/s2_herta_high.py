@@ -1131,7 +1131,7 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
                 continue
             chasing = name != CORE and name in names
             if chasing:
-                if level >= 9 and missing_final or level < 6 and (opening_formation or first_boss):
+                if level >= 9 and missing_final:
                     record(offer, "先补齐当前目标阵容")
                     continue
                 if board.gold - offer.cost < upgrade_floor:
@@ -2040,11 +2040,10 @@ def _needs_perpetual(stock: Counter[str], state: DialogSnapshot) -> bool:
 
 
 def _early_equipment_order(loadouts: dict[str, tuple[str, ...]], stock: Counter[str], acquired: Counter[str],
-                           needs_perpetual: bool, plan: dict[str, str]) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+                           plan: dict[str, str]) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
     core_room, saws, blades = _core_supply_needs(loadouts, stock, _emblem_reserve(plan))
-    priority = ["光能电池"] if needs_perpetual else []
-    priority.extend(_emblem_shortages(plan, stock))
-    before_recruits = tuple(priority)
+    before_recruits = _emblem_shortages(plan, stock)
+    priority = list(before_recruits)
     if core_room > saws + blades:
         priority.extend(CORE_GEAR)
         priority.append("折叠小刀")
@@ -2930,7 +2929,7 @@ class HertaAutonomousStrategy:
     def _sync(self, board: Board, trace: _Decision) -> None:
         names = _names(board.slots)
         aoe, combo = names & FORMATION_AOE, names & FORMATION_COMBO
-        if not self.formation_reached and {CORE, "花火"} <= names and (len(aoe) >= 2 or len(combo) >= 2):
+        if not self.formation_reached and {CORE, "花火"} <= names and len(aoe) >= 2 and len(combo) >= 2:
             self.formation_reached = True
             trace.info.append(f"开局过渡 -> 阵容成型，已集齐大黑塔、花火、群攻组件 {_items(sorted(aoe))}"
                               f" 与连击组件 {_items(sorted(combo))}")
@@ -3407,8 +3406,7 @@ class HertaAutonomousStrategy:
                 plan = _emblem_plan(stock, worn, self._reforge_charges)
                 if third_plane:
                     return _supply_gear_order(loadouts, stock, plan), (), ()
-                gear, first, complete = _early_equipment_order(loadouts, stock, acquired,
-                                                                _needs_perpetual(stock, state), plan)
+                gear, first, complete = _early_equipment_order(loadouts, stock, acquired, plan)
                 recruits = ()
                 if state.stage.startswith("2-") and dialog_board and complete:
                     recruits = tuple(n for n in FOUR_COST_RECRUITS if n not in owned_names and n not in excluded
@@ -3513,12 +3511,11 @@ class HertaAutonomousStrategy:
             if title in SIMPLE_ITEM_CHOICES:
                 stock = _equipment_totals(state.inventory_items, ())
                 plan = _emblem_plan(stock, _equipment_totals((), state.worn_gear), self._reforge_charges)
-                gear_order, _, _ = _early_equipment_order(_reward_loadouts(state), stock, acquired,
-                                                          _needs_perpetual(stock, state), plan)
+                gear_order, _, _ = _early_equipment_order(_reward_loadouts(state), stock, acquired, plan)
                 return select((c for c in cards if not c.selected),
                               lambda c: (_index(gear_order, base_equipment_name(c.title)),
                                          _index(BOX_EQUIPMENT_ORDER, base_equipment_name(c.title)), c.index),
-                              "按永动机电池、星徽缺料、主核缺口及本局简易装备获取数选择奖励")
+                              "按星徽缺料、主核缺口及本局简易装备获取数选择奖励")
             return select(cards, lambda c: (_index(order, _name(c.title)),
                                            _index(BOX_EQUIPMENT_ORDER, base_equipment_name(c.title)), c.index),
                           "按阵容角色和装备优先级选择奖励")

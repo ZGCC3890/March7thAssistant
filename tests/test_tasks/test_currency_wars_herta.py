@@ -528,10 +528,11 @@ def test_transition_bond_score_uses_highest_tier_once_and_sums_across_bonds(memb
 
 
 @pytest.mark.parametrize("members, formed", [
-    (("刻律德菈", "白露"), True), (("星期日", "寒鸦"), True),
-    (("白露", "镜流"), False), (("星期日", "那刻夏"), False),
-    (("阿格莱雅", "刻律德菈"), False), (("翡翠",), False),
-    (("瓦尔特杨",), True), (("赛飞儿",), True), (("千冶刃",), True), (("刃",), False),
+    (("刻律德菈", "白露", "瓦尔特杨"), True), (("星期日", "寒鸦", "赛飞儿"), True),
+    (("白露", "寒鸦", "千冶刃"), True), (("刻律德菈", "白露"), False), (("瓦尔特杨",), False),
+    (("白露", "镜流", "赛飞儿"), False), (("星期日", "那刻夏", "瓦尔特"), False),
+    (("阿格莱雅", "刻律德菈", "千冶刃"), False), (("白露", "寒鸦", "翡翠"), False),
+    (("白露", "寒鸦", "刃"), False),
 ])
 def test_opening_formation_uses_only_designated_members(members, formed):
     policy = herta.HertaAutonomousStrategy()
@@ -596,9 +597,9 @@ def test_formation_uses_distinct_names_and_unlocked_bench_then_stays_true():
     lead = slot("bench", 1, "刻律德菈", front=False, back=True)
     duplicate = replace(lead, index=2, point=slot("bench", 2).point)
     sunday = slot("bench", 3, "星期日", front=True, back=True)
-    for partner in (welt, sunday):
+    for partner, other in ((welt, sunday), (sunday, welt)):
         policy = herta.HertaAutonomousStrategy()
-        b = board(core, sparkle, lead, duplicate, replace(partner, blocked=True), stage="1-3")
+        b = board(core, sparkle, lead, duplicate, other, replace(partner, blocked=True), stage="1-3")
         shop(b, policy=policy, price=0)
         assert not policy.formation_reached and not policy.opening_search_done
         shop(replace(b, slots=(*b.slots[:-1], partner)), policy=policy, price=0)
@@ -610,15 +611,30 @@ def test_formation_uses_distinct_names_and_unlocked_bench_then_stays_true():
 
 
 @pytest.mark.parametrize("stage, final_node", [("1-7", "3-7"), ("1-5", "3-5")])
-def test_formation_stops_searching_when_one_combat_bond_is_ready(stage, final_node):
+def test_one_combat_bond_does_not_form_team_after_search_window(stage, final_node):
     policy = herta.HertaAutonomousStrategy()
     b = board(slot("front", 0, "大黑塔", front=True, back=False),
               slot("front", 1, "花火", front=True, back=True),
               slot("back", 0, "瓦尔特", front=True, back=True), slot("bench", 0),
               stage=stage, final_node=final_node, level=5)
     assert shop(b, policy=policy) == cw.CloseShopAction()
+    assert not policy.formation_reached and not policy.opening_search_done
+    assert herta._search_targets(b, formed=False, opening_done=False) == (set(), 0)
+
+
+@pytest.mark.parametrize("stage", ["1-3", "1-6"])
+def test_formation_keeps_searching_until_both_combat_bonds_are_ready(stage):
+    policy = herta.HertaAutonomousStrategy()
+    b = board(slot("front", 0, "大黑塔", front=True, back=False),
+              slot("front", 1, "花火", front=True, back=True),
+              slot("back", 0, "瓦尔特", front=True, back=True),
+              slot("back", 1, "白露", front=False, back=True), slot("bench", 0),
+              stage=stage, level=5, capacity=5, gold=24)
+    assert shop(b, policy=policy) == cw.RefreshShopAction()
+    assert not policy.formation_reached
+    b = replace(b, slots=(*b.slots, slot("bench", 1, "刻律德菈", front=False, back=True)))
+    assert shop(b, policy=policy) == cw.CloseShopAction()
     assert policy.formation_reached and policy.opening_search_done
-    assert herta._search_targets(b, formed=True, opening_done=True) == (set(), 0)
 
 
 @pytest.mark.parametrize("members", [("景元", "白露", "镜流"), ("黑天鹅", "海瑟音", "娜塔莎")])
@@ -968,7 +984,22 @@ def test_last_opening_node_buys_natural_cards_without_refresh_or_experience(stag
     core = offer("大黑塔", 2, front=True, back=False)
     assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
     assert policy.decide_prep(prep(b, mode=mode, cached_shop=catalog(b))) == cw.AdvanceBoardAction()
-    assert policy.formation_reached and policy.opening_search_done
+    assert not policy.formation_reached and not policy.opening_search_done
+
+
+@pytest.mark.parametrize("stage, mode", [("1-7", "normal"), ("1-8", "normal"), ("1-5", "overclock")])
+@pytest.mark.parametrize("pair", [False, True])
+def test_pre_boss_natural_upgrade_at_level_five(stage, mode, pair):
+    policy = herta.HertaAutonomousStrategy()
+    b = opening_team(stage=stage, mode=mode, level=5, capacity=5)
+    slots = tuple(s for s in b.slots if not s.unit or s.unit.name != "星期日")
+    if pair:
+        slots = tuple(slot("bench", 0, "花火", front=True, back=True)
+                      if s.zone == "bench" and s.index == 0 else s for s in slots)
+    b = replace(b, slots=slots, used=5, gold=41)
+    card = offer("花火", 2, 4, front=True, back=True)
+    assert shop(b, card, policy=policy) == cw.BuyShopOfferAction(card, merges=pair)
+    assert shop(b, policy=policy) == cw.CloseShopAction()
 
 
 @pytest.mark.parametrize("stage, level, gold, times", [
@@ -2503,15 +2534,16 @@ def test_supply_keeps_equipment_priority_for_multiple_picks_and_dragon_cleanse_u
 
 
 @pytest.mark.parametrize("stage", ["1-4", "2-2"])
-def test_early_supply_prioritizes_battery_until_perpetual(stage):
+def test_early_supply_battery_affects_refresh_but_does_not_outrank_core_materials(stage):
     cards = (
         cw.DialogCard(450, "白露", supply_item="光能电池"),
         cw.DialogCard(950, "知更鸟", supply_item="幸运星"),
         cw.DialogCard(1550, "昔涟", supply_item="折叠小刀"),
     )
     supply = dialog("补给阶段", *cards, stage=stage, refresh_available=True)
-    assert POLICY.decide_dialog(supply) == cw.SelectDialogIndicesAction((450,))
-    assert POLICY.decide_dialog(replace(supply, inventory_items=("光能电池",) * 2)) == cw.SelectDialogIndicesAction((450,))
+    assert POLICY.decide_dialog(supply) == cw.SelectDialogIndicesAction((1550,))
+    assert POLICY.decide_dialog(replace(supply, inventory_items=("光能电池",) * 2)) == cw.SelectDialogIndicesAction((1550,))
+    assert POLICY.decide_dialog(replace(supply, cards=cards[1:])) == cw.RefreshDialogAction()
     supply = replace(supply, inventory_items=("永动机",))
     assert POLICY.decide_dialog(supply) == cw.SelectDialogIndicesAction((1550,))
     assert POLICY.decide_dialog(replace(supply, cards=cards[:2])) == cw.SelectDialogIndicesAction((950,))
@@ -2560,7 +2592,7 @@ def test_second_plane_supply_recruits_missing_four_costs_before_regular_battery(
     state = replace(state, selection_count=1, board=owned)
     assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
     assert POLICY.decide_dialog(replace(state, cards=cards[:5])) == cw.RefreshDialogAction()
-    assert POLICY.decide_dialog(replace(state, inventory_items=("高周波电锯",) * 3)) == cw.SelectDialogIndicesAction((5,))
+    assert POLICY.decide_dialog(replace(state, inventory_items=("高周波电锯",) * 3)) == cw.SelectDialogIndicesAction((2,))
     assert POLICY.decide_dialog(replace(state, stage="1-4")) == cw.SelectDialogIndicesAction((5,))
     snow = cw.DialogCard(7, "雪衣")
     assert POLICY.decide_dialog(replace(state, cards=(*cards, snow))) == cw.SelectDialogIndicesAction((7,))
@@ -2604,7 +2636,7 @@ def test_simple_equipment_rewards_use_acquisition_counts_and_global_ties(title, 
     policy = herta.HertaAutonomousStrategy()
     policy.record_equipment_reward(Counter(dict(acquired)).elements())
     state = dialog(title, *cards, stage=stage)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((6,))
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
     state = replace(state, worn_gear=(((1, 2), ("永动机",)),))
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
     assert policy.decide_dialog(replace(state, cards=cards[2:])) == cw.SelectDialogIndicesAction((5,))
@@ -5431,7 +5463,7 @@ def test_emblem_material_priority_follows_available_diamonds(title):
                   for i, n in enumerate(items))
     stock = ("高周波电锯",) * 3 + (cw.BLUE_DIAMOND, cw.BLUE_DIAMOND, cw.RED_DIAMOND, "折叠小刀")
     state = dialog(title, *cards, inventory_items=stock)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
     stock += ("永动机",)
     assert policy.decide_dialog(replace(state, inventory_items=stock)) == cw.SelectDialogIndicesAction((1,))
     assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀",))) == cw.SelectDialogIndicesAction((0,))
