@@ -1674,7 +1674,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         wanted = board.used + int(source.zone == "bench") - int(destination.zone == "bench")
         portrait = frame.slot_mark(source.point)
         withdraw_core = (action is not None and action.allow_core_withdrawal and core and sends_to_bench
-                         and source.unit.equipment == 0 and not source.unit.has_halo)
+                         and source.unit.equipment is not None and not source.unit.has_halo)
         if sends_to_bench and (core or (board.lineup and upgrade is not None)) and not (replacing_same_name or withdraw_core):
             raise CurrencyWarsActionUnready("移出角色前未核对高星同名替换计划")
         upgrade_portrait = frame.slot_mark(upgrade.point) if upgrade else None
@@ -1717,8 +1717,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     self.autonomous_strategy is not None and source.unit.has_halo)
                 if sends_to_bench and not replacing_same_name and source_has_halo:
                     return not_ready("来源卡位持有主角光环")
-            if withdraw_core and f.card_equipment(source) != 0:
-                return not_ready("核心撤回前未确认装备栏为空")
+            if withdraw_core and f.card_equipment(source) != source.unit.equipment:
+                return not_ready("核心撤回前装备数量与读盘不一致")
             if replacement:
                 if (f.card_equipment(source) != 0 or not f.slot_occupied(replacement.point)
                         or replacement.point in f.locked_bench_slots

@@ -668,9 +668,9 @@ def test_opening_fleet_and_express_only_score_two_and_keep_searching():
     assert not policy.opening_search_done
 
 
-@pytest.mark.parametrize("protection", ("equipment", "halo", "position", "bench"))
+@pytest.mark.parametrize("protection", ("unknown_gear", "halo", "position", "bench"))
 def test_opening_does_not_lock_for_owned_cards_that_cannot_be_deployed(protection):
-    front = slot("front", 0, "大黑塔", front=True, back=False, equipment=int(protection == "equipment"),
+    front = slot("front", 0, "大黑塔", front=True, back=False, equipment=None if protection == "unknown_gear" else 1,
                  halo=protection == "halo")
     rear = (slot("back", 0, "桂乃芬", front=True, back=True), slot("back", 1, "海瑟音", front=False, back=True))
     reserve = slot("bench", 0, "娜塔莎", front=False, back=protection != "position")
@@ -4361,10 +4361,13 @@ def test_driver_restores_held_move_if_second_drag_fails(monkeypatch):
     assert task.events == ["move", "move"]
 
 
-@pytest.mark.parametrize("starter", ("大黑塔", "花火"))
-def test_driver_can_withdraw_a_starter_to_complete_dot_without_removing_the_frontline(starter, monkeypatch):
+@pytest.mark.parametrize("starter, item", (("大黑塔", None), ("花火", None), ("大黑塔", "连击星徽"), ("花火", "蓄能帆")))
+def test_driver_can_withdraw_a_starter_to_complete_dot_without_removing_the_frontline(starter, item, monkeypatch):
     task = SimCurrencyWars("normal")
-    core = slot("front", 0, starter, front=True, back=False)
+    core = slot("front", 0, starter, front=True, back=False, equipment=int(bool(item)))
+    if item:
+        task._remember_autonomous_worn(core, (item,))
+        task.loadouts[starter] = [item]
     guinaifen = slot("front", 1, "桂乃芬", front=True, back=False)
     hysilens = slot("back", 0, "海瑟音", front=False, back=True)
     natasha = slot("bench", 0, "娜塔莎", front=True, back=False)
@@ -4380,6 +4383,40 @@ def test_driver_can_withdraw_a_starter_to_complete_dot_without_removing_the_fron
     assert herta._owned(task.board, starter)[0].zone == "bench"
     assert task.board.front_count == 2 and task.events == ["move", "move", "advance"]
     assert task.autonomous_strategy.opening_search_done
+    if item:
+        assert task.autonomous_worn_gear[slot("bench", 1).point, starter, 1] == (item,)
+
+
+def test_transition_equipped_swap_restores_badge_on_failed_second_drag(monkeypatch):
+    task = SimCurrencyWars("normal")
+    wearer = slot("front", 0, "桂乃芬", front=True, back=True, equipment=1)
+    incoming = slot("bench", 0, "镜流", front=True, back=False)
+    task.board = before = board(wearer, slot("front", 1, "景元", front=True, back=True),
+                                slot("back", 0, "白露", front=False, back=True), incoming,
+                                slot("bench", 1), stage="1-6", level=5, capacity=3)
+    task._remember_autonomous_worn(wearer, ("追击星徽",))
+    policy = task.autonomous_strategy
+    assert shop(before, policy=policy) == cw.CloseShopAction()
+    first = policy.decide_prep(prep(before))
+    assert first.source == wearer and first.hold_step and first.target.zone == "bench"
+    frame = task._execute_autonomous_prep(task.screen(cw.Page.BOARD), before, first)
+    second = policy.decide_prep(prep(task.board, pending_moves=task.deployment_moves))
+    assert second.source == incoming
+    move = task._move
+
+    def reject_incoming(frame, b, source, target, **kwargs):
+        if source == incoming:
+            raise CurrencyWarsActionUnready("第二步拖动未生效")
+        assert kwargs["restore"]
+        return move(frame, b, source, target, **kwargs)
+
+    monkeypatch.setattr(task, "_move", reject_incoming)
+    monkeypatch.setattr(task, "_recover_preparation", lambda *args, **kwargs: task.frame)
+    task._execute_autonomous_prep(frame, task.board, second)
+    assert task.board == before
+    assert task.autonomous_worn_gear[wearer.point, "桂乃芬", 1] == ("追击星徽",)
+    assert not task.held_deployment and not task.deployment_moves
+    assert not policy.opening_search_done
 
 
 @pytest.mark.parametrize("parking_zone", ("front", "bench"))

@@ -542,7 +542,8 @@ def _opening_threshold(board: Board) -> int | None:
 
 
 def _transition_fixed(slot: Slot) -> bool:
-    return slot.blocked or slot.unit is None or slot.unit.equipment != 0 or slot.unit.has_halo or _name(slot.unit.name) in SPECIAL
+    return (slot.blocked or slot.unit is None or slot.unit.equipment is None
+            or slot.unit.has_halo or _name(slot.unit.name) in SPECIAL)
 
 
 def _transition_move_allowed(board: Board, source: Slot, target: Slot, *, fallback=False) -> bool:
@@ -1302,9 +1303,8 @@ def _role_reserve_can_deploy(board: Board, slot: Slot, formed: bool, sale: Slot,
     in_transition = _opening_transition(board, formed)
     if in_transition and _name(slot.unit.name) not in TRANSITION_DEPLOYABLE:
         return False
-    replaceable = tuple(s for s in _identified(board.field) if s.unit.equipment == 0 and not s.unit.has_halo
-                        and _name(s.unit.name) not in SPECIAL
-                        and (in_transition or _name(s.unit.name) not in _star_targets(board)))
+    replaceable = tuple(s for s in _identified(board.field) if not _transition_fixed(s)
+                        and (in_transition or s.unit.equipment == 0 and _name(s.unit.name) not in _star_targets(board)))
     for target in board.slots:
         if (target.zone == "bench" or target.blocked or not _can_use_zone(slot.unit, target.zone)
                 or (slot.point, target.point) in failed_moves):
