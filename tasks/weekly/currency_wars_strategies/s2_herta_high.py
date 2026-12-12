@@ -14,7 +14,7 @@ from tasks.weekly.currency_wars_strategies._workflow import (
     AUTONOMOUS_DIALOGS, CurrencyWarsPageBlocked, SlotIdentity, StrategyRunner, log,
 )
 from tasks.weekly.currency_wars_driver import (
-    BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, DREAM_EMBLEM, FLEET_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP,
+    BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, FLEET_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP,
     NON_CHARACTERS, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
     RED_DIAMOND, S2_EMBLEM_RECIPES, S2_EMPLOYEE_ALIASES, S2_RECIPES, SPECIAL,
     AdvanceBoardAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
@@ -1481,7 +1481,8 @@ def _field_replacement_sale(board: Board, formed: bool, blocked: frozenset[Point
 
 # 同一散件的顺位由各自的合成链决定。全局顺位用于挑选现成装备及可同时合成的配方。
 CORE_GEAR = ("高周波电锯", "碎星斩舰刀")
-CORE_EMBLEMS = (COMBO_EMBLEM, FLEET_EMBLEM, DREAM_EMBLEM)
+CORE_EMBLEMS = (COMBO_EMBLEM, FLEET_EMBLEM)
+SECOND_PLANE_RECRUITS = ("千冶·刃", "昔涟", "寒鸦", "风堇", "缇宝")
 TRANSITION_EMBLEMS = {"仙舟星徽", "持续伤害星徽", "奇兽花园星徽", "开拓银轨星徽"}
 EMBLEM_INGREDIENTS = {result: parts for parts, result in S2_EMBLEM_RECIPES.items()}
 CORE_REWARD_ORDER = ("碎星斩舰刀", "高周波电锯")
@@ -1648,6 +1649,11 @@ def _inherit_disassembly(slot: Slot, successor: str, state: PrepSnapshot, worn: 
     return None
 
 
+def _core_output_count(worn: tuple[str, ...]) -> int:
+    # 未核实的格位仍保留，已确认的普通星徽不抵扣输出装缺口。
+    return sum(item in CORE_GEAR or item == "" for item in worn) + len(set(worn).intersection(CORE_EMBLEMS))
+
+
 def _usable_core_stock(worn: tuple[str, ...], stock: Counter[str]) -> int:
     return sum(stock[item] for item in CORE_GEAR) + sum(
         stock[item] > 0 and item not in worn for item in CORE_EMBLEMS
@@ -1669,7 +1675,7 @@ def _gear_missing(loadouts: dict[str, tuple[str, ...]], stock: Counter, *,
         if include_full and REQUIRED_GEAR.get(name) == item and item not in worn:
             need = 1
         if name == CORE:
-            if need > core_stock:
+            if 3 - _core_output_count(worn) > core_stock:
                 missing.add((name, item))
             continue
         covered = min(need, unused[item])
@@ -1954,8 +1960,7 @@ def _reward_loadouts(state: DialogSnapshot) -> dict[str, tuple[str, ...]]:
 
 
 def _core_supply_needs(loadouts: dict[str, tuple[str, ...]], stock: Counter[str]) -> tuple[int, int, int]:
-    core_items = (*CORE_GEAR, *CORE_EMBLEMS)
-    core_worn = sum(item in core_items or item == "" for item in loadouts.get(CORE, ()))
+    core_worn = _core_output_count(loadouts.get(CORE, ()))
     core_room = max(0, 3 - core_worn - _usable_core_stock(loadouts.get(CORE, ()), stock))
     reserved_knives = sum(bool(stock[parts[0]]) for item, parts in EMBLEM_INGREDIENTS.items()
                           if not stock[item] and item not in loadouts.get(CORE, ()))
@@ -1994,11 +1999,16 @@ def _supply_gear_order(loadouts: dict[str, tuple[str, ...]], stock: Counter[str]
     return tuple(dict.fromkeys(priority))
 
 
+def _needs_perpetual(stock: Counter[str], state: DialogSnapshot) -> bool:
+    return not stock["永动机"] and not _equipment_totals((), state.worn_gear)["永动机"]
+
+
 def _early_equipment_order(loadouts: dict[str, tuple[str, ...]], stock: Counter[str],
-                           acquired: Counter[str]) -> tuple[str, ...]:
+                           acquired: Counter[str], needs_perpetual: bool) -> tuple[str, ...]:
     core_room, saws, blades = _core_supply_needs(loadouts, stock)
-    priority = list(CORE_GEAR) if core_room > 0 else []
+    priority = ["光能电池"] if needs_perpetual else []
     if core_room > saws + blades:
+        priority.extend(CORE_GEAR)
         priority.append("折叠小刀")
         if stock["幸运星"] < core_room - blades:
             priority.append("幸运星")
@@ -3330,34 +3340,47 @@ class HertaAutonomousStrategy:
             acquired = self._acquired_counts(state.inventory_items, state.worn_gear)
             acquired.update(basic_equipment_counts(supplied_items))
             trace.info.append(_acquired_text(acquired))
-            late_plane = state.stage.startswith("3-") or bool(state.board and (state.board.level or 0) >= 8)
+            third_plane = state.stage.startswith("3-")
+            prefer_snow = third_plane or bool(state.board and (state.board.level or 0) >= 8)
+            owned_names = _names(dialog_board.slots) if dialog_board else set()
+            owned_names.update(_name(c.title) for c in observed)
             loadouts = _reward_loadouts(state)
             stock = _equipment_totals((*state.inventory_items, *supplied_items), ())
 
             if state.refresh_available and not observed and not state.attempted_indices:
-                if state.stage.startswith("3-"):
+                if third_plane:
                     if all(_name(c.title) != "雪衣" for c in eligible):
                         return trace.choose(RefreshDialogAction(), "刷新补给", "三位面候选没有雪衣")
                 else:
                     core_room, saws, blades = _core_supply_needs(loadouts, stock)
-                    priorities = (*CORE_GEAR, "折叠小刀", "幸运星") if core_room > saws + blades else ("光能电池",)
+                    priorities = ("光能电池",)
+                    if not _needs_perpetual(stock, state) and core_room > saws + blades:
+                        priorities = (*CORE_GEAR, "折叠小刀", "幸运星")
                     if all(item not in priorities for c in eligible for item in c.supply_item.split("、")):
                         return trace.choose(RefreshDialogAction(), "刷新补给", f"候选没有 {_items(priorities)}")
 
-            def equipment_order() -> tuple[str, ...]:
-                if late_plane:
-                    return _supply_gear_order(loadouts, stock)
-                return _early_equipment_order(loadouts, stock, acquired)
+            def supply_priorities() -> tuple[tuple[str, ...], bool, tuple[str, ...]]:
+                if third_plane:
+                    return _supply_gear_order(loadouts, stock), False, ()
+                needs_perpetual = _needs_perpetual(stock, state)
+                gear = _early_equipment_order(loadouts, stock, acquired, needs_perpetual)
+                room, saws, blades = _core_supply_needs(loadouts, stock)
+                recruits = ()
+                if state.stage.startswith("2-") and dialog_board and room <= saws + blades:
+                    recruits = tuple(n for n in SECOND_PLANE_RECRUITS if n not in owned_names and n not in excluded
+                                     and not (n == "缇宝" and COMBO_EMBLEM in loadouts.get(CORE, ())))
+                return gear, needs_perpetual, recruits
 
-            gear_order = equipment_order()
-            trace.debug.append(f"按穿戴与库存计算的补给物资顺位={_items(gear_order)}")
+            gear_order, battery_first, recruits = supply_priorities()
+            trace.debug.append(f"补给物资顺位={_items(gear_order)}，优先电池={battery_first}，缺少四费={_items(recruits)}")
 
             def supply_rank(card: DialogCard) -> tuple:
                 name = _name(card.title)
                 needed = name in (_star_targets(dialog_board) if dialog_board is not None else STAR_TARGETS)
                 needed = needed and (dialog_board is None or _needs_upgrade(dialog_board, name))
                 items = card.supply_item.split("、")
-                return (not (late_plane and name == "雪衣"), min(_index(gear_order, item) for item in items),
+                return (not (prefer_snow and name == "雪衣"), not (battery_first and "光能电池" in items),
+                        _index(recruits, name), min(_index(gear_order, item) for item in items),
                         not needed, _index(order, name), min(_index(SUPPLY_ITEMS, item) for item in items),
                         not card.supply_front, card.index)
 
@@ -3370,11 +3393,12 @@ class HertaAutonomousStrategy:
                     chosen = min(eligible, key=supply_rank)
                     ranked.append(chosen)
                     eligible.remove(chosen)
+                    owned_names.add(_name(chosen.title))
                     if chosen.supply_item:
                         items = chosen.supply_item.split("、")
                         acquired.update(basic_equipment_counts(items))
                         stock.update(map(base_equipment_name, items))
-                        gear_order = equipment_order()
+                    gear_order, battery_first, recruits = supply_priorities()
             others = [c for c in cards if c not in ranked and not c.selected and _name(c.title) not in excluded]
             trace.debug.extend(f"{_dialog_card_text(c)}，兜底靠中距离={abs(c.index - 960)}" for c in others)
             trace.debug.extend(f"{_dialog_card_text(c)}，排除：SPECIAL拦截" for c in cards if _name(c.title) in SPECIAL)
@@ -3431,11 +3455,12 @@ class HertaAutonomousStrategy:
                 return click(state.fallback_point, "详情上方的奖励", "未读到奖励标题，按详情按钮位置兜底")
             if title in SIMPLE_ITEM_CHOICES:
                 stock = _equipment_totals(state.inventory_items, ())
-                gear_order = _early_equipment_order(_reward_loadouts(state), stock, acquired)
+                gear_order = _early_equipment_order(_reward_loadouts(state), stock, acquired,
+                                                    _needs_perpetual(stock, state))
                 return select((c for c in cards if not c.selected),
                               lambda c: (_index(gear_order, base_equipment_name(c.title)),
                                          _index(BOX_EQUIPMENT_ORDER, base_equipment_name(c.title)), c.index),
-                              "按主核缺口、光能电池及本局简易装备获取数选择奖励")
+                              "按永动机电池需求、主核缺口及本局简易装备获取数选择奖励")
             return select(cards, lambda c: (_index(order, _name(c.title)),
                                            _index(BOX_EQUIPMENT_ORDER, base_equipment_name(c.title)), c.index),
                           "按阵容角色和装备优先级选择奖励")

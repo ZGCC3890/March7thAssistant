@@ -2503,13 +2503,16 @@ def test_supply_keeps_equipment_priority_for_multiple_picks_and_dragon_cleanse_u
 
 
 @pytest.mark.parametrize("stage", ["1-4", "2-2"])
-def test_early_supply_prefers_knife_then_star_then_battery(stage):
+def test_early_supply_prioritizes_battery_until_perpetual(stage):
     cards = (
         cw.DialogCard(450, "白露", supply_item="光能电池"),
         cw.DialogCard(950, "知更鸟", supply_item="幸运星"),
         cw.DialogCard(1550, "昔涟", supply_item="折叠小刀"),
     )
     supply = dialog("补给阶段", *cards, stage=stage, refresh_available=True)
+    assert POLICY.decide_dialog(supply) == cw.SelectDialogIndicesAction((450,))
+    assert POLICY.decide_dialog(replace(supply, inventory_items=("光能电池",) * 2)) == cw.SelectDialogIndicesAction((450,))
+    supply = replace(supply, inventory_items=("永动机",))
     assert POLICY.decide_dialog(supply) == cw.SelectDialogIndicesAction((1550,))
     assert POLICY.decide_dialog(replace(supply, cards=cards[:2])) == cw.SelectDialogIndicesAction((950,))
     battery_only = replace(supply, cards=cards[:1])
@@ -2524,11 +2527,15 @@ def test_early_supply_prefers_knife_then_star_then_battery(stage):
 @pytest.mark.parametrize("stage", ("1-4", "2-2"))
 @pytest.mark.parametrize(("stock", "item", "should_refresh"), (
     ((), "轮滑鞋", True),
-    ((), "折叠小刀", False),
-    ((), "幸运星", False),
-    ((), "高周波电锯", False),
-    ((), "碎星斩舰刀", False),
-    ((), "轮滑鞋、折叠小刀", False),
+    ((), "高周波电锯、光能电池", False),
+    ((), "折叠小刀、幸运星", True),
+    ((), "高周波电锯", True),
+    (("永动机",), "折叠小刀", False),
+    (("永动机",), "幸运星", False),
+    (("永动机",), "高周波电锯", False),
+    (("永动机",), "碎星斩舰刀", False),
+    (("永动机",), "轮滑鞋、折叠小刀", False),
+    (("永动机",) + ("高周波电锯",) * 3, "幸运星", True),
     (("高周波电锯",) * 3, "折叠小刀", True),
     (("折叠小刀",) * 6, "幸运星", True),
     (("折叠小刀",) * 6, "光能电池", False),
@@ -2539,6 +2546,40 @@ def test_early_supply_refresh_checks_core_stock_and_priority_items(stage, stock,
     picks = cw.SelectDialogIndicesAction((605,))
     assert POLICY.decide_dialog(state) == (cw.RefreshDialogAction() if should_refresh else picks)
     assert POLICY.decide_dialog(replace(state, refresh_available=False)) == picks
+
+
+def test_second_plane_supply_recruits_missing_four_costs_before_regular_battery():
+    names = ("缇宝", "风堇", "寒鸦", "昔涟", "千冶·刃")
+    cards = tuple(cw.DialogCard(i, n) for i, n in enumerate(names)) + (
+        cw.DialogCard(5, "白露", supply_item="轮滑鞋、光能电池"), cw.DialogCard(6, "千冶·刃"))
+    state = dialog("补给阶段", *cards, board=board(), inventory_items=("高周波电锯",) * 3 + ("永动机",),
+                   selection_count=6, refresh_available=True)
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((4, 3, 2, 1, 0, 5))
+    owned = board(slot("bench", 0, "千冶·刃", front=False, back=True),
+                  slot("front", 0, "昔涟", front=True, back=False))
+    state = replace(state, selection_count=1, board=owned)
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    assert POLICY.decide_dialog(replace(state, cards=cards[:5])) == cw.RefreshDialogAction()
+    assert POLICY.decide_dialog(replace(state, inventory_items=("高周波电锯",) * 3)) == cw.SelectDialogIndicesAction((5,))
+    assert POLICY.decide_dialog(replace(state, stage="1-4")) == cw.SelectDialogIndicesAction((5,))
+    snow = cw.DialogCard(7, "雪衣")
+    assert POLICY.decide_dialog(replace(state, cards=(*cards, snow))) == cw.SelectDialogIndicesAction((7,))
+
+
+def test_second_plane_supply_excludes_tibao_from_recruits_before_level_eight_with_combo():
+    core = slot("front", 0, "大黑塔", front=True, back=False, equipment=3)
+    state = dialog("补给阶段", cw.DialogCard(0, "缇宝"), cw.DialogCard(1, "白露", supply_item="光能电池"),
+                   board=board(core, level=7), inventory_items=("永动机",),
+                   worn_gear=((core.point, (cw.COMBO_EMBLEM, *herta.CORE_GEAR)),))
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+
+
+def test_second_plane_supply_rechecks_core_after_first_pick():
+    cards = (cw.DialogCard(0, "白露", supply_item="碎星斩舰刀"),
+             cw.DialogCard(1, "花火", supply_item="光能电池"), cw.DialogCard(2, "昔涟"))
+    state = dialog("补给阶段", *cards, board=board(), inventory_items=("永动机",) + ("高周波电锯",) * 2,
+                   selection_count=2)
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((0, 2))
 
 
 def test_global_basic_reward_order_and_generic_box_product_priority():
@@ -2563,6 +2604,8 @@ def test_simple_equipment_rewards_use_acquisition_counts_and_global_ties(title, 
     policy = herta.HertaAutonomousStrategy()
     policy.record_equipment_reward(Counter(dict(acquired)).elements())
     state = dialog(title, *cards, stage=stage)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((6,))
+    state = replace(state, worn_gear=(((1, 2), ("永动机",)),))
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
     assert policy.decide_dialog(replace(state, cards=cards[2:])) == cw.SelectDialogIndicesAction((5,))
     assert policy.decide_dialog(replace(state, cards=cards[2:], inventory_items=("幸运星",) * 3)) == (
@@ -2676,7 +2719,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     quota_point = (1420, 984)
     image = Image.new("RGB", (1, 1))
     original = ("轮滑鞋", "和平手枪", "生命之花", "量产型装甲", "以太钻头")
-    fresh = original[:1] + ("折叠小刀",) + original[2:]
+    fresh = original[:1] + ("光能电池",) + original[2:]
     selected = {layout[0]} if scenario == "selected" else set()
     if scenario in ("selected", "selection-count"):
         count = (1, 2)
@@ -5347,12 +5390,20 @@ def test_core_emblems_outrank_both_standard_output_items_even_in_fast_mode(item)
     assert action == cw.DisassembleAction(full)
 
 
-def test_emblem_book_prefers_combo_then_fleet_then_dream_and_skips_other_badges():
-    cards = tuple(cw.DialogCard(i, title) for i, title in enumerate(("群攻星徽", *reversed(herta.CORE_EMBLEMS))))
+def test_dream_emblem_is_an_ordinary_badge():
+    assert herta.CORE_EMBLEMS == (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM)
+    assert herta._core_supply_needs({"大黑塔": (cw.DREAM_EMBLEM,)}, Counter([cw.DREAM_EMBLEM])) == (3, 0, 0)
+    state = equip_state((cw.DREAM_EMBLEM,), ("花火", ()), ("大黑塔", ()))
+    assert POLICY.decide_inventory_equip(state) == cw.EquipInventoryItemAction(
+        herta._owned(state.board, "花火")[0], cw.DREAM_EMBLEM)
+
+
+def test_emblem_book_prefers_combo_then_fleet_and_skips_other_badges():
+    cards = tuple(cw.DialogCard(i, title) for i, title in enumerate(("群攻星徽", cw.DREAM_EMBLEM, *reversed(herta.CORE_EMBLEMS))))
     state = dialog("星徽秘典", *cards, can_skip=True)
-    for stock, index in ((cards, 3), (cards[:3], 2), (cards[:2], 1)):
+    for stock, index in ((cards, 3), (cards[:3], 2)):
         assert POLICY.decide_dialog(replace(state, cards=stock)) == cw.SelectDialogIndicesAction((index,))
-    assert POLICY.decide_dialog(replace(state, cards=cards[:1])) == cw.SkipDialogAction()
+    assert POLICY.decide_dialog(replace(state, cards=cards[:2])) == cw.SkipDialogAction()
     assert POLICY.decide_dialog(replace(state, cards=cards[:1], can_skip=False)) == cw.SelectDialogIndicesAction((0,))
 
 
@@ -5885,10 +5936,10 @@ def test_spare_emblems_do_not_fill_core_slots_or_repeat_book():
     assert ("大黑塔", "高周波电锯") in herta._gear_missing(loadouts, stock)
     assert herta._core_supply_needs({}, stock) == (2, 0, 0)
     assert herta._core_supply_needs(loadouts, Counter({"碎星斩舰刀": 2})) == (0, 0, 0)
-    cards = tuple(cw.DialogCard(i, item) for i, item in enumerate((*herta.CORE_EMBLEMS, "追击星徽")))
+    cards = tuple(cw.DialogCard(i, item) for i, item in enumerate((*herta.CORE_EMBLEMS, cw.DREAM_EMBLEM, "追击星徽")))
     state = dialog("星徽秘典", *cards, worn_gear=(((1, 2), (cw.COMBO_EMBLEM,)),),
                    inventory_items=(cw.FLEET_EMBLEM,), can_skip=True)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    assert policy.decide_dialog(state) == cw.SkipDialogAction()
     full = replace(state, inventory_items=(cw.FLEET_EMBLEM, cw.DREAM_EMBLEM))
     assert policy.decide_dialog(full) == cw.SkipDialogAction()
     assert policy.decide_dialog(replace(full, can_skip=False)) == cw.SelectDialogIndicesAction((3,))
