@@ -2732,20 +2732,27 @@ class Frame:
         cache[key] = found
         return found
 
-    def _detailed_supply_card_text(self, x: int, names: list[str]) -> tuple[list[str], list[str]]:
+    def _detailed_supply_card_text(self, x: int, names: list[str]) -> tuple[list[str], list[str], bool]:
         labels = self.texts((x - 150, 380, x + 150, 843))
         known_names = list(dict.fromkeys(label.text for label in labels if label.text in S2_SUPPLY_COSTS))
         names = known_names or names
         equipment = []
+        rows = []
         for label in sorted(labels, key=lambda item: (item.point[1], item.point[0])):
             if label.text in OBSERVED_ITEMS:
                 equipment.append(label.text)
+                rows.append(label.point[1])
             elif label.point[1] >= 595:
                 equipment.extend(EQUIPMENT_TEXT.findall(label.text))
+        # 只有单装备居中或双装备上下两行均完整命中时才省去图标匹配。
+        complete = (len(rows) == len(equipment) and (
+            len(rows) == 1 and 674 <= rows[0] < 724
+            or len(rows) == 2 and 621 <= rows[0] < 674 and 724 <= rows[1] < 776
+        ))
         if not equipment:
             equipment = [label.text for label in self.texts((x - 137, 674, x + 137, 724))
                          if re.fullmatch(EMPLOYEE_NAME, label.text) and label.text not in names]
-        return names, equipment
+        return names, equipment, complete
 
     def supply_cards(self, centers=None, *, detailed=False, equipment_icons=()) -> tuple[tuple[Label, str, bool], ...]:
         """详细扫描允许空角色名，仍返回有装备证据的卡位。"""
@@ -2755,16 +2762,18 @@ class Frame:
             shift = 51 if detailed and any(abs(px - x) <= 65 for px in self._double_supply_equipment_x) else 0
             names = [label.text for label in self.texts((x - 129, 545 - shift, x + 129, 586 - shift))
                      if re.fullmatch(EMPLOYEE_NAME, label.text)]
+            complete = False
             if detailed:
-                names, equipment = self._detailed_supply_card_text(x, names)
+                names, equipment, complete = self._detailed_supply_card_text(x, names)
             else:
                 equipment = [label.text for label in self.texts((x - 137, 674, x + 137, 724))
                              if re.fullmatch(EMPLOYEE_NAME, label.text)]
                 if len(names) != 1 or len(equipment) > 1:
                     continue
-            for item in equipment_icons:
-                if item not in equipment and self._supply_equipment_icon(x, item):
-                    equipment.append(item)
+            if not complete:
+                for item in equipment_icons:
+                    if item not in equipment and self._supply_equipment_icon(x, item):
+                        equipment.append(item)
             name = names[0] if len(names) == 1 else ""
             if not name and not equipment:
                 continue

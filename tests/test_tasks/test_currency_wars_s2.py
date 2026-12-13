@@ -6851,6 +6851,24 @@ def test_double_supply_reads_shifted_names_and_roles_without_cost_table_match(ce
     ]
 
 
+@pytest.mark.parametrize(("equipment", "expected", "scan"), (
+    ((("生命之花", 698),), "生命之花", False),
+    ((("生命之花", 646), ("以太钻头", 750)), "生命之花、以太钻头", False),
+    ((("生命之花", 646),), "生命之花、轮滑鞋", True),
+    ((("生命之花", 750),), "生命之花、轮滑鞋", True),
+    ((("装备生命之花", 646),), "生命之花、轮滑鞋", True),
+    ((), "轮滑鞋", True),
+))
+def test_supply_checks_icons_only_for_incomplete_equipment(monkeypatch, equipment, expected, scan):
+    x = ui.SUPPLY_CENTERS[0]
+    frame = ui.Frame(CANVAS, labels(("白露", x, 566), *((name, x, y) for name, y in equipment)))
+    checks = []
+    monkeypatch.setattr(frame, "_supply_equipment_icon", lambda x, name: checks.append((x, name)) or True)
+    cards = frame.supply_cards((x,), detailed=True, equipment_icons=("轮滑鞋",))
+    assert cards[0][1] == expected
+    assert checks == ([(x, "轮滑鞋")] if scan else [])
+
+
 @pytest.mark.parametrize("text", ("免费刷新", "刷新", "刷新补给", "剩余次数：1", "刷新次数9次", "剩余刷新次数1次"))
 def test_supply_refresh_button_accepts_legacy_labels(text):
     control = ui.Label(text, (1420, 984))

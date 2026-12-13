@@ -2740,7 +2740,7 @@ def test_third_plane_supply_picks_snow_then_equipment_that_is_still_needed():
                                       "timeout", "late-equipment", "fifth-read", "late-node",
                                       "selected", "selection-count", "attempted", "no-button",
                                       "target-no-button", "review-timeout", "partial-timeout", "unsafe-timeout",
-                                      "review-expired", "advanced-timeout",
+                                      "review-expired", "advanced-timeout", "slow-receipt", "receipt-expired",
                                       "partial-no-button", "exhausted", "unknown-layout", "unconfirmed-partial"))
 def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monkeypatch, decision_logs, scenario):
     task = CurrencyWars()
@@ -2808,9 +2808,15 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         post_click = [unknown_button]
     if scenario == "unconfirmed-partial":
         post_click = [partial_no_button]
+    if scenario == "slow-receipt":
+        post_click = [spent, partial_no_button, partial_no_button, new_frame, new_frame]
 
     def observe(*, until=None):
-        now[0] += 8.65 if scenario == "no-button" else 1
+        if clicks and scenario in ("slow-receipt", "receipt-expired"):
+            assert until == 61  # 点击前读盘 1 秒，点击后另计 60 秒。
+            now[0] += 10 if scenario == "slow-receipt" else 31
+        else:
+            now[0] += 8.65 if scenario == "no-button" else 1
         reads.append(bool(clicks))
         if not clicks and len(reads) == 3:
             if scenario in ("review-timeout", "partial-timeout", "unsafe-timeout", "advanced-timeout"):
@@ -2872,10 +2878,20 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
                 task._run_autonomous_dialog(task.frame)
         assert not clicks and reads == [False] * (3 if scenario == "unsafe-timeout" else 5)
         return
-    if scenario == "unconfirmed-partial":
+    if scenario in ("unconfirmed-partial", "receipt-expired"):
         with pytest.raises(CurrencyWarsPageBlocked, match="回执未确认"):
             task._run_autonomous_dialog(task.frame)
         assert clicks == [button.point]
+        assert reads.count(True) == (5 if scenario == "unconfirmed-partial" else 2)
+        return
+    if scenario == "slow-receipt":
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert clicks == [button.point, (layout[1], 566)]
+        assert reads == [False] + [True] * 5
+        receipts = [line for line in decision_logs.info if "补给刷新回执" in line]
+        assert len(receipts) == 5
+        assert all(part in receipts[-1] for part in ("5/5", "10.00", "余次=0", "白露/折叠小刀", "稳定=是"))
+        assert "稳定=否" in receipts[2] and "未识别" in receipts[2]
         return
     if scenario == "late-node":
         current = task._run_autonomous_dialog(task.frame)
