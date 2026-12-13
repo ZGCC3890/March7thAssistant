@@ -240,10 +240,12 @@ DREAM_EMBLEM = "梦境交织星徽"
 COMBO_EMBLEM = "连击星徽"
 FLEET_EMBLEM = "仙舟舰队星徽"
 SUMMON_EMBLEM = "召唤星徽"
+FOLLOW_UP_EMBLEM = "追击星徽"
 S2_EMBLEM_RECIPES = {
     (BLUE_DIAMOND, "折叠小刀"): COMBO_EMBLEM,
     (RED_DIAMOND, "折叠小刀"): FLEET_EMBLEM,
     (BLUE_DIAMOND, "生命之花"): SUMMON_EMBLEM,
+    (BLUE_DIAMOND, "轮滑鞋"): FOLLOW_UP_EMBLEM,
 }
 
 
@@ -320,12 +322,13 @@ _BASIC_PARTS = {product: parts for parts, product in S2_RECIPES.items()}
 
 
 def base_equipment_name(item: str) -> str:
-    return item.removesuffix("·特权")
+    name = item.removesuffix("·特权")
+    return "星航履" if name == "电光履" else name
 
 
-def basic_equipment_counts(items: Iterable[str]) -> Counter[str]:
+def basic_equipment_counts(items: Iterable[str | None]) -> Counter[str]:
     """将简易装备与 S2 成品换算为简易装备件数。"""
-    return Counter(part for item in items
+    return Counter(part for item in items if item
                    for part in ((item,) if item in BASIC else _BASIC_PARTS.get(base_equipment_name(item), ())))
 
 
@@ -429,6 +432,7 @@ class PrepSnapshot:
     equip_sync_needed: bool = False
     unavailable_equip_actions: frozenset[tuple[str, ...]] = frozenset()
     consumables: tuple[Consumable, ...] = ()
+    acquired_basic_counts: tuple[tuple[str, int], ...] = ()
 
     @property
     def stage(self) -> str:
@@ -469,6 +473,7 @@ class InventoryEquipSnapshot:
     unavailable_actions: frozenset[tuple[str, ...]] = frozenset()
     reforge_charges: int = 0
     mode_confirmed: bool = True
+    acquired_basic_counts: tuple[tuple[str, int], ...] = ()
 
     @property
     def stage(self) -> str:
@@ -512,6 +517,8 @@ class DialogSnapshot:
     consumable_item: str | None = None
     consumable_target: str | None = None
     refreshable_groups: tuple[tuple[int, ...], ...] = ()
+    supply_refresh_free: bool = False
+    acquired_basic_counts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

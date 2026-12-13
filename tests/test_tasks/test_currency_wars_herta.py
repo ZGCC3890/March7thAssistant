@@ -64,8 +64,8 @@ def opening_team(*, hp=95, stage="1-2", mode="normal", level=6, capacity=6):
         slot("front", 1, "花火", front=True, back=True),
         slot("front", 2, "星期日", front=True, back=True),
         slot("front", 3, "刻律德菈", front=False, back=True),
-        slot("back", 0, "白露", front=False, back=True),
-        slot("back", 1, "瓦尔特", front=True, back=True),
+        slot("back", 0, "瓦尔特", front=True, back=True),
+        slot("back", 1, "白露", front=False, back=True),
         *(slot("back", i) for i in range(2, 5)),
         *(slot("bench", i) for i in range(4)),
         stage=stage, hp=hp, level=level, capacity=capacity, final_node="3-5" if mode == "overclock" else "3-7",
@@ -73,22 +73,21 @@ def opening_team(*, hp=95, stage="1-2", mode="normal", level=6, capacity=6):
 
 
 def eight_targets(*, missing="", **kwargs):
-    names = ("大黑塔", "花火", "昔涟", "缇宝", "刻律德菈", "风堇", "寒鸦", "千冶·刃")
+    names = ("大黑塔", "花火", "知更鸟", "星期日", "刻律德菈", "白露", "寒鸦", "千冶·刃")
     bench = tuple(slot("bench", i, name, front=True, back=True) for i, name in enumerate(names) if name != missing)
     return board(*bench, slot("bench", len(names)), slot("bench", len(names) + 1), **kwargs)
 
 
 def finalized_board(*, snow=False, level=8, tibao_equipment=0, **kwargs):
-    front = ("大黑塔", "花火", "雪衣" if snow else "缇宝", "昔涟")
-    back = ("刻律德菈", "千冶·刃", "风堇", "寒鸦")
+    front = ("大黑塔", "花火", ("雪衣" if snow else "缇宝") if level >= 9 else "刻律德菈", "知更鸟")
+    back = ("白露", "寒鸦", "千冶·刃", "星期日") if level == 8 else (
+        "刻律德菈", "白露", "寒鸦", "千冶·刃", *(("缇宝",) if level == 10 else ()), "星期日")
     return board(
-        *(slot("front", i, name, front=name != "缇宝", back=name == "缇宝",
-               stars=2 if name == "大黑塔" else 1,
-               equipment=tibao_equipment if name == "缇宝" else 0)
+        *(slot("front", i, name, front=name not in {"缇宝", "刻律德菈"}, back=name in {"缇宝", "刻律德菈"},
+               stars=2 if name == "大黑塔" else 1, equipment=tibao_equipment if name == "缇宝" else 0)
           for i, name in enumerate(front)),
-        *(slot("back", i, name, front=False, back=True) for i, name in enumerate(back)),
-        slot("back", 4, "缇宝", front=False, back=True, equipment=tibao_equipment)
-        if level == 9 and snow else slot("back", 4),
+        *(slot("back", i, name, front=name == "星期日", back=True) for i, name in enumerate(back)),
+        *(slot("back", i) for i in range(len(back), 6)),
         slot("bench", 0), slot("bench", 1),
         level=level, capacity=level, **kwargs,
     )
@@ -122,13 +121,13 @@ def test_herta_strategy_keeps_pure_driver_boundary():
 
 
 @pytest.mark.parametrize("stage,mode", [("1-9", "normal"), ("1-6", "overclock")])
-@pytest.mark.parametrize("support", ["知更鸟", "昔涟"])
+@pytest.mark.parametrize("support", ["知更鸟", "雪衣"])
 def test_first_boss_keeps_six_and_protects_the_preferred_support(stage, mode, support):
     current = opening_team(stage=stage, mode=mode)
     reserve = slot("bench", 0, support, front=True, back=False)
     current = replace(current, slots=tuple(reserve if s.point == reserve.point else s for s in current.slots))
     built, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), current, mode=mode)
-    assert herta._boss_team_ready(built)
+    assert not herta._boss_missing(built)
     assert rows(built) == ({"大黑塔", "花火", "星期日", "刻律德菈"}, {"白露", "瓦尔特"})
     assert herta._owned(built, support) == (reserve,)
     assert shop(built) == cw.CloseShopAction()
@@ -366,7 +365,7 @@ def deploy_to_stability(policy, b, *, mode="normal"):
 @pytest.mark.parametrize("stage,final_node", (("1-3", "3-7"), ("1-8", "3-7"), ("1-5", "3-5")))
 @pytest.mark.parametrize("name,cost,front,back", [
     ("大黑塔", 2, True, False), ("花火", 2, True, False), ("刻律德菈", 1, False, True),
-    ("昔涟", 4, True, False), ("缇宝", 4, False, True), ("千冶·刃", 4, False, True),
+    ("缇宝", 4, False, True), ("千冶·刃", 4, False, True),
     ("知更鸟", 2, True, False),
 ])
 def test_transition_buys_non_transition_final_and_substitute_cards_without_deploying(stage, final_node, name, cost, front, back):
@@ -723,7 +722,8 @@ def test_reward_nodes_block_all_refreshes_but_buy_natural_targets(stage, level, 
     assert herta._search_targets(b, formed=False, opening_done=False) == (set(), 0)
     assert herta._search_targets(b, formed=True, opening_done=True) == (set(), 0)
     assert shop(b, price=price, policy=policy) == cw.CloseShopAction()
-    assert "奖励关前只买自然商品，禁止刷新" in trace_text(policy)[0]
+    expected = "当前阶段没有待搜目标" if stage in ("1-1", "1-2") else "限消费节点只买自然商品，禁止刷新"
+    assert expected in trace_text(policy)[0]
     assert policy.decide_prep(prep(b, cached_shop=catalog(b, price=price), experience_cost=None)) == (
         cw.AdvanceBoardAction()
     )
@@ -821,30 +821,32 @@ def test_formation_phase_buys_missing_sustain_and_keeps_existing_aoe():
     b = replace(b, used=3, slots=(*b.slots, slot("back", 0, "翡翠", front=False, back=True),
                                   slot("back", 1, "赛飞儿", front=False, back=True)))
     welt = offer("瓦尔特", 1, 2, front=True, back=True)
-    assert shop(b, hysilens, welt, price=0) == cw.CloseShopAction()
+    assert shop(b, hysilens, welt, price=0) == cw.BuyShopOfferAction(hysilens)
     b = replace(b, slots=(*b.slots, slot("bench", 1)))
-    assert shop(b, hysilens, welt, price=0) == cw.BuyShopOfferAction(welt)
+    assert shop(b, hysilens, welt, price=0) == cw.BuyShopOfferAction(hysilens)
     assert shop(b, hysilens, welt, price=0, inventory_items=("永动机", "蓄能帆")) == cw.BuyShopOfferAction(hysilens)
+    assert shop(b, welt, price=0) == cw.BuyShopOfferAction(welt)
 
 
 @pytest.mark.parametrize("stage, formed", [("1-4", False), ("1-7", False), ("1-9", False), ("2-2", True)])
-def test_natural_walter_is_kept_until_perpetual_motion_and_sail_are_ready(stage, formed):
+def test_natural_walter_is_kept_until_perpetual_motion_is_ready(stage, formed):
     core = slot("front", 0, "大黑塔", front=True, back=False, stars=2)
     successor = slot("back", 0, "赛飞儿", front=False, back=True, equipment=1)
     vacant = slot("bench", 0)
-    b = board(core, successor, vacant, stage=stage, level=6)
+    snow = slot("back", 1, "雪衣", front=True, back=False)
+    b = board(core, successor, snow, vacant, stage=stage, level=6)
     walter = offer("瓦尔特", 1, front=False, back=True)
     policy = herta.HertaAutonomousStrategy()
     policy.formation_reached = formed
     assert shop(b, walter, policy=policy) == cw.BuyShopOfferAction(walter)
-    assert herta._shop_purchase(b, (walter,), formed, mandatory_only=True) is None
+    assert herta._shop_purchase(b, (walter,), formed, natural=False) is None
 
     reserve = slot("bench", 0, "瓦尔特", front=False, back=True)
     acquired = replace(b, slots=(core, successor, reserve, slot("bench", 1)))
     assert not isinstance(shop(acquired, walter, policy=policy), cw.BuyShopOfferAction)
     assert not isinstance(policy.decide_prep(prep(acquired)), cw.SellUnitAction)
 
-    equipment = dict(inventory_items=("永动机",), worn_gear=((successor.point, ("蓄能帆",)),))
+    equipment = dict(inventory_items=("永动机",))
     assert not isinstance(shop(b, walter, policy=policy, **equipment), cw.BuyShopOfferAction)
     only_core = replace(b, slots=(core, vacant), used=1)
     assert shop(only_core, walter, policy=policy, inventory_items=("永动机", "蓄能帆")) == cw.BuyShopOfferAction(walter)
@@ -853,13 +855,13 @@ def test_natural_walter_is_kept_until_perpetual_motion_and_sail_are_ready(stage,
 
 
 @pytest.mark.parametrize("stage", ("1-7", "1-9"))
-def test_natural_walter_does_not_take_the_last_bench_slot_before_herta(stage):
+def test_natural_walter_can_use_last_slot_before_herta(stage):
     teammate = slot("front", 0, "花火", front=True, back=False)
     successor = slot("back", 0, "赛飞儿", front=False, back=True)
     b = board(teammate, successor, slot("bench", 0), stage=stage, level=6)
     walter = offer("瓦尔特", 1, front=False, back=True)
     core = offer("大黑塔", 2, 1, front=True, back=False)
-    assert herta._shop_purchase(b, (walter,), formed=False) is None
+    assert herta._shop_purchase(b, (walter,), formed=False) == walter
     assert shop(b, walter, core) == cw.BuyShopOfferAction(core)
 
 
@@ -912,7 +914,7 @@ def test_opening_and_first_boss_level_before_shop(gold, times):
     b = board(slot("bench", 0), stage="1-1", gold=gold, level=3, exp=(0, 12))
     assert policy.decide_prep(prep(b)) == cw.BuyExpAction(times)
     b = replace(b, stage="1-9", level=5)
-    assert policy.decide_prep(prep(b)) == cw.BuyExpAction(times)
+    assert policy.decide_prep(prep(b)) == (cw.BuyExpAction(3) if gold == 12 else cw.OpenShopAction())
     assert shop(b, price=0, experience_cost=4) == cw.CloseShopAction()
     b = replace(b, stage="1-2", level=3)
     assert policy.decide_prep(prep(b)) == cw.BuyExpAction(times)
@@ -927,23 +929,23 @@ def test_opening_catches_up_on_second_node_then_buys_natural_core():
     assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.OpenShopAction()
     assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
     b = replace(b, stage="1-2", gold=6)
-    assert herta._exp_reserve(b) == 0
+    assert herta._level_due(b)
     assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.BuyExpAction()
-    assert "1-2 补升4级" in trace_text(policy)[0]
-    assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
+    assert "1-2 按节点升至 4 级" in trace_text(policy)[0]
+    assert shop(b, core, policy=policy, experience_cost=4) == cw.CloseShopAction()
     assert policy.decide_prep(prep(b, cached_shop=catalog(b, core), deferred_ops=frozenset({"经验"}))) == (
         cw.OpenShopAction()
     )
     assert shop(b, core, policy=policy, experience_cost=None) == cw.BuyShopOfferAction(core)
     b = replace(b, level=4, gold=6)
-    assert herta._exp_reserve(b) == 0
+    assert herta._level_due(b)
     assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.BuyExpAction()
-    assert "1-2 再购经验升5级" in trace_text(policy)[0]
-    assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
+    assert "1-2 按节点升至 5 级" in trace_text(policy)[0]
+    assert shop(b, core, policy=policy, experience_cost=4) == cw.CloseShopAction()
     b = replace(b, gold=2)
     assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.OpenShopAction()
     assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
-    assert herta._exp_reserve(replace(b, level=5)) is None
+    assert not herta._level_due(replace(b, level=5))
 
 
 @pytest.mark.parametrize("stage, mode, exp_first", [
@@ -960,17 +962,17 @@ def test_formed_below_six_sells_and_only_buys_experience_at_the_scheduled_nodes(
     core = offer("大黑塔", 2, front=True, back=False)
     cached = catalog(b, core)
     assert policy.decide_prep(prep(b, cached_shop=cached, mode=mode)) == cw.SellUnitAction(junk)
-    assert "阵容成型后立刻售卖阵容外角色" in trace_text(policy)[0]
+    assert "常规清仓，无有效保护" in trace_text(policy)[0]
     b = replace(b, slots=tuple(herta._empty(s) if s == junk else s for s in b.slots), gold=5)
     if not exp_first:
-        assert herta._exp_reserve(b, formed=True) is None
+        assert not herta._level_due(b)
         assert policy.decide_prep(prep(b, cached_shop=cached, mode=mode)) == cw.OpenShopAction()
         assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
         return
     assert policy.decide_prep(prep(b, cached_shop=cached, mode=mode)) == cw.BuyExpAction()
     info, debug = trace_text(policy)
-    assert f"{stage} 先补至6级" in info and "经验保留金币=0" in debug
-    assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
+    assert f"{stage} 按节点升至 6 级" in info and "达到升本条件=True" in debug
+    assert shop(b, core, policy=policy, experience_cost=4) == cw.CloseShopAction()
     assert shop(replace(b, level=6), core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
 
 
@@ -1002,64 +1004,49 @@ def test_pre_boss_natural_upgrade_at_level_five(stage, mode, pair):
     assert shop(b, policy=policy) == cw.CloseShopAction()
 
 
-@pytest.mark.parametrize("stage, level, gold, times", [
-    ("2-1", 7, 53, 0), ("2-2", 7, 54, 1), ("2-3", 7, 58, 2), ("2-4", 7, 62, 3),
-    ("3-6", 8, 58, 2), ("3-6", 8, 62, 3), ("3-7", 8, 11, 0), ("3-7", 8, 12, 3),
-    ("3-7", 9, 8, 0), ("3-7", 9, 80, 0),
-    ("1-9", 6, 53, 0), ("1-9", 6, 54, 1),
+@pytest.mark.parametrize("final_node,stages", [
+    ("3-7", ("1-9", "2-4", "2-7", "3-4", "3-7")),
+    ("3-5", ("1-6", "2-2", "2-5", "3-2", "3-5")),
 ])
-def test_experience_batches_and_natural_mandatory_purchase_order(stage, level, gold, times):
-    b = (replace(opening_team(stage=stage), gold=gold, exp=(0, 12)) if stage == "1-9" else
-         eight_targets(stage=stage, level=level, gold=gold, exp=(0, 12)))
-    herta_card = offer("大黑塔", 2, front=True, back=False)
-    policy = herta.HertaAutonomousStrategy()
-    if stage != "3-7":
-        assert policy.decide_prep(prep(b)) == cw.OpenShopAction()
-        assert policy.decide_prep(prep(b, cached_shop=catalog(b, herta_card))) == cw.OpenShopAction()
-        assert shop(b, herta_card) == cw.BuyShopOfferAction(herta_card)
-    else:
-        assert policy.decide_prep(prep(b)) == (cw.BuyExpAction(times) if times else cw.OpenShopAction())
-    action = policy.decide_prep(prep(b, cached_shop=catalog(b, price=99)))
-    assert action == (cw.BuyExpAction(times) if times else cw.AdvanceBoardAction())
+@pytest.mark.parametrize("level", range(5, 10))
+@pytest.mark.parametrize("hp", (1, 95, None))
+def test_fixed_experience_schedule_requires_the_whole_level(final_node, stages, level, hp):
+    stage = stages[level - 5]
+    plane, node = stage.split("-")
+    b = eight_targets(stage=stage, final_node=final_node, level=level, capacity=level, hp=hp, gold=20, exp=(1, 21))
+    assert herta._exp_action(b, 4, frozenset()) == cw.BuyExpAction(5)
+    before = replace(b, stage=f"{plane}-{int(node) - 1}", gold=100)
+    for invalid in (before, replace(b, gold=19), replace(b, exp=None), replace(b, level=None)):
+        assert herta._exp_action(invalid, 4, frozenset()) is None
+    assert herta._exp_action(b, None, frozenset()) is None
+    assert herta._exp_action(b, 4, frozenset({"经验"})) is None
+    assert herta._exp_action(replace(b, exp_per_purchase=5), 4, frozenset()) == cw.BuyExpAction(4)
+    card = offer("大黑塔", 2, front=True, back=False)
+    assert shop(b, card, experience_cost=4) == cw.CloseShopAction()
+    assert shop(replace(b, gold=19), card, experience_cost=4) == cw.BuyShopOfferAction(card)
 
 
-def test_experience_probe_is_one_time_and_plane_two_never_refreshes_below_level_eight():
-    b = eight_targets(stage="2-1", level=7, gold=55, exp=None)
-    policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b))) == cw.BuyExpAction(probe=True)
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b), deferred_ops=frozenset({"经验探买"}))) == (
-        cw.AdvanceBoardAction()
-    )
+@pytest.mark.parametrize("stage", ("1-8", "2-6", "3-6"))
+def test_reward_nodes_only_allow_natural_shop(stage):
+    b = board(slot("bench", 0), stage=stage, level=5, gold=100)
+    card = offer("花火", 2, front=True, back=True)
+    assert not herta._level_due(b)
+    assert shop(b, card, experience_cost=4) == cw.BuyShopOfferAction(card)
+    assert shop(b, card, refreshes_used=1, price=0) == cw.CloseShopAction()
     assert shop(b, price=0) == cw.CloseShopAction()
 
 
-def test_plane_two_catches_up_to_six_then_resumes_interest():
+def test_experience_catch_up_and_recheck_cost_after_delay():
+    b = board(slot("bench", 0), stage="2-1", level=5, gold=4)
     policy = herta.HertaAutonomousStrategy()
-    b = board(stage="2-1", level=5, gold=4)
     assert policy.decide_prep(prep(b)) == cw.BuyExpAction()
-    assert "先补至6级，再按利息升本" in trace_text(policy)[0]
-    at_six = replace(b, level=6, gold=53)
-    assert policy.decide_prep(prep(at_six, cached_shop=catalog(at_six))) == cw.AdvanceBoardAction()
-    assert policy.decide_prep(prep(replace(at_six, gold=54), cached_shop=catalog(at_six))) == cw.BuyExpAction()
-    unknown_level = replace(opening_team(stage="2-4"), level=None, gold=55)
-    assert policy.decide_prep(prep(unknown_level, cached_shop=catalog(unknown_level))) == cw.AdvanceBoardAction()
-
-
-def test_stage_two_five_buys_experience_before_shop_until_seven_then_restores_interest():
-    b = replace(opening_team(stage="2-5"), gold=19, exp=(20, 40))
-    card = offer("大黑塔", 2, front=True, back=False)
-    policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b, card))) == cw.BuyExpAction(4)
-    assert "补升7级" in trace_text(policy)[0]
-    assert shop(b, experience_cost=4) == cw.CloseShopAction()
-    assert shop(b, card, experience_cost=4) == cw.BuyShopOfferAction(card)
-    assert shop(b, experience_cost=None) == cw.CloseShopAction()
-    assert herta._exp_action(replace(b, level=None, exp=None), 4, frozenset()) == cw.BuyExpAction(probe=True)
-    at_seven = replace(b, level=7, gold=50, exp=(0, 52))
-    assert herta._exp_reserve(at_seven) == 50 and not herta._exp_before_shop(at_seven)
-    assert herta._exp_action(at_seven, 4, frozenset()) is None
-    assert herta._exp_action(replace(at_seven, gold=54), 4, frozenset()) == cw.BuyExpAction()
-    assert herta._exp_reserve(replace(b, stage="2-6")) == 50
+    assert herta._exp_action(replace(b, level=6, gold=100), 4, frozenset()) is None
+    b = replace(b, stage="2-4", level=6, exp=(20, 40), gold=19)
+    assert policy.decide_prep(prep(b)) == cw.OpenShopAction()
+    assert policy.decide_prep(prep(replace(b, stage="2-5", exp=(24, 40)))) == cw.BuyExpAction(4)
+    assert policy.decide_prep(prep(replace(b, stage="2-6", gold=100))) == cw.OpenShopAction()
+    assert policy.decide_prep(prep(replace(b, stage="2-7", gold=100))) == cw.BuyExpAction(5)
+    assert policy.decide_prep(prep(replace(b, stage="2-7", level=7, gold=100))) == cw.BuyExpAction(5)
 
 
 def test_overclock_mapping_requires_confirmation_or_board_metadata():
@@ -1068,7 +1055,7 @@ def test_overclock_mapping_requires_confirmation_or_board_metadata():
     assert policy.decide_prep(prep(b, mode="overclock", mode_confirmed=False)) == cw.OpenShopAction()
     assert policy.decide_prep(prep(b, mode="overclock", mode_confirmed=True)) == cw.BuyExpAction()
     assert policy.decide_prep(prep(replace(b, final_node="3-5"), mode_confirmed=False)) == cw.BuyExpAction()
-    b = eight_targets(stage="3-5", level=8, final_node=None)
+    b = eight_targets(stage="3-5", level=9, capacity=9, final_node=None)
     assert policy.decide_prep(prep(b, mode="overclock", mode_confirmed=False)) == cw.OpenShopAction()
     assert policy.decide_prep(prep(b, mode="overclock", mode_confirmed=True)) == cw.BuyExpAction()
     assert shop(replace(b, final_node="3-5"), price=0, experience_cost=4) == cw.CloseShopAction()
@@ -1101,7 +1088,7 @@ def test_first_boss_deploys_components_before_refresh_and_uses_distinct_field_me
     missing_combo = replace(known, slots=tuple(s for s in known.slots if not s.unit or s.unit.name not in {
         "星期日", "白露"
     }))
-    assert herta._search_targets(missing_combo, formed=False, opening_done=True) == ({"星期日", "白露", "寒鸦", "风堇"}, 4)
+    assert herta._search_targets(missing_combo, formed=False, opening_done=True) == ({"星期日", "白露"}, 4)
 
 
 @pytest.mark.parametrize("stage, level", [("1-2", 4), ("1-9", 6), ("2-1", 7), ("2-7", 8), ("3-7", 9)])
@@ -1113,8 +1100,8 @@ def test_first_boss_deploys_components_before_refresh_and_uses_distinct_field_me
 def test_shop_respects_stage_gates_with_one_space_and_exact_gold(stage, level, name, cost):
     b = board(slot("bench", 0), stage=stage, level=level, gold=cost)
     card = offer(name, cost, front=True, back=True)
-    allowed = stage != "1-9" or name not in {"知更鸟", "昔涟", "雪衣", "缇宝"}
-    assert shop(b, card) == (cw.BuyShopOfferAction(card) if allowed else cw.CloseShopAction())
+    allowed = name != "昔涟" and (name != "风堇" or stage == "1-2")
+    assert isinstance(shop(b, card), cw.BuyShopOfferAction) == allowed
 
 
 @pytest.mark.parametrize("name, cost", [("真珠", 1), ("真珠", 5), ("开拓者", 3), ("卡芙卡", 5),
@@ -1131,20 +1118,20 @@ def test_transition_members_and_aliases_accept_legal_live_prices(name, cost):
     ("1-9", 6, "3-7"), ("1-6", 6, "3-5"), ("2-1", 6, "3-7"), ("2-6", 7, "3-7"),
     ("2-7", 8, "3-7"), ("3-2", 8, "3-7"), ("3-5", 9, "3-5"), ("3-7", 9, "3-7"),
 ])
-def test_two_star_herta_is_first_purchase_at_any_stage_without_interest(stage, level, final_node):
+def test_two_star_herta_is_prioritized_when_not_leveling(stage, level, final_node):
     core = slot("front", 0, "大黑塔", front=True, back=False, stars=2)
-    b = board(core, slot("bench", 0), stage=stage, gold=4, level=level, final_node=final_node)
+    b = board(core, slot("bench", 0), stage=stage, gold=4, capacity=level, exp=(0, 12), level=level, final_node=final_node)
     herta_card = offer("大黑塔", 2, 1, front=True, back=False)
     sparkle = offer("花火", 2, front=True, back=False)
-    assert shop(b, sparkle, herta_card, experience_cost=4) == cw.BuyShopOfferAction(herta_card)
+    assert shop(b, herta_card, experience_cost=None) == cw.BuyShopOfferAction(herta_card)
+    assert shop(b, sparkle, herta_card, experience_cost=None) == cw.BuyShopOfferAction(herta_card if level < 9 else sparkle)
     capped = replace(core, unit=replace(core.unit, stars=3))
     assert shop(replace(b, slots=(capped, b.slots[1])), herta_card, price=None) == cw.CloseShopAction()
 
 
 @pytest.mark.parametrize("level", (6, 7, 8, 9))
 @pytest.mark.parametrize("lower,upper,price", [
-    ("瓦尔特", "赛飞儿", 1), ("赛飞儿", "千冶·刃", 3), ("知更鸟", "昔涟", 2),
-    ("白露", "风堇", 2), ("星期日", "寒鸦", 2),
+    ("瓦尔特", "赛飞儿", 1), ("赛飞儿", "千冶·刃", 3),
 ])
 def test_stage_substitutes_buy_and_keep_copies_until_two_stars_or_a_successor(level, lower, upper, price):
     reserve = slot("bench", 0, lower, front=True, back=True)
@@ -1171,8 +1158,7 @@ def test_stage_substitutes_buy_and_keep_copies_until_two_stars_or_a_successor(le
     for stopped in (capped, covered):
         assert shop(stopped, card) == shop(stopped, two_star) == cw.CloseShopAction()
     assert herta.disposable_bench(capped, formed=True) == (duplicate,)
-    protected = {reserve} if lower in ("星期日", "瓦尔特") else set()
-    assert set(herta.disposable_bench(covered, formed=True)) == {reserve, duplicate} - protected
+    assert set(herta.disposable_bench(covered, formed=True)) == {duplicate}
 
     on_field = replace(reserve, zone="back", point=slot("back", 0).point)
     awaiting_deployment = replace(b, used=1, slots=(on_field, upgraded, duplicate, empty))
@@ -1247,27 +1233,28 @@ def test_full_bench_reads_natural_shop_and_sells_or_deploys_to_buy():
 
 
 @pytest.mark.parametrize("stage", ["2-7", "3-2"])
-@pytest.mark.parametrize("missing", sorted(herta.EIGHT_TARGETS))
+@pytest.mark.parametrize("missing", sorted(herta.LEVEL_NINE_REQUIRED))
 def test_level_eight_searches_missing_slots_at_the_budget_boundary(stage, missing):
     refresh_cost = 2
     minimum = 50 + refresh_cost + herta.HERTA_COSTS[missing]
     b = eight_targets(stage=stage, gold=minimum, missing=missing)
-    assert herta._late_search(b, herta._names(b.slots)) == ({missing}, 50)
+    assert herta._search_targets(b, True, True) == ({missing}, 50)
     assert shop(b, refreshes_used=5) == cw.RefreshShopAction()
     assert shop(replace(b, gold=minimum - 1)) == cw.CloseShopAction()
-    assert herta._exp_reserve(b) is None
+    assert not herta._level_due(b)
 
 
 def test_level_eight_with_all_eight_stops_refresh_and_buys_natural_upgrades():
     complete = eight_targets(stage="2-7", gold=54)
     assert shop(complete, price=0) == cw.CloseShopAction()
-    assert herta.HertaAutonomousStrategy().decide_prep(prep(complete, cached_shop=catalog(complete))) == cw.BuyExpAction()
+    assert herta.HertaAutonomousStrategy().decide_prep(prep(complete, cached_shop=catalog(complete))) == cw.AdvanceBoardAction()
     snow = offer("雪衣", 5, front=True, back=False)
     assert shop(replace(complete, gold=5), snow) == cw.BuyShopOfferAction(snow)
-    for name in herta.EIGHT_TARGETS - {"大黑塔"}:
+    for name in herta._names(complete.slots) - {"大黑塔"}:
         card = offer(name, herta.HERTA_COSTS[name], front=True, back=True)
         assert shop(complete, card) == cw.BuyShopOfferAction(card)
-        assert shop(replace(complete, gold=49 + card.cost), card) == cw.CloseShopAction()
+        assert shop(replace(complete, gold=card.cost), card) == cw.BuyShopOfferAction(card)
+        assert shop(replace(complete, gold=49 + card.cost), card, refreshes_used=1) == cw.CloseShopAction()
 
 
 @pytest.mark.parametrize("level", (6, 7, 8))
@@ -1275,10 +1262,10 @@ def test_herta_buys_natural_stage_and_final_upgrades_before_nine_within_budget(l
     b = replace(opening_team(stage="3-2", level=level, capacity=level), gold=66)
     wind = slot("bench", 0, "风堇", front=False, back=True)
     b = replace(b, slots=tuple(wind if s.point == wind.point else s for s in b.slots))
-    for name, cost, stars in (("花火", 2, 1), ("风堇", 12, 2), ("星期日", 6, 2)):
+    for name, cost, stars in (("花火", 2, 1), ("白露", 6, 2), ("星期日", 6, 2)):
         card = offer(name, cost, front=True, back=True, stars=stars)
         assert shop(b, card) == cw.BuyShopOfferAction(card)
-        assert not isinstance(shop(replace(b, gold=49 + cost), card), cw.BuyShopOfferAction)
+        assert isinstance(shop(replace(b, gold=49 + cost), card), cw.BuyShopOfferAction)
         assert name not in herta._search_targets(b, formed=True, opening_done=True)[0]
     capped = replace(wind, unit=replace(wind.unit, stars=2))
     card = offer("风堇", 4, front=False, back=True)
@@ -1287,8 +1274,8 @@ def test_herta_buys_natural_stage_and_final_upgrades_before_nine_within_budget(l
 
 
 @pytest.mark.parametrize("stage,mode", [("3-7", "normal"), ("3-5", "overclock")])
-def test_terminal_eight_spends_principal_and_only_levels_when_eight_are_owned_and_full_cost_is_available(stage, mode):
-    b = eight_targets(stage=stage, final_node=stage, gold=7, missing="缇宝", exp=(0, 8))
+def test_terminal_eight_spends_principal_and_only_levels_when_both_required_cards_are_owned_and_full_cost_is_available(stage, mode):
+    b = eight_targets(stage=stage, final_node=stage, gold=7, missing="寒鸦", exp=(0, 8))
     policy = herta.HertaAutonomousStrategy()
     assert shop(b, refreshes_used=8) == cw.RefreshShopAction()
     assert shop(replace(b, gold=5)) == cw.CloseShopAction()
@@ -1298,20 +1285,20 @@ def test_terminal_eight_spends_principal_and_only_levels_when_eight_are_owned_an
     assert shop(replace(complete, gold=7), experience_cost=4) == cw.RefreshShopAction()
 
 
-@pytest.mark.parametrize("stage,final_node,reserve", [("2-7", "3-7", 50), ("3-7", "3-7", 0), ("3-5", "3-5", 0)])
-def test_nine_never_buys_experience_and_finishes_roster_before_upgrades(stage, final_node, reserve):
-    b = eight_targets(stage=stage, final_node=final_node, level=9, gold=reserve + 7)
-    assert shop(b) == cw.RefreshShopAction()
-    assert shop(replace(b, gold=reserve + 6)) == cw.CloseShopAction()
-    policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_prep(prep(replace(b, gold=100), deferred_ops=frozenset({"商店"}))) == cw.AdvanceBoardAction()
+@pytest.mark.parametrize("stage,final_node", [("2-7", "3-7"), ("3-7", "3-7"), ("3-5", "3-5")])
+def test_level_nine_search_and_level_ten_only_at_final(stage, final_node):
+    b = eight_targets(stage=stage, final_node=final_node, level=9, capacity=9, gold=7, exp=(0, 8))
+    final = stage == final_node
+    assert isinstance(shop(b), cw.RefreshShopAction) == final
+    assert shop(replace(b, gold=6)) == cw.CloseShopAction()
+    assert herta._exp_action(replace(b, gold=8), 4, frozenset()) == (cw.BuyExpAction(2) if final else None)
     snow = offer("雪衣", 5, 1, front=True, back=False)
     sparkle = offer("花火", 2, front=True, back=False)
     assert shop(b, sparkle, snow, experience_cost=4) == cw.BuyShopOfferAction(snow)
-    assert shop(b, sparkle) == cw.RefreshShopAction()
-    roster = finalized_board(snow=True, stage=stage, final_node=final_node, level=9, gold=reserve + 2)
+    assert shop(b, sparkle) == cw.BuyShopOfferAction(sparkle)
+    roster = finalized_board(snow=True, stage=stage, final_node=final_node, level=9, gold=2)
     assert shop(roster, sparkle) == cw.BuyShopOfferAction(sparkle)
-    assert shop(replace(roster, gold=reserve + 1), sparkle) == cw.CloseShopAction()
+    assert shop(replace(roster, gold=1), sparkle) == cw.CloseShopAction()
 
 
 def test_terminal_uses_upgrade_budget_and_never_sells_one_star_finals():
@@ -1346,11 +1333,11 @@ def test_first_boss_prioritizes_affordable_experience_then_can_refresh(stage, fi
 
 
 @pytest.mark.parametrize("stage,final_node", (("1-9", "3-7"), ("1-6", "3-5")))
-@pytest.mark.parametrize("name,cost", (("知更鸟", 2), ("昔涟", 4), ("缇宝", 4), ("雪衣", 5)))
-def test_boss_reserves_can_be_bought_with_four_gold_left(stage, final_node, name, cost):
+@pytest.mark.parametrize("name,cost", (("知更鸟", 2), ("缇宝", 4), ("雪衣", 5)))
+def test_boss_reserves_can_be_bought_without_interest_floor(stage, final_node, name, cost):
     b = board(slot("bench", 0), slot("bench", 1), stage=stage, final_node=final_node, level=6)
     card = offer(name, cost, front=True, back=True)
-    assert not isinstance(shop(replace(b, gold=cost + 3), card), cw.BuyShopOfferAction)
+    assert shop(replace(b, gold=cost), card) == cw.BuyShopOfferAction(card)
     assert shop(replace(b, gold=cost + 4), card) == cw.BuyShopOfferAction(card)
 
 
@@ -1531,7 +1518,7 @@ def test_opening_keeps_a_higher_priority_first_tier_component_while_a_lower_bond
     free = slot("bench", 1)
     b = board(*field, black_swan, free, stage="1-3", level=4, capacity=3)
     assert herta.disposable_bench(b, formed=False) == ()
-    card = offer("黑天鹅", 2, front=True, back=True)
+    card = offer("黑天鹅", 1, front=True, back=True)
     assert shop(replace(b, slots=(*field, free)), card) == cw.BuyShopOfferAction(card)
 
 
@@ -1551,105 +1538,59 @@ def rows(b):
     return tuple(herta._names(tuple(s for s in b.field if s.zone == zone)) for zone in ("front", "back"))
 
 
-@pytest.mark.parametrize("level", (7, 8, 9))
-@pytest.mark.parametrize("missing", ("花火", "昔涟", "缇宝"))
-def test_lead_fills_an_open_front_slot_when_a_higher_priority_member_is_missing(level, missing):
-    b = finalized_board(level=level)
-    b = replace(b, slots=tuple(herta._empty(s) if s.unit and s.unit.name == missing else s for s in b.slots),
-                used=b.used - 1)
-    built, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), b)
-    assert herta._owned(built, "刻律德菈")[0].zone == "front"
+@pytest.mark.parametrize("capacity", [7, 8, 9, 10])
+def test_population_lineup_follows_capacity_not_level_or_emblem(capacity):
+    policy = herta.HertaAutonomousStrategy()
+    b = opening_team(stage="3-2", level=7, capacity=capacity)
+    reserves = ("知更鸟", "寒鸦", "千冶·刃", "雪衣", "缇宝")
+    b = replace(b, slots=(*b.field, *(slot("back", i) for i in range(2, 6)),
+                          *(slot("bench", i, name, front=name in ("知更鸟", "雪衣"), back=True)
+                            for i, name in enumerate(reserves)), slot("bench", 5), slot("bench", 6)))
+    built, _ = deploy_to_stability(policy, b)
+    expected = {
+        7: (("大黑塔", "花火", "星期日", "知更鸟"), ("刻律德菈", "千冶·刃", "白露")),
+        8: (("大黑塔", "花火", "刻律德菈", "知更鸟"), ("白露", "寒鸦", "千冶·刃", "星期日")),
+        9: (("大黑塔", "花火", "雪衣", "知更鸟"), ("刻律德菈", "白露", "寒鸦", "千冶·刃", "星期日")),
+        10: (("大黑塔", "花火", "雪衣", "知更鸟"), ("刻律德菈", "白露", "寒鸦", "千冶·刃", "缇宝", "星期日")),
+    }
+    assert built.used == capacity
+    assert tuple(tuple(s.unit.name for s in built.field if s.zone == zone)
+                 for zone in ("front", "back")) == expected[capacity]
+    assert herta._search_targets(built, True, True) == (set(), 0)
 
 
-@pytest.mark.parametrize("welt_zone", ("bench", "back"))
-@pytest.mark.parametrize("lead_available", (False, True))
-def test_welt_fills_an_open_front_slot_after_lead(welt_zone, lead_available):
-    vacancy = slot("front", 3)
-    welt = slot(welt_zone, 3, "瓦尔特", front=True, back=True)
-    lead = slot("bench", 1, "刻律德菈", front=False, back=True) if lead_available else slot("bench", 1)
-    b = board(
-        slot("front", 0, "大黑塔", front=True, back=False),
-        slot("front", 1, "花火", front=True, back=True),
-        slot("front", 2, "昔涟", front=True, back=False),
-        vacancy,
-        slot("back", 0, "千冶·刃", front=False, back=True),
-        slot("back", 1, "白露", front=False, back=True),
-        slot("back", 2),
-        lead, welt, level=7, capacity=7,
-    )
-    expected = lead if lead_available else welt
-    assert herta._required_front(b)[-1] == expected.unit.name
-    assert herta.deployment(b, formed=True) == ((expected, vacancy),)
-
-
-def test_combo_front_counts_sunday_once_before_welt():
-    b = replace(opening_team(stage="2-1", level=7, capacity=7), lineup=herta.COMBO_LINEUP)
-    lead = herta._owned(b, "刻律德菈")[0]
-    b = replace(b, used=b.used - 1, slots=tuple(herta._empty(s) if s == lead else s for s in b.slots))
-    assert herta._required_front(b) == ("大黑塔", "花火", "星期日", "瓦尔特")
-
-
-@pytest.mark.parametrize("support", ["知更鸟", "昔涟"])
-@pytest.mark.parametrize("hanya", [False, True])
-def test_level_seven_deploys_support_and_moves_lead_to_fill_sundays_gap(support, hanya):
-    early = opening_team(stage="2-1", level=7, capacity=7)
-    reserve = slot("bench", 0, support, front=True, back=False)
-    upgrade = slot("bench", 1, "寒鸦", front=False, back=True) if hanya else early.empty_bench[1]
-    early = replace(early, slots=tuple(reserve if s.point == reserve.point else upgrade
-                                       if s.point == upgrade.point else s for s in early.slots))
-    built, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), early)
-    expected = "刻律德菈" if hanya else "星期日"
-    assert rows(built) == ({"大黑塔", "花火", support, expected},
-                           {"瓦尔特", "白露", "寒鸦" if hanya else "刻律德菈"})
-    if not hanya:
-        assert next(s for s in built.field if s.zone == "back" and s.index == 0).unit.name == "刻律德菈"
+@pytest.mark.parametrize("capacity", [9, 10])
+@pytest.mark.parametrize("full_bench", [False, True])
+def test_snow_replaces_tibao_and_sunday_stays_in_back(capacity, full_bench):
+    initial = finalized_board(level=9)
+    tibao = herta._owned(initial, "缇宝")[0]
+    assert not tibao.unit.front and tibao.unit.back and "缇宝" in herta.HERTA_LINEUP.guide_front
+    if capacity == 10:
+        cipher = slot("back", 4, "赛飞儿", front=False, back=True)
+        sunday = slot("back", 5, "星期日", front=True, back=True)
+        initial = replace(initial, capacity=10, used=10, slots=(*initial.slots[:8], cipher, sunday, *initial.slots[-2:]))
+    snow = slot("bench", 0, "雪衣", front=True, back=False)
+    space = slot("bench", 1, "虎克", front=True, back=False) if full_bench else slot("bench", 1)
+    b = replace(initial, slots=(*initial.slots[:-2], snow, space))
+    policy = herta.HertaAutonomousStrategy()
+    if full_bench:
+        assert policy.decide_prep(prep(b)) == cw.SellUnitAction(space)
+    built, _ = deploy_to_stability(policy, b)
+    assert rows(built)[0] == set(herta.FINAL_FRONT)
+    assert built.used == capacity
+    assert herta._owned(built, "星期日")[0].index == capacity - 5
+    parked = herta._owned(built, "缇宝")[0]
+    assert parked.zone == ("bench" if capacity == 9 else "back")
+    if capacity == 10:
+        assert parked.index == 4
 
 
 def test_front_cutover_only_counts_unblocked_seats():
-    b = finalized_board()
+    b = finalized_board(level=9, snow=True)
     blank = slot("front", 4)
     extra = replace(b, slots=(*b.slots, blank))
     assert not herta._front_ready(extra)
     assert herta._front_ready(replace(extra, slots=(*b.slots, replace(blank, blocked=True))))
-
-
-@pytest.mark.parametrize("flex, expected", [
-    (("雪衣", "缇宝"), ("雪衣", "缇宝")),
-    (("雪衣",), ("雪衣", "星期日")),
-    (("缇宝",), ("缇宝", "星期日")),
-])
-def test_level_seven_fills_front_in_order_while_the_support_is_missing(flex, expected):
-    b = opening_team(stage="2-1", level=7, capacity=7)
-    reserves = {i: slot("bench", i, name, front=name == "雪衣", back=name == "缇宝")
-                for i, name in enumerate(flex)}
-    b = replace(b, slots=tuple(reserves.get(s.index, s) if s.zone == "bench" else s for s in b.slots))
-    assert herta._required_front(b) == ("大黑塔", "花火", *expected)
-
-
-@pytest.mark.parametrize("equipment", [0, 1])
-@pytest.mark.parametrize("full_bench", [False, True])
-def test_eight_uses_back_only_tibao_then_stows_for_snow_and_restores_tibao_at_nine(equipment, full_bench):
-    initial = finalized_board(gold=70, tibao_equipment=equipment)
-    tibao = herta._owned(initial, "缇宝")[0]
-    assert not tibao.unit.front and tibao.unit.back and "缇宝" in herta.HERTA_LINEUP.guide_front
-    staged = herta._after_move(initial, tibao, initial.empty_bench[0])
-    built, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), staged)
-    assert rows(built)[0] == {"大黑塔", "花火", "昔涟", "缇宝"}
-    snow = slot("bench", 0, "雪衣", front=True, back=False)
-    space = slot("bench", 1, "虎克", front=True, back=False) if full_bench else slot("bench", 1)
-    b = replace(built, slots=tuple(snow if s.point == snow.point else space if s.point == space.point else s
-                                   for s in built.slots))
-    policy = herta.HertaAutonomousStrategy()
-    if full_bench:
-        assert policy.decide_prep(prep(b)) == cw.SellUnitAction(space)
-    eight, _ = deploy_to_stability(policy, b)
-    assert rows(eight) == (set(herta.FINAL_FRONT), set(herta.FINAL_BACK) - {"缇宝"})
-    parked = herta._owned(eight, "缇宝")[0]
-    assert parked.zone == "bench" and parked.unit.equipment == equipment
-    assert policy.decide_prep(prep(eight, cached_shop=catalog(eight))) == cw.BuyExpAction()
-    nine, _ = deploy_to_stability(policy, replace(eight, level=9, capacity=9))
-    assert rows(nine) == (set(herta.FINAL_FRONT), set(herta.FINAL_BACK))
-    assert herta._owned(nine, "缇宝")[0].index == 4
 
 
 def test_two_step_substitution_preserves_aoe_combo_and_last_sustain():
@@ -1683,8 +1624,8 @@ def test_two_step_substitution_preserves_aoe_combo_and_last_sustain():
     hyacine = slot("bench", 0, "风堇", front=False, back=True)
     slots = tuple(hyacine if s.point == hyacine.point else s for s in early.slots)
     upgraded, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), replace(early, slots=slots))
-    assert "风堇" in herta._names(upgraded.field) and "白露" not in herta._names(upgraded.slots)
-    assert len(herta._names(upgraded.field) & herta.COMBO) == 2
+    assert "白露" in herta._names(upgraded.field) and "风堇" not in herta._names(upgraded.slots)
+    assert len(herta._names(upgraded.field) & herta.COMBO) == 3
 
 
 def test_geared_welt_requires_a_detail_read_before_the_replacement():
@@ -1711,10 +1652,14 @@ def test_formed_sale_protects_unreplaced_bench_roles_but_sells_equipped_outsider
     b = board(*field, bailu, healer, dot, geared, capacity=len(field))
     state = cw.OverflowSnapshot(b.stage, b)
     assert policy.decide_overflow(state) == cw.OverflowSellAction(dot)
-    assert policy.decide_overflow(replace(state, blocked_points=frozenset({dot.point}))) == cw.OverflowSellAction(geared)
+    known = replace(state, blocked_points=frozenset({dot.point}), worn_gear=((geared.point, ("生命之环",)),))
+    assert policy.decide_overflow(known) == cw.OverflowSellAction(geared, allow_equipped=True)
     hyacine = slot("back", 2, "风堇", front=False, back=True)
     b = board(*field, hyacine, healer, geared, capacity=len(field) + 1)
     assert policy.decide_prep(prep(b)) == cw.SellUnitAction(healer)
+    after_sale = replace(b, slots=tuple(herta._empty(s) if s == healer else s for s in b.slots))
+    assert policy.decide_prep(prep(after_sale)) == cw.RunEquipAction(geared)
+    assert policy.decide_prep(prep(b, worn_gear=known.worn_gear)) == cw.SellUnitAction(healer)
 
 
 def test_opening_sells_outsiders_immediately_but_protects_deployment_and_upgrade_components():
@@ -1734,10 +1679,11 @@ def test_opening_sells_outsiders_immediately_but_protects_deployment_and_upgrade
     b = board(*field, *needed, junk, locked, slot("bench", 9), stage="1-2", level=3, capacity=4, gold=8)
     policy = herta.HertaAutonomousStrategy()
     assert b.has_bench_space
-    assert herta.disposable_bench(b, formed=False) == (junk, needed[4])
+    assert herta.disposable_bench(b, formed=False) == (junk,)
     assert policy.decide_prep(prep(b)) == cw.SellUnitAction(junk)
-    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}))) == cw.SellUnitAction(needed[4])
-    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point, needed[4].point}))) == cw.BuyExpAction()
+    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}))) == cw.RunEquipAction(needed[4])
+    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}),
+                                   worn_gear=((needed[4].point, ("星航履",)),))) == cw.BuyExpAction()
 
 
 @pytest.mark.parametrize("stage", ("1-1", "1-2", "1-3"))
@@ -1768,9 +1714,9 @@ def test_early_bench_cleanup_retains_covered_lineup_cards_until_stage_three(stag
     sustain = slot("back", 0, "灵砂", front=True, back=True, stars=2)
     reserves = tuple(slot("bench", index, name, front=True, back=True)
                      for index, name in enumerate(("大黑塔", "知更鸟", "灵砂")))
-    b = board(front, support, sustain, *reserves, stage=stage, level=4, capacity=3)
+    b = board(front, support, sustain, *reserves, slot("bench", 3), stage=stage, level=4, capacity=3)
     sold = herta.disposable_bench(b, formed=True)
-    assert set(sold) == (set(reserves) if stage == "1-3" else set())
+    assert set(sold) == ({reserves[0], reserves[2]} if stage == "1-3" else set())
 
 
 @pytest.mark.parametrize("stage", ("1-1", "1-2", "1-3"))
@@ -1778,8 +1724,7 @@ def test_early_field_sale_does_not_bypass_lineup_protection_when_bench_is_full(s
     robin = slot("front", 0, "知更鸟", front=True, back=False)
     cyrene = slot("bench", 0, "昔涟", front=True, back=False)
     b = board(robin, cyrene, stage=stage, level=6, capacity=1)
-    sale = herta._field_replacement_sale(b, True, frozenset(), frozenset(), frozenset())
-    assert sale == (robin if stage == "1-3" else None)
+    assert herta.disposable_bench(b, formed=True, include_field=True) == (cyrene,)
 
 
 @pytest.mark.parametrize("better_name", ["白露", "灵砂"])
@@ -1819,7 +1764,7 @@ def test_formed_sells_covered_reserves_without_waiting_for_a_full_bench(name):
     b = replace(b, slots=tuple(reserve if s.point == reserve.point else s for s in b.slots))
     assert b.has_bench_space
     assert policy.decide_prep(prep(b)) == cw.SellUnitAction(reserve)
-    assert "阵容成型后立刻售卖阵容外角色" in trace_text(policy)[0]
+    assert "常规清仓，无有效保护" in trace_text(policy)[0]
 
 
 def test_formed_sale_does_not_sell_a_stronger_final_before_deployment():
@@ -1846,9 +1791,12 @@ def test_sunday_is_protected_and_its_upgrades_do_not_add_refresh_targets(stage, 
     assert sunday not in herta.disposable_bench(b, formed=True, overflow=True)
     card = offer("星期日", 2, front=True, back=True)
     assert shop(b, card, policy=policy) == cw.BuyShopOfferAction(card)
-    assert shop(b, policy=policy) == cw.CloseShopAction()
-    assert herta._search_targets(b, formed=True, opening_done=True) == (set(), 0 if stage[0] != "1" else 4)
-    assert shop(replace(b, stage="3-7", level=9), policy=policy) == cw.RefreshShopAction()
+    final = stage == "3-5"
+    assert isinstance(shop(b, policy=policy), cw.RefreshShopAction) == final
+    targets, budget = herta._search_targets(b, formed=True, opening_done=True)
+    assert ("星期日" in targets) == final
+    assert budget == (4 if stage.startswith("1-") else 0)
+    assert shop(replace(b, stage=b.final_node, level=9), policy=policy) == cw.RefreshShopAction()
     upgraded = replace(sunday, unit=replace(sunday.unit, stars=2))
     b = replace(b, slots=tuple(upgraded if s == sunday else s for s in b.slots))
     assert shop(b, card, policy=policy) != cw.BuyShopOfferAction(card)
@@ -1866,7 +1814,7 @@ def test_stage_substitute_upgrades_preserve_first_boss_priorities_and_budget():
     assert shop(b, sunday, welt) == cw.BuyShopOfferAction(welt)
     sparkle = offer("花火", 2, 1, front=True, back=True)
     assert shop(b, sparkle, welt) == cw.BuyShopOfferAction(welt)
-    assert shop(replace(b, gold=5), sunday) == cw.CloseShopAction()
+    assert shop(replace(b, gold=5), sunday) == cw.BuyShopOfferAction(sunday)
     assert shop(replace(b, gold=6), sunday) == cw.BuyShopOfferAction(sunday)
     assert shop(b) == cw.RefreshShopAction()
     assert herta._search_targets(b, formed=True, opening_done=True) == (set(herta.AOE_CHAIN), 4)
@@ -2029,10 +1977,12 @@ def test_herta_halo_scores_and_roles_match_the_complete_strategy_tables():
     assert Counter(scores.values()) == {-1: 8, 0: 11, 1: 15, 2: 18, 3: 12, 4: 8, 5: 10}
     assert roles.keys() == {name for name, score in scores.items() if score > 0}
     assert Counter(names == ("大黑塔",) for names in roles.values()) == {True: 31, False: 32}
-    assert roles["领猎人"] == ("昔涟", "千冶·刃", "风堇", "寒鸦", "缇宝")
-    # 选择结果 L463–632 按卡名排序后的评分和角色顺序。
+    assert roles["领猎人"] == ("千冶·刃", "寒鸦", "缇宝")
+    assert roles["飞速进场"] == ("知更鸟",)
+    assert roles["守阵者"] == ("白露",)
+    # 光环评分按选择结果，授权成员顺位按策略规范 §6.3。
     encoded = json.dumps([scores, roles], sort_keys=True, ensure_ascii=False).encode()
-    assert hashlib.sha256(encoded).hexdigest() == "eba6af0b52b1bd224e6b8607a6527dfd3b09c70e6670253608f797de72ea19da"
+    assert hashlib.sha256(encoded).hexdigest() == "a2b127cc78f1a7b0eee96e2e64ec7bdcc8727f6a55ce1ce59375b034c6e616c1"
 
 
 def test_s2_card_catalog_stores_release_planes_and_halo_difficulty():
@@ -2152,7 +2102,7 @@ def halo_snapshot(b, *options, gold=24, can_skip=True, **kwargs):
     ("炼金术", "front", "大黑塔", 20),
     ("薪火相传", "front", "花火", 2),
     ("共生战衣", "front", "花火", 2),
-    ("守阵者", "back", "风堇", 2),
+    ("守阵者", "back", "白露", 2),
     ("命定主角", "back", "刻律德菈", 2),
     ("光环辐射", "back", "千冶·刃", 2),
 ))
@@ -2224,7 +2174,7 @@ def test_herta_first_plane_uses_scores_and_second_plane_requires_the_complement(
 
 
 def test_herta_immediately_selects_the_leftmost_positive_tie():
-    support = slot("back", 0, "风堇", front=False, back=True)
+    support = slot("back", 0, "寒鸦", front=False, back=True)
     core = slot("front", 0, "大黑塔", front=True, back=False)
     state = halo_snapshot(board(core, support, stage="1-2"),
                           halo_option(1, "逐日"), halo_option(0, "领猎人"))
@@ -2373,23 +2323,23 @@ def test_reforge_prioritizes_grenade_when_craftable_and_reserves_flag_material()
 def test_reforge_releases_each_component_only_after_reserving_its_chain(component):
     assert POLICY.decide_inventory_equip(equip_state((component,), reforge_charges=1)) == cw.SkipEquipAction()
     filler = ("胜利之旗", "胜利之旗")
-    state = equip_state((component,), ("大黑塔", ("高周波电锯",) * 3), ("昔涟", ("永动机", *filler)),
+    state = equip_state((component,), ("大黑塔", ("高周波电锯",) * 3), ("知更鸟", ("永动机", *filler)),
                         ("花火", ("蓄能帆", "闪光手榴弹", "星航履")),
                         ("刻律德菈", ("电磁弹射器", *filler)), ("寒鸦", ("星航履", *filler)),
-                        ("千冶·刃", ("追逐星辰", *filler)), ("风堇", ("痛觉阻断芯片", "生命之环", "很硬的甲")),
+                        ("千冶·刃", ("追逐星辰", *filler)), ("白露", ("痛觉阻断芯片", "生命之环", "很硬的甲")),
                         reforge_charges=1)
     assert POLICY.decide_inventory_equip(state) == cw.ReforgeItemAction(component)
 
 
-def test_flag_still_crafts_after_hanya_replaces_sunday_and_preserves_required_slot():
+def test_flag_still_crafts_with_hanya_and_preserves_required_slot():
     state = equip_state(("以太钻头", "以太钻头", "幸运星", "幸运星"),
                         ("大黑塔", ("高周波电锯",) * 3), ("寒鸦", ("轮滑鞋",)),
-                        ("千冶·刃", ("追逐星辰", "轮滑鞋", "轮滑鞋")), ("风堇", ()))
+                        ("千冶·刃", ("追逐星辰", "轮滑鞋", "轮滑鞋")), ("白露", ()))
     assert POLICY.decide_inventory_equip(state) == cw.CraftEquipmentAction(herta.GEAR_RECIPES["胜利之旗"], "胜利之旗")
     assert POLICY.decide_inventory_equip(replace(state, inventory=("胜利之旗",))) == cw.EquipInventoryItemAction(
         state.board.field[1], "胜利之旗",
     )
-    occupied = equip_state(("胜利之旗",), ("寒鸦", ("轮滑鞋", "胜利之旗")), ("风堇", ()), ("缇宝", ()))
+    occupied = equip_state(("胜利之旗",), ("寒鸦", ("轮滑鞋", "胜利之旗")), ("白露", ()), ("缇宝", ()))
     assert POLICY.decide_inventory_equip(occupied) == cw.EquipInventoryItemAction(occupied.board.field[-1], "胜利之旗")
 
 
@@ -2397,7 +2347,7 @@ def test_flag_still_crafts_after_hanya_replaces_sunday_and_preserves_required_sl
 @pytest.mark.parametrize("worn_count", (2, 3))
 def test_fortune_defense_targets_sustain_then_non_core_with_room(item, worn_count):
     state = equip_state((item,), ("大黑塔", ()), ("花火", ("轮滑鞋", "闪光手榴弹")),
-                        ("丹恒·腾荒", ("量产型装甲",) * worn_count), ("缇宝", ()))
+                        ("白露", ("痛觉阻断芯片",) * worn_count), ("缇宝", ()))
     owner = state.board.field[2 if worn_count == 2 else 3]
     assert POLICY.decide_inventory_equip(state) == cw.EquipInventoryItemAction(owner, item)
 
@@ -2415,7 +2365,7 @@ def test_fortune_target_follows_gear_gaps_in_field_and_bench(core_gear, stock, o
     walter = slot("bench", 0, "瓦尔特", front=False, back=True)
     leader = slot("back", 0, "刻律德菈", front=False, back=True)
     sustain = slot("back", 1, "风堇" if owner == "风堇" else "白露", front=False, back=True)
-    b = board(core, walter, leader, sustain)
+    b = board(core, walter, leader, sustain, stage="1-3" if owner == "风堇" else "2-2")
     state = prep(b, inventory_items=stock, consumables=(cw.Consumable(cw.FORTUNE_TOKEN, (1700, 145), 1),))
     assert herta._consumable_plan(state, b) == cw.UseConsumableAction(
         cw.FORTUNE_TOKEN, next(s for s in b.slots if s.unit.name == owner),
@@ -2600,8 +2550,8 @@ def test_second_plane_supply_recruits_missing_four_costs_before_regular_battery(
     cards = tuple(cw.DialogCard(i, n) for i, n in enumerate(names)) + (
         cw.DialogCard(5, "白露", supply_item="轮滑鞋、光能电池"), cw.DialogCard(6, "千冶·刃"))
     state = dialog("补给阶段", *cards, board=board(), inventory_items=("高周波电锯",) * 3 + ("永动机",),
-                   selection_count=6, refresh_available=True)
-    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((4, 3, 2, 1, 0, 5))
+                   selection_count=4, refresh_available=True)
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((4, 2, 0, 5))
     owned = board(slot("bench", 0, "千冶·刃", front=False, back=True),
                   slot("front", 0, "昔涟", front=True, back=False))
     state = replace(state, selection_count=1, board=owned)
@@ -2613,17 +2563,17 @@ def test_second_plane_supply_recruits_missing_four_costs_before_regular_battery(
     assert POLICY.decide_dialog(replace(state, cards=(*cards, snow))) == cw.SelectDialogIndicesAction((7,))
 
 
-def test_second_plane_supply_excludes_tibao_from_recruits_before_level_eight_with_combo():
+def test_second_plane_supply_includes_tibao_from_recruits_before_level_eight_with_combo():
     core = slot("front", 0, "大黑塔", front=True, back=False, equipment=3)
     state = dialog("补给阶段", cw.DialogCard(0, "缇宝"), cw.DialogCard(1, "白露", supply_item="光能电池"),
                    board=board(core, level=7), inventory_items=("永动机",),
                    worn_gear=((core.point, (cw.COMBO_EMBLEM, *herta.CORE_GEAR)),))
-    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
 
 
 def test_second_plane_supply_rechecks_core_after_first_pick():
     cards = (cw.DialogCard(0, "白露", supply_item="碎星斩舰刀"),
-             cw.DialogCard(1, "花火", supply_item="光能电池"), cw.DialogCard(2, "昔涟"))
+             cw.DialogCard(1, "花火", supply_item="光能电池"), cw.DialogCard(2, "寒鸦"))
     state = dialog("补给阶段", *cards, board=board(), inventory_items=("永动机",) + ("高周波电锯",) * 2,
                    selection_count=2)
     assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((0, 2))
@@ -3509,9 +3459,7 @@ def test_projector_driver_requires_a_copy_in_addition_to_tool_deduction(item, na
 
 @pytest.mark.parametrize("lower, upper, gear", [
     ("赛飞儿", "千冶·刃", ("追逐星辰", "星航履")),
-    ("知更鸟", "昔涟", ("永动机", "生命之花")),
-    ("白露", "风堇", ("痛觉阻断芯片", "生命之环", "很硬的甲")),
-    ("星期日", "寒鸦", ("星航履", "轮滑鞋", "胜利之旗")),
+    ("瓦尔特", "千冶·刃", ("追逐星辰",)),
 ])
 def test_driver_transfers_equipment_to_the_correct_successor(lower, upper, gear, monkeypatch):
     task = SimCurrencyWars("normal")
@@ -3519,7 +3467,7 @@ def test_driver_transfers_equipment_to_the_correct_successor(lower, upper, gear,
     initial = opening_team(stage="2-2", level=7, capacity=7)
     robin = slot("front", 3, "知更鸟", front=True, back=False)
     lead = slot("back", 2, "刻律德菈", front=False, back=True)
-    incoming = slot("bench", 0, upper, front=upper == "昔涟", back=upper != "昔涟")
+    incoming = slot("bench", 0, upper, front=False, back=True)
     slots = [next((new for new in (robin, lead, incoming) if s.point == new.point), s) for s in initial.slots]
     if lower == "赛飞儿":
         slots = [replace(s, unit=replace(s.unit, name=lower)) if s.unit and s.unit.name == "瓦尔特" else s for s in slots]
@@ -3529,22 +3477,20 @@ def test_driver_transfers_equipment_to_the_correct_successor(lower, upper, gear,
     ))
     task.inventory = []
     task.loadouts = {lower: list(worn)}
-    if lower != "知更鸟":
-        task.wrench = (1580, 155)
+    task.wrench = (1580, 155)
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
 
     assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
 
     checked = task.events.index(("detail", lower))
-    kept = lower == "星期日"
-    transferred = task.events.index(("disassemble" if lower in ("白露", "星期日") else "sell", lower))
-    assert task.events.count(("sale-detail", lower)) == int(not kept)
+    transferred = task.events.index(("disassemble", lower))
+    assert ("sale-detail", lower) not in task.events
     inherited = [event for event in task.events[transferred + 1:] if isinstance(event, tuple) and event[0] == "equip"]
     assert checked < transferred and "move" in task.events[checked + 1:]
     assert inherited == [("equip", upper, item) for item in gear]
-    assert task.board.gold == initial.gold + (0 if kept else 2)
+    assert task.board.gold == initial.gold
     assert upper in herta._names(task.board.field)
-    assert (lower in herta._names(task.board.slots)) == kept
+    assert lower in herta._names(task.board.slots)
     assert task.loadouts[upper] == list(gear) and not task.inventory
     assert not task.autonomous_strategy.inherited_gear and not task.reserve_sales
     assert all(name != lower or lower == "赛飞儿" for _, name, _ in task.autonomous_worn_gear)
@@ -3558,7 +3504,7 @@ def test_full_bench_forced_sale_uses_only_previously_confirmed_gear(page, known_
     task.mode_confirmed = True
     initial = finalized_board(stage=stage, snow=True, level=9)
     blade = next(s for s in initial.field if s.unit.name == "千冶·刃")
-    names = ("千冶·刃", "大黑塔", "花火", "昔涟")
+    names = ("千冶·刃", "大黑塔", "缇宝", "花火")
     reserves = tuple(slot("bench", i, name, front=True, back=True) for i, name in enumerate(names))
     victim = replace(blade, unit=replace(blade.unit, name="赛飞儿", equipment=2 if known_gear else None))
     task.board = replace(initial, slots=(*(victim if s == blade else s for s in initial.field), *reserves))
@@ -3577,16 +3523,23 @@ def test_full_bench_forced_sale_uses_only_previously_confirmed_gear(page, known_
         sale_only.setattr(SimFrame, "equipped_names", unexpected_read)
         sale_only.setattr(SimFrame, "equipped_slots", unexpected_read)
         if page == cw.Page.BOARD:
-            action = task.autonomous_strategy.decide_prep(prep(task.board))
-            assert action == cw.SellUnitAction(victim, allow_equipped=True, inherit_to="千冶·刃")
+            worn = ((victim.point, tuple(task.loadouts["赛飞儿"])),) if known_gear else ()
+            action = task.autonomous_strategy.decide_prep(prep(task.board, worn_gear=worn))
+            if known_gear:
+                assert action == cw.SellUnitAction(victim, allow_equipped=True, inherit_to="千冶·刃")
+            else:
+                assert action == cw.SellUnitAction(reserves[-1])
             frame = task._execute_autonomous_prep(frame, task.board, action)
         else:
             frame = task._run_autonomous_overflow(frame)
 
+    if not known_gear:
+        assert ("sell", "花火") in task.events and ("sell", "赛飞儿") not in task.events
+        assert not task.autonomous_strategy.inherited_gear
+        return
     assert ("sell", "赛飞儿") in task.events and task.board.gold == initial.gold + 2
     assert task.inventory == ["追逐星辰"]
-    expected_inheritance = {"千冶·刃": ["追逐星辰"]} if known_gear else {}
-    assert task.autonomous_strategy.inherited_gear == expected_inheritance
+    assert task.autonomous_strategy.inherited_gear == {"千冶·刃": ["追逐星辰"]}
     assert stage not in task.autonomous_equip_done and not task.reserve_sales
     assert task._run_autonomous_prepare(frame).page == cw.Page.BATTLE
     assert task.loadouts["千冶·刃"] == ["追逐星辰"] and not task.inventory
@@ -3595,11 +3548,11 @@ def test_full_bench_forced_sale_uses_only_previously_confirmed_gear(page, known_
 
 def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_once(monkeypatch):
     task = SimCurrencyWars("normal")
-    victim = slot("bench", 0, "知更鸟", front=True, back=False, equipment=1)
-    target = slot("front", 0, "昔涟", front=True, back=False)
+    victim = slot("bench", 0, "瓦尔特", front=False, back=True, equipment=1)
+    target = slot("back", 0, "千冶·刃", front=False, back=True)
     task.board = board(victim, target, level=7, gold=24)
-    task.loadouts = {"知更鸟": ["永动机"]}
-    task._remember_autonomous_worn(victim, task.loadouts["知更鸟"])
+    task.loadouts = {"瓦尔特": ["追逐星辰"]}
+    task._remember_autonomous_worn(victim, task.loadouts["瓦尔特"])
     task.inventory = []
     original_action = task._action
 
@@ -3612,28 +3565,27 @@ def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_on
     monkeypatch.setattr(task, "_action", delayed)
     monkeypatch.setattr(task, "_recover_preparation", lambda *args, **kwargs: task.frame)
     before = task.screen(cw.Page.BOARD)
-    action = cw.SellUnitAction(victim, allow_equipped=True, inherit_to="昔涟")
+    action = cw.SellUnitAction(victim, allow_equipped=True, inherit_to="千冶·刃")
     stale = task._execute_autonomous_prep(before, task.board, action)
-    assert stale.gold == 24 and task.inventory == ["永动机"]
+    assert stale.gold == 24 and task.inventory == ["追逐星辰"]
     assert not task.autonomous_strategy.inherited_gear and len(task.reserve_sales) == 1
     task._autonomous_sale_blocks(stale, task.board, allow_equipped=True)
     assert not task.autonomous_strategy.inherited_gear
-    assert task._sell_reserve(stale, victim, inherit_to="昔涟") == (stale, False)
+    assert task._sell_reserve(stale, victim, inherit_to="千冶·刃") == (stale, False)
 
     fresh = task.screen(cw.Page.BOARD)
     for _ in range(2):
         task._autonomous_sale_blocks(fresh, task.board, allow_equipped=True)
-        assert task.autonomous_strategy.inherited_gear == {"昔涟": ["永动机"]}
-    assert not task.reserve_sales and task.events.count(("sell", "知更鸟")) == 1
+        assert task.autonomous_strategy.inherited_gear == {"千冶·刃": ["追逐星辰"]}
+    assert not task.reserve_sales and task.events.count(("sell", "瓦尔特")) == 1
     monkeypatch.setattr(task, "_action", original_action)
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
     task._run_autonomous_inventory_equip(fresh, task.board)
-    assert task.loadouts["昔涟"] == ["永动机"] and not task.autonomous_strategy.inherited_gear
+    assert task.loadouts["千冶·刃"] == ["追逐星辰"] and not task.autonomous_strategy.inherited_gear
 
 
 @pytest.mark.parametrize("lower, upper, product", [
-    ("知更鸟", "昔涟", "永动机"),
-    ("瓦尔特", "千冶·刃", "追逐星辰"), ("星期日", "寒鸦", "星航履"),
+    ("瓦尔特", "千冶·刃", "追逐星辰"), ("赛飞儿", "千冶·刃", "追逐星辰"),
 ])
 def test_gear_already_at_the_same_position_is_neither_recrafted_nor_reassigned(lower, upper, product):
     state = equip_state((product, *herta.GEAR_RECIPES[product]), (upper, ()), (lower, (product,)))
@@ -3726,14 +3678,14 @@ def test_autonomous_driver_executes_shop_exp_equip_battle_and_overflow(mode, mon
     assert task._play_step(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
     task._play_step(task.frame)
     assert [event for event in task.events if event in ("exp", "open", "refresh", "buy", "close")] == [
-        "open", "refresh", "buy", "close",
+        "exp", "open", "refresh", "buy", "close",
     ]
     assert task.events.index(("equip", "大黑塔", "高周波电锯")) < task.events.index("open")
     assert task.events[-2:] == ["advance", "watch"]
     assert "move" in task.events
     assert task.stage_refreshes[stage] == 1
-    assert task.board.level == 9
-    assert task.board.gold == 20
+    assert task.board.level == 10
+    assert task.board.gold == 16
     assert "瓦尔特" in herta._names(task.board.slots)
 
     task.board = board(slot("front", 0, "大黑塔", front=True, back=False, stars=2),
@@ -3823,38 +3775,40 @@ def test_two_seven_herta_crafts_two_knives_after_detail_corrects_board_count(mon
     assert task.inventory == ["量产型装甲", "光能电池", "生命之花"]
 
 
-def test_wind_equips_second_and_third_reward_chips_and_stops_when_full(monkeypatch):
+def test_bailu_equips_second_and_third_reward_chips_and_stops_when_full(monkeypatch):
     task = SimCurrencyWars("normal")
     chip = "痛觉阻断芯片"
-    wind = slot("back", 0, "风堇", front=False, back=True, equipment=1)
-    task.board = board(wind, stage="3-7", level=9, capacity=9)
+    bailu = slot("back", 0, "白露", front=False, back=True, equipment=1)
+    task.board = board(bailu, stage="3-7", level=9, capacity=9)
     task.inventory = [chip, chip, chip]
-    task.loadouts = {"风堇": [chip]}
+    task.loadouts = {"白露": [chip]}
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
 
     task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)
 
-    assert [e for e in task.events if e[0] == "equip"] == [("equip", "风堇", chip)] * 2
-    assert task.loadouts["风堇"] == [chip] * 3 and task.inventory == [chip]
+    assert [e for e in task.events if e[0] == "equip"] == [("equip", "白露", chip)] * 2
+    assert task.loadouts["白露"] == [chip] * 3 and task.inventory == [chip]
     assert POLICY.decide_inventory_equip(equip_state(
-        ("生命之花", "量产型装甲"), ("风堇", (chip,)),
+        ("生命之花", "量产型装甲"), ("白露", (chip,)),
     )) == cw.SkipEquipAction()
 
 
 def test_benched_cipher_sells_on_one_detail_visit_and_transfers_gear_to_blade_alias(monkeypatch):
     task = SimCurrencyWars("normal")
     cipher = slot("bench", 4, "赛飞儿", front=False, back=True, equipment=2)
-    blade = slot("back", 1, "千冶刃", front=False, back=True)
+    blade = slot("back", 3, "千冶刃", front=False, back=True)
     complete = finalized_board(stage="3-4", snow=True, level=9)
     task.board = replace(complete, slots=(*(blade if s.unit.name == "千冶·刃" else s for s in complete.field),
-                                          cipher, slot("bench", 5)))
+                                          cipher, slot("bench", 0, "缇宝", front=True, back=True), slot("bench", 5)))
     task.inventory = []
     task.loadouts = {"赛飞儿": ["追逐星辰"]}
     task._remember_autonomous_worn(cipher, ("追逐星辰", "翻飞之币"))
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
     monkeypatch.setattr(task, "_observe", lambda: SimFrame(task, task.frame.page, detail_slot=task.frame.detail_slot))
     frame = task.screen(cw.Page.BOARD)
-    action = task.autonomous_strategy.decide_prep(prep(task.board))
+    action = task.autonomous_strategy.decide_prep(prep(
+        task.board, worn_gear=((cipher.point, ("追逐星辰", "翻飞之币")),),
+    ))
     assert action == cw.SellUnitAction(cipher, allow_equipped=True, inherit_to="千冶·刃")
 
     updated = task._execute_autonomous_prep(frame, task.board, action)
@@ -4229,10 +4183,9 @@ def test_herta_board_refreshes_cached_core_stars_from_the_current_frame(monkeypa
     if observed == 2:
         assert shop(observed_board, card) == cw.BuyShopOfferAction(card, True)
     else:
-        # 主核星级未核实，其余成员均缺第二张。只剩一格时不为非合星副本刷新。
-        assert shop(observed_board, card) == cw.CloseShopAction()
-        roomy = replace(observed_board, slots=(*observed_board.slots, slot("bench", 4)))
-        assert shop(roomy, card) == cw.RefreshShopAction()
+        # 主核星级未核实，只搜其他未达标成员。一个空位即可继续。
+        assert "大黑塔" not in herta._search_targets(observed_board, True, True)[0]
+        assert shop(observed_board, card) == cw.RefreshShopAction()
 
 
 def test_herta_purchased_card_uses_the_board_star_count(monkeypatch):
@@ -4294,8 +4247,8 @@ def test_forced_sale_rejects_a_different_detail_identity(monkeypatch):
 
 @pytest.mark.parametrize(("name", "sellable"), (
     ("佩佩", False), ("姵姵", False), ("叽米", False),
-    ("砂金·戏浪", True), ("白厄", True), ("丹恒·饮月", True),
-    ("星神★阿哈", True), ("星神☆阿哈", True),
+    ("砂金·戏浪", True), ("白厄", False), ("丹恒·饮月", False), ("丹恒饮月", False),
+    ("星神★阿哈", False), ("星神☆阿哈", False),
 ))
 def test_herta_name_filter_for_overflow_and_forced_sales(name, sellable, monkeypatch):
     task = SimCurrencyWars("normal")
@@ -4505,7 +4458,7 @@ def test_transition_equipped_swap_restores_badge_on_failed_second_drag(monkeypat
     task.board = before = board(wearer, slot("front", 1, "景元", front=True, back=True),
                                 slot("back", 0, "白露", front=False, back=True), incoming,
                                 slot("bench", 1), stage="1-6", level=5, capacity=3)
-    task._remember_autonomous_worn(wearer, ("追击星徽",))
+    task._remember_autonomous_worn(wearer, ("群攻星徽",))
     policy = task.autonomous_strategy
     assert shop(before, policy=policy) == cw.CloseShopAction()
     first = policy.decide_prep(prep(before))
@@ -4525,7 +4478,7 @@ def test_transition_equipped_swap_restores_badge_on_failed_second_drag(monkeypat
     monkeypatch.setattr(task, "_recover_preparation", lambda *args, **kwargs: task.frame)
     task._execute_autonomous_prep(frame, task.board, second)
     assert task.board == before
-    assert task.autonomous_worn_gear[wearer.point, "桂乃芬", 1] == ("追击星徽",)
+    assert task.autonomous_worn_gear[wearer.point, "桂乃芬", 1] == ("群攻星徽",)
     assert not task.held_deployment and not task.deployment_moves
     assert not policy.opening_search_done
 
@@ -4851,7 +4804,7 @@ def test_prep_trace_reports_formation_experience_and_clears_on_reset():
     assert "开局过渡 -> 阵容成型" in info and "群攻组件 大黑塔、瓦尔特" in info
     assert "连击组件" in info and "刻律德菈" in info and "白露" in info
     assert "opening_search_done 锁定，命中 阵容成型" in info
-    assert "1-9 首领前先升6级" in info
+    assert "1-9 按节点升至 6 级" in info
     policy.decide_prep(prep(b))
     policy.reset_match()
     assert policy.consume_decision_trace() is None
@@ -4871,17 +4824,17 @@ def test_prep_trace_reports_two_step_deployment_and_a_failed_move():
     )
     info, debug = trace_text(policy)
     assert "hold_step" in info and "同名高星替换" in info and "备战席1 花火 → 前台1" in info
-    assert "部署基准=" in debug and "评分=" in debug and "目标星级 2★" in debug
+    assert "部署基准=" in debug and "评分=" in debug and "主力首张" in debug
     assert "评分=" not in info
     assert policy.decide_prep(replace(state, failed_moves=frozenset({(low.point, vacancy.point)}))) == cw.AdvanceBoardAction()
     assert "被 failed_moves 排除" in trace_text(policy)[1]
 
 
 @pytest.mark.parametrize(("stage", "level", "gold", "reason"), [
-    ("1-1", 3, 8, "1-1 升4级"),
-    ("1-2", 3, 8, "1-2 补升4级"),
-    ("2-2", 7, 58, "保50买经验"),
-    ("3-7", 8, 12, "终局升9级"),
+    ("1-1", 3, 8, "1-1 按节点升至 4 级"),
+    ("1-2", 3, 8, "1-2 按节点升至 4 级"),
+    ("2-7", 7, 58, "2-7 按节点升至 8 级"),
+    ("3-7", 8, 12, "3-7 按节点升至 9 级"),
 ])
 def test_prep_trace_experience_reasons(stage, level, gold, reason):
     policy = herta.HertaAutonomousStrategy()
@@ -5035,8 +4988,8 @@ def test_shop_trace_shows_every_column_and_rules_at_the_correct_level():
     assert policy.decide_shop(state) == cw.BuyShopOfferAction(core)
     info, debug = trace_text(policy)
     assert "1:大黑塔/1★/2金、2:灵砂/1★/3金、3:白厄/1★/4金、4:空栏、5:未识别" in info
-    assert "刷新费 2 金，当前金币 24" in info and "规则9:大黑塔3★前必买" in info
-    assert all(word in debug for word in ("规则9:大黑塔3★前必买", "已成型过滤纯过渡牌", "SPECIAL拦截", "_search_targets", "预算阈值"))
+    assert "刷新费 2 金，当前金币 24" in info and "大黑塔追 3★" in info
+    assert all(word in debug for word in ("大黑塔追 3★", "报价异常", "SPECIAL拦截", "_search_targets", "预算阈值"))
     assert "已成型过滤纯过渡牌" not in info and "排序键" not in info
 
     b = eight_targets(missing="寒鸦", stage="2-3", gold=56)
@@ -5055,7 +5008,7 @@ def test_shop_and_prep_traces_explain_full_bench_and_taking_a_merge():
     core = offer("大黑塔", 2, front=True, back=False)
     assert policy.decide_shop(cw.ShopSnapshot(b, 2, (core,))) == cw.CloseShopAction()
     info, debug = trace_text(policy)
-    assert "返回棋盘腾位" in info and "备战满且不合成" in debug
+    assert "返回棋盘为 大黑塔 腾位" in info and "入选" in debug
     assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.SellUnitAction(reserve)
     assert "开局出售阵容外角色" in trace_text(policy)[0]
 
@@ -5136,7 +5089,7 @@ def test_halo_driver_reads_cards_then_drags_to_center_and_reevaluates_replacemen
     task = SimCurrencyWars("normal")
     core = task.board.slots[0]
     blade = slot("back", 0, "千冶·刃", front=True, back=True)
-    sustain = slot("back", 1, "风堇", front=False, back=True)
+    sustain = slot("back", 1, "寒鸦", front=False, back=True)
     task.board = board(core, blade, sustain, stage="1-2")
     events = []
     selected = None
@@ -5350,8 +5303,7 @@ def test_overflow_trace_reports_move_exp_sale_and_protections():
     assert policy.decide_overflow(state) == cw.OverflowSellAction(sale)
     info, debug = trace_text(policy)
     assert "空位不足" in info and "出售备战席1 虎克" in info
-    assert all(word in debug for word in ("保留一张好运令牌目标", "目标星级 2★", "星期日",
-                                        "桑博，被 blocked_points 排除", "出售排序键="))
+    assert all(word in debug for word in ("星级或穿戴明细待核实", "主力首张", "星期日", "卡位锁定", "出售排序键="))
     assert "装备保护" not in info
 
     assert isinstance(policy.decide_overflow(
@@ -5362,15 +5314,22 @@ def test_overflow_trace_reports_move_exp_sale_and_protections():
     b = replace(b, stage="2-2", level=7, gold=54)
     state = replace(state, stage=b.stage, board=b, experience_cost=4)
     assert policy.decide_overflow(state) == cw.OverflowSellAction(sale)
-    assert policy.decide_overflow(replace(state, blocked_points=frozenset({sale.point, barred.point}))) == cw.OverflowBuyExpAction()
-    assert "增加人口后再腾位" in trace_text(policy)[0]
+    blocked = replace(state, blocked_points=frozenset({sale.point, barred.point}))
+    assert isinstance(policy.decide_overflow(blocked), cw.OverflowAbortAction)
+    due = replace(blocked, stage="2-7", board=replace(b, stage="2-7"))
+    assert policy.decide_overflow(due) == cw.OverflowBuyExpAction()
+    assert "已到升 8 级节点" in trace_text(policy)[0]
 
 
-
-def test_herta_tables_match_the_checked_html_export():
+def test_herta_tables_match_the_selection_export():
+    assert herta.HERTA_ENVIRONMENT_SCORES["追击邀请"] == 4
+    assert herta.HERTA_ENVIRONMENT_SCORES["召唤邀请"] == 0
+    assert herta.HERTA_INVESTMENT_SCORES["追击星徽"] == 3
+    assert herta.HERTA_INVESTMENT_SCORES["好运来"] == -1
     for scores, expected in (
-        (herta.HERTA_ENVIRONMENT_SCORES, "2da164c0602db5a7c3591b086602bc629cf1be10dade86eb62916934bf1079b0"),
-        (herta.HERTA_INVESTMENT_SCORES, "b5abdbb5cee22faac2cd64230c5d72bb009d66f3ef287b4c113ed9b7328b3200"),
+        (herta.HERTA_ENVIRONMENT_SCORES, "df9629889632bda246080fcbcb9bef2c2bbdd4fa915b67e605ca5e1147f016bd"),
+        (herta.HERTA_INVESTMENT_SCORES, "432eb14ed45c1d2e37e46dd0d97a24503502924d114c164d811321f675a19d30"),
+        (herta.HERTA_HALO_SCORES, "e2af300811c84619a28f1028a9179c4ea5a6b1f560314f6f3910c73aabb33cdf"),
     ):
         serialized = json.dumps(scores, sort_keys=True, ensure_ascii=False).encode()
         assert hashlib.sha256(serialized).hexdigest() == expected
@@ -5412,39 +5371,29 @@ def test_population_guard_protects_outsider_until_distinct_deployable_reserve_ar
 
 
 def test_protected_reserves_fill_back_row_in_priority_order():
-    b = finalized_board(snow=True, level=9)
-    out = {"花火", "刻律德菈", "缇宝"}
+    b = finalized_board(level=8)
     reserves = tuple(slot("bench", i, name, front=False, back=True)
-                     for i, name in enumerate(("赛飞儿", "瓦尔特", "星期日")))
-    b = board(*(herta._empty(s) if s.unit and s.unit.name in out else s for s in b.slots if s.zone != "bench"),
-              *reserves, slot("bench", 3), stage="2-3", level=9, capacity=9)
-    policy = herta.HertaAutonomousStrategy()
-    assert not herta.disposable_bench(b, formed=True, carriers=frozenset())
-    assert herta._retained_reserves(b, herta._names(b.slots)) == {reserves[2].point}
-    # 赛飞儿仍受卖后人口检查约束，但不属于退役优先补位名单。
-    actions = []
-    for _ in range(2):
-        action = policy.decide_prep(prep(b, deferred_ops=frozenset({"商店"})))
-        actions.append(action)
-        b = herta._after_move(b, action.source, action.target)
-    assert [(a.source.unit.name, a.target.zone) for a in actions] == [("星期日", "back"), ("瓦尔特", "back")]
+                     for i, name in enumerate(("瓦尔特", "赛飞儿")))
+    b = replace(b, used=7, slots=(*(herta._empty(s) if s.unit and s.unit.name == "寒鸦" else s
+                                  for s in b.slots if s.zone != "bench"), *reserves, slot("bench", 2)))
+    assert herta._retained_reserves(b, herta._names(b.slots)) == {s.point for s in reserves}
+    assert herta._population_plan(b, frozenset())[0][0] == reserves[1]
+    built, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), b)
+    assert "赛飞儿" in rows(built)[1] and "星期日" in rows(built)[1]
+    assert "瓦尔特" not in rows(built)[1]
 
 
-def test_combo_emblem_army_uses_only_confirmed_loadout_for_shops_and_supply():
+def test_combo_emblem_does_not_change_shop_or_sunday():
     b = finalized_board(level=8, stage="2-3", gold=60)
     core = replace(b.slots[0], unit=replace(b.slots[0].unit, equipment=1))
     b = replace(b, slots=(core, *b.slots[1:]))
-    gear = ((core.point, (cw.COMBO_EMBLEM,)),)
     sunday = offer("星期日", 2, 0, front=True, back=True)
     tibao = offer("缇宝", 4, 1, front=True, back=True)
-    policy = herta.HertaAutonomousStrategy()
-    assert shop(b, policy=policy) == cw.CloseShopAction()
-    assert shop(b, policy=policy, worn_gear=gear) == cw.RefreshShopAction()
-    assert herta._boss_missing(policy._board(b, gear)) == ("星期日",)
-    assert shop(b, tibao, sunday, policy=policy, worn_gear=gear) == cw.BuyShopOfferAction(sunday)
-    assert policy.decide_prep(prep(b)) == cw.RunEquipAction(core)
-    state = dialog("补给阶段", cw.DialogCard(0, "缇宝"), cw.DialogCard(1, "星期日"), board=b, worn_gear=gear)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    for gear in ((), ((core.point, (cw.COMBO_EMBLEM,)),)):
+        assert shop(b, worn_gear=gear) == cw.CloseShopAction()
+        assert shop(b, tibao, sunday, worn_gear=gear) == cw.BuyShopOfferAction(tibao)
+        assert shop(b, sunday, worn_gear=gear) == cw.BuyShopOfferAction(sunday)
+        assert not herta._boss_missing(b)
 
 
 @pytest.mark.parametrize("item", herta.CORE_EMBLEMS)
@@ -5461,14 +5410,14 @@ def test_core_emblems_outrank_both_standard_output_items_even_in_fast_mode(item)
 
 
 def test_dream_emblem_is_an_ordinary_badge():
-    assert herta.CORE_EMBLEMS == (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, cw.SUMMON_EMBLEM)
+    assert herta.CORE_EMBLEMS == (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, cw.FOLLOW_UP_EMBLEM)
     assert herta._core_supply_needs({"大黑塔": (cw.DREAM_EMBLEM,)}, Counter([cw.DREAM_EMBLEM])) == (3, 0, 0)
     state = equip_state((cw.DREAM_EMBLEM,), ("花火", ()), ("大黑塔", ()))
     assert POLICY.decide_inventory_equip(state) == cw.EquipInventoryItemAction(
         herta._owned(state.board, "花火")[0], cw.DREAM_EMBLEM)
 
 
-def test_emblem_book_prefers_combo_then_fleet_then_summon_and_skips_other_badges():
+def test_emblem_book_prefers_combo_then_fleet_then_follow_up_and_skips_other_badges():
     cards = tuple(cw.DialogCard(i, title) for i, title in enumerate(("群攻星徽", cw.DREAM_EMBLEM, *reversed(herta.CORE_EMBLEMS))))
     state = dialog("星徽秘典", *cards, can_skip=True)
     for stock, index in ((cards, 4), (cards[:4], 3), (cards[:3], 2)):
@@ -5477,17 +5426,17 @@ def test_emblem_book_prefers_combo_then_fleet_then_summon_and_skips_other_badges
     assert POLICY.decide_dialog(replace(state, cards=cards[:1], can_skip=False)) == cw.SelectDialogIndicesAction((0,))
 
 
-def test_summon_emblem_shares_blue_diamond_and_reserves_flower():
+def test_follow_up_emblem_shares_blue_diamond_and_reserves_skates():
     policy = herta.HertaAutonomousStrategy()
-    parts = (cw.BLUE_DIAMOND, "生命之花")
-    craft = cw.CraftEquipmentAction(parts, cw.SUMMON_EMBLEM)
+    parts = (cw.BLUE_DIAMOND, "轮滑鞋")
+    craft = cw.CraftEquipmentAction(parts, cw.FOLLOW_UP_EMBLEM)
     assert policy.decide_inventory_equip(equip_state(parts, ("大黑塔", ()))) == cw.SkipEquipAction()
     assert policy.decide_inventory_equip(equip_state((*parts, cw.BLUE_DIAMOND), ("大黑塔", ()))) == craft
     worn = ("大黑塔", (cw.COMBO_EMBLEM, cw.FLEET_EMBLEM))
     assert policy.decide_inventory_equip(equip_state(parts, worn)) == craft
     assert policy.decide_inventory_equip(equip_state((cw.RED_DIAMOND,), worn, reforge_charges=1)) == (
         cw.ReforgeItemAction(cw.RED_DIAMOND))
-    assert policy.decide_inventory_equip(equip_state((*parts, "量产型装甲"), worn, ("白露", ()),
+    assert policy.decide_inventory_equip(equip_state((*parts, "和平手枪"), worn, ("刻律德菈", ()),
                                                     unavailable_actions=frozenset({craft.key}))) == cw.SkipEquipAction()
     assert policy.decide_inventory_equip(equip_state((cw.RED_DIAMOND,), ("大黑塔", herta.CORE_EMBLEMS),
                                                     reforge_charges=1)) == cw.SkipEquipAction()
@@ -5496,7 +5445,7 @@ def test_summon_emblem_shares_blue_diamond_and_reserves_flower():
 @pytest.mark.parametrize("title", ("补给阶段", *herta.SIMPLE_ITEM_CHOICES))
 def test_emblem_material_priority_follows_available_diamonds(title):
     policy = herta.HertaAutonomousStrategy()
-    items = ("生命之花", "折叠小刀", "光能电池")
+    items = ("轮滑鞋", "折叠小刀", "光能电池")
     cards = tuple(cw.DialogCard(i, "白露", supply_item=n) if title == "补给阶段" else cw.DialogCard(i, n)
                   for i, n in enumerate(items))
     stock = ("高周波电锯",) * 3 + (cw.BLUE_DIAMOND, cw.BLUE_DIAMOND, cw.RED_DIAMOND, "折叠小刀")
@@ -5505,7 +5454,7 @@ def test_emblem_material_priority_follows_available_diamonds(title):
     stock += ("永动机",)
     assert policy.decide_dialog(replace(state, inventory_items=stock)) == cw.SelectDialogIndicesAction((1,))
     assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀",))) == cw.SelectDialogIndicesAction((0,))
-    assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀", "生命之花"))) == (
+    assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀", "轮滑鞋"))) == (
         cw.SelectDialogIndicesAction((2,)))
     assert policy.decide_dialog(replace(state, inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM,
                                                               cw.BLUE_DIAMOND))) == cw.SelectDialogIndicesAction((0,))
@@ -5524,7 +5473,7 @@ def test_supply_emblem_shortage_beats_recruits_and_recalculates_after_dual_rewar
 
 def test_emblem_reward_only_uses_confirmed_reforge_charges_in_this_match():
     policy = herta.HertaAutonomousStrategy()
-    state = dialog("简易武装箱", cw.DialogCard(0, "光能电池"), cw.DialogCard(1, "生命之花"),
+    state = dialog("简易武装箱", cw.DialogCard(0, "光能电池"), cw.DialogCard(1, "轮滑鞋"),
                    inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, cw.RED_DIAMOND, "高周波电锯"))
     policy.decide_inventory_equip(equip_state((cw.RED_DIAMOND,), ("大黑塔", ()), reforge_charges=1))
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
@@ -5543,7 +5492,7 @@ def test_four_cost_recruitment_snapshot_passes_confirmed_combo_to_policy():
         ui.Label("缇宝", (530, 382)), ui.Label("寒鸦", (840, 382))))
     state = task._autonomous_dialog_snapshot(frame)
     assert state.worn_gear and state.title == "4费聘用书"
-    assert task.autonomous_strategy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    assert task.autonomous_strategy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
     assert task.autonomous_strategy.decide_dialog(replace(state, worn_gear=())) == cw.SelectDialogIndicesAction((0,))
 
 
@@ -5552,18 +5501,15 @@ def test_four_cost_recruitment_prioritizes_missing_then_upgrades_then_fallback()
     names = ("缇宝", "风堇", "寒鸦", "昔涟", "千冶·刃")
     cards = tuple(cw.DialogCard(i, n) for i, n in enumerate(names))
     members = tuple(slot("bench", i, n, front=False, back=True) for i, n in enumerate(names))
-    for i in range(5):
+    for i in (4, 2, 0):
         state = dialog("4费聘用书", *cards, board=board(*members[i + 1:]))
         assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((i,))
     state = dialog("4费聘用书", *cards, board=board(*members))
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((4,))
-    full = slot("front", 0, "千冶·刃", front=True, back=False, stars=2)
-    assert policy.decide_dialog(replace(state, board=board(full, *members[:4]))) == cw.SelectDialogIndicesAction((3,))
-    core = slot("front", 0, "大黑塔", front=True, back=False, equipment=1)
-    combo = replace(state, board=board(core, *members[1:], level=7), worn_gear=((core.point, (cw.COMBO_EMBLEM,)),))
-    assert policy.decide_dialog(combo) == cw.SelectDialogIndicesAction((4,))
-    assert policy.decide_dialog(replace(combo, cards=(cards[0], cw.DialogCard(5, "砂金")))) == (
-        cw.SelectDialogIndicesAction((5,)))
+    full = tuple(replace(s, unit=replace(s.unit, stars=2)) for s in members[1:])
+    for capacity, expected in ((9, 1), (10, 0)):
+        b = board(members[0], *full, capacity=capacity)
+        assert policy.decide_dialog(replace(state, board=b)) == cw.SelectDialogIndicesAction((expected,))
 
 
 def test_emblem_recipe_order_and_diamond_reversal():
@@ -5581,7 +5527,7 @@ def test_emblem_recipe_order_and_diamond_reversal():
     assert POLICY.decide_inventory_equip(done) == cw.SkipEquipAction()
 
 
-@pytest.mark.parametrize("name", (*herta.CORE_EMBLEMS, "追击星徽", "仙舟星徽"))
+@pytest.mark.parametrize("name", (*herta.CORE_EMBLEMS, cw.SUMMON_EMBLEM, "仙舟星徽"))
 def test_s2_emblem_atlas_recognizes_inventory_and_worn_icon(name):
     image = Image.new("RGB", (1920, 1080))
     _, detail_icon, bag_icon = ui.equipment_art()[name]
@@ -5613,7 +5559,7 @@ def test_extra_supply_icons_are_specific_to_the_herta_runner():
     frame = SimpleNamespace(supply_cards=lambda layout, *, detailed, equipment_icons=(): (layout, detailed, equipment_icons))
     layout = (605, 960, 1315)
     assert runtime.StrategyRunner._autonomous_supply_cards(frame, layout) == (layout, True, ())
-    assert CurrencyWars._autonomous_supply_cards(frame, layout) == (layout, True, ("折叠小刀", "幸运星", "光能电池", "生命之花"))
+    assert CurrencyWars._autonomous_supply_cards(frame, layout) == (layout, True, ("折叠小刀", "幸运星", "光能电池", "轮滑鞋"))
 
 
 def test_herta_equipment_history_is_private_to_each_match():
@@ -6039,7 +5985,7 @@ def test_driver_diamond_only_prep_and_inventory_snapshot_allow_conversion(monkey
 
 def test_driver_crafts_and_wears_all_three_emblems_before_ordinary_output(monkeypatch):
     task = SimCurrencyWars("normal")
-    task.inventory = [cw.BLUE_DIAMOND, cw.RED_DIAMOND, cw.BLUE_DIAMOND, "折叠小刀", "折叠小刀", "生命之花",
+    task.inventory = [cw.BLUE_DIAMOND, cw.RED_DIAMOND, cw.BLUE_DIAMOND, "折叠小刀", "折叠小刀", "轮滑鞋",
                       "折叠小刀", "幸运星"]
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
     assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
@@ -6059,35 +6005,24 @@ def test_driver_crafts_and_wears_both_emblems_before_an_ordinary_output_item(mon
 
 
 
-def test_driver_combo_lineup_retires_tibao_then_stows_sunday_and_uses_ninth_slot(monkeypatch):
+def test_driver_combo_emblem_keeps_sunday_through_nine_and_ten(monkeypatch):
     task = SimCurrencyWars("normal")
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
-    initial = finalized_board(stage="2-3", level=8)
+    initial = finalized_board(stage="2-3", level=8, gold=0)
     core = replace(initial.slots[0], unit=replace(initial.slots[0].unit, equipment=1))
-    sunday = slot("bench", 0, "星期日", front=True, back=True)
-    task.board = replace(initial, slots=(core, *initial.slots[1:-2], sunday, initial.slots[-1]))
+    reserves = (slot("bench", 0, "缇宝", front=False, back=True),
+                slot("bench", 1, "雪衣", front=True, back=False), slot("bench", 2))
+    task.board = replace(initial, slots=(core, *initial.slots[1:-2], *reserves))
     task.inventory = []
     task.loadouts = {"大黑塔": [cw.COMBO_EMBLEM]}
-
-    assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
-    assert "星期日" in rows(task.board)[0] and not herta._owned(task.board, "缇宝")
-
-    empty = task.board.empty_bench[0]
-    snow = replace(empty, occupied=True, unit=cw.Unit("雪衣", True, False, stars=1, equipment=0))
-    task.board = replace(task.board, stage="2-4", slots=tuple(snow if s == empty else s for s in task.board.slots))
-    task.pointer_parked_stage = task.board.stage
-    assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
-    assert rows(task.board) == (set(herta.FINAL_FRONT), set(herta.FINAL_BACK[:-1]))
-    assert herta._owned(task.board, "星期日")[0].zone == "bench"
-
-    task.board = replace(task.board, stage="2-5", level=9, capacity=9)
-    task.pointer_parked_stage = task.board.stage
-    assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
-    assert rows(task.board) == (set(herta.FINAL_FRONT), set(herta.COMBO_LINEUP.back))
-    sunday = herta._owned(task.board, "星期日")[0]
-    assert (sunday.zone, sunday.index) == ("back", 4)
-    worn, _ = task._autonomous_loadouts(task.board)
-    assert herta._boss_missing(task.autonomous_strategy._board(task.board, worn)) == ()
+    for capacity in (8, 9, 10):
+        task.board = replace(task.board, stage=f"2-{capacity - 5}", capacity=capacity)
+        task.pointer_parked_stage = task.board.stage
+        assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
+        assert task.board.used == capacity
+        assert herta._owned(task.board, "星期日")[0].zone == "back"
+        assert ("雪衣" in rows(task.board)[0]) == (capacity >= 9)
+        assert ("缇宝" in rows(task.board)[1]) == (capacity == 10)
 
 
 def test_driver_blocks_unconfirmed_environment_refresh_without_clicking_an_option(monkeypatch):
@@ -6114,7 +6049,7 @@ def test_driver_blocks_unconfirmed_environment_refresh_without_clicking_an_optio
     assert (frame.stage, "投资环境免费重选") in task.deferred_operations
 
 
-@pytest.mark.parametrize("weak, strong", (("瓦尔特", "赛飞儿"), ("星期日", "寒鸦")))
+@pytest.mark.parametrize("weak, strong", (("瓦尔特", "赛飞儿"), ("瓦尔特", "千冶·刃")))
 def test_replaced_armed_reserve_is_disassembled_before_leaving_its_position(weak, strong):
     b = opening_team(stage="2-1")
     old = herta._owned(b, weak)[0]
@@ -6165,11 +6100,11 @@ def test_spare_emblems_do_not_fill_core_slots_or_repeat_book():
     assert ("大黑塔", "高周波电锯") in herta._gear_missing(loadouts, stock)
     assert herta._core_supply_needs({}, stock) == (2, 0, 0)
     assert herta._core_supply_needs(loadouts, Counter({"碎星斩舰刀": 2})) == (0, 0, 0)
-    cards = tuple(cw.DialogCard(i, item) for i, item in enumerate((*herta.CORE_EMBLEMS, cw.DREAM_EMBLEM, "追击星徽")))
+    cards = tuple(cw.DialogCard(i, item) for i, item in enumerate((*herta.CORE_EMBLEMS, cw.DREAM_EMBLEM, cw.SUMMON_EMBLEM)))
     state = dialog("星徽秘典", *cards, worn_gear=(((1, 2), (cw.COMBO_EMBLEM,)),),
                    inventory_items=(cw.FLEET_EMBLEM,), can_skip=True)
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
-    full = replace(state, inventory_items=(cw.FLEET_EMBLEM, cw.SUMMON_EMBLEM, cw.DREAM_EMBLEM))
+    full = replace(state, inventory_items=(cw.FLEET_EMBLEM, cw.FOLLOW_UP_EMBLEM, cw.DREAM_EMBLEM))
     assert policy.decide_dialog(full) == cw.SkipDialogAction()
     assert policy.decide_dialog(replace(full, can_skip=False)) == cw.SelectDialogIndicesAction((4,))
 
@@ -6190,7 +6125,7 @@ def test_bench_core_sync_precedes_emblem_recipe():
 @pytest.mark.parametrize("duplicate", (True, False))
 def test_inherited_badge_released_to_other_wearer(duplicate):
     policy = herta.HertaAutonomousStrategy()
-    badge = "追击星徽"
+    badge = "群攻星徽"
     state = equip_state((badge,), ("千冶·刃", (badge,) if duplicate else ()), ("青雀", ()))
     policy.record_sale("赛飞儿", "千冶·刃", (badge,))
     if not duplicate:
@@ -6244,7 +6179,7 @@ def test_unconfirmed_recipe_stays_deferred_until_next_stage():
 @pytest.mark.parametrize("old_toast, changed", [(False, False), (True, False), (False, True)])
 def test_only_new_refusal_with_unchanged_inventory_blocks_badge(monkeypatch, old_toast, changed):
     task = SimCurrencyWars("normal")
-    badge = "追击星徽"
+    badge = "群攻星徽"
     task.inventory = [badge]
     target = task.board.slots[1]
     initial = task.screen(cw.Page.BOARD)
@@ -6288,70 +6223,243 @@ def test_transition_badge_skips_final_members():
     assert action == cw.EquipInventoryItemAction(state.board.field[1], "仙舟星徽")
 
 
-@pytest.mark.parametrize("level", [6, 7, 8])
-def test_low_hp_upgrades_only_whole_levels_before_search(level):
-    b = board(slot("bench", 0), level=level, hp=59, gold=12, exp=(4, 16))
-    policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_prep(prep(b)) == cw.BuyExpAction(3)
-    assert shop(b, experience_cost=4) == cw.CloseShopAction()
-    for other in (replace(b, gold=11), replace(b, hp=60), replace(b, hp=None), replace(b, exp=None)):
-        assert herta._exp_action(other, 4, frozenset()) is None
-    assert herta._exp_action(replace(b, stage="1-8", level=5), 4, frozenset()) is None
-
-
-@pytest.mark.parametrize("stage, level", [("1-3", 5), ("2-2", 6), ("2-3", 7), ("3-1", 8), ("3-7", 9)])
+@pytest.mark.parametrize("level,stage", [(6, "2-3"), (7, "2-5"), (8, "3-1"), (9, "3-4")])
 @pytest.mark.parametrize("price", [0, 2])
-def test_low_hp_refresh_leaves_ten_gold(stage, level, price):
-    b = board(slot("bench", 0), stage=stage, level=level, hp=59, gold=price + 10, exp=(0, 64))
-    assert shop(b, price=price) == cw.RefreshShopAction()
-    assert shop(replace(b, gold=price + 9), price=price) == cw.CloseShopAction()
-    for no_refresh in ("1-8", "2-6", "3-6"):
-        assert shop(replace(b, stage=no_refresh), price=price) == cw.CloseShopAction()
-
-
-def test_low_hp_seven_searches_missing_support_only():
-    b = replace(opening_team(stage="2-3", level=7, capacity=7), hp=59, gold=12)
-    assert herta._search_targets(b, True, True) == ({"昔涟", "知更鸟"}, 0)
-    assert shop(b) == cw.RefreshShopAction()
-    assert shop(replace(b, hp=60)) == cw.CloseShopAction()
-    assert shop(replace(b, level=6, capacity=6)) == cw.CloseShopAction()
+def test_low_hp_never_changes_search_or_level_schedule(level, stage, price):
+    b = board(slot("bench", 0), stage=stage, level=level, hp=1, gold=53 + price, exp=(0, 64))
+    for hp in (1, 60, 100, None):
+        current = replace(b, hp=hp)
+        assert shop(current, price=price) == cw.CloseShopAction()
+        assert herta._exp_action(current, 4, frozenset()) is None
+        assert isinstance(shop(replace(current, gold=54 + price), price=price), cw.RefreshShopAction) == (level == 8)
 
 
 @pytest.mark.parametrize("owned, protected", [
-    ((), {"瓦尔特", "星期日"}), (("缇宝",), {"星期日"}), (("雪衣",), {"星期日"}), (("缇宝", "雪衣"), set()),
+    ((), {"瓦尔特", "赛飞儿"}), (("缇宝",), {"赛飞儿"}), (("雪衣",), {"赛飞儿"}), (("缇宝", "雪衣"), set()),
 ])
 def test_filler_and_token_protections_are_independent(owned, protected):
     b = board(*(slot("front", i, n, front=True, back=True)
-                for i, n in enumerate(("寒鸦", "千冶·刃", "风堇", *owned))),
+                for i, n in enumerate(("寒鸦", "千冶·刃", "白露", *owned))),
               *(slot("bench", i, n, front=True, back=True)
-                for i, n in enumerate(("瓦尔特", "星期日", "白露"))), slot("bench", 3), capacity=3 + len(owned))
-    for stock, keep in [((), protected | {"瓦尔特"}), (("永动机", "蓄能帆"), protected)]:
+                for i, n in enumerate(("瓦尔特", "赛飞儿", "星期日"))), slot("bench", 3), capacity=3 + len(owned))
+    for stock, keep in [((), protected | {"瓦尔特"}), (("永动机",), protected), (("蓄能帆",), protected | {"瓦尔特"})]:
         sales = herta.disposable_bench(b, formed=True, carriers=herta._fortune_carriers(stock, ()))
-        assert herta._names(sales) == {"白露", "瓦尔特", "星期日"} - keep
-    assert herta._fortune_target(board(*b.slots[-4:]), Counter({"永动机": 1, "蓄能帆": 1})) is None
+        assert herta._names(sales) == {"瓦尔特", "赛飞儿"} - keep
+    assert herta._fortune_carriers((), ((b.slots[0].point, ("永动机",)),)) == frozenset()
+    assert herta._fortune_target(b, Counter({"永动机": 1})).unit.name == "瓦尔特"
 
 
-def test_full_bench_releases_upgrade_then_filler_but_keeps_core_and_token():
-    team = tuple(slot("front", i, n, front=True, back=True) for i, n in enumerate(("花火", "寒鸦", "千冶·刃")))
-    core, welt, sunday, copy = (slot("bench", i, n, front=True, back=True)
-                                for i, n in enumerate(("大黑塔", "瓦尔特", "星期日", "花火")))
-    b = board(*team, core, welt, sunday, copy, capacity=3, level=7)
+def test_full_bench_releases_copies_then_token_then_fillers():
+    team = finalized_board(level=8).field
+    def full(*names):
+        return board(*team, *(slot("bench", i, n, front=True, back=True) for i, n in enumerate(names)))
+    for names, expected in [
+        (("花火", "瓦尔特", "赛飞儿", "大黑塔", "虎克"), "虎克"),
+        (("花火", "星期日", "瓦尔特", "赛飞儿", "大黑塔"), "星期日"),
+        (("花火", "瓦尔特", "雪衣", "赛飞儿", "大黑塔"), "花火"),
+        (("瓦尔特", "雪衣", "赛飞儿", "大黑塔"), "瓦尔特"),
+        (("赛飞儿", "瓦尔特", "大黑塔"), "瓦尔特"),
+        (("赛飞儿", "大黑塔"), "赛飞儿"),
+    ]:
+        b = full(*names)
+        assert herta._names(herta.disposable_bench(b, formed=True)) == {expected}
+        sale = herta.HertaAutonomousStrategy().decide_overflow(cw.OverflowSnapshot(b.stage, b))
+        assert isinstance(sale, cw.OverflowSellAction) and sale.slot.unit.name == expected
+    assert not herta.disposable_bench(full("大黑塔", "雪衣", "缇宝"), formed=True)
+
+
+def test_last_space_allows_buy_and_sale_of_new_copy():
+    b = finalized_board()
+    b = replace(b, slots=(*b.field, slot("bench", 0, "花火", front=True, back=True), slot("bench", 1)))
+    card = offer("星期日", 2, front=True, back=True)
+    assert shop(b, card) == cw.BuyShopOfferAction(card)
+    copy = slot("bench", 1, "星期日", front=True, back=True)
+    filled = replace(b, slots=(*b.slots[:-1], copy))
+    assert herta.HertaAutonomousStrategy().decide_prep(prep(filled)) == cw.SellUnitAction(copy)
+
+
+def test_final_nine_releases_fillers_even_after_tribbie_sale_and_resets():
     policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_prep(prep(b)) == cw.SellUnitAction(copy)
-    assert policy.decide_overflow(cw.OverflowSnapshot(b.stage, b)) == cw.OverflowSellAction(copy)
-    assert herta.disposable_bench(replace(b, slots=b.slots[:-1]), formed=True) == (sunday,)
-    assert not herta.disposable_bench(replace(b, slots=b.slots[:-2]), formed=True)
-    free = replace(b, slots=(*b.slots[:-1], herta._empty(copy)))
-    assert not herta.disposable_bench(free, formed=True)
-    card = offer("花火", 2, front=True, back=True)
-    assert shop(replace(free, gold=70), card) == cw.CloseShopAction()
-    pair = replace(b, slots=(*b.slots, slot("bench", 4)), gold=70)
-    assert shop(pair, card) == cw.BuyShopOfferAction(card, merges=True)
+    initial = finalized_board(level=9, snow=True, stage="3-7", gold=7, exp=(0, 8))
+    tibao, cipher = (slot("bench", i, name, front=False, back=True)
+                     for i, name in enumerate(("缇宝", "赛飞儿")))
+    b = replace(initial, slots=(*initial.slots[:-2], tibao, slot("bench", 1)))
+    assert policy.decide_prep(prep(b)) == cw.SellUnitAction(tibao)
+    after = replace(b, gold=11, slots=(*b.slots[:-2], cipher, slot("bench", 1)))
+    assert policy.decide_prep(prep(after)) == cw.SellUnitAction(cipher, allow_equipped=True, inherit_to="千冶·刃")
+    assert policy.decide_prep(prep(replace(initial, gold=11))) == cw.OpenShopAction()
+    policy.reset_match()
+    assert policy.decide_prep(prep(after)) == cw.BuyExpAction(2)
+    extra = replace(initial, capacity=10, slots=b.slots)
+    assert not isinstance(policy.decide_prep(prep(extra)), cw.SellUnitAction)
 
-def test_last_space_does_not_refresh_for_an_unusable_copy():
-    b = finalized_board(level=9, snow=True, stage="3-7", gold=94)
-    b = replace(b, slots=tuple(replace(s, unit=replace(s.unit, stars=3)) if s.unit and s.unit.name == "大黑塔"
-                               else s for s in b.slots[:-1]))
-    assert shop(b) == cw.CloseShopAction()
-    pair = slot("bench", 1, "花火", front=True, back=True)
-    assert shop(replace(b, slots=(*b.slots, pair))) == cw.RefreshShopAction()
+
+def test_last_space_two_required_purchases_clear_one_copy_after_each_purchase():
+    policy = herta.HertaAutonomousStrategy()
+    base = finalized_board(stage="2-7", gold=56)
+    locked = {"千冶·刃": "翡翠", "寒鸦": "那刻夏"}
+    field = tuple(replace(s, unit=replace(s.unit, name=locked[s.unit.name], has_halo=True))
+                  if s.unit.name in locked else s for s in base.field)
+    copies = (slot("bench", 0, "星期日", front=True, back=True),
+              slot("bench", 1, "花火", front=True, back=False))
+    b = replace(base, slots=(*field, *copies, slot("bench", 2)))
+    cards = tuple(offer(name, 4, i, front=False, back=True) for i, name in enumerate(locked))
+    assert shop(b, policy=policy) == cw.RefreshShopAction()
+    b = replace(b, gold=b.gold - 2)
+    for victim in copies:
+        action = shop(b, *cards, policy=policy, refreshes_used=1)
+        assert isinstance(action, cw.BuyShopOfferAction) and action.offer in cards
+        cards = tuple(c for c in cards if c != action.offer)
+        empty, = b.empty_bench
+        bought = slot("bench", empty.index, action.offer.name, front=False, back=True)
+        b = replace(b, gold=b.gold - 4, slots=tuple(bought if s == empty else s for s in b.slots))
+        cached = cw.ShopCatalog(b.stage, cards, 2, 1)
+        assert policy.decide_prep(prep(b, cached_shop=cached, refreshes_used=1)) == cw.SellUnitAction(victim)
+        b = replace(b, slots=tuple(herta._empty(s) if s == victim else s for s in b.slots))
+        if cards:
+            assert policy.decide_prep(prep(b, cached_shop=cached, refreshes_used=1)) == cw.OpenShopAction()
+    assert b.gold == 46  # 不计两次回款
+    assert herta.LEVEL_NINE_REQUIRED <= herta._names(b.slots)
+    assert shop(b, policy=policy, refreshes_used=1) == cw.CloseShopAction()
+
+
+@pytest.mark.parametrize("stage", ("1-8", "2-6", "3-6"))
+def test_restricted_stage_allows_only_confirmed_free_supply_and_events(stage):
+    policy = herta.HertaAutonomousStrategy()
+    supply = dialog("补给阶段", cw.DialogCard(0, "白露", supply_item="生命之花"),
+                    refresh_available=True, stage=stage)
+    assert policy.decide_dialog(supply) == cw.SelectDialogIndicesAction((0,))
+    assert policy.decide_dialog(replace(supply, supply_refresh_free=True)) == cw.RefreshDialogAction()
+    paid = dialog("改装", cw.DialogCard(0, "付费", price=2), cw.DialogCard(1, "未知"),
+                  page=cw.Page.SVAROG_MODIFICATION, stage=stage, can_skip=True)
+    assert policy.decide_dialog(paid) == cw.SkipDialogAction()
+    free = replace(paid, cards=(*paid.cards, cw.DialogCard(2, "免费", price=0)))
+    assert policy.decide_dialog(free) == cw.SelectDialogIndicesAction((2,))
+
+
+def test_first_boss_still_needs_bailu_even_with_hyacine():
+    b = opening_team(stage="1-9")
+    b = replace(b, slots=tuple(replace(s, unit=replace(s.unit, name="风堇"))
+                               if s.unit and s.unit.name == "白露" else s for s in b.slots))
+    assert herta._search_targets(b, True, True) == ({"白露"}, 4)
+    assert shop(b) == cw.RefreshShopAction()
+    assert shop(replace(b, stage="2-1")) == cw.CloseShopAction()
+
+
+@pytest.mark.parametrize("member,gear", [("星期日", "胜利之旗"), ("知更鸟", "永动机"), ("白露", "痛觉阻断芯片")])
+def test_core_supports_keep_their_gear_and_main_copy(member, gear):
+    b = finalized_board(level=8, stage="2-7")
+    original, = herta._owned(b, member)
+    armed = replace(original, unit=replace(original.unit, equipment=1))
+    b = replace(b, slots=tuple(armed if s == original else s for s in b.slots))
+    state = prep(b, disassembly_tool_ready=True, worn_gear=((armed.point, (gear,)),))
+    assert herta.HertaAutonomousStrategy().decide_prep(state) == cw.OpenShopAction()
+    assert armed not in herta.disposable_bench(b, formed=True, include_field=True, overflow=True,
+                                               worn_gear=state.worn_gear)
+
+
+def test_herta_sunday_returns_only_boots_to_hanya():
+    policy = herta.HertaAutonomousStrategy()
+    b = finalized_board(level=8, stage="2-7")
+    sunday, = herta._owned(b, "星期日")
+    armed = replace(sunday, unit=replace(sunday.unit, equipment=2))
+    gear = ("胜利之旗", "电光履")
+    equipped = replace(b, slots=tuple(armed if s == sunday else s for s in b.slots))
+    state = prep(equipped, disassembly_tool_ready=True, worn_gear=((armed.point, gear),))
+    assert policy.decide_prep(state) == cw.DisassembleAction(armed, inherit_to="寒鸦")
+    policy.record_disassembly("寒鸦", gear)
+    assert policy.inherited_gear == {"寒鸦": ["电光履"], "星期日": ["胜利之旗"]}
+    assert cw.basic_equipment_counts((*gear, None)) == cw.basic_equipment_counts(("胜利之旗", "星航履"))
+    without_tool = replace(state, disassembly_tool_ready=False)
+    assert herta.HertaAutonomousStrategy().decide_prep(without_tool) == cw.OpenShopAction()
+
+
+def test_herta_copy_protection_follows_the_main_position_and_reserve_plan():
+    for level, front_grade in ((8, 2), (9, 1)):
+        b = finalized_board(level=level, snow=True)
+        main, = herta._owned(b, "刻律德菈")
+        assert herta._copy_protection(b, main) == front_grade
+        assert herta._copy_protection(b, replace(main, zone="bench")) == front_grade
+    for capacity in range(6, 11):
+        sunday = slot("bench", 0, "星期日", front=True, back=True)
+        assert herta._copy_protection(board(sunday, capacity=capacity), sunday) == (2 if capacity < 8 else 1)
+
+
+@pytest.mark.parametrize("stage", ("3-5", "3-7"))
+def test_terminal_shop_pauses_for_levels_in_order(stage):
+    policy = herta.HertaAutonomousStrategy()
+    b = eight_targets(missing="寒鸦", stage=stage, final_node=stage, gold=19, exp=(0, 8))
+    card = offer("寒鸦", 4, front=False, back=True)
+    assert shop(b, card, refreshes_used=1, experience_cost=4, policy=policy) == cw.BuyShopOfferAction(card)
+    full = eight_targets(stage=stage, final_node=stage, gold=15, exp=(0, 8))
+    assert shop(full, refreshes_used=1, policy=policy, experience_cost=4) == cw.CloseShopAction()
+    assert policy.decide_prep(prep(full)) == cw.BuyExpAction(2)
+    nine = replace(full, level=9, capacity=9, gold=7)
+    assert policy.decide_prep(prep(nine)) == cw.OpenShopAction()
+    assert policy.decide_prep(prep(replace(nine, gold=8))) == cw.OpenShopAction()
+    policy.reset_match()
+    assert policy.decide_prep(prep(replace(nine, gold=8))) == cw.BuyExpAction(2)
+
+
+def test_reopened_shop_keeps_manual_refresh_origin_even_with_zero_fee():
+    policy = herta.HertaAutonomousStrategy()
+    b = finalized_board(level=8, stage="2-7", gold=51)
+    card = offer("花火", 2, front=True, back=False)
+    cached = cw.ShopCatalog(b.stage, (card,), 0, 1)
+    assert policy.decide_prep(prep(b, cached_shop=cached, refreshes_used=1)) == cw.AdvanceBoardAction()
+    assert shop(b, card, policy=policy, refreshes_used=1, price=0) == cw.CloseShopAction()
+    assert shop(b, card, policy=policy, price=0) == cw.BuyShopOfferAction(card)
+
+
+def test_tribbie_chase_requires_front_substitution_or_ten_seats():
+    card = offer("缇宝", 4, front=False, back=True)
+    playing = finalized_board(level=9, stage="3-4")
+    assert shop(playing, card) == cw.BuyShopOfferAction(card)
+    assert shop(playing, card, refreshes_used=1) == cw.CloseShopAction()
+    snow = finalized_board(level=9, snow=True, stage="3-4")
+    waiting = replace(snow, slots=(*snow.field, slot("bench", 0, "缇宝", front=False, back=True), slot("bench", 1)))
+    assert shop(waiting, card) == cw.CloseShopAction()
+    assert shop(replace(waiting, capacity=10), card) == cw.BuyShopOfferAction(card)
+    # 终局九人已有雪衣，不收缇宝，仍可为其他未满星的主力刷新。
+    final = replace(snow, stage="3-7", gold=7, exp=(0, 8))
+    assert shop(final, card, experience_cost=4) == cw.RefreshShopAction()
+    assert shop(final, card, price=None, experience_cost=4) == cw.CloseShopAction()
+
+
+def test_bailu_reserves_last_slot_for_chip():
+    state = equip_state(("生命之环",), ("白露", ("很硬的甲", "轮滑鞋")))
+    assert POLICY.decide_inventory_equip(state) == cw.SkipEquipAction()
+    chip = "痛觉阻断芯片"
+    assert POLICY.decide_inventory_equip(replace(state, inventory=(chip,))) == (
+        cw.EquipInventoryItemAction(state.board.field[0], chip))
+
+
+def test_full_bench_merges_before_reopening_for_missing_four_cost():
+    b = board(slot("front", 0, "大黑塔", front=True, back=False),
+              slot("bench", 0, "大黑塔", front=True, back=False), level=8, stage="2-7", gold=54)
+    blade = offer("千冶·刃", 4, front=False, back=True)
+    core = offer("大黑塔", 2, 1, front=True, back=False)
+    assert shop(b, blade, core, refreshes_used=1) == cw.BuyShopOfferAction(core, merges=True)
+    merged = replace(b.slots[0], unit=replace(b.slots[0].unit, stars=2))
+    b = replace(b, slots=(merged, slot("bench", 0)), gold=52)
+    assert shop(b, blade, refreshes_used=1) == cw.BuyShopOfferAction(blade)
+
+
+def test_restricted_eight_search_only_spends_principal_on_required_first_copies_and_core():
+    b = board(slot("bench", 0), stage="2-7", level=8, gold=52)
+    for name, cost in (("千冶·刃", 4), ("寒鸦", 4), ("大黑塔", 2), ("雪衣", 5), ("缇宝", 4)):
+        card = offer(name, cost, front=True, back=True)
+        assert shop(b, card) == cw.BuyShopOfferAction(card)
+        active = shop(b, card, refreshes_used=1)
+        assert isinstance(active, cw.BuyShopOfferAction) == (name in {"千冶·刃", "寒鸦", "大黑塔"})
+
+
+def test_supply_counts_use_the_match_snapshot_without_modifying_it():
+    policy = herta.HertaAutonomousStrategy()
+    policy.observe_inventory(("轮滑鞋", "光能电池"), ())
+    state = dialog("简易武装箱", cw.DialogCard(0, "轮滑鞋"), cw.DialogCard(1, "和平手枪"),
+                   acquired_basic_counts=policy.acquired_basic_counts)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    assert dict(state.acquired_basic_counts) == policy.basic_acquired == {"轮滑鞋": 1, "光能电池": 1}
+    policy.reset_match()
+    assert policy.acquired_basic_counts == ()

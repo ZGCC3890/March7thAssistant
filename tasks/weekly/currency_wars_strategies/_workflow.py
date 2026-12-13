@@ -7175,6 +7175,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if "冶炼" not in deferred and not cw.REFORGEABLE.isdisjoint(inventory) else 0,
                 unavailable_equip_actions=frozenset(self.autonomous_equip_failed),
                 consumables=frame.s2_consumables,
+                acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),
             )
             action = self.autonomous_strategy.decide_prep(state)
             self._emit_autonomous_trace(
@@ -7659,6 +7660,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 reforge_charges=(frame.reforge_charges or 0)
                 if (stage, "冶炼") not in self.deferred_operations and not cw.REFORGEABLE.isdisjoint(inventory) else 0,
                 mode_confirmed=self.mode_confirmed,
+                acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),
             )
             action = self.autonomous_strategy.decide_inventory_equip(state)
             self._emit_autonomous_trace()
@@ -8118,6 +8120,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         groups = ()
         selection_count = 1
         refresh = claim = fallback = None
+        supply_refresh_free = False
         refreshable_groups = ()
         confirm = ui.point(frame.choice_confirm())
         skip = frame.find("离开", "跳过", area=(215, 250, 1720, 1005))
@@ -8157,7 +8160,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             selected = {x for x in layout if frame.supply_card_selected(x)}
             refresh = ((stage, "补给刷新") not in self.deferred_operations
                        and not self.supply_attempted and not attempted and not selected
-                       and (not count or count[0] == 0) and frame.supply_refresh_button() is not None)
+                       and (not count or count[0] == 0) and (button := frame.supply_refresh_button()) is not None)
+            if refresh:
+                supply_refresh_free = button.text == "免费刷新" or (frame.supply_refresh_remaining or 0) > 0
             entries = supply_cards if supply_cards is not None else self._autonomous_supply_cards(frame, layout)
             cards = tuple(
                 cw.DialogCard(x, card.text, point=card.point,
@@ -8230,7 +8235,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             worn_gear=self._autonomous_loadouts(board, include_bench=True, include_confirmed=True)[0]
             if equipment_context and board is not None else (),
             consumable_item=source.item if source else None, consumable_target=source.target if source else None,
-            refreshable_groups=refreshable_groups,
+            refreshable_groups=refreshable_groups, supply_refresh_free=supply_refresh_free,
+            acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),
         )
 
     def _finish_autonomous_consumable_reward(self, frame, item):
