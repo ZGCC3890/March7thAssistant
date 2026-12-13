@@ -242,3 +242,47 @@ class TestUpdateDialogHistory:
         _pump(qapp, 0.2)
         dlg.deleteLater()
         parent.deleteLater()
+
+    @pytest.mark.parametrize("deep", [False, True])
+    def test_launch_helper_uses_runtime_path(self, qapp, tmp_path, monkeypatch, deep):
+        import os
+        import shutil
+        import sys
+        from unittest.mock import Mock
+        from module.update import update_window
+        from module.update.extractor import to_windows_long_path
+
+        if deep and sys.platform != "win32":
+            pytest.skip("Windows 扩展路径")
+        install = tmp_path / "星铁 安装"
+        if deep:
+            install = install.joinpath(*["a" * 50 for _ in range(5)])
+        updater = str(install / "March7th Updater.exe")
+        os.makedirs(to_windows_long_path(str(install)), exist_ok=True)
+        try:
+            with open(to_windows_long_path(updater), "wb") as stream:
+                stream.write(b"")
+            orig_abspath = os.path.abspath
+            monkeypatch.setattr(
+                os.path,
+                "abspath",
+                lambda path: to_windows_long_path(updater) if path == "./March7th Updater.exe" else orig_abspath(path),
+            )
+            popen = Mock()
+            monkeypatch.setattr(update_window.subprocess, "Popen", popen)
+
+            window = update_window.UpdaterWindow.__new__(update_window.UpdaterWindow)
+            window.main_window = None
+            window._append_log = Mock()
+            window._launch_helper("pkg.7z", str(tmp_path / "extract"))
+
+            popen.assert_called_once()
+            cmd = popen.call_args.args[0]
+            if sys.platform == "win32":
+                assert (len(updater) >= 260) is deep
+                expected = to_windows_long_path(updater) if deep else updater
+            else:
+                expected = updater
+            assert cmd[0] == expected
+        finally:
+            shutil.rmtree(to_windows_long_path(str(tmp_path / "星铁 安装")), ignore_errors=True)

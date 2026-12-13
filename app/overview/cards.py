@@ -9,13 +9,16 @@ from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout
 from qfluentwidgets import Action, CaptionLabel, DropDownPushButton, FluentIcon as FIF, IconWidget, InfoBarIcon, \
     PushButton, RoundMenu, SimpleCardWidget, StrongBodyLabel, BodyLabel, getFont, isDarkTheme, setFont
 
+from app.common.design_tokens import DARK, LIGHT
+from app.common.icon import NoticeIcon
 from module.localization import tr
+from module.overview.cards import STATUS_TEXT
 from module.overview.labels import result_label, trigger_label
 from module.overview.readings import POWER_CAP, SECONDS_PER_POWER, next_power_in, power_now
 
 from .style import CHECK_TONES, PLAN_TONES, RESULT_TONES, accent, brand, format_duration, format_when, resolve_icon, \
     notice_colors, with_alpha
-from .widgets import ElidedLabel, IconTile, LinkButton, MeterBar, Pill, RecoveryBadge
+from .widgets import ElidedLabel, IconTile, LinkButton, MeterBar, Pill, RecoveryBadge, TaskStatusPill
 
 SECONDARY = (QColor(96, 96, 96), QColor(206, 206, 206))
 CHEVRON = FIF.CHEVRON_RIGHT_MED.colored(QColor(138, 138, 138), QColor(160, 160, 160))
@@ -189,16 +192,8 @@ class PlanRow(QWidget):
             secondary(self.nameLabel)
         self.summaryLabel = secondary(ElidedLabel(self, size=13))
         self.summaryLabel.setFullText(item.summary)
-        self.pill = Pill(self, height=22)
-        repeat = item.status == "done_repeat"
-        self.pill.setPill(item.status_text, kind, evernight=evernight, repeat=repeat)
-        if item.status in ("done_day", "done_week", "done_repeat"):
-            self.pill.setFixedWidth(max(self.pill.widthForText(tr("今日已完成"), repeat=True),
-                                        self.pill.widthForText(tr("本周已完成"))))
-        description = tr("今日已完成，将再次执行") if repeat else item.status_text
-        self.pill.setAccessibleName(description)
-        if repeat:
-            self.pill.setToolTip(description)
+        self.pill = TaskStatusPill(self)
+        self.pill.setStatus(item.status_text, kind, repeat=item.status == "done_repeat", evernight=evernight)
         self.chevron = IconWidget(CHEVRON, self)
         self.chevron.setFixedSize(10, 10)
         self.chevron.setVisible(bool(item.link))
@@ -320,6 +315,13 @@ class PlanCard(OverviewCard):
             row.clicked.connect(self._emitLink)
             self.rowsLayout.addWidget(row)
             self.rows.append(row)
+        if self.rows:
+            # 尚无已完成任务时，也为当前语言的日、周、月完成状态预留列宽。
+            labels = [tr(STATUS_TEXT[key]) for key in ("done_day", "done_week", "done_month")]
+            labels.extend(item.status_text for item in shown)
+            pill_width = max(map(self.rows[0].pill.widthForText, labels))
+            for row in self.rows:
+                row.pill.setFixedWidth(pill_width)
         self.emptyLabel.setText(tr("暂时读不到完整运行清单") if self._unavailable else tr("完整运行没有要执行的项目"))
         self.emptyLabel.setVisible(not shown)
         self.foldLink.setEvernight(self._evernight)
@@ -355,10 +357,9 @@ class StepRow(QWidget):
 
     @staticmethod
     def _colors(kind, evernight):
-        from .style import LIGHT, DARK
         if kind == "accent":
-            return QColor(LIGHT.evernight_accent if evernight else LIGHT.deep_pink), \
-                QColor(DARK.evernight_accent if evernight else DARK.deep_pink)
+            return QColor(LIGHT.evernight_accent if evernight else LIGHT.accent_ink), \
+                QColor(DARK.evernight_accent if evernight else DARK.accent_ink)
         if kind in ("success", "error", "warning"):
             return QColor(getattr(LIGHT, kind)), QColor(getattr(DARK, kind))
         return QColor(138, 138, 138), QColor(160, 160, 160)
@@ -536,8 +537,7 @@ class CheckItem(QWidget):
         self._kind = CHECK_TONES.get(check.level, "info")
         self._evernight = evernight
         icon = {"error": InfoBarIcon.ERROR, "warning": InfoBarIcon.WARNING}.get(self._kind, InfoBarIcon.INFORMATION)
-        self.iconWidget = IconWidget(icon, self)
-        self.iconWidget.setFixedSize(16, 16)
+        self.iconWidget = NoticeIcon(icon, self, evernight=evernight)
         self.titleLabel = BodyLabel(check.title, self)
         setFont(self.titleLabel, 13, QFont.Weight.DemiBold)
         self.titleLabel.setWordWrap(True)

@@ -1,15 +1,19 @@
 """从 ADB 任务入口注入云 App 画面、识别和回执故障，不连接真实设备。"""
 from collections import deque
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import cv2
+import numpy as np
 from PIL import Image
 import pytest
 
-from module.game import adb as adb_module, adb_cloud, adb_ready
+from module.game import adb as adb_module, adb_cloud, adb_cloud_progress, adb_ready
 from module.game.adb import AdbGameController
 from module.game.adb_transport import AdbDevice, AdbEnvironment, AdbError
 from utils.pause import RunStopRequested, pause_ctl
+from tests.touch_screen import install_touch_screen
 
 
 def row(text, x=400, y=300, width=200, height=25):
@@ -61,6 +65,9 @@ class CloudSession:
         self.before_tap = None
         self.on_ocr = None
         self.on_events = None
+        self.on_key = None
+        # 退出确认框盖在串流页上，任务栈顶仍是串流的 Activity。
+        self.streaming_scenes = {"stream_loading", "click_enter", "main", "exit_dialog"}
 
     def add_scene(self, name, rows):
         self.rows[name] = rows
@@ -80,7 +87,7 @@ class CloudSession:
         if cmd == "status":
             if self.status_errors:
                 raise self.status_errors.popleft()
-            streaming = self.scene in ("stream_loading", "click_enter", "main")
+            streaming = self.scene in self.streaming_scenes
             activity = ("com.mihoyo.gamecloud.playcenter.main.MainActivity" if streaming
                         else "com.mihoyo.cloudgame.main.MiHoYoCloudMainActivity")
             return {"watchdog": {"task": {"display_id": 42, "visible": True,
@@ -99,6 +106,10 @@ class CloudSession:
                     else:
                         self.scene = target
             return {"delivered": self.delivered, "seq": self.seq, "input_ns": int(self.clock.now * 1e9)}, b""
+        if cmd == "key":
+            if self.on_key:
+                self.on_key()
+            return {"delivered": True, "seq": self.seq, "input_ns": int(self.clock.now * 1e9)}, b""
         if cmd == "frame":
             stale = False
             if self.frame_errors:
@@ -135,12 +146,17 @@ def cloud_run(monkeypatch):
                              adb_game_client="cloud", start_game_timeout=20 / 60,
                              cloud_game_use_paid_time=False, cloud_game_max_queue_time=0.5)
     session = CloudSession(clock)
+    # 这组故障只注入云 App 大厅/排队状态；真实 Screen 图像判定另有集成用例覆盖。
+    startup_screen = SimpleNamespace(current_screen="main", check_screen=lambda *args, **kwargs: False,
+                                     get_current_screen=lambda **kwargs: session.scene == "main")
+    monkeypatch.setattr(adb_ready, "screen", startup_screen)
     controller = AdbGameController(config)
     controller.attach_virtual_session(AdbEnvironment(None, AdbDevice("test", "device", "test"), 35, "15",
                                                     "physical", (1080, 2340), True), session)
     monkeypatch.setattr(adb_module, "time", clock)
     monkeypatch.setattr(adb_ready, "time", clock)
     monkeypatch.setattr(adb_cloud, "time", clock)
+    monkeypatch.setattr(adb_cloud_progress, "time", clock)
     monkeypatch.setattr(adb_cloud.ocr, "recognize_multi_lines", session.recognize)
     monkeypatch.setattr(game, "cfg", config)
     monkeypatch.setattr(game, "get_game_controller", lambda *_: controller)
@@ -195,6 +211,110 @@ def test_queue_selection_and_wait_share_a_fixed_deadline(cloud_run, paid, expect
     assert [tap[0] for tap in run.session.taps] == ["lobby", "queue_select"]
     assert run.session.taps[1][2] == (350 if paid else 850)
     assert 30 <= run.clock.now - run.session.taps[-1][1] < 34
+
+
+@pytest.mark.parametrize(("fault", "expected", "retry_taps"), [
+    ("none", "success", 3), ("ocr", "success", 3), ("frame", "success", 3),
+    ("late_ack", "success", 1), ("blocked", "cloud_app_input_unconfirmed", 3),
+    ("deadline", "cloud_queue_timeout", 1), ("stop", "stopped", 1),
+])
+def test_queue_progress_restores_retry_budget_after_returning_to_lobby(
+    cloud_run, monkeypatch, record_property, fault, expected, retry_taps,
+):
+    run = cloud_run
+    run.config.start_game_timeout = 45 / 60
+    selection = [row("请选择排队队列"), row("星云币时长快速通道队列", 250, 400),
+                 row("普通队列", 750, 400), row("预计等待13分钟", 750, 450)]
+    for name in ("select", "select_again"):
+        run.session.add_scene(name, selection)
+    for name in ("queue", "queue_again"):
+        run.session.add_scene(name, [row("排队中"), row("预计等待时间"), row("退出排队", 550, 550)])
+    run.session.next_scene = {"lobby": "select", "click_enter": "main"}
+    queued_at = returned_at = None
+    interrupted = False
+
+    def observe():
+        nonlocal queued_at, returned_at, interrupted
+        if run.session.scene == "queue":
+            if queued_at is None:
+                queued_at = run.clock.now
+            elif run.clock.now >= queued_at + 7:
+                run.session.scene = "lobby"
+                run.session.next_scene["lobby"] = "select_again"
+                if fault == "ocr":
+                    run.session.ocr_errors.extend(RuntimeError("短暂 OCR 漏读") for _ in range(2))
+                elif fault == "frame":
+                    run.session.frame_errors.append(AdbError("invalid_response", "短暂坏帧", frame_only=True))
+        elif run.session.scene == "queue_again":
+            run.session.delivered = True
+            if returned_at is None:
+                returned_at = run.clock.now
+            elif run.clock.now >= returned_at + 2:
+                run.session.scene = "click_enter"
+        if not interrupted and any(tap[0] == "select_again" for tap in run.session.taps):
+            if fault == "deadline":
+                run.clock.now += 40
+            elif fault == "stop":
+                monkeypatch.setattr(pause_ctl, "_stop_requested", True)
+            interrupted = True
+
+    def before_tap():
+        name = run.session.scene
+        attempt = sum(tap[0] == name for tap in run.session.taps) + 1
+        if name == "select" and attempt == 2:
+            run.session.next_scene[name] = "queue"
+        elif name == "select_again":
+            if fault == "late_ack":
+                run.session.delivered = False
+                run.session.delayed_scene = "queue_again"
+                run.session.delayed_until = run.clock.now + 3
+            elif attempt == 3 and fault != "blocked":
+                run.session.next_scene[name] = "queue_again"
+
+    run.session.on_events = observe
+    run.session.before_tap = before_tap
+    try:
+        run.run()
+        result = "success"
+    except RunStopRequested:
+        result = "stopped"
+    except AdbError as error:
+        result = error.code
+    record_property("observation", json.dumps({
+        "result": result, "taps": run.session.taps, "elapsed": run.clock.now - 100,
+    }))
+    assert result == expected
+    first = [tap for tap in run.session.taps if tap[0] == "select"]
+    second = [tap for tap in run.session.taps if tap[0] == "select_again"]
+    assert len(first) == 2 and len(second) == retry_taps
+    assert all(tap[2:] == (850, 412.5) for tap in first + second)
+    assert all(b[1] - a[1] >= 5 for taps in (first, second) for a, b in zip(taps, taps[1:]))
+
+
+def test_repeated_queue_reentry_keeps_the_original_deadline(cloud_run, record_property):
+    run = cloud_run
+    run.session.add_scene("select", [row("请选择排队队列"), row("普通队列", 750, 400)])
+    run.session.add_scene("queue", [row("排队中"), row("预计等待时间")])
+    run.session.next_scene = {"lobby": "select", "select": "queue"}
+    queue_entries = []
+
+    def return_to_lobby():
+        if run.session.scene == "queue":
+            if not queue_entries or queue_entries[-1][1]:
+                queue_entries.append([run.clock.now, False])
+            elif run.clock.now >= queue_entries[-1][0] + 3:
+                queue_entries[-1][1] = True
+                run.session.scene = "lobby"
+
+    run.session.on_events = return_to_lobby
+    with pytest.raises(AdbError) as error:
+        run.run()
+    record_property("observation", json.dumps({
+        "result": error.value.code, "taps": run.session.taps, "elapsed": run.clock.now - 100,
+    }))
+    assert error.value.code == "cloud_queue_timeout"
+    assert len(queue_entries) >= 4
+    assert 30 <= run.clock.now - queue_entries[0][0] < 34
 
 
 def test_queue_exit_keeps_time_for_game_loading(cloud_run):
@@ -316,7 +436,6 @@ def test_paid_time_popup_obeys_configuration(cloud_run, allow):
 
 @pytest.mark.parametrize("scene,rows", [
     ("pass", [row("计费提示"), row("本次游戏将使用畅玩卡无限畅玩"), row("进入游戏(9s)", 700, 500)]),
-    ("network", [row("网络提示"), row("使用流量进行游戏", 600, 500)]),
     ("disconnect", [row("连接中断"), row("因为您长时间未操作游戏，已中断连接"), row("退出游戏", 600, 500)]),
 ])
 def test_known_cloud_popups_continue_through_the_existing_startup(cloud_run, scene, rows):
@@ -334,3 +453,216 @@ def test_loading_overlay_does_not_replay_the_lobby_button(cloud_run):
     run.session.tap_delay = 8
     run.run()
     assert [tap[0] for tap in run.session.taps] == ["lobby", "click_enter"]
+
+
+@pytest.mark.parametrize("reporter", ["disabled", "enabled", "format_failure"])
+def test_progress_reporting_keeps_queue_inputs_and_deadline_unchanged(cloud_run, monkeypatch, reporter):
+    run = cloud_run
+    progress_log = Mock()
+    monkeypatch.setattr(adb_cloud_progress, "log", progress_log)
+    if reporter == "disabled":
+        monkeypatch.setattr(adb_cloud, "CloudQueueProgress", lambda **_: SimpleNamespace(observe=lambda _: None,
+                                                                                      heartbeat=lambda: None))
+    elif reporter == "format_failure":
+        monkeypatch.setattr(adb_cloud_progress, "_progress_text", Mock(side_effect=ValueError("未知进度格式")))
+    run.session.add_scene("queue", [])
+    run.session.next_scene["lobby"] = "queue"
+    entered = None
+
+    def update_progress():
+        nonlocal entered
+        if run.session.scene != "queue":
+            return
+        if entered is None:
+            entered = run.clock.now
+        elapsed = run.clock.now - entered
+        progress = ("云端正在协调资源，请耐心等候" if elapsed >= 20 else
+                    "预计等待20~30分钟" if elapsed >= 12 else
+                    "预估排队时间30分钟以上，建议开拓者错峰进行游戏～")
+        run.session.rows["queue"] = [row("排队中..", 394, 144), row(progress, 408, 321, 430),
+                                    row("购买限时特惠礼包，赠5日畅玩卡", 413, 454), row("退出排队", 577, 554)]
+
+    run.session.on_ocr = update_progress
+    with pytest.raises(AdbError) as error:
+        run.run()
+    assert error.value.code == "cloud_queue_timeout"
+    assert [tap[0] for tap in run.session.taps] == ["lobby"]
+    assert entered + 30 <= run.clock.now < entered + 30.36
+    progress_log.error.assert_not_called()
+    progress_log.warning.assert_not_called()
+    messages = [call.args[0] for call in progress_log.info.call_args_list]
+    if reporter == "enabled":
+        assert any("30分钟以上" in message for message in messages)
+        assert any("20～30分钟" in message for message in messages)
+        assert any("云端正在协调资源" in message for message in messages)
+        assert all("购买" not in message and "退出排队" not in message for message in messages)
+    else:
+        assert not messages
+
+
+@pytest.mark.parametrize("variant", ["in_game", "before_start"])
+@pytest.mark.parametrize("allow", [False, True])
+def test_mobile_network_prompt_obeys_configuration(cloud_run, allow, variant):
+    run = cloud_run
+    run.config.cloud_game_use_mobile_data = allow
+    proceed, leave = ("使用流量进行游戏", "退出游戏") if variant == "in_game" else ("使用流量开始游戏", "返回主界面")
+    run.session.add_scene("network", lobby() + [row("网络提示"), row("当前使用的是移动网络，将消耗较多流量", 400, 380),
+                                                 row(leave, 450, 500, 120), row(proceed, 700, 500, 160)])
+    run.session.scene = "network"
+    run.session.next_scene["network"] = "lobby"
+    if allow:
+        run.run()
+        assert [tap[0] for tap in run.session.taps] == ["network", "lobby", "click_enter"]
+        assert run.session.taps[0][2] == 780
+    else:
+        with pytest.raises(AdbError) as error:
+            run.run()
+        assert error.value.code == "cloud_mobile_data_disabled"
+        assert [(tap[0], tap[2]) for tap in run.session.taps] == [("network", 510)]
+
+
+def test_cloud_stages_and_queue_progress_are_reported(cloud_run):
+    run = cloud_run
+    reported = []
+    run.controller.report_cloud_state = lambda state, progress=None: reported.append((state, progress))
+    run.config.start_game_timeout = 10 / 60
+    run.config.cloud_game_max_queue_time = 0.2
+    run.session.add_scene("queue", [row("排队中", 400, 150), row("预计等待时间", 400, 300), row("1~5分钟", 400, 330)])
+    run.session.add_scene("stream_loading", [])
+    run.session.next_scene["lobby"] = "queue"
+
+    def leave_queue():
+        if run.session.scene == "queue" and run.clock.now > 110:
+            run.session.delayed_scene = "click_enter"
+            run.session.delayed_until = run.clock.now + 6
+            run.session.scene = "stream_loading"
+
+    run.session.on_ocr = leave_queue
+    run.run()
+    assert reported[0] == ("lobby", None)
+    assert ("queue", "预计等待时间，1～5分钟") in reported
+    assert reported[-1] == ("game", None)
+
+
+def exit_dialog():
+    return [row("提示", 612, 276, 56), row("是否确认退出游戏", 554, 334, 171),
+            row("继续游戏", 498, 404, 89), row("退出游戏", 692, 404, 89)]
+
+
+@pytest.mark.parametrize("dialog", [True, False])
+def test_stop_game_leaves_the_cloud_stream_before_closing_the_app(cloud_run, dialog):
+    run = cloud_run
+    run.run()
+    run.session.add_scene("exit_dialog", exit_dialog())
+    run.session.next_scene["exit_dialog"] = "lobby"
+    if dialog:
+        run.session.on_key = lambda: setattr(run.session, "scene", "exit_dialog")
+    taps = len(run.session.taps)
+
+    assert run.controller.stop_game() is True
+
+    commands = [command for command, _ in run.session.requests]
+    assert commands.count("key") == 1
+    assert commands[-1] == "stop_app"
+    exits = run.session.taps[taps:]
+    if dialog:
+        # 只点右边的「退出游戏」，回到大厅后才强行停止。
+        assert [tap[0] for tap in exits] == ["exit_dialog"] and exits[0][2] > 690
+        assert run.session.scene == "lobby"
+    else:
+        assert not exits
+
+
+def test_finish_run_closes_the_cloud_app_without_leaving_when_stopped(cloud_run):
+    run = cloud_run
+    run.run()
+
+    assert run.controller.finish_run(graceful=False) is True
+
+    commands = [command for command, _ in run.session.requests]
+    assert "key" not in commands
+    assert commands[-1] == "stop_app"
+
+
+def test_finish_run_keeps_the_official_client_running():
+    session = Mock(client=SimpleNamespace(hello={"features": []}))
+    controller = AdbGameController(SimpleNamespace(control_backend="adb", ui_profile="touch_720", adb_tap_ms=50,
+                                                   adb_game_client="cn"))
+    controller.attach_virtual_session(AdbEnvironment(None, AdbDevice("test", "device", "test"), 35, "15",
+                                                    "physical", (1080, 2340), True), session)
+
+    assert controller.finish_run() is True
+
+    session.request.assert_not_called()
+    session.close.assert_called_once_with()
+
+
+def test_main_icon_matches_when_a_bright_scene_replaces_the_template_background(monkeypatch):
+    screen, auto = install_touch_screen(monkeypatch)
+    template = adb_ready._load_template("main")
+    image = Image.new("RGB", (1280, 720), (250, 250, 250))
+    # 图标本身不变，四周的暗色背景换成亮色，并按串流画面略微模糊。
+    icon = template.copy()
+    icon[:3, :] = icon[-3:, :] = 250
+    icon[:, :3] = icon[:, -3:] = 250
+    icon = cv2.GaussianBlur(icon, (3, 3), 0)
+    image.paste(Image.fromarray(icon[:, :, ::-1]), (15, 50))
+    crop = cv2.cvtColor(np.asarray(image.crop(screen.screen_map["main"]["image_crop"])), cv2.COLOR_RGB2BGR)
+    plain = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED).max()
+
+    assert plain < 0.90
+    auto.screenshot = image
+    assert screen.check_screen("main", take_screenshot=False)
+    auto.screenshot = Image.new("RGB", (1280, 720), (250, 250, 250))
+    assert not screen.check_screen("main", take_screenshot=False)
+
+
+def abnormal_520dpi_lobby():
+    """复现 0EHJ-B8NA / 520 DPI 跨密度迁屏后的异常云大厅：按钮偏左上且遮挡免费时长。"""
+    return [
+        row("购买即赠畅玩卡", 200, 60),
+        row("开通畅玩卡", 160, 260),
+        row("星云币时长", 520, 260),
+        row("0分钟", 520, 300),
+        row("开始游戏", 775, 545, 100, 32),
+    ]
+
+
+def test_abnormal_cloud_lobby_rebuilds_once_without_blind_start_click(cloud_run):
+    run = cloud_run
+    run.session.client.hello["features"].extend(["stop_app", "cloud_cold_start"])
+    run.session.add_scene("abnormal_lobby", abnormal_520dpi_lobby())
+    run.session.scene = "abnormal_lobby"
+    original_request = run.session.request
+
+    def intercept_request(cmd, **params):
+        result = original_request(cmd, **params)
+        if cmd == "stop_app":
+            run.session.scene = "lobby"
+        return result
+
+    run.session.request = intercept_request
+    run.run()
+
+    launch_calls = [params for cmd, params in run.session.requests if cmd == "launch"]
+    assert launch_calls[0]["cold_start_unless_activity"] == (
+        "com.miHoYo.cloudgames.hkrpg/com.mihoyo.gamecloud.playcenter.main.MainActivity"
+    )
+    assert any(cmd == "stop_app" for cmd, _ in run.session.requests)
+    # 异常大厅未产生盲点，冷重建回到正常大厅后才点开始游戏。
+    assert [tap[0] for tap in run.session.taps] == ["lobby", "click_enter"]
+    assert run.session.scene == "main"
+
+
+def test_persistent_abnormal_cloud_lobby_fails_with_cloud_time_unreadable(cloud_run):
+    run = cloud_run
+    run.session.client.hello["features"].append("stop_app")
+    run.session.add_scene("abnormal_lobby", abnormal_520dpi_lobby())
+    run.session.scene = "abnormal_lobby"
+
+    with pytest.raises(AdbError) as error:
+        run.run()
+
+    assert error.value.code == "cloud_time_unreadable"
+    assert run.session.taps == []
+    assert [cmd for cmd, _ in run.session.requests].count("stop_app") == 1

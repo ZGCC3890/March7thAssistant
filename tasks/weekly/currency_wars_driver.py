@@ -353,7 +353,6 @@ class Page(Enum):
     WEEKLY = "积分奖励"
     REWARD_RECEIPT = "奖励展示"
     REWARD_LIMIT = "助燃券容量提示"
-    REWARD_CLEANUP_CONFIRM = "物品销毁确认"
     BOARD = "备战"
     EMPTY_FRONT = "前台未部署提示"
     BENCH_FULL = "备战席溢出"

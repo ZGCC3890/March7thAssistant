@@ -5,7 +5,6 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-from utils.paths import windows_data_directory
 import re
 import secrets
 import shutil
@@ -16,8 +15,10 @@ import sys
 import time
 
 from module.config import cfg
+from utils.paths import platform_tools_dir
 from module.localization import tr
 from module.logger import log
+from module.game_clients import DEFAULT_GAME_CLIENT, GAME_CLIENTS, AdbGameClient, find_game_client
 
 
 GAME_PACKAGE = "com.miHoYo.hkrpg"
@@ -50,42 +51,11 @@ class AdbError(RuntimeError):
         super().__init__(message)
 
 
-@dataclass(frozen=True)
-class AdbGameClient:
-    package: str
-    title: str
-    launch_activity: str
-    main_activities: tuple[str, ...]
-    cloud: bool = False
-
-    @property
-    def component(self):
-        return f"{self.package}/{self.launch_activity}"
-
-    def is_main_component(self, component):
-        if not isinstance(component, str):
-            return False
-        package, _, activity = component.partition("/")
-        if activity.startswith("."):
-            activity = package + activity
-        return package == self.package and activity in self.main_activities
-
-
-_GAME_CLIENTS = {
-    "cn": AdbGameClient(GAME_PACKAGE, "《崩坏：星穹铁道》国服", "com.mihoyo.combosdk.ComboSDKActivity",
-                        ("com.mihoyo.combosdk.ComboSDKActivity",)),
-    "cloud": AdbGameClient("com.miHoYo.cloudgames.hkrpg", "《云·星穹铁道》国服",
-                           "com.mihoyo.cloudgame.ui.SplashActivity",
-                           ("com.mihoyo.cloudgame.main.MiHoYoCloudMainActivity",
-                            "com.mihoyo.gamecloud.playcenter.main.MainActivity"), cloud=True),
-}
-
-
 def get_adb_game_client(config) -> AdbGameClient:
-    name = getattr(config, "adb_game_client", None) or "cn"
-    if not isinstance(name, str) or name not in _GAME_CLIENTS:
-        raise AdbError("game_client", tr("adb_game_client 必须为 cn（国服原生 App）或 cloud（国服云·星穹铁道 App）"))
-    return _GAME_CLIENTS[name]
+    client = find_game_client(getattr(config, "adb_game_client", None) or DEFAULT_GAME_CLIENT)
+    if client is None or not client.available:
+        raise AdbError("game_client", tr("adb_game_client 必须为 cn（国服原生 App）、bilibili（B 服原生 App）、global（国际服原生 App）或 cloud（国服云·星穹铁道 App）"))
+    return client
 
 
 def disconnected(detail: str | None = None):
@@ -118,6 +88,8 @@ class AdbEnvironment:
     display_size: tuple[int, int]
     game_installed: bool
     virtual_auto_focus: bool = False
+    # 没装所选客户端时，设备上装了的其他客户端 id，环境检查据此提示改选。
+    other_clients: tuple[str, ...] = ()
 
     def check_touch_injection(self) -> AdbTouchInjectionStatus:
         """读取当前设备的 shell 注入权限和 MIUI 安全设置。无法判断时 allowed 为 None。"""
@@ -142,15 +114,32 @@ class AdbEnvironment:
         return AdbTouchInjectionStatus(allowed, security_enabled)
 
 
+_MACOS_HOMEBREW_CANDIDATES = (
+    Path("/opt/homebrew/bin/adb"),
+    Path("/usr/local/bin/adb"),
+)
+
+
+def _adb_executable_name() -> str:
+    return "adb.exe" if sys.platform == "win32" else "adb"
+
+
+def _is_adb_executable(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    return sys.platform == "win32" or os.access(path, os.X_OK)
+
+
 def managed_adb_directory() -> Path:
-    return windows_data_directory("LOCALAPPDATA") / "March7thAssistant" / "PlatformTools"
+    return platform_tools_dir()
 
 
 def find_managed_adb() -> Path | None:
     """查找校验后安装的 adb。临时下载目录不会被选中。"""
+    executable = _adb_executable_name()
     for directory in sorted(managed_adb_directory().glob("platform-tools-*"), reverse=True):
-        path = directory / "adb.exe"
-        if path.is_file():
+        path = directory / executable
+        if _is_adb_executable(path):
             return path.resolve()
     return None
 
@@ -161,12 +150,12 @@ def resolve_adb_path(adb_path=None) -> Path:
         configured = Path(adb_path).expanduser().resolve()
         if configured.is_file():
             return configured
-    # Windows 上手动路径失效时，可以继续使用本机的其他 adb。
-    if configured is not None and os.name != "nt":
+    # Windows / macOS 上手动路径失效时，可以继续使用本机的其他 adb。
+    if configured is not None and sys.platform not in ("win32", "darwin"):
         raise AdbError("adb_not_found", tr("配置的 adb_path 不存在：{path}").format(path=configured))
     if executable := shutil.which("adb"):
         return Path(executable).resolve()
-    if os.name == "nt":
+    if sys.platform == "win32":
         candidates = (
             "Netease/MuMuPlayerGlobal-12.0/shell/adb.exe",
             "Netease/MuMuPlayer-12.0/shell/adb.exe",
@@ -189,6 +178,21 @@ def resolve_adb_path(adb_path=None) -> Path:
         for root in filter(None, sdk_roots):
             path = Path(root) / "platform-tools" / "adb.exe"
             if path.is_file():
+                return path.resolve()
+        if path := find_managed_adb():
+            return path
+    elif sys.platform == "darwin":
+        for path in _MACOS_HOMEBREW_CANDIDATES:
+            if _is_adb_executable(path):
+                return path.resolve()
+        sdk_roots = [
+            os.environ.get("ANDROID_HOME"),
+            os.environ.get("ANDROID_SDK_ROOT"),
+            Path.home() / "Library" / "Android" / "sdk",
+        ]
+        for root in filter(None, sdk_roots):
+            path = Path(root).expanduser() / "platform-tools" / "adb"
+            if _is_adb_executable(path):
                 return path.resolve()
         if path := find_managed_adb():
             return path
@@ -307,7 +311,7 @@ def _probe_environment(adb: Adb, config) -> AdbEnvironment:
     if device.state != "device":
         raise AdbError("device_not_ready", tr(
             "ADB 设备 {serial} 的状态为 {state}，请检查连接并在设备上授权 USB 调试"
-        ).format(serial=device.serial, state=device.state))
+        ).format(serial="***", state=device.state))
 
     adb.serial = device.serial
     props = ("ro.build.version.sdk", "ro.build.version.release", "ro.product.cpu.abilist",
@@ -336,16 +340,25 @@ def _probe_environment(adb: Adb, config) -> AdbEnvironment:
         raise AdbError("display_size", tr("无法读取 Android display 0 的分辨率"))
     width, height = map(int, sizes[-1])
     # pm path 未安装时返回 1。列出匹配的包则在两种情况下都能读到状态。
-    packages = adb.shell(f"pm list packages {client.package}").splitlines()
+    installed = f"package:{client.package}" in adb.shell(f"pm list packages {client.package}").splitlines()
+    others = () if installed else tuple(
+        other.id for other in GAME_CLIENTS
+        if other.available and other.package and other is not client
+        and f"package:{other.package}" in adb.shell(f"pm list packages {other.package}").splitlines())
     return AdbEnvironment(adb.path, device, int(sdk), values.get("ro.build.version.release", ""),
-                          device_type, (width, height), f"package:{client.package}" in packages, virtual_auto_focus)
+                          device_type, (width, height), installed, virtual_auto_focus, others)
 
 
 class ServiceClient:
     """一条串行的 S1 连接。事件走 events 命令，避免服务端推送堵塞。"""
 
+    # 回包过了请求时限后还肯多等的秒数，默认不等。设备端偶尔卡顿几秒才回，多等一会儿比拆掉整条连接划算。
+    # 只接着读同一个请求的回包、不重发，点按这类可能已经生效的操作不会做两次；已收到的半截回包也接着读完。
+    late_reply_grace = 0.0
+
     def __init__(self, port: int, token: str):
         self._id = 0
+        self._disconnect_reason: str | None = None
         try:
             self._socket = socket.create_connection(("127.0.0.1", port), timeout=2)
         except OSError as error:
@@ -364,46 +377,95 @@ class ServiceClient:
     def close(self):
         self._socket.close()
 
-    def _read(self, size: int, deadline: float) -> bytearray:
+    def _read(self, size: int, deadline: float) -> tuple[bytearray, bool]:
         data = bytearray(size)
         view = memoryview(data)
+        drained_after_deadline = False
         while view:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError
-            self._socket.settimeout(remaining)
-            received = self._socket.recv_into(view)
+                # 进程被系统冻结或调度停顿后恢复时，完整回包可能已在内核缓冲区中。
+                # 先非阻塞读完已就绪字节，避免误拆健康连接；无数据时立即超时不等待。
+                self._socket.settimeout(0)
+                try:
+                    received = self._socket.recv_into(view)
+                except BlockingIOError as error:
+                    raise TimeoutError("deadline exceeded") from error
+                drained_after_deadline = True
+            else:
+                self._socket.settimeout(remaining)
+                received = self._socket.recv_into(view)
             if not received:
                 raise EOFError
             view = view[received:]
-        return data
+        return data, drained_after_deadline
 
     def request(self, cmd: str, *, timeout: float = 4, **params) -> tuple[dict, bytearray]:
+        if self.closed:
+            detail = f"{cmd}/closed ({self._disconnect_reason})" if self._disconnect_reason else f"{cmd}/closed"
+            raise disconnected(detail)
         self._id += 1
         message = json.dumps({"id": self._id, "cmd": cmd, **params}, allow_nan=False).encode("utf-8")
-        deadline = time.monotonic() + timeout
+        mono_start = time.monotonic()
+        wall_start = time.time()
+        deadline = mono_start + timeout
+        grace = max(0.0, self.late_reply_grace)
+        read_deadline = deadline + grace
         phase = "send"
+        drained_after_deadline = False
         try:
             self._socket.settimeout(timeout)
             self._socket.sendall(struct.pack(">II", len(message), 0) + message)
             phase = "receive"
-            header_size, payload_size = struct.unpack(">II", self._read(8, deadline))
+            prefix, drained = self._read(8, read_deadline)
+            drained_after_deadline |= drained
+            header_size, payload_size = struct.unpack(">II", prefix)
             if not 0 < header_size <= 1 << 20 or payload_size > 64 << 20:
                 raise ValueError("invalid message size")
-            header = json.loads(self._read(header_size, deadline))
+            header_bytes, drained = self._read(header_size, read_deadline)
+            drained_after_deadline |= drained
+            header = json.loads(header_bytes)
             if not isinstance(header, dict) or header.get("id") != self._id or type(header.get("ok")) is not bool:
                 raise ValueError("invalid response")
             if not header["ok"] and not isinstance(header.get("error"), dict):
                 raise ValueError("invalid error response")
-            payload = self._read(payload_size, deadline)
+            payload, drained = self._read(payload_size, read_deadline)
+            drained_after_deadline |= drained
         except (OSError, EOFError) as error:
             self.close()
             detail = str(error)
+            if isinstance(error, TimeoutError):
+                mono_elapsed = max(0.0, time.monotonic() - mono_start)
+                wall_elapsed = max(0.0, time.time() - wall_start)
+                budget = f"timeout={timeout:.1f}s+{grace:.1f}s" if grace else f"timeout={timeout:.1f}s"
+                timing = f"{budget}, mono={mono_elapsed:.1f}s, wall={wall_elapsed:.1f}s"
+                detail = f"{detail} ({timing})" if detail else timing
             reason = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
-            raise disconnected(f"{cmd}/{phase}, {reason}") from error
+            summary = f"{cmd}/{phase}, {reason}"
+            if self._disconnect_reason is None:
+                self._disconnect_reason = summary
+            raise disconnected(summary) from error
         except ValueError as error:
             self.close()
+            if self._disconnect_reason is None:
+                self._disconnect_reason = f"{cmd}/{phase}, {error}"
             raise AdbError("invalid_response", tr("ADB 设备端服务返回了无效的响应")) from error
+
+        if drained_after_deadline:
+            mono_elapsed = max(0.0, time.monotonic() - mono_start)
+            wall_elapsed = max(0.0, time.time() - wall_start)
+            log.warning(
+                f"ADB 设备端请求 {cmd} 在超期停顿后读回已到达的响应 "
+                f"(timeout={timeout:.1f}s, mono={mono_elapsed:.1f}s, wall={wall_elapsed:.1f}s)"
+            )
+        elif grace:
+            mono_elapsed = max(0.0, time.monotonic() - mono_start)
+            if mono_elapsed > timeout:
+                wall_elapsed = max(0.0, time.time() - wall_start)
+                log.warning(
+                    f"ADB 设备端请求 {cmd} 超过时限才回包，已多等读完 "
+                    f"(timeout={timeout:.1f}s+{grace:.1f}s, mono={mono_elapsed:.1f}s, wall={wall_elapsed:.1f}s)"
+                )
 
         if not header["ok"]:
             error = header.get("error") or {}

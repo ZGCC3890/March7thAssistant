@@ -17,10 +17,6 @@ class CurrencyWars:
     def __init__(self):
         self.runner = None
 
-    @staticmethod
-    def game_screen_ready():
-        return selected_runner().game_screen_ready()
-
     def start(self, *, weekly=False, resume=False, loop=False):
         runner = selected_runner()
         if type(self.runner) is not runner:

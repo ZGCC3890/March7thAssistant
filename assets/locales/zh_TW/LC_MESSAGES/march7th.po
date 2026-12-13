@@ -2889,7 +2889,7 @@ msgid "碎星王虫"
 msgstr "碎星王蟲"
 
 #: assets/config/instance_names.json
-msgid "蛀星的旧靥"
+msgid "蛀星的旧魇"
 msgstr "蛀星的舊魘"
 
 #: assets/config/instance_names.json
@@ -5296,8 +5296,8 @@ msgid "请在“设置”→“程序”中配置"
 msgstr "請在「設定」→「程式」中設定"
 
 #: app/tools/check_update.py:238
-msgid "请在“设置 → 关于 → 更新源”中选择 Mirror酱 并填写有效 CDK"
-msgstr "請在「設置 → 關於 → 更新源」中選擇 Mirror醬 並填寫有效 CDK"
+msgid "请在“设置 → 更新 → 更新源”中选择 Mirror酱 并填写有效 CDK"
+msgstr "請在「設定 → 更新 → 更新來源」中選擇 Mirror醬 並填寫有效 CDK"
 
 #: app/tools_interface.py:208
 msgid "请在“设置”→“程序”中配置正确的游戏路径"
@@ -5990,23 +5990,23 @@ msgid "AI 助手"
 msgstr "AI 助手"
 
 #: module/search/setting_text.py:43
-msgid "复制一段提示词发给 DeepSeek Harness、Codex、Claude Code 等 AI 助手，让它学会操作三月七小助手"
-msgstr "複製提示詞並傳給 DeepSeek Harness、Codex、Claude Code 等 AI 助手，讓它學會操作三月七小助手"
+msgid "将提示词发给千问办公、WorkBuddy、豆包工作、DeepSeek Harness 等本地 AI 助手，让它操作三月七小助手"
+msgstr "將提示詞傳給 DeepSeek Harness、Codex、Claude Code 等本機 AI 助手，讓它操作三月七小助手"
 
 #: app/content/settings/about.py
 #, python-brace-format
-msgid "复制一段提示词发给 DeepSeek Harness、Codex、Claude Code 等 AI 助手，让它学会操作{name}"
-msgstr "複製提示詞並傳給 DeepSeek Harness、Codex、Claude Code 等 AI 助手，讓它學會操作{name}"
+msgid "将提示词发给千问办公、WorkBuddy、豆包工作、DeepSeek Harness 等本地 AI 助手，让它操作{name}"
+msgstr "將提示詞傳給 DeepSeek Harness、Codex、Claude Code 等本機 AI 助手，讓它操作{name}"
 
 #: app/tools/agent_prompt.py:16
 msgid ""
 "我在这台电脑上安装了「三月七小助手」（崩坏：星穹铁道自动化工具），版本 {version}，安装目录：{install_dir}\n"
-"请先阅读 {skill_file} ，按其中的说明帮我操作它。\n"
-"如果你支持 Skill（技能），请把文件夹 {skill_dir} 复制到你的用户级技能目录（例如 ~/.agents/skills/ 或 ~/.claude/skills/），以后就不需要我再提供这段说明。"
+"请先阅读 {skill_file} ，按其中的说明帮我操作它；如果当前无法访问本机文件或处于云端沙箱，请先提醒我切换到桌面端的本地模式。\n"
+"如果你支持 Skill（技能），请把文件夹 {skill_dir} 复制到你会加载的用户级技能目录（支持 ~/.agents/skills/ 时优先放这里，否则放到你自己的技能目录），以后就不需要我再提供这段说明。"
 msgstr ""
 "我在這台電腦上安裝了「三月七小助手」（《崩壞：星穹鐵道》自動化工具），版本為 {version}，安裝目錄：{install_dir}\n"
-"請先閱讀 {skill_file}，依照其中的說明幫我操作。\n"
-"如果你支援 Skill（技能），請將資料夾 {skill_dir} 複製到使用者層級的技能目錄（例如 ~/.agents/skills/ 或 ~/.claude/skills/），之後我就不需要再次提供這段說明。"
+"請先閱讀 {skill_file} ，依照其中的說明幫我操作；如果目前無法存取本機檔案或處於雲端沙盒，請先提醒我切換到桌面端的本機模式。\n"
+"如果你支援 Skill（技能），請將資料夾 {skill_dir} 複製到你會載入的使用者層級技能目錄（支援 ~/.agents/skills/ 時優先放這裡，否則放到你自己的技能目錄），之後我就不需要再次提供這段說明。"
 
 #: app/setting_interface.py:3378
 msgid "粘贴给你的 AI 助手即可"
@@ -6488,9 +6488,9 @@ msgstr "觸控模式不支援 {method}，請改用觸控操作。"
 msgid "触屏素材文件不存在：{path}"
 msgstr "觸控素材檔案不存在：{path}"
 
-#: module/config/platform.py:56
-msgid "无效的 control_backend：{value}，可选值为 local、cloud、adb"
-msgstr "無效的 control_backend：{value}，可選值為 local、cloud、adb。"
+#: module/config/platform.py:96
+msgid "无效的 control_backend：{value}，可选值为 local、cloud、adb、playcover"
+msgstr "無效的 control_backend：{value}，可選值為 local、cloud、adb、playcover。"
 
 #: module/config/platform.py:66
 msgid "无效的 ui_profile：{value}，可选值为 pc_1080、touch_720"
@@ -7942,8 +7942,11 @@ msgid "导出排查包"
 msgstr "匯出排查包"
 
 #: app/data_settings.py:70
-msgid "隐藏 Token、密码、Cookie 和推送密钥后，导出设置和最近一次运行的日志，可以直接发到群里或 Issue"
-msgstr "隱藏 Token、密碼、Cookie 和推送金鑰後，匯出設定和最近一次執行的日誌，可以直接發到群裡或 Issue"
+msgid "导出脱敏设置、最近运行和最近失败的日志、失败记录与截图，以及崩溃、配置和桌面分身日志。分享前请检查截图。"
+msgstr "匯出去識別化的設定、最近執行和最近失敗的日誌、失敗記錄與截圖，以及當機、設定和桌面分身日誌。分享前請檢查截圖。"
+
+msgid "正在导出…"
+msgstr "正在匯出…"
 
 #: app/data_settings.py:37
 msgid "截图"
@@ -10117,10 +10120,6 @@ msgstr "換個關鍵字搜尋，或帶著日誌到 QQ 群組提問"
 #: app/help/side.py:255
 msgid "打开常见问题"
 msgstr "開啟常見問題"
-
-#: app/help/side.py:265
-msgid "QQ 群"
-msgstr "QQ 群組"
 
 #: module/channel_catalog.py:37
 msgid "启用 Windows 通知"
@@ -13159,8 +13158,8 @@ msgid "还没领完"
 msgstr "還沒領完"
 
 #: module/special_catalog.py:53
-msgid "1 号位放远程普攻角色"
-msgstr "1 號位放遠程普攻角色"
+msgid "推荐1号位放少女体型远程普攻角色"
+msgstr "推薦1號位放少女體型遠程普攻角色"
 
 #: app/content/special_model.py:17
 msgid "上次完成"
@@ -13404,9 +13403,842 @@ msgstr "雲 App 排隊超時，本次任務已中斷，已保留當前排隊現�
 msgid "云 App 启动超时，本次任务已中断，请在设备上检查登录、网络或云游戏提示"
 msgstr "雲 App 啟動超時，本次任務已中斷，請在裝置上檢查登入、網路或雲遊戲提示"
 
-#: module/game/adb_transport.py:86
-msgid "adb_game_client 必须为 cn（国服原生 App）或 cloud（国服云·星穹铁道 App）"
-msgstr "adb_game_client 必須為 cn（國服原生 App）或 cloud（國服雲·星穹鐵道 App）"
+#: module/game/adb_transport.py:56
+msgid ""
+"adb_game_client 必须为 cn（国服原生 App）、bilibili（B 服原生 App）、global（国际服原生 App）或 "
+"cloud（国服云·星穹铁道 App）"
+msgstr ""
+"adb_game_client 必須為 cn（國服原生 App）、bilibili（B 服原生 App）、global（國際服原生 App）或 "
+"cloud（國服雲·星穹鐵道 App）"
+
+#: app/card/adb_setting_cards.py:461
+msgid "选设备上安装的那一个。云·星穹铁道不用下载游戏，但可能要排队，会用掉云游戏时长"
+msgstr "選擇裝置上安裝的那一個。雲·星穹鐵道不用下載遊戲，但可能要排隊，會用掉雲遊戲時長"
+
+#: app/card/adb_setting_cards.py:464
+msgid "{name}（暂不支持）"
+msgstr "{name}（暫不支援）"
+
+#: app/content/settings/run_mode.py:155
+msgid "允许使用移动数据"
+msgstr "允許使用行動數據"
+
+#: app/content/settings/run_mode.py:156
+msgid "设备没连 Wi-Fi 时，云·星穹铁道会提示正在用流量。关闭时小助手会停止本次任务，打开后继续用流量玩"
+msgstr "裝置沒連 Wi-Fi 時，雲·星穹鐵道會提示正在用行動數據。關閉時小助手會停止本次任務，開啟後繼續用行動數據玩"
+
+#: app/setup/steps.py:407
+msgid "请先在设备上安装上面选的游戏，并手动登录一次"
+msgstr "請先在裝置上安裝上面選的遊戲，並手動登入一次"
+
+#: app/tools/adb_service.py:254
+msgid "在设备上安装{game}，并先手动登录一次账号。"
+msgstr "在裝置上安裝{game}，並先手動登入一次賬號。"
+
+#: app/tools/adb_service.py:285
+msgid "请在“游戏客户端”里重新选择设备上安装的游戏。"
+msgstr "請在「遊戲客戶端」裡重新選擇裝置上安裝的遊戲。"
+
+#: app/tools/adb_service.py:286
+msgid "云·星穹铁道的可用时长不够了。等有新的免费时长后再运行；有星云币时长又想用的话，在本页“云·星穹铁道”里打开“使用付费时长”。"
+msgstr "雲·星穹鐵道的可用時長不夠了。等有新的免費時長後再執行；有星雲幣時長又想用的話，在本頁「雲·星穹鐵道」裡開啟「使用付費時長」。"
+
+#: app/tools/adb_service.py:288
+msgid "云·星穹铁道要求用星云币时长才能进入游戏。确定要用的话，在本页“云·星穹铁道”里打开“使用付费时长”。"
+msgstr "雲·星穹鐵道要求用星雲幣時長才能進入遊戲。確定要用的話，在本頁「雲·星穹鐵道」裡開啟「使用付費時長」。"
+
+#: app/tools/adb_service.py:290
+msgid "在设备上打开云·星穹铁道，确认大厅能正常显示免费时长，然后重新运行。"
+msgstr "在裝置上開啟雲·星穹鐵道，確認大廳能正常顯示免費時長，然後重新執行。"
+
+#: app/tools/adb_service.py:291
+msgid "排队超过了“最大排队等待时间”。可以错开高峰再运行，或在本页“云·星穹铁道”里调大这个时间。"
+msgstr "排隊超過了「最大排隊等待時間」。可以錯開高峰再執行，或在本頁「雲·星穹鐵道」裡調大這個時間。"
+
+#: app/tools/adb_service.py:292
+msgid "在本页“云·星穹铁道”里重新设置“最大排队等待时间”。"
+msgstr "在本頁「雲·星穹鐵道」裡重新設定「最大排隊等待時間」。"
+
+#: app/tools/adb_service.py:293
+msgid "在设备上打开云·星穹铁道，看看是否需要登录、网络是否正常、有没有弹窗挡住，然后重新运行。"
+msgstr "在裝置上開啟雲·星穹鐵道，看看是否需要登入、網路是否正常、有沒有彈窗擋住，然後重新執行。"
+
+#: app/tools/adb_service.py:294
+msgid "云·星穹铁道的页面一直没有响应点按。在设备上打开它，关掉弹窗后重新运行。"
+msgstr "雲·星穹鐵道的頁面一直沒有回應點按。在裝置上開啟它，關掉彈窗後重新執行。"
+
+#: app/tools/adb_service.py:295
+msgid "让设备连上 Wi-Fi 后重新运行。确定要用流量的话，在本页“云·星穹铁道”里打开“允许使用移动数据”。"
+msgstr "讓裝置連上 Wi-Fi 後重新執行。確定要用行動數據的話，在本頁「雲·星穹鐵道」裡開啟「允許使用行動數據」。"
+
+#: app/tools/adb_service.py:445
+msgid "已安装{game}"
+msgstr "已安裝{game}"
+
+#: app/tools/adb_service.py:448
+msgid "设备上装的是{game}，可以在上方“游戏客户端”里改选。"
+msgstr "裝置上裝的是{game}，可以在上方「遊戲客戶端」裡改選。"
+
+#: app/tools/adb_service.py:450
+msgid "设备上没有安装{game}"
+msgstr "裝置上沒有安裝{game}"
+
+#: module/game/adb_cloud.py:191
+msgid "云 App 提示正在使用移动数据，当前设置不允许用流量玩云游戏，本次任务已中断。连上 Wi-Fi 后重试，或在设置里打开「允许使用移动数据」"
+msgstr ""
+"雲 App 提示正在使用行動數據，目前的設定不允許用行動數據玩雲遊戲，本次任務已中斷。連上 Wi-Fi 後重試，或在設定中開啟「允許使用行動數據」"
+
+#: module/game/adb_cloud.py:261
+msgid "云 App 的免费时长已用完。要用星云币时长继续，请在设置里打开「使用付费时长」"
+msgstr "雲 App 的免費時長已用完。要用星雲幣時長繼續，請在設定中開啟「使用付費時長」"
+
+#: module/game/adb_cloud.py:270
+msgid "云 App 排队超时，本次任务已中断"
+msgstr "雲 App 排隊超時，本次任務已中斷"
+
+#: module/search/setting_text.py:195
+msgid "B 服"
+msgstr "B 服"
+
+#: module/game_clients.py:42
+msgid "《云·星穹铁道》"
+msgstr "《雲·星穹鐵道》"
+
+#: module/game_clients.py:46
+msgid "《崩坏：星穹铁道》B 服"
+msgstr "《崩壞：星穹鐵道》B 服"
+
+#: module/game_clients.py:47
+msgid "《崩坏：星穹铁道》国际服"
+msgstr "《崩壞：星穹鐵道》國際服"
+
+#: module/game_clients.py:40
+msgid "《崩坏：星穹铁道》官服"
+msgstr "《崩壞：星穹鐵道》官服"
+
+#: module/search/setting_text.py:195
+msgid "官服"
+msgstr "官服"
+
+#: module/notification/results.py:12
+msgid "Windows 通知身份注册失败，请检查安装文件及开始菜单的访问权限"
+msgstr "Windows 通知身份註冊失敗，請檢查安裝檔案及開始選單的訪問許可權"
+#: module/notification/results.py:12
+msgid "此应用的 Windows 通知已关闭，请在系统通知设置中打开「三月七小助手」"
+msgstr "此應用的 Windows 通知已關閉，請在系統通知設定中開啟「三月七小助手」"
+#: module/notification/results.py:12
+msgid "Windows 通知已关闭，请在系统通知设置中打开通知"
+msgstr "Windows 通知已關閉，請在系統通知設定中開啟通知"
+#: module/notification/results.py:12
+msgid "Windows 通知被系统策略禁用，请联系系统管理员"
+msgstr "Windows 通知被系統策略停用，請聯絡系統管理員"
+#: module/notification/results.py:12
+msgid "Windows 未识别小助手的通知身份，请重新启动小助手后重试"
+msgstr "Windows 未識別小助手的通知身份，請重新啟動小助手後重試"
+#: module/notification/results.py:12
+msgid "当前系统不支持 Windows 原生通知"
+msgstr "當前系統不支援 Windows 原生通知"
+#: module/notification/results.py:12
+msgid "Windows 未能发送通知，请重启小助手后重试"
+msgstr "Windows 未能傳送通知，請重啟小助手後重試"
+
+#: module/notification/results.py:25
+msgid "Windows 阻止了此通知，请检查系统通知设置中的通知开关"
+msgstr "Windows 阻止了此通知，請檢查系統通知設定中的通知開關"
+
+#: app/tools/adb_service.py:296
+msgid "运行过程中触发了云·星穹铁道的悬浮球，弹出的菜单遮挡了游戏界面。请先在设备上手动打开云·星穹铁道，将悬浮球移动到不遮挡任何按钮位置的区域后再重新运行。"
+msgstr "執行過程中觸發了雲·星穹鐵道的懸浮球，彈出的選單遮擋了遊戲介面。請先在裝置上手動開啟雲·星穹鐵道，將懸浮球移動到不遮擋任何按鈕位置的區域後再重新執行。"
+
+#: module/game/adb_cloud.py:41
+msgid "检测到云·星穹铁道悬浮球被触发并遮挡游戏界面，本次任务已中断。请先在云·星穹铁道中手动将悬浮球移动到不遮挡任何按钮的位置后再重试"
+msgstr "偵測到雲·星穹鐵道懸浮球被觸發並遮擋遊戲介面，本次任務已中斷。請先在雲·星穹鐵道中手動將懸浮球移動到不遮擋任何按鈕的位置後再重試"
+
+#: app/tools/adb_service.py:305
+msgid "系统拒绝了触摸注入。小米、红米手机请在开发者选项里打开“USB 调试（安全设置）”，OPPO、一加、真我手机请打开“禁止权限监控”（新版 ColorOS 可能叫“禁用系统优化”），其他品牌请打开名称相近的开关，然后重新插拔数据线。"
+msgstr "系統拒絕了觸控注入。小米、紅米手機請在開發人員選項裡開啟「USB 偵錯（安全性設定）」，OPPO、一加、真我手機請開啟「禁止權限監控」（新版 ColorOS 可能稱作「停用系統最佳化」），其他品牌請開啟名稱相近的開關，然後重新插拔傳輸線。"
+
+#: app/tools/adb_service.py:308
+msgid "多次点按标题界面仍无响应。请先确认游戏里没有弹窗挡住画面；若画面正常却点不动，请在开发者选项里打开对应品牌的模拟点击/权限开关（如 OPPO、一加、真我的“禁止权限监控”或“禁用系统优化”，小米、红米的“USB 调试（安全设置）”），再重新连接重试。"
+msgstr "多次點按標題介面仍無回應。請先確認遊戲裡沒有彈窗擋住畫面；若畫面正常卻點不動，請在開發人員選項裡開啟對應品牌的模擬點擊／權限開關（如 OPPO、一加、真我的「禁止權限監控」或「停用系統最佳化」，小米、紅米的「USB 偵錯（安全性設定）」），再重新連線重試。"
+
+#: module/game/adb.py:347
+msgid "Android 拒绝触摸注入，请检查开发者选项中的「USB 调试（安全设置）」「禁止权限监控」等模拟点击相关开关是否开启"
+msgstr "Android 拒絕觸控注入，請檢查開發人員選項中的「USB 偵錯（安全性設定）」「禁止權限監控」等模擬點擊相關開關是否已開啟"
+
+#: module/game/adb.py:628
+msgid "设备反复熄屏，自动唤醒已熔断，请点亮屏幕并检查息屏设置后重试"
+msgstr "裝置反覆關閉螢幕，自動喚醒已熔斷，請點亮螢幕並檢查休眠設定後重試"
+
+#: module/game/adb.py:632
+msgid "设备已息屏，自动唤醒超出操作时限"
+msgstr "裝置已關閉螢幕，自動喚醒超出操作時限"
+
+#: module/game/adb.py:640
+msgid "设备已息屏且自动唤醒失败，请点亮屏幕后重试"
+msgstr "裝置已關閉螢幕且自動喚醒失敗，請點亮螢幕後重試"
+
+#: module/game/adb.py:655
+msgid "设备已点亮但仍处于锁屏界面，请解锁后重试"
+msgstr "裝置已點亮但仍處於鎖定畫面，請解鎖後重試"
+
+#: module/game/adb_ready.py:161
+msgid "已连续多次点按标题界面仍无响应，请检查游戏是否有弹窗挡住画面，或检查设备是否拦截了模拟点按（如 OPPO / 一加 / 真我「禁止权限监控」、小米「USB 调试（安全设置）」）"
+msgstr "已連續多次點按標題介面仍無回應，請檢查遊戲是否有彈窗擋住畫面，或檢查裝置是否攔截了模擬點按（如 OPPO / 一加 / 真我「禁止權限監控」、小米「USB 偵錯（安全性設定）」）"
+
+#: app/content/special_model.py:30
+msgid "要先在游戏里解锁「谁人的陵寝」"
+msgstr "要先在遊戲裡解鎖「誰人的陵寢」"
+
+#: app/tools/desktop_twin.py:855
+msgid "切换分身窗口（Alt+Tab）或显示桌面（Win+D）"
+msgstr "切換分身視窗（Alt+Tab）或顯示桌面（Win+D）"
+
+#: app/tools/desktop_twin.py:856
+msgid "切换窗口"
+msgstr "切換視窗"
+
+#: app/tools/desktop_twin.py:857
+msgid "显示桌面"
+msgstr "顯示桌面"
+
+#: app/tools/desktop_twin.py:1199
+msgid "无法向分身发送窗口切换快捷键"
+msgstr "無法向分身傳送視窗切換快捷鍵"
+
+#: app/tools/desktop_twin.py:1206
+msgid "无法向分身发送显示桌面快捷键"
+msgstr "無法向分身傳送顯示桌面快捷鍵"
+
+#: module/content_pages.py:93
+msgid "打哪个"
+msgstr "打哪個"
+
+#: module/settings_registry.py:112
+msgid "历战余响副本"
+msgstr "歷戰餘響副本"
+
+#: app/card/comboboxsettingcard2.py:42
+msgid "每周 3 次奖励都打这个副本"
+msgstr "每週 3 次獎勵都打這個副本"
+
+#: app/card/comboboxsettingcard2.py:70
+msgid "已启用培养目标：培养目标里有历战余响时打它，没有时才打这个"
+msgstr "已啟用培養目標：培養目標裡有歷戰餘響時打它，沒有時才打這個"
+
+#: app/card/comboboxsettingcard2.py:71
+msgid "已启用培养目标：培养目标里有历战余响时打它，没有时不打（这里还没选）"
+msgstr "已啟用培養目標：培養目標裡有歷戰餘響時打它，沒有時不打（這裡還沒選）"
+
+#: app/card/comboboxsettingcard2.py:73
+msgid "还没选副本，不会打历战余响"
+msgstr "還沒選副本，不會打歷戰餘響"
+
+#: app/card/messagebox_custom.py:832
+msgid "历战余响在「任务 › 历战余响」里选"
+msgstr "歷戰餘響在「任務 › 歷戰餘響」裡選"
+
+#: app/tools/adb_service.py:311
+msgid "检测到游戏已进入标题画面，但画面存在缩放或模糊导致无法识别按钮。请先彻底退出游戏后台，关闭系统省电模式、护眼模式、智能分辨率，以及手机自带游戏助手/游戏空间的分辨率调节、超分、低功耗画质选项（或将游戏移出游戏空间），再重新运行任务。"
+msgstr "偵測到遊戲已進入標題畫面，但畫面存在縮放或模糊導致無法辨識按鈕。請先徹底退出遊戲背景，關閉系統省電模式、護眼模式、智慧解析度，以及手機內建遊戲助手／遊戲空間的解析度調節、超解析度、低功耗畫質選項（或將遊戲移出遊戲空間），再重新執行任務。"
+
+#: module/game/adb_ready.py:386
+msgid "检测到游戏已进入标题画面，但后台画面存在缩放或模糊，导致无法识别「点击进入」。请彻底退出游戏后台后，关闭系统游戏助手/游戏空间的分辨率、超分、低功耗调节，以及省电模式、护眼模式或智能分辨率后再试"
+msgstr "偵測到遊戲已進入標題畫面，但背景畫面存在縮放或模糊，導致無法辨識「點擊進入」。請徹底退出遊戲背景後，關閉系統遊戲助手／遊戲空間的解析度、超解析度、低功耗調節，以及省電模式、護眼模式或智慧解析度後再試"
+
+#: module/game/adb.py:250
+msgid "检测到游戏切回手机主屏后跨屏重启，运行期间请不要直接从桌面打开游戏，可在小助手内查看画面"
+msgstr "偵測到遊戲切回手機主螢幕後跨螢幕重新啟動，執行期間請不要直接從桌面開啟遊戲，可在小助手內查看畫面"
+
+#: module/game/adb_cloud.py:397
+msgid "检测到云游戏大厅排版异常，无法确认免费时长，本次启动已中断，请彻底关闭云·星穹铁道后重试"
+msgstr "偵測到雲遊戲大廳排版異常，無法確認免費時長，本次啟動已中斷，請徹底關閉雲·星穹鐵道後重試"
+
+#: module/game/adb_frame_health.py:225
+msgid "游戏隐藏任务长期停留在其他屏幕，未能进入后台虚拟屏，请彻底关闭游戏后台后重试"
+msgstr "遊戲隱藏任務長期停留在其他螢幕，未能進入背景虛擬螢幕，請徹底關閉遊戲背景後重試"
+
+#: module/game/adb_ready.py:519
+msgid "游戏持续提示登录网络异常（{detail}），已自动确认 {count} 次仍未恢复，请检查网络或代理设置后重试"
+msgstr "遊戲持續提示登入網路異常（{detail}），已自動確認 {count} 次仍未恢復，請檢查網路或代理設定後重試"
+
+#: module/game/adb_ready.py:611
+msgid "系统弹出了应用分身选择页，导致无法自动进入游戏，请关闭星铁应用分身或确认默认打开方式后重试"
+msgstr "系統彈出了應用分身選擇頁，導致無法自動進入遊戲，請關閉星鐵應用分身或確認預設開啟方式後重試"
+
+#: module/game/adb_ready.py:991
+msgid "小助手在后台运行时疑似被系统省电策略冻结（累计停顿约 {seconds} 秒），导致未能在时限内完成启动。请将小助手电池策略设为「无限制」并允许后台高耗电，或在启动游戏期间保持小助手在前台"
+msgstr "小助手在背景執行時疑似被系統省電策略凍結（累計停頓約 {seconds} 秒），導致未能在時限內完成啟動。請將小助手電池策略設為「無限制」並允許背景高耗電，或在啟動遊戲期間保持小助手在前景"
+
+#: module/game/adb_ready.py:1105
+msgid "游戏正在下载或校验更新资源，未能在时限内进入主界面，请待游戏更新完成后重试"
+msgstr "遊戲正在下載或校驗更新資源，未能在時限內進入主介面，請待遊戲更新完成後重試"
+
+#: module/game/adb_sdk.py:193
+msgid "检测到游戏弹出登录或安全验证页面，需要手动处理，请在设备屏幕上完成登录后重试"
+msgstr "偵測到遊戲彈出登入或安全驗證頁面，需要手動處理，請在裝置螢幕上完成登入後重試"
+
+#: module/game/adb_sdk.py:203
+msgid "游戏自动登录界面长时间未完成，请在设备屏幕上检查登录状态后重试"
+msgstr "遊戲自動登入介面長時間未完成，請在裝置螢幕上檢查登入狀態後重試"
+
+#: module/game/adb_sdk.py:215
+msgid "游戏弹出未自动关闭的登录或系统窗口，请在设备屏幕上处理后重试"
+msgstr "遊戲彈出未自動關閉的登入或系統視窗，請在裝置螢幕上處理後重試"
+
+#: app/run/report.py:46
+msgid "约 {count} 分钟"
+msgstr "約 {count} 分鐘"
+
+#: app/run/report.py:46
+msgid "约 {count} 小时"
+msgstr "約 {count} 小時"
+
+#: app/run/report.py:54
+msgid "这次运行还没结束，结束后再上报。"
+msgstr "這次執行還沒結束，結束後再回報。"
+
+#: app/run/report.py:56
+msgid "找不到这次运行的记录，可能已经被清理了。"
+msgstr "找不到這次執行的紀錄，可能已經被清理了。"
+
+#: app/run/report.py:60
+msgid "整理日志和截图时出错（{reason}），可以先导出排查包，上传到 GitHub Issues。"
+msgstr "整理日誌和截圖時出錯（{reason}），可以先匯出排查包，上傳到 GitHub Issues。"
+
+#: app/run/report.py:62
+msgid "没连上服务器，检查网络后再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr "沒連上伺服器，檢查網路後再試。也可以先匯出排查包，上傳到 GitHub Issues。"
+
+#: app/run/report.py:65
+msgid "上报次数到上限了，{wait}后再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr "回報次數到上限了，{wait}後再試。也可以先匯出排查包，上傳到 GitHub Issues。"
+
+#: app/run/report.py:66
+msgid "上报次数到上限了，晚点再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr "回報次數到上限了，晚點再試。也可以先匯出排查包，上傳到 GitHub Issues。"
+
+#: app/run/report.py:66
+msgid "点得太快了，过一分钟再试。"
+msgstr "點得太快了，過一分鐘再試。"
+
+#: app/run/report.py:68
+msgid "电脑时间不准，打开系统设置里的「自动设置时间」后再试。"
+msgstr "電腦時間不準，打開系統設定裡的「自動設定時間」後再試。"
+
+#: app/run/report.py:72
+msgid "上报通道暂时关闭了，请先导出排查包，上传到 GitHub Issues。"
+msgstr "回報通道暫時關閉了，請先匯出排查包，上傳到 GitHub Issues。"
+
+#: app/run/report.py:74
+msgid "上报身份校验没通过，请先导出排查包，上传到 GitHub Issues。"
+msgstr "回報身分驗證沒通過，請先匯出排查包，上傳到 GitHub Issues。"
+
+#: app/run/report.py:75
+msgid "上报失败（{reason}），稍后再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr "回報失敗（{reason}），稍後再試。也可以先匯出排查包，上傳到 GitHub Issues。"
+
+#: app/run/report.py:93
+msgid "小助手 {version}"
+msgstr "小助手 {version}"
+
+#: app/run/report.py:94
+msgid "读不到电脑信息"
+msgstr "讀不到電腦資訊"
+
+#: app/run/report.py:99
+msgid "编号已复制"
+msgstr "編號已複製"
+
+#: app/run/report.py:189
+msgid "已上报"
+msgstr "已回報"
+
+#: app/run/report.py:189
+msgid "诊断编号 {code}"
+msgstr "診斷編號 {code}"
+
+#: app/run/report.py:191
+msgid "复制编号"
+msgstr "複製編號"
+
+#: app/run/report.py:198
+msgid "上报没有完成"
+msgstr "回報沒有完成"
+
+#: app/run/report.py:209
+msgid "运行过一次任务后，就能把出错的那次发给开发者。"
+msgstr "執行過一次任務後，就能把出錯的那次傳給開發者。"
+
+#: app/run/report.py:261
+msgid "点开放大查看"
+msgstr "點開放大檢視"
+
+#: app/run/report.py:262
+msgid "出错时的游戏画面"
+msgstr "出錯時的遊戲畫面"
+
+#: app/run/report.py:376
+msgid "整张打码"
+msgstr "整張打碼"
+
+#: app/run/report.py:387
+msgid "正在遮挡截图里的 UID…"
+msgstr "正在遮擋截圖裡的 UID…"
+
+#: app/run/report.py:400
+msgid "这次运行没有保存游戏画面"
+msgstr "這次執行沒有儲存遊戲畫面"
+
+#: app/run/report.py:404
+msgid "出错时的游戏画面（{count} 张）"
+msgstr "出錯時的遊戲畫面（{count} 張）"
+
+#: app/run/report.py:410
+msgid "附带出错时的游戏画面"
+msgstr "附帶出錯時的遊戲畫面"
+
+#: app/run/report.py:414
+msgid "UID 和个人资料已遮挡，点图可以放大检查。"
+msgstr "UID 和個人資料已遮擋，點圖可以放大檢查。"
+
+#: app/run/report.py:414
+msgid "UID 和个人资料已遮挡，点图可以放大检查。有 {count} 张和登录有关或没能识别文字，整张打了码。"
+msgstr "UID 和個人資料已遮擋，點圖可以放大檢查。有 {count} 張和登入有關或沒能辨識文字，整張打了碼。"
+
+#: app/run/report.py:54
+msgid "这次运行"
+msgstr "這次執行"
+
+#: app/run/report.py:189
+msgid "诊断编号"
+msgstr "診斷編號"
+
+#: app/run/report.py:491
+msgid "如需反馈，带上这个编号，我们就能找到这次的记录。"
+msgstr "如需回饋，帶上這個編號，我們就能找到這次的紀錄。"
+
+#: app/run/report.py:491
+msgid "这次只需要日志和电脑信息，截图没有上传。"
+msgstr "這次只需要日誌和電腦資訊，截圖沒有上傳。"
+
+#: app/run/report.py:521
+msgid "这次运行已经上报过"
+msgstr "這次執行已經回報過"
+
+#: app/run/report.py:1
+msgid "上报问题"
+msgstr "回報問題"
+
+#: app/run/report.py:541
+msgid "把这次运行的日志、电脑信息和出错时的游戏画面发给开发者，不用再截图日志。"
+msgstr "把這次執行的日誌、電腦資訊和出錯時的遊戲畫面傳給開發者，不用再截圖日誌。"
+
+#: app/run/report.py:544
+msgid "会发送这些内容"
+msgstr "會傳送這些內容"
+
+#: app/run/report.py:545
+msgid "运行日志"
+msgstr "執行日誌"
+
+#: app/run/report.py:545
+msgid "这次运行的全部记录和诊断详情"
+msgstr "這次執行的全部紀錄和診斷詳情"
+
+#: app/run/report.py:546
+msgid "电脑和小助手信息"
+msgstr "電腦和小助手資訊"
+
+#: app/run/report.py:546
+msgid "正在读取…"
+msgstr "正在讀取…"
+
+#: app/run/report.py:547
+msgid "补充说明（选填）"
+msgstr "補充說明（選填）"
+
+#: app/run/report.py:550
+msgid "比如卡在了哪个界面、以前能不能正常用。不要填 QQ 号或手机号。"
+msgstr "比如卡在了哪個畫面、以前能不能正常用。不要填 QQ 號或手機號碼。"
+
+#: app/run/report.py:559
+msgid ""
+"不包含账号密码和手机号，账号名、文件路径会换成星号；游戏画面遮了 UID 和个人资料，介意的话可以不附带。上报的内容只有开发者能看到，日志和截图一般保存"
+" 30 天。"
+msgstr ""
+"不包含帳號密碼和手機號碼，帳號名稱、檔案路徑會換成星號；遊戲畫面遮了 UID "
+"和個人資料，介意的話可以不附帶。回報的內容只有開發者能看到，日誌和截圖一般保存 30 天。"
+
+#: app/run/report.py:644
+msgid "正在上报…"
+msgstr "正在回報…"
+
+#: app/run/report.py:644
+msgid "一键上报"
+msgstr "一鍵回報"
+
+#: app/run/report.py:646
+msgid "关掉窗口也会接着上报，传完会提示编号。"
+msgstr "關掉視窗也會繼續回報，傳完會提示編號。"
+
+#: app/run/report.py:648
+msgid "上次没发完，这次会接着发同样的内容。"
+msgstr "上次沒傳完，這次會接著傳同樣的內容。"
+
+#: app/run/report.py:691
+msgid "正在上报（{done}/{total}）"
+msgstr "正在回報（{done}/{total}）"
+
+#: app/run/history.py:363
+msgid "已上报 · {code}"
+msgstr "已回報 · {code}"
+
+#: app/run/history.py:364
+msgid "复制诊断编号"
+msgstr "複製診斷編號"
+
+#: app/run/history.py:364
+msgid "把这次运行的日志和出错画面发给开发者"
+msgstr "把這次執行的日誌和出錯畫面傳給開發者"
+
+#: app/help/side.py:262
+msgid "换个说法搜索，或者直接上报问题"
+msgstr "換個關鍵字搜尋，或者直接回報問題"
+
+#: app/run/report.py:58
+msgid "正在整理或上传另一份报告，等它完成后再试。"
+msgstr "正在整理或上傳另一份回報，等它完成後再試。"
+
+#: module/game/playcover_transport.py:119 module/game/playcover.py:175
+msgid "与 PlayCover 中游戏的连接已断开，游戏可能已退出或闪退"
+msgstr "與 PlayCover 中遊戲的連線已中斷，遊戲可能已退出或閃退"
+
+#: module/game/playcover_transport.py:125
+msgid "MaaTools 没有在时限内应答，游戏可能正在加载或卡顿"
+msgstr "MaaTools 沒有在時限內回應，遊戲可能正在載入或卡頓"
+
+#: module/game/playcover_transport.py:49
+msgid "PlayCover 运行方式仅支持 Apple Silicon 芯片的 Mac"
+msgstr "PlayCover 執行方式僅支援 Apple Silicon 晶片的 Mac"
+
+#: module/game/playcover_transport.py:80
+msgid "启动 PlayCover 中的游戏失败：{error}"
+msgstr "啟動 PlayCover 中的遊戲失敗：{error}"
+
+#: module/game/playcover_transport.py:82
+msgid "未找到 PlayCover 中的星穹铁道（{bundle}），请先在 PlayCover 中安装并运行一次游戏"
+msgstr "未找到 PlayCover 中的星穹鐵道（{bundle}），請先在 PlayCover 中安裝並執行一次遊戲"
+
+#: module/game/playcover_transport.py:148
+msgid "MaaTools 端口 {port} 未开启"
+msgstr "MaaTools 連接埠 {port} 未開啟"
+
+#: module/game/playcover_transport.py:161
+msgid "端口 {port} 上的服务不是 MaaTools，请确认 PlayCover 中设置的 MaaTools 端口没有被其他程序占用"
+msgstr "連接埠 {port} 上的服務不是 MaaTools，請確認 PlayCover 中設定的 MaaTools 連接埠沒有被其他程式佔用"
+
+#: module/game/playcover_transport.py:221
+msgid "MaaTools 返回了无效的数据，请确认使用的是带 MaaTools 的 PlayCover 版本"
+msgstr "MaaTools 傳回了無效的資料，請確認使用的是附帶 MaaTools 的 PlayCover 版本"
+
+#: module/automation/automation.py:311
+msgid "PlayCover 截图超时，未取得可用的游戏画面"
+msgstr "PlayCover 截圖超時，未取得可用的遊戲畫面"
+
+#: module/automation/playcover_input.py:11
+msgid "PlayCover 后端不支持文本输入，请在游戏窗口中手动输入"
+msgstr "PlayCover 後端不支援文字輸入，請在遊戲視窗中手動輸入"
+
+#: module/game/__init__.py:31
+msgid "PlayCover 模式不支持「{task}」，请使用本地或云游戏后端"
+msgstr "PlayCover 模式不支援「{task}」，請使用本機或雲遊戲後端"
+
+#: module/game/playcover.py:70
+msgid "PlayCover 中没有安装星穹铁道，请先在 PlayCover 中安装并运行一次游戏"
+msgstr "PlayCover 中沒有安裝星穹鐵道，請先在 PlayCover 中安裝並執行一次遊戲"
+
+#: module/game/playcover.py:71
+msgid "PlayCover 中同时安装了国服和国际服的星穹铁道，无法判断要运行哪一个。请先只打开要运行的那一个，再启动小助手"
+msgstr "PlayCover 中同時安裝了國服和國際服的星穹鐵道，無法判斷要執行哪一個。請先只開啟要執行的那一個，再啟動小助手"
+
+#: module/game/playcover.py:82
+msgid ""
+"MaaTools 端口 {port} 上运行的是 {running}，不是星穹铁道（{bundle}）。请先关闭该应用，或在 PlayCover "
+"中为它设置其他 MaaTools 端口"
+msgstr ""
+"MaaTools 連接埠 {port} 上執行的是 {running}，不是星穹鐵道（{bundle}）。請先關閉該應用程式，或在 PlayCover "
+"中為它設定其他 MaaTools 連接埠"
+
+#: module/game/playcover.py:87
+msgid ""
+"PlayCover 中的游戏分辨率为 {width}×{height}，需要 16:9。请在 PlayCover 的游戏设置中选择 1280×720 "
+"后重启游戏"
+msgstr ""
+"PlayCover 中的遊戲解析度為 {width}×{height}，需要 16:9。請在 PlayCover 的遊戲設定中選擇 1280×720 "
+"後重新啟動遊戲"
+
+#: module/game/playcover.py:102
+msgid "PlayCover 中没有为星穹铁道开启 MaaTools。请在 PlayCover 中打开游戏设置，开启 MaaTools 后重新启动游戏"
+msgstr ""
+"PlayCover 中沒有為星穹鐵道開啟 MaaTools。請在 PlayCover 中打開遊戲設定，開啟 MaaTools 後重新啟動遊戲"
+
+#: module/game/playcover.py:109
+msgid "PlayCover 后端需要设置 ui_profile: touch_720"
+msgstr "PlayCover 後端需要設定 ui_profile: touch_720"
+
+#: module/game/playcover.py:144
+msgid "星穹铁道启动后又退出了。请先在 PlayCover 中手动启动一次游戏，确认可以正常进入"
+msgstr "星穹鐵道啟動後又退出了。請先在 PlayCover 中手動啟動一次遊戲，確認可以正常進入"
+
+#: module/game/playcover.py:152
+msgid ""
+"游戏已经运行，但连不上 MaaTools 端口 {port}。请确认安装的是带 MaaTools 的 PlayCover 版本，并在游戏设置中开启了 "
+"MaaTools"
+msgstr ""
+"遊戲已經執行，但連不上 MaaTools 連接埠 {port}。請確認安裝的是附帶 MaaTools 的 PlayCover 版本，並在遊戲設定中開啟了"
+" MaaTools"
+
+#: module/game/playcover.py:156
+msgid "等待 PlayCover 中的星穹铁道启动超时"
+msgstr "等待 PlayCover 中的星穹鐵道啟動逾時"
+
+#: module/game/playcover.py:168
+msgid "PlayCover 会话尚未启动，请先启动游戏"
+msgstr "PlayCover 工作階段尚未啟動，請先啟動遊戲"
+
+#: module/game/playcover.py:192
+msgid ""
+"星穹铁道的窗口被最小化或隐藏了，PlayCover "
+"在这种状态下不会更新画面，也收不到点击。请还原游戏窗口后重试；运行时窗口可以被其他窗口挡住或放在其他屏幕上，但不要最小化"
+msgstr ""
+"星穹鐵道的視窗被最小化或隱藏了，PlayCover "
+"在這種狀態下不會更新畫面，也收不到點擊。請還原遊戲視窗後重試；執行時視窗可以被其他視窗擋住或放在其他螢幕上，但不要最小化"
+
+#: module/game/playcover.py:345
+msgid "PlayCover 后端不支持该操作：{command}"
+msgstr "PlayCover 後端不支援該操作：{command}"
+
+#: module/game/playcover.py:406
+msgid "已连续多次点按标题界面仍无响应，请检查游戏是否有弹窗挡住画面，并确认 PlayCover 中该游戏的键位映射已关闭"
+msgstr "已連續多次點按標題畫面仍無回應，請檢查遊戲是否有彈出視窗擋住畫面，並確認 PlayCover 中該遊戲的按鍵映射已關閉"
+
+#: module/game/playcover.py:408
+msgid ""
+"检测到游戏已进入标题画面，但画面存在缩放或模糊，导致无法识别「点击进入」。请在 PlayCover 的游戏设置中把分辨率设为 1280×720 "
+"后重启游戏"
+msgstr ""
+"偵測到遊戲已進入標題畫面，但畫面存在縮放或模糊，導致無法辨識「點擊進入」。請在 PlayCover 的遊戲設定中把解析度設為 1280×720 "
+"後重新啟動遊戲"
+
+#: module/game/playcover.py:411
+msgid "PlayCover 中的星穹铁道启动超时，请在游戏窗口中检查是否需要登录或更新游戏"
+msgstr "PlayCover 中的星穹鐵道啟動逾時，請在遊戲視窗中檢查是否需要登入或更新遊戲"
+
+#: module/game/playcover.py:499
+msgid "PlayCover 后端暂不支持复制文本"
+msgstr "PlayCover 後端暫不支援複製文字"
+
+#: app/card/playcover_setting_cards.py:10
+msgid "逐项检查这台 Mac 能不能通过 PlayCover 运行，不会启动游戏"
+msgstr "逐項檢查這台 Mac 能否透過 PlayCover 執行，不會啟動遊戲"
+
+#: app/content/backend.py:27
+msgid "PlayCover"
+msgstr "PlayCover"
+
+#: app/content/backend.py:38
+msgid "在 Mac 上运行 iOS 版游戏。"
+msgstr "在 Mac 上執行 iOS 版遊戲。"
+
+#: app/content/settings/run_mode.py:175
+msgid "环境检查会连接游戏，请等任务结束后再检查"
+msgstr "環境檢查會連線遊戲，請等任務結束後再檢查"
+
+#: app/main_window.py:1721
+msgid "PlayCover 不需要单独启动游戏"
+msgstr "PlayCover 不需要單獨啟動遊戲"
+
+#: app/main_window.py:1722
+msgid "运行任务时会自动在后台启动游戏，也可以直接在 PlayCover 中打开"
+msgstr "執行任務時會自動在背景啟動遊戲，也可以直接在 PlayCover 中開啟"
+
+#: app/pages/run_mode.py:168
+msgid "这台电脑不能使用「{name}」运行方式，请重新选择。"
+msgstr "這台電腦無法使用「{name}」執行方式，請重新選擇。"
+
+#: app/setup/dialog.py:237
+msgid "PlayCover、云游戏或安卓设备"
+msgstr "PlayCover、雲端遊戲或 Android 裝置"
+
+#: app/setup/steps.py:31
+msgid "在 Mac 上运行 iOS 版游戏，不占用鼠标，游戏窗口可以被遮挡"
+msgstr "在 Mac 上執行 iOS 版遊戲，不佔用滑鼠，遊戲視窗可以被遮擋"
+
+#: app/setup/steps.py:32
+msgid "实验性功能，只支持清体力、每日实训、领取奖励和历战余响"
+msgstr "實驗性功能，只支援清體力、每日實訓、領取獎勵和歷戰餘響"
+
+#: app/setup/steps.py:33
+msgid "需要支持 MaaTools 的 PlayCover 版本，任务期间游戏窗口不能最小化"
+msgstr "需要支援 MaaTools 的 PlayCover 版本，任務期間遊戲視窗不能最小化"
+
+#: app/setup/steps.py:441
+msgid "安装支持 MaaTools 的 PlayCover 版本（hguandl/PlayCover），在其中安装星穹铁道 iOS 版并手动登录一次"
+msgstr ""
+"安裝支援 MaaTools 的 PlayCover 版本（hguandl/PlayCover），在其中安裝星穹鐵道 iOS 版並手動登入一次"
+
+#: app/setup/steps.py:442
+msgid "在 PlayCover 中右键游戏 › 设置，开启 MaaTools，分辨率选 1280×720，关闭键位映射"
+msgstr "在 PlayCover 中右鍵遊戲 › 設定，開啟 MaaTools，解析度選 1280×720，關閉鍵位對應"
+
+#: app/setup/steps.py:443
+msgid "运行任务时会自动在后台启动游戏；国服和国际服都装了时，请先打开要运行的那一个"
+msgstr "執行任務時會自動在背景啟動遊戲；國服和國際服都裝了時，請先開啟要執行的那一個"
+
+#: app/setup/steps.py:472
+msgid "准备 PlayCover"
+msgstr "準備 PlayCover"
+
+#: app/setup/steps.py:482
+msgid "小助手通过 PlayCover 的 MaaTools 接口截图和点击，不需要选择游戏路径。"
+msgstr "小助手透過 PlayCover 的 MaaTools 介面截圖和點擊，不需要選擇遊戲路徑。"
+
+#: app/tools/playcover_service.py:22
+msgid "芯片"
+msgstr "晶片"
+
+#: app/tools/playcover_service.py:25
+msgid "MaaTools"
+msgstr "MaaTools"
+
+#: app/tools/playcover_service.py:33
+msgid "仅支持 Apple Silicon"
+msgstr "僅支援 Apple Silicon"
+
+#: app/tools/playcover_service.py:35
+msgid "没有找到 PlayCover"
+msgstr "找不到 PlayCover"
+
+#: app/tools/playcover_service.py:38
+msgid "PlayCover 中没有安装星穹铁道"
+msgstr "PlayCover 中沒有安裝星穹鐵道"
+
+#: app/tools/playcover_service.py:45
+msgid "没有读到 PlayCover 中的游戏设置，将按默认端口 1717 连接"
+msgstr "沒有讀到 PlayCover 中的遊戲設定，將以預設連接埠 1717 連線"
+
+#: app/tools/playcover_service.py:45
+msgid "请在 PlayCover 中打开这个游戏的设置，确认已开启 MaaTools"
+msgstr "請在 PlayCover 中開啟這個遊戲的設定，確認已開啟 MaaTools"
+
+#: app/tools/playcover_service.py:48
+msgid "没有开启"
+msgstr "沒有開啟"
+
+#: app/tools/playcover_service.py:48
+msgid ""
+"请在 PlayCover 中右键游戏 › 设置，开启 MaaTools 后完全退出并重新打开游戏。设置里没有 MaaTools 时，说明当前 "
+"PlayCover 不是支持 MaaTools 的版本"
+msgstr ""
+"請在 PlayCover 中右鍵遊戲 › 設定，開啟 MaaTools 後完全結束並重新開啟遊戲。設定裡沒有 MaaTools 時，表示目前的 "
+"PlayCover 不是支援 MaaTools 的版本"
+
+#: app/tools/playcover_service.py:51
+msgid "已开启，端口 {port}"
+msgstr "已開啟，連接埠 {port}"
+
+#: app/tools/playcover_service.py:71
+msgid "这台电脑不是 Apple Silicon 芯片的 Mac"
+msgstr "這台電腦不是 Apple Silicon 晶片的 Mac"
+
+#: app/tools/playcover_service.py:72
+msgid "PlayCover 运行方式仅支持 Apple Silicon 芯片的 Mac，请改用云·星穹铁道或安卓设备"
+msgstr "PlayCover 執行方式僅支援 Apple Silicon 晶片的 Mac，請改用雲·星穹鐵道或 Android 裝置"
+
+#: app/tools/playcover_service.py:74
+msgid "Apple Silicon"
+msgstr "Apple Silicon"
+
+#: app/tools/playcover_service.py:78
+msgid "请安装支持 MaaTools 的 PlayCover 版本（hguandl/PlayCover），并在其中安装星穹铁道 iOS 版"
+msgstr "請安裝支援 MaaTools 的 PlayCover 版本（hguandl/PlayCover），並在其中安裝星穹鐵道 iOS 版"
+
+#: app/tools/playcover_service.py:80
+msgid "已安装"
+msgstr "已安裝"
+
+#: app/tools/playcover_service.py:89
+msgid "国服和国际服都已安装"
+msgstr "國服和國際服都已安裝"
+
+#: app/tools/playcover_service.py:89
+msgid "运行任务前，请先打开要运行的那一个"
+msgstr "執行任務前，請先開啟要執行的那一個"
+
+#: app/tools/playcover_service.py:92
+msgid "{client}：{detail}"
+msgstr "{client}：{detail}"
+
+#: app/tools/playcover_service.py:95
+msgid "游戏没有运行，打开要运行的那一个游戏后可以检查连接"
+msgstr "遊戲沒有執行，開啟要執行的那一個遊戲後可以檢查連線"
+
+#: app/tools/playcover_service.py:98
+msgid "{client}（{bundle}），正在运行"
+msgstr "{client}（{bundle}），正在執行"
+
+#: app/tools/playcover_service.py:98
+msgid "{client}（{bundle}）"
+msgstr "{client}（{bundle}）"
+
+#: app/tools/playcover_service.py:106
+msgid "游戏没有运行。运行任务时会自动在后台启动游戏"
+msgstr "遊戲沒有執行。執行任務時會自動在背景啟動遊戲"
+
+#: app/tools/playcover_service.py:107
+msgid "想现在检查连接，可以先在 PlayCover 中打开游戏，再重新检查"
+msgstr "想現在檢查連線，可以先在 PlayCover 中開啟遊戲，再重新檢查"
+
+#: app/tools/playcover_service.py:114
+msgid "开启 MaaTools 或修改端口后，需要完全退出游戏再重新打开"
+msgstr "開啟 MaaTools 或修改連接埠後，需要完全結束遊戲再重新開啟"
+
+#: app/tools/playcover_service.py:117
+msgid "已连接，画面 {width}×{height}，MaaTools 协议 v{version}"
+msgstr "已連線，畫面 {width}×{height}，MaaTools 協定 v{version}"
+
+#: app/tools/playcover_service.py:120
+msgid "游戏窗口已最小化。运行任务前请还原窗口；窗口可以被遮挡或放在其他屏幕，但不能最小化"
+msgstr "遊戲視窗已最小化。執行任務前請還原視窗；視窗可以被遮擋或放在其他螢幕，但不能最小化"
+
+#: app/tools/playcover_service.py:122
+msgid "截图会缩放到 1280×720，建议在 PlayCover 的游戏设置中把分辨率设为 1280×720"
+msgstr "截圖會縮放到 1280×720，建議在 PlayCover 的遊戲設定中把解析度設為 1280×720"
+
+#: app/pages/run_mode.py:16
+msgid "仅 Apple Silicon"
+msgstr "僅 Apple Silicon"
+
+#: app/pages/run_mode.py:18
+msgid "通过 PlayCover 在 Mac 上运行 iOS 版游戏，支持清体力、每日实训、领奖和历战余响。"
+msgstr "透過 PlayCover 在 Mac 上執行 iOS 版遊戲，支援清體力、每日實訓、領獎和歷戰餘響。"
+
+#: app/tools/playcover_service.py:90
+msgid "国服和国际服正在同时运行"
+msgstr "國服和國際服正在同時執行"
+
+#: app/tools/playcover_service.py:90
+msgid "请先关闭不需要的那一个，只保留要运行的游戏"
+msgstr "請先關閉不需要的那一個，只保留要執行的遊戲"
+
+#: app/tools/playcover_service.py:91
+msgid "两个游戏正在同时运行，只保留一个后可以检查连接"
+msgstr "兩個遊戲正在同時執行，只保留一個後可以檢查連線"
+
+#: module/accounts/reasons.py:5
+msgid "本周期已完成"
+msgstr "本週期已完成"
 
 #: tasks/weekly/currency_wars_strategies/s2_herta_high.py:28
 msgid "连击大黑塔"

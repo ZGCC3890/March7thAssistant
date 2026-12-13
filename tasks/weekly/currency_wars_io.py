@@ -66,7 +66,7 @@ class CurrencyWarsIO:
         return auto.screenshot
 
     @staticmethod
-    def read_region_text(image, *, recognition_only=False):
+    def read_region_text(image, *, recognition_only=False, all_lines=False):
         from module.ocr import ocr
 
         crop = cv2.resize(image, None, fx=2, fy=2)
@@ -76,6 +76,9 @@ class CurrencyWarsIO:
                 return None
             value, confidence = rows[0][1]
             return value if confidence >= 0.72 else None
+        if all_lines:
+            rows = ocr.recognize_multi_lines(crop) or ()
+            return "".join(value for _, (value, confidence) in rows if confidence >= 0.55) or None
         result = ocr.recognize_single_line(crop)
         return result[0] if result and result[1] >= 0.55 else None
 
@@ -89,6 +92,10 @@ class CurrencyWarsIO:
     @staticmethod
     def find_control(*args, **kwargs):
         return auto.find_element(*args, **kwargs)
+
+    @staticmethod
+    def read_score_text(crop):
+        return auto.get_single_line_text(crop)
 
     def click_control(self, *args, **kwargs):
         self._check_budget()

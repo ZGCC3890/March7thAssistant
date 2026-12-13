@@ -109,7 +109,7 @@ class Img:
     # 跳过按钮 YOLO 模型
     SKIP_MODEL: dict = {
         "model_path": "./assets/model/skip.onnx",
-        "names": ["skip"],
+        "names": ["skip", "dialog_speed"],
         "target_class": "skip",
     }
 
@@ -139,7 +139,7 @@ class Threshold:
     HIDE_MATCH: float = 0.8           # hide 按钮
     SELECT_MATCH: float = 0.9         # 对话选项
     DIALOG_OPTION_MATCH: float = 0.8  # 对话选项（检测是否存在）
-    SKIP_YOLO: float = 0.25           # 跳过按钮 YOLO 阈值
+    SKIP_YOLO: float = 0.15           # 跳过按钮 YOLO 阈值
     NOT_AUTO_MATCH: float = 0.8       # 未自动战斗图标
     CLOSE_PHONE_MATCH: float = 0.9    # 关闭手机按钮
     CLICK_CLOSE_MATCH: float = 0.8    # 通用关闭按钮
@@ -149,7 +149,7 @@ class Threshold:
     PHONE_RGB: tuple[int, int, int] = (233, 233, 233)
     PHONE_RGB_RATIO: float = 0.6      # 手机消息区域颜色占比阈值
     PHONE2_RGB_RATIO: float = 0.65
-    RGB_TOLERANCE: float = 0.01
+    RGB_TOLERANCE: float = 0.02
 
     # 计时相关（毫秒）
     MONITOR_INTERVAL: int = 500       # 监控循环间隔（游戏窗口/对话场景检测）

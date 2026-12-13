@@ -2,8 +2,9 @@ import os
 import sys
 import argparse
 from contextlib import contextmanager, nullcontext
+from utils.paths import init_process_paths
 # 将当前工作目录设置为程序所在的目录，确保无论从哪里执行，其工作目录都正确设置为程序本身的位置，避免路径错误。
-os.chdir(os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)else os.path.dirname(os.path.abspath(__file__)))
+init_process_paths(__file__)
 
 from utils.console import ensure_utf8_output
 
@@ -93,8 +94,12 @@ def parse_args():
     agent.add_argument(
         '--json',
         action='store_true',
-        help='以 JSON 输出结果（用于 --list、--list-workflows、--follow、--control 与任务运行）'
+        help='以 JSON 输出结果（用于 --list、--list-workflows、--follow、--control、--report 与任务运行）'
     )
+    agent.add_argument('--report', nargs='?', const='latest', metavar='RUN_ID',
+                       help='上报一次已结束的运行（省略 RUN_ID 或用 latest 选择最近一次，无需管理员权限）')
+    agent.add_argument('--report-note', default='', metavar='TEXT', help='上报问题时的补充说明')
+    agent.add_argument('--report-no-frames', action='store_true', help='上报问题时不附截图')
     agent.add_argument(
         '--non-interactive',
         action='store_true',
@@ -219,6 +224,11 @@ def parse_args():
         sys.exit(0)
 
     # 查询类命令：无需管理员权限，不运行任务
+    if args.report is not None:
+        from utils.cli_entry import report_command
+        sys.exit(report_command(args.report, note=args.report_note,
+                                include_frames=not args.report_no_frames, json_output=args.json))
+
     if args.status:
         from utils.cli_entry import print_status
         sys.exit(print_status())
@@ -362,7 +372,7 @@ if sys.platform == 'win32' and requires_admin and not is_user_admin():
 from module.config import cfg
 from module.config.platform import (
     InvalidGameConnection, ProfileAssetNotFoundError, TouchProfileInputError,
-    get_control_backend, get_ui_profile, pin_game_connection,
+    get_control_backend, get_ui_profile, is_touch_device, pin_game_connection,
 )
 
 
@@ -525,13 +535,15 @@ def _game_connection(task_id):
             raise GameStartupUnavailable(tr(UNSUPPORTED_TASK))
         if task_id not in HOST_TASKS:
             game.prepare_game_connection(backend, profile.name)
-        if backend == "adb" and task_id not in HOST_TASKS:
-            controller = game.get_game_controller("adb")
-            with publish_status(controller, run_session):
+        if is_touch_device(backend) and task_id not in HOST_TASKS:
+            controller = game.get_game_controller(backend)
+            # 设备状态面板只读取 ADB 设备端服务。
+            with publish_status(controller, run_session) if backend == "adb" else nullcontext():
                 try:
                     yield
                 finally:
-                    controller.close()
+                    # 出错或被停止时也要关闭云·星穹铁道；官服和 PlayCover 只结束连接，保留游戏。
+                    controller.finish_run()
         else:
             if "adb_status_endpoint" in run_session.record:
                 run_session.record.pop("adb_status_endpoint")
@@ -544,7 +556,7 @@ def _game_connection(task_id):
 
 
 def run_main_actions(no_run_immediately=False):
-    from utils.runs import effective_after_finish, publish_progress
+    from utils.runs import effective_after_finish, publish_progress, register_failure_screenshot
     is_first_run = no_run_immediately
     while True:
         if is_first_run:
@@ -557,7 +569,8 @@ def run_main_actions(no_run_immediately=False):
         main_start_time = time.time()
         with _game_connection("main"):
             try:
-                publish_progress(phase="prepare", current_step=None, steps=[], login_required=None)
+                publish_progress(phase="prepare", current_step=None, steps=[], login_required=None,
+                                 screenshot=None, screenshot_step=None, frames=[])
                 version.start()
                 publish_progress(phase="launch")
                 game.start()
@@ -574,6 +587,11 @@ def run_main_actions(no_run_immediately=False):
                 telemetry.track_task_complete("main", success is not False, time.time() - main_start_time)
                 if success is False:
                     if effective_after_finish(cfg.after_finish) == "Loop" and not is_gui_started():
+                        run_session.update_record(last_failed_round={
+                            "error": run_session.last_error, "screenshot": run_session.record.get("screenshot"),
+                            "screenshot_step": run_session.record.get("screenshot_step"),
+                            "frames": list(run_session.record.get("frames", ())),
+                        })
                         game.after_finish_is_loop()
                         continue
                     notif.flush_batch()
@@ -589,6 +607,7 @@ def run_main_actions(no_run_immediately=False):
                     raise
             except GameRecoveryError as error:
                 telemetry.track_task_complete("main", False, time.time() - main_start_time)
+                register_failure_screenshot(error.screenshot, error=str(error), kind="recovery")
                 if effective_after_finish(cfg.after_finish) != "Loop" or is_gui_started():
                     notif.flush_batch()
                     raise
@@ -597,6 +616,7 @@ def run_main_actions(no_run_immediately=False):
                 log.error(message)
                 run_session.update_record(last_failed_round={
                     "reason": error.reason, "error": str(error), "screenshot": error.screenshot,
+                    "frames": list(run_session.record.get("frames", ())),
                 })
                 notif.notify(content=getattr(error, "notification_message", None) or message,
                              image=error.screenshot, level=NotificationLevel.ERROR)
@@ -614,11 +634,7 @@ def run_sub_task(action, task_override=None):
     # 不兼容无窗口模式的任务仅覆盖本次启动方式，不修改用户配置。
     visible_cloud_tasks = {"fight", "universe"}
     success = True
-    if action in ("currencywars", "currencywarsloop"):
-        game.start(headless=None, screen_ready=CurrencyWars.game_screen_ready, preserve_cloud_session=True)
-    elif action == "unknowable":
-        game.start(screen_ready=UnknowableDomain.game_screen_ready)
-    elif action not in ("currencywarstemp", "divergenttemp", "unknowabletemp"):
+    if action not in ("currencywarstemp", "divergenttemp", "unknowabletemp"):
         game.start(headless=False if action in visible_cloud_tasks else None)
     else:
         task_power_request.acquire(log)
@@ -774,6 +790,27 @@ def main(action=None, no_run_immediately=False, workflow_name=None, workflow_ste
         log.warning(message)
         return False
 
+    # A completed retry must not prepare a connection or trigger post-run actions.
+    retry_step = run_session.record.get("retry_step")
+    if task_id == "routine" and isinstance(retry_step, str) and not run_session.record.get("page_task"):
+        from module.overview import plan
+
+        try:
+            touch = get_ui_profile(cfg).name == "touch_720"
+        except InvalidGameConnection:
+            # Keep the existing error handling for an invalid connection.
+            pass
+        else:
+            state = plan.completed_retry_state(retry_step, cfg, touch=touch)
+            if state is not None:
+                from module.overview.cards import STATUS_TEXT
+
+                task, reason = plan.STEP_NAMES[retry_step], STATUS_TEXT[state]
+                message = f"{tr('未执行')}「{tr(task)}」：{tr(reason)}"
+                run_session.note(status="blocked", reason="retry_already_completed", error=message)
+                log.info(f"未执行「{task}」：{reason}")
+                return False
+
     try:
         if task_id == "main":
             return _run_action(action, no_run_immediately, workflow_name, workflow_step_path)
@@ -815,14 +852,11 @@ def _run_action(action=None, no_run_immediately=False, workflow_name=None, workf
         from pathlib import Path
 
         from tools.kitchen_entry import enter_kitchen
-        from tools.kitchen_flow import fast_input, run_flow
+        from tools.kitchen_flow import fast_input, game_screen_ready, run_flow
         from utils.paths import logs_dir
 
-        if backend == "cloud":
-            publish_progress(phase="launch")
-            task_power_request.acquire(log)
-            if not game.connect_to_running_cloud_game():
-                raise GameStartupUnavailable("连续无法连接正在运行的云游戏，请先进入云游戏后重新运行欢闹厨房")
+        publish_progress(phase="launch")
+        game.start(screen_ready=game_screen_ready, preserve_cloud_session=True)
         publish_progress(phase="execute")
         sample_dir = Path(os.environ.get("M7A_KITCHEN_SAMPLE_DIR", Path(logs_dir()) / "kitchen"))
         # 进度经日志模块输出，图形界面才能显示时间和级别；只打印纯文本时两列都是空的。
@@ -994,7 +1028,12 @@ if __name__ == "__main__":
             with pin_game_connection(cfg, connection=connection) if connection else nullcontext():
                 if terminal and get_control_backend(cfg) == "cloud":
                     cloud_game.preserve_running_browser()
-                screenshot_path = e.screenshot if terminal else save_error_screenshot(log)
+                if terminal:
+                    from utils.runs import register_failure_screenshot
+                    screenshot_path = e.screenshot
+                    register_failure_screenshot(screenshot_path, error=str(e), kind="recovery")
+                else:
+                    screenshot_path = save_error_screenshot(log, error=str(e), kind="exception")
             run_session.note(error=str(e), screenshot=screenshot_path, reason=e.reason if terminal else None)
             # 合并模式下先发送已收集的通知
             notif.flush_batch()

@@ -89,7 +89,8 @@ def office_reentry_world(runtime, monkeypatch, *, fault=None, key='f', task_clas
         elif fault == 'deadline':
             clock.now = task.deadline
 
-    task._prompt = Mock(side_effect=lambda frame: fault != 'no_key' and frame.has('黑塔的办公室'))
+    # 入口扫描会反复传入全屏截图，不能让 Mock 的调用记录一直持有这些帧。
+    task._prompt = lambda frame: fault != 'no_key' and frame.has('黑塔的办公室')
     auto.take_screenshot.side_effect = capture
     auto.press_key.side_effect = press
     auto.click_element_with_pos.side_effect = click

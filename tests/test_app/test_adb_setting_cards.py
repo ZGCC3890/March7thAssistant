@@ -38,7 +38,8 @@ def test_chooser_updates_from_existing_cloud_config(settings_page):
     interface, config, path = settings_page
     config.set_values({"cloud_game_enable": True})
     chooser = interface.pages["run_mode"].chooser
-    assert list(chooser.cards) == ["local", "cloud", "adb"]
+    # macOS 上 PlayCover 占用本地客户端的位置，始终是三张卡片。
+    assert list(chooser.cards) == ["playcover" if sys.platform == "darwin" else "local", "cloud", "adb"]
     assert chooser.cards["cloud"].isSelected()
     before = path.read_bytes()
     chooser.refresh()
@@ -139,10 +140,10 @@ def test_list_failure_shows_message_and_guide(qtbot, config, adb):
     wait_idle(qtbot, card)
     assert card.messageRow.message.text() == "未找到 adb"
     assert card.messageRow.guide.text() == service.error_guide("adb_not_found")
-    assert hasattr(card.messageRow, "downloadButton") == (sys.platform == "win32")
+    assert hasattr(card.messageRow, "downloadButton") == service.supports_adb_download()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows 提供下载 adb 的按钮")
+@pytest.mark.skipif(sys.platform not in ("win32", "darwin"), reason="Windows 和 macOS 提供下载 adb 的按钮")
 def test_device_card_downloads_off_thread_and_refreshes(qtbot, config, adb, monkeypatch):
     from app.card.adb_setting_cards import AdbDeviceCard
     from app.tools import adb_service as service
@@ -175,7 +176,7 @@ def test_device_card_downloads_off_thread_and_refreshes(qtbot, config, adb, monk
     assert config.writes == []
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows 提供下载 adb 的按钮")
+@pytest.mark.skipif(sys.platform not in ("win32", "darwin"), reason="Windows 和 macOS 提供下载 adb 的按钮")
 def test_download_failure_can_retry(qtbot, config, adb, monkeypatch):
     from app.card.adb_setting_cards import AdbDeviceCard
     from app.tools import adb_service as service
@@ -406,6 +407,26 @@ def test_status_card_ignores_reader_errors(qtbot, config):
 
 # ---------- 高级设置 ----------
 
+def test_game_client_card_supports_all_clients_and_falls_back_on_invalid(qtbot, config):
+    from app.card import adb_setting_cards as cards
+    config.values["adb_game_client"] = "cloud"
+    card = cards.AdbGameClientCard()
+    qtbot.addWidget(card)
+    combo = card.comboBox
+
+    assert [combo.itemData(index) for index in range(combo.count())] == ["cn", "cloud", "bilibili", "global"]
+    assert [item.isEnabled for item in combo.items] == [True, True, True, True]
+    assert combo.currentData() == "cloud"
+    combo.setCurrentIndex(2)
+    assert combo.currentData() == "bilibili" and config.values["adb_game_client"] == "bilibili"
+    combo.setCurrentIndex(3)
+    assert combo.currentData() == "global" and config.values["adb_game_client"] == "global"
+    combo.setCurrentIndex(0)
+    assert config.values["adb_game_client"] == "cn"
+    card.setConfigValue("unknown")
+    assert combo.currentData() == "cn"
+
+
 def test_advanced_card_is_collapsed_and_writes_values(qtbot, config):
     from app.card.adb_setting_cards import AdbAdvancedCard
     config.values.update(adb_tap_ms=80, adb_device_type="physical", adb_serial=PHONE.serial)
@@ -464,8 +485,15 @@ def test_settings_page_has_single_connection_tab(settings_page):
     interface, config, path = settings_page
     page = interface.pages["run_mode"]
     assert interface.categoryList.items["run_mode"].text() == "运行方式"
-    assert set(page.chooser.cards) == {"adb", "cloud", "local"}
-    assert page.chooser.cards["local"].isSelected()
+    if sys.platform == "darwin":
+        # 配置仍是本地客户端：macOS 不显示这张卡片，提示用户重新选择。
+        assert set(page.chooser.cards) == {"adb", "cloud", "playcover"}
+        assert not any(card.isSelected() for card in page.chooser.cards.values())
+        assert "本地客户端" in page.chooser.errorLabel.text() and not page.chooser.errorLabel.isHidden()
+    else:
+        assert set(page.chooser.cards) == {"adb", "cloud", "local"}
+        assert page.chooser.cards["local"].isSelected()
+        assert page.chooser.errorLabel.isHidden()
     assert page.views["adb"].isAncestorOf(page.host.adbDeviceCard)
     assert not page.host.adbAdvancedCard.isExpand
     # 打开页面不改动没用过 ADB 的配置。
@@ -574,7 +602,7 @@ def test_backend_change_is_blocked_while_task_runs(settings_page):
     interface.window_.runController.isTaskRunning = lambda: True
     page = interface.pages["run_mode"]
     page.chooser.cards["adb"].clicked.emit("adb")
-    assert page.chooser.cards["local"].isSelected()
+    assert not page.chooser.cards["adb"].isSelected()
     assert saved(path)["control_backend"] is None
     page.host.adbEnvironmentCard.checkButton.click()
     assert not page.host.adbEnvironmentCard.isBusy()

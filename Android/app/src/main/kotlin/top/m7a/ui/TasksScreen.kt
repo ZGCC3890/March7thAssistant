@@ -76,7 +76,9 @@ import top.m7a.TaskState
 import top.m7a.idle
 import top.m7a.parseRedemptionCodes
 import top.m7a.plannedSteps
+import top.m7a.usedCodesForCurrentServer
 import top.m7a.withFetchedCodes
+import top.m7a.withoutCurrentServerUsedCodes
 import java.time.LocalDate
 import kotlin.math.roundToInt
 
@@ -93,7 +95,7 @@ internal fun TasksScreen(state: TaskState, catalog: () -> Catalog, actions: AppA
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ScreenTitle(tr(R.string.tasks_title), subtitle = tr(R.string.tasks_subtitle))
+        ScreenTitle(tr(R.string.tasks_title), Modifier.fillMaxWidth().evernightBackground(), subtitle = tr(R.string.tasks_subtitle))
         if (!enabled) {
             Notice(tr(R.string.tasks_locked), tone = Tone.WARNING)
         }
@@ -223,7 +225,7 @@ private fun RedeemCodes(state: TaskState, enabled: Boolean, actions: AppActions,
     var fetching by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<FetchResult?>(null) }
     val codes = config.redemptionCodes
-    val used = config.usedCodes
+    val used = config.usedCodesForCurrentServer()
     val ready = state.permission == PermissionState.READY
 
     fun fetch() {
@@ -231,12 +233,17 @@ private fun RedeemCodes(state: TaskState, enabled: Boolean, actions: AppActions,
         result = null
         scope.launch {
             result = try {
-                val latest = RedemptionCodeList.latest(context)
+                val server = current.gameClient.server
+                val latest = RedemptionCodeList.latest(context, server)
                 val before = current
-                val merged = before.withFetchedCodes(latest.codes)
-                val added = merged.redemptionCodes.count { it !in before.redemptionCodes }
-                if (merged != before) actions.updateConfig(merged)
-                FetchResult(added, bundled = latest.bundled)
+                if (before.gameClient.server != server) {
+                    null
+                } else {
+                    val merged = before.withFetchedCodes(latest.codes)
+                    val added = merged.redemptionCodes.count { it !in before.redemptionCodes }
+                    if (merged != before) actions.updateConfig(merged)
+                    FetchResult(added, bundled = latest.bundled)
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -308,7 +315,7 @@ private fun RedeemCodes(state: TaskState, enabled: Boolean, actions: AppActions,
         CodesDialog.CLEAR -> ConfirmDialog(
             tr(R.string.redeem_clear_title), tr(R.string.redeem_clear_body),
             onConfirm = {
-                actions.updateConfig(current.copy(usedCodes = emptyList()))
+                actions.updateConfig(current.withoutCurrentServerUsedCodes())
                 close()
             },
             onDismiss = { dialog = CodesDialog.USED },
@@ -623,7 +630,7 @@ private fun PowerOptions(state: TaskState, catalog: Catalog, enabled: Boolean, a
             )
             SwitchRow(
                 tr(R.string.option_teleport), config.teleportFirst, { update(config.copy(teleportFirst = it)) },
-                summary = tr(R.string.option_teleport_summary), enabled = enabled,
+                summary = tr(R.string.option_teleport_summary), enabled = false,
             )
             SwitchRow(
                 tr(R.string.option_relic_cleanup), config.relicCleanup,

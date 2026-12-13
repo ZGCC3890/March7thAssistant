@@ -35,7 +35,6 @@ SAFE_BENEFITS = ("免费刷新", "额外金币", "获得金币", "简易装备",
                  "伤害提高", "伤害增幅", "额外造成", "回复生命值", "经验", "治疗",
                  "前台强度", "后台强度", "速度增幅提高", "战利品晶矿")
 EVENT_RISKS = ("失去", "消耗", "出售", "替换", "变为", "无法上场", "随机移除", "敌人难度", "扣除", "损失")
-INVESTMENT_BLACKLIST = ("全员晋升",)
 INVESTMENT_RESTRICTIONS = ("节省工位", "只有3个备战", "奋斗协议", "钻石商人", "长线空头", "无法合成")
 
 INTEREST_STEP = 10
@@ -1746,18 +1745,6 @@ class HanyaServal(StrategyRunner):
             score -= 3 if plane < 3 else 7
         return score
 
-    def _blacklisted_investment_columns(self, frame):
-        excluded = INVESTMENT_BLACKLIST
-        blocked = set()
-        for group in frame.investment_groups:
-            for index in group:
-                text = "".join(label.text for label in frame.investment_card_texts(index))
-                if any(name in text for name in excluded):
-                    # 泡泡狼右侧卡片会成组领取，同组另一张也不能代选。
-                    blocked.update(group)
-                    break
-        return blocked
-
     def _choice_option(self, frame, *, investment_scores=None):
         title = frame.choice
         labels = frame.texts((200, 220, 1735, 835))
@@ -1835,14 +1822,17 @@ class HanyaServal(StrategyRunner):
         for group in groups:
             if group[0] in blocked_columns:
                 continue
+            whitelisted = False
             if investment:
-                effect = "。".join("".join(label.text for label in frame.investment_card_texts(index))
-                                  for index in group)
+                effects, costs, whitelisted, _ = self._investment_effects(frame, group)
+                effect = "。".join(effects)
+                cost_text = "。".join(costs)
             else:
                 left, right = columns[group[0]]
                 column = [label for label in labels if left <= label.point[0] < right]
                 effect = "".join(label.text for label in column)
-            cost_text = effect.replace("消耗品", "").replace("未损失小队生命值", "")
+                cost_text = effect
+            cost_text = cost_text.replace("消耗品", "").replace("未损失小队生命值", "")
             if self.lineup is not None and re.search(r"敌人难度降低[1-9]", effect):
                 cost_text = cost_text.replace("敌人难度降低", "")
             if any(risk in cost_text for risk in EVENT_RISKS):
@@ -1864,7 +1854,7 @@ class HanyaServal(StrategyRunner):
             score += 3 * any(name in effect for name in priorities)
             if investment_scores is not None:
                 investment_scores[group[0]] = score
-            if score != 0:
+            if score != 0 or whitelisted:
                 if investment:
                     index = group[0]
                     card = frame.investment_card_title(index) or ui.Label("投资卡牌", frame.investment_card_point(index))

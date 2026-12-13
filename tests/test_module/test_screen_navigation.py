@@ -24,6 +24,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from module.automation import input_base
+
 ROOT = Path(__file__).resolve().parents[2]
 SCREENS_CONFIG = ROOT / "assets" / "config" / "screens.json"
 
@@ -125,6 +127,7 @@ def _load_screen_module(auto):
     """加载真实的 Screen 类，只替换掉依赖游戏环境的 module.automation。"""
     stubs = {
         "module.automation": _stub("module.automation", auto=auto),
+        "module.automation.input_base": input_base,
         "module.automation.background_input": _stub(
             "module.automation.background_input",
             InputInterrupted=_InputInterrupted, GameWindowLost=_GameWindowLost),
@@ -207,6 +210,69 @@ def test_background_window_errors_are_not_swallowed_as_unmatched(monkeypatch):
     auto.find_element = MagicMock(side_effect=_InputInterrupted("无法读写系统光标"))
     with pytest.raises(_InputInterrupted):
         screen.perform_operations(["auto.find_element('x', 'image')"])
+
+
+@pytest.mark.parametrize("expires_at", ["first_read", "last_sleep", "recovery_read"])
+def test_screen_wait_does_not_recover_or_recurse_after_outer_deadline(monkeypatch, expires_at):
+    module = _load_screen_module(MagicMock())
+    screen = module.Screen.__new__(module.Screen)
+    screen.__init__(SCREENS_CONFIG, MagicMock())
+    now = 0.0
+    reads = 0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def check(_target):
+        nonlocal now, reads
+        reads += 1
+        if expires_at == "first_read" or (expires_at == "recovery_read" and reads == 21):
+            now += 11
+        return False
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(module, "raise_if_cloud_floating_ball", MagicMock())
+    screen.check_screen = MagicMock(side_effect=check)
+    screen.perform_operations = MagicMock()
+    screen.change_to = MagicMock()
+    on_timeout = MagicMock()
+    with input_base.limit_input_deadline(10.25 if expires_at == "recovery_read" else 10):
+        with pytest.raises(RuntimeError, match="无法切换到指定游戏界面"):
+            screen.wait_for_screen_change("guide3", timeout_operations=["补救输入"], on_timeout=on_timeout)
+    assert screen.perform_operations.call_count == int(expires_at == "recovery_read")
+    screen.change_to.assert_not_called()
+    on_timeout.assert_not_called()
+    assert reads == {"first_read": 1, "last_sleep": 20, "recovery_read": 21}[expires_at]
+
+
+@pytest.mark.parametrize("matched", [False, True])
+@pytest.mark.parametrize("deadline", [None, 0])
+def test_screen_wait_supports_clock_without_monotonic_and_accepts_matched_screen(monkeypatch, matched, deadline):
+    module = _load_screen_module(MagicMock())
+    screen = module.Screen.__new__(module.Screen)
+    screen.__init__(SCREENS_CONFIG, MagicMock())
+    monotonic = MagicMock(return_value=1)
+    sleep = MagicMock()
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(module, "_real_monotonic", monotonic)
+    monkeypatch.setattr(module, "raise_if_cloud_floating_ball", MagicMock())
+    screen.check_screen = MagicMock(return_value=matched)
+    screen.perform_operations = MagicMock()
+    screen.change_to = MagicMock()
+    with input_base.limit_input_deadline(deadline):
+        if matched:
+            screen.wait_for_screen_change("guide3", max_recursion=0)
+        else:
+            with pytest.raises(RuntimeError):
+                screen.wait_for_screen_change("guide3", max_recursion=0)
+    if matched or deadline is None:
+        monotonic.assert_not_called()
+    else:
+        screen.check_screen.assert_called_once()
+        sleep.assert_not_called()
+    screen.perform_operations.assert_not_called()
+    screen.change_to.assert_not_called()
 
 
 INSTANCE_PAGES = [
@@ -311,7 +377,15 @@ def test_touch_instance_recovers_from_missing_icon_after_failed_task(monkeypatch
         state = {page: "guide3", "guide3": "main"}[state]
         return True
 
+    def capture():
+        auto.screenshot = frame.copy()
+        if state == "main":
+            with Image.open(ROOT / "assets/touch_720/images/screen/main.png") as icon:
+                auto.screenshot.paste(icon, (20, 48))
+        return auto.screenshot, (0, 0, 1280, 720), 1
+
     auto.screenshot = frame
+    auto.take_screenshot.side_effect = capture
     auto.find_element.side_effect = find_element
     auto.click_element.side_effect = click_close
     monkeypatch.setattr(ocr, "recognize_multi_lines", read_text)
