@@ -2328,7 +2328,8 @@ def test_reforge_releases_each_component_only_after_reserving_its_chain(componen
                         ("刻律德菈", ("电磁弹射器", *filler)), ("寒鸦", ("星航履", *filler)),
                         ("千冶·刃", ("追逐星辰", *filler)), ("白露", ("痛觉阻断芯片", "生命之环", "很硬的甲")),
                         reforge_charges=1)
-    assert POLICY.decide_inventory_equip(state) == cw.ReforgeItemAction(component)
+    expected = cw.SkipEquipAction() if component in ("生命之花", "量产型装甲") else cw.ReforgeItemAction(component)
+    assert POLICY.decide_inventory_equip(state) == expected
 
 
 def test_flag_still_crafts_with_hanya_and_preserves_required_slot():
@@ -2345,11 +2346,11 @@ def test_flag_still_crafts_with_hanya_and_preserves_required_slot():
 
 @pytest.mark.parametrize("item", ("生命之环", "痛觉阻断芯片"))
 @pytest.mark.parametrize("worn_count", (2, 3))
-def test_fortune_defense_targets_sustain_then_non_core_with_room(item, worn_count):
+def test_fortune_defense_stays_in_bag_when_bailu_has_no_room(item, worn_count):
     state = equip_state((item,), ("大黑塔", ()), ("花火", ("轮滑鞋", "闪光手榴弹")),
                         ("白露", ("痛觉阻断芯片",) * worn_count), ("缇宝", ()))
-    owner = state.board.field[2 if worn_count == 2 else 3]
-    assert POLICY.decide_inventory_equip(state) == cw.EquipInventoryItemAction(owner, item)
+    expected = cw.EquipInventoryItemAction(state.board.field[2], item) if worn_count == 2 else cw.SkipEquipAction()
+    assert POLICY.decide_inventory_equip(state) == expected
 
 
 @pytest.mark.parametrize("core_gear, stock, owner, rewards", [
@@ -2545,7 +2546,7 @@ def test_early_supply_refresh_checks_core_stock_and_priority_items(stage, stock,
     assert POLICY.decide_dialog(replace(state, refresh_available=False)) == picks
 
 
-def test_second_plane_supply_recruits_missing_four_costs_before_regular_battery():
+def test_second_plane_supply_recruits_after_perpetual_and_ignores_level_eight_snow():
     names = ("缇宝", "风堇", "寒鸦", "昔涟", "千冶·刃")
     cards = tuple(cw.DialogCard(i, n) for i, n in enumerate(names)) + (
         cw.DialogCard(5, "白露", supply_item="轮滑鞋、光能电池"), cw.DialogCard(6, "千冶·刃"))
@@ -2556,11 +2557,11 @@ def test_second_plane_supply_recruits_missing_four_costs_before_regular_battery(
                   slot("front", 0, "昔涟", front=True, back=False))
     state = replace(state, selection_count=1, board=owned)
     assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
-    assert POLICY.decide_dialog(replace(state, cards=cards[:5])) == cw.RefreshDialogAction()
-    assert POLICY.decide_dialog(replace(state, inventory_items=("高周波电锯",) * 3)) == cw.SelectDialogIndicesAction((2,))
-    assert POLICY.decide_dialog(replace(state, stage="1-4")) == cw.SelectDialogIndicesAction((5,))
+    assert POLICY.decide_dialog(replace(state, cards=cards[:5])) == cw.SelectDialogIndicesAction((2,))
+    assert POLICY.decide_dialog(replace(state, inventory_items=("高周波电锯",) * 3)) == cw.SelectDialogIndicesAction((5,))
+    assert POLICY.decide_dialog(replace(state, stage="1-4")) == cw.RefreshDialogAction()
     snow = cw.DialogCard(7, "雪衣")
-    assert POLICY.decide_dialog(replace(state, cards=(*cards, snow))) == cw.SelectDialogIndicesAction((7,))
+    assert POLICY.decide_dialog(replace(state, cards=(*cards, snow))) == cw.SelectDialogIndicesAction((2,))
 
 
 def test_second_plane_supply_includes_tibao_from_recruits_before_level_eight_with_combo():
@@ -2588,7 +2589,8 @@ def test_global_basic_reward_order_and_generic_box_product_priority():
     for title in ("武装箱", "完整武装箱", "进阶武装箱", "特权武装箱", "选择装备"):
         state = dialog(title, cw.DialogCard(0, "高周波电锯"), cw.DialogCard(1, "火力风暴潮"),
                        cw.DialogCard(2, "光能电池"))
-        assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+        expected = 0 if title == "进阶武装箱" else 1
+        assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((expected,))
 
 
 @pytest.mark.parametrize("title, stage", (("补给阶段", "1-4"), ("补给阶段", "2-2"),
@@ -2606,20 +2608,15 @@ def test_simple_equipment_rewards_use_acquisition_counts_and_global_ties(title, 
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
     assert policy.decide_dialog(replace(state, cards=cards[2:])) == cw.SelectDialogIndicesAction((5,))
     assert policy.decide_dialog(replace(state, cards=cards[2:], inventory_items=("幸运星",) * 3)) == (
-        cw.SelectDialogIndicesAction((6,))
+        cw.SelectDialogIndicesAction((4,))
     )
     full = replace(state, inventory_items=("碎星斩舰刀",) * 3)
-    assert policy.decide_dialog(full) == cw.SelectDialogIndicesAction((6,))
-    if title == "补给阶段":
-        saw_vs_battery = replace(full, cards=(
-            cw.DialogCard(0, "大黑塔", supply_item="高周波电锯"),
-            cw.DialogCard(1, "白露", supply_item="光能电池"),
-        ))
-        assert policy.decide_dialog(saw_vs_battery) == cw.SelectDialogIndicesAction((1,))
-    assert policy.decide_dialog(replace(full, cards=cards[:-1])) == cw.SelectDialogIndicesAction((3,))
+    assert policy.decide_dialog(full) == cw.SelectDialogIndicesAction((4,))
+    assert policy.decide_dialog(replace(full, worn_gear=())) == cw.SelectDialogIndicesAction((6,))
+    assert policy.decide_dialog(replace(full, cards=cards[:4] + cards[5:])) == cw.SelectDialogIndicesAction((3,))
     assert policy.decide_dialog(replace(full, cards=cards[:2])) == cw.SelectDialogIndicesAction((1,))
     enough_parts = replace(state, inventory_items=("折叠小刀",) * 6, cards=cards[:-1])
-    assert policy.decide_dialog(enough_parts) == cw.SelectDialogIndicesAction((3,))
+    assert policy.decide_dialog(enough_parts) == cw.SelectDialogIndicesAction((4,))
 
 
 def test_early_reward_counts_unverified_core_slots_and_falls_back_to_decomposed_stock():
@@ -2658,19 +2655,20 @@ def test_multi_supply_balances_provisional_selected_and_attempted_cards_once(obs
 
 
 @pytest.mark.parametrize("stage", ["1-4", "2-2", "3-2"])
-def test_supply_uses_batteries_for_missing_boots_after_perpetual_and_sail(stage):
+def test_only_third_plane_still_seeks_boots_material_after_perpetual_and_sail(stage):
     core = slot("front", 0, "大黑塔", front=True, back=False, equipment=3)
     robin = slot("front", 1, "知更鸟", front=True, back=False, equipment=1)
     sparkle = slot("front", 2, "花火", front=True, back=False, equipment=1)
     crow = slot("back", 0, "寒鸦", front=False, back=True, equipment=0)
     b = board(core, robin, sparkle, crow, stage=stage)
-    cards = (cw.DialogCard(0, "花火", supply_item="蓄能帆"),
+    cards = (cw.DialogCard(0, "花火", supply_item="幸运星"),
              cw.DialogCard(1, "白露", supply_item="光能电池"),
              cw.DialogCard(2, "知更鸟", supply_item="永动机"))
     state = dialog("补给阶段", *cards, board=b, stage=stage,
                    worn_gear=((core.point, ("高周波电锯",) * 3), (robin.point, ("永动机",)),
                               (sparkle.point, ("蓄能帆",))))
-    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    expected = 1 if stage == "3-2" else 0
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((expected,))
 
 
 def test_third_plane_supply_prefers_missing_recipe_ingredient_over_stock_already_allocated():
@@ -2862,7 +2860,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         assert current.stage == stage and clicks == [button.point]
         task.frame = original_frame
         assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
-        assert clicks == [button.point, (layout[0], 566)]
+        assert clicks == [button.point, (layout[2], 566)]
         return
 
     assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
@@ -2873,9 +2871,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     expected_center = layout[1] if scenario in (
         "new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read", "late-equipment",
         "partial-no-button", "target-no-button", "partial-timeout"
-    ) else (
-        layout[1] if scenario in ("selected", "attempted") else layout[0]
-    )
+    ) else layout[2]
     assert clicks == ([refresh_point] if refreshed else []) + [(expected_center, 566)]
     assert reads.count(False) <= 5
     if scenario == "fifth-read":
@@ -2898,7 +2894,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     if scenario in ("new-cards", "quota-only"):
         task.frame = original_frame
         assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
-        assert clicks == [refresh_point, (layout[1], 566), (layout[0], 566)]
+        assert clicks == [refresh_point, (layout[1], 566), (layout[2], 566)]
 
 
 class SimFrame:
@@ -3186,7 +3182,7 @@ class SimCurrencyWars(CurrencyWars):
         stock = dict(frame.visible_inventory_equipment())
         if start == frame.reforge_tool():
             item = stock[end]
-            assert item in cw.REFORGEABLE
+            assert item in self.autonomous_strategy.reforgeable_items
             self.inventory.remove(item)
             converted = {"幸运星": "生命之花", cw.RED_DIAMOND: cw.BLUE_DIAMOND, cw.BLUE_DIAMOND: cw.RED_DIAMOND}
             self.inventory.append(converted.get(item, "幸运星"))
@@ -5455,7 +5451,7 @@ def test_emblem_material_priority_follows_available_diamonds(title):
     assert policy.decide_dialog(replace(state, inventory_items=stock)) == cw.SelectDialogIndicesAction((1,))
     assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀",))) == cw.SelectDialogIndicesAction((0,))
     assert policy.decide_dialog(replace(state, inventory_items=stock + ("折叠小刀", "轮滑鞋"))) == (
-        cw.SelectDialogIndicesAction((2,)))
+        cw.SelectDialogIndicesAction((0,)))
     assert policy.decide_dialog(replace(state, inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM,
                                                               cw.BLUE_DIAMOND))) == cw.SelectDialogIndicesAction((0,))
 
@@ -5468,12 +5464,13 @@ def test_supply_emblem_shortage_beats_recruits_and_recalculates_after_dual_rewar
                    inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, "碎星斩舰刀", cw.BLUE_DIAMOND))
     policy = herta.HertaAutonomousStrategy()
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2, 0))
-    assert policy.decide_dialog(replace(state, cards=state.cards[2:])) == cw.RefreshDialogAction()
+    assert policy.decide_dialog(replace(state, cards=state.cards[2:])) == cw.SelectDialogIndicesAction((2, 3))
+    assert policy.decide_dialog(replace(state, cards=state.cards[:2])) == cw.RefreshDialogAction()
 
 
 def test_emblem_reward_only_uses_confirmed_reforge_charges_in_this_match():
     policy = herta.HertaAutonomousStrategy()
-    state = dialog("简易武装箱", cw.DialogCard(0, "光能电池"), cw.DialogCard(1, "轮滑鞋"),
+    state = dialog("简易武装箱", cw.DialogCard(0, "生命之花"), cw.DialogCard(1, "轮滑鞋"),
                    inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, cw.RED_DIAMOND, "高周波电锯"))
     policy.decide_inventory_equip(equip_state((cw.RED_DIAMOND,), ("大黑塔", ()), reforge_charges=1))
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
@@ -5559,7 +5556,8 @@ def test_extra_supply_icons_are_specific_to_the_herta_runner():
     frame = SimpleNamespace(supply_cards=lambda layout, *, detailed, equipment_icons=(): (layout, detailed, equipment_icons))
     layout = (605, 960, 1315)
     assert runtime.StrategyRunner._autonomous_supply_cards(frame, layout) == (layout, True, ())
-    assert CurrencyWars._autonomous_supply_cards(frame, layout) == (layout, True, ("折叠小刀", "幸运星", "光能电池", "轮滑鞋"))
+    assert CurrencyWars._autonomous_supply_cards(frame, layout) == (
+        layout, True, ("折叠小刀", "幸运星", "光能电池", "轮滑鞋", "生命之花", "红钻", "蓝钻"))
 
 
 def test_herta_equipment_history_is_private_to_each_match():
@@ -6426,9 +6424,9 @@ def test_tribbie_chase_requires_front_substitution_or_ten_seats():
     assert shop(final, card, price=None, experience_cost=4) == cw.CloseShopAction()
 
 
-def test_bailu_reserves_last_slot_for_chip():
+def test_bailu_can_fill_last_reserved_slot_with_either_defense():
     state = equip_state(("生命之环",), ("白露", ("很硬的甲", "轮滑鞋")))
-    assert POLICY.decide_inventory_equip(state) == cw.SkipEquipAction()
+    assert POLICY.decide_inventory_equip(state) == cw.EquipInventoryItemAction(state.board.field[0], "生命之环")
     chip = "痛觉阻断芯片"
     assert POLICY.decide_inventory_equip(replace(state, inventory=(chip,))) == (
         cw.EquipInventoryItemAction(state.board.field[0], chip))
@@ -6463,3 +6461,193 @@ def test_supply_counts_use_the_match_snapshot_without_modifying_it():
     assert dict(state.acquired_basic_counts) == policy.basic_acquired == {"轮滑鞋": 1, "光能电池": 1}
     policy.reset_match()
     assert policy.acquired_basic_counts == ()
+
+
+def test_s2_assignment_is_complete_and_smelt_only_never_equips():
+    assert len(herta.GEAR_RECIPES) == 12 and len(herta.EXTRA_GEAR) == 10 and len(herta.SMELT_ONLY) == 14
+    assert set(cw.S2_RECIPES.values()) == set(herta.GEAR_RECIPES) | set(herta.EXTRA_GEAR) | herta.SMELT_ONLY
+    assert not {"以牙还牙甲", "步步生花", "自适应外骨骼"} & set(herta.RECIPES)
+    policy = herta.HertaAutonomousStrategy()
+    for item in herta.SMELT_ONLY:
+        state = equip_state((item,), ("花火", ()), reforge_charges=1)
+        assert policy.decide_inventory_equip(state) == cw.SkipEquipAction()
+        assert policy.decide_inventory_equip(replace(state, reforge_charges=2)) == cw.ReforgeItemAction(item)
+
+
+@pytest.mark.parametrize("item,owner", [
+    ("信心注入器", "花火"), ("光能盾牌", "知更鸟"), ("反重力皮靴", "刻律德菈"), ("掩体生成枪", "千冶·刃"),
+    ("武器大师", "星期日"), ("流星飞翼", "花火"), ("行星钻地弹", "千冶·刃"), ("斩首行动", "大黑塔"),
+    ("绝对热量", "白露"), ("未唱名面具", "知更鸟"),
+])
+def test_extra_products_have_designated_wearers_but_no_normal_recipe(item, owner):
+    policy = herta.HertaAutonomousStrategy()
+    state = equip_state((item,), ("瓦尔特", ()), (owner, ()))
+    assert policy.decide_inventory_equip(state) == cw.EquipInventoryItemAction(state.board.field[1], item)
+    assert policy.decide_inventory_equip(replace(state, inventory=herta.RECIPES[item])) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(equip_state((item,), (owner, (item,)))) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(equip_state((item,), ("瓦尔特", ()), reforge_charges=3)) == cw.SkipEquipAction()
+
+
+def test_defense_pairs_immediately_in_same_column_even_without_receiver():
+    flower, armor = "生命之花", "量产型装甲"
+    state = equip_state((flower, flower, armor, armor), inventory_columns=((flower, armor), (flower, armor)))
+    assert POLICY.decide_inventory_equip(state) == cw.CraftEquipmentAction((flower, armor), "痛觉阻断芯片")
+    assert POLICY.decide_inventory_equip(equip_state((armor, armor), reforge_charges=2)) == cw.SkipEquipAction()
+    for state in (equip_state((armor, armor, "闪光手榴弹")), equip_state((armor, armor), ("花火", ("闪光手榴弹",)))):
+        assert POLICY.decide_inventory_equip(state) == cw.CraftEquipmentAction((armor, armor), "很硬的甲")
+    state = equip_state(("很硬的甲",), ("知更鸟", ("胜利之旗", "未唱名面具")), ("白露", ()))
+    assert POLICY.decide_inventory_equip(state) == cw.SkipEquipAction()
+
+
+def test_only_worn_core_gear_switches_to_repeatable_giant_emblem():
+    policy = herta.HertaAutonomousStrategy()
+    stock = ("蓝钻", "红钻", "折叠小刀", "幸运星", "小小巨人星徽")
+    full = equip_state(stock, ("大黑塔", ("高周波电锯",) * 3), reforge_charges=1)
+    assert policy.decide_inventory_equip(full) == cw.CraftEquipmentAction(("红钻", "幸运星"), "小小巨人星徽")
+    assert policy.decide_inventory_equip(replace(full, inventory=("蓝钻",))) == cw.ReforgeItemAction("蓝钻")
+    assert policy.decide_inventory_equip(replace(full, inventory=("蓝钻",), reforge_charges=0)) == cw.SkipEquipAction()
+    state = equip_state((*stock, "碎星斩舰刀"), ("大黑塔", ("高周波电锯",) * 2))
+    assert policy.decide_inventory_equip(state) == cw.CraftEquipmentAction(("蓝钻", "折叠小刀"), cw.COMBO_EMBLEM)
+    plan = herta._emblem_plan(Counter({"蓝钻": 3, "红钻": 2}), (), charges=1, full=True)
+    assert herta._emblem_reserve(plan) == {"幸运星": 3}
+
+
+def test_finisher_is_last_and_pending_smelt_is_sticky_until_reforge_or_reset():
+    policy = herta.HertaAutonomousStrategy()
+    state = equip_state(("斩首行动", "折叠小刀", "幸运星"), ("大黑塔", herta.CORE_GEAR))
+    assert policy.decide_inventory_equip(state).result == "高周波电锯"
+    assert policy.decide_inventory_equip(replace(state, inventory=("斩首行动",))).item == "斩首行动"
+    full = equip_state(("斩首行动",), ("大黑塔", (*herta.CORE_GEAR, "斩首行动")), reforge_charges=1)
+    assert policy.decide_inventory_equip(full) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(replace(state, inventory=("斩首行动",))) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(replace(full, reforge_charges=2)) == cw.ReforgeItemAction("斩首行动")
+    for other in ("蓝钻", "折叠小刀"):
+        assert policy.decide_inventory_equip(replace(full, inventory=("斩首行动", other),
+                                                     reforge_charges=2)) == cw.ReforgeItemAction(other)
+    prep_state = prep(full.board, worn_gear=full.worn_gear, inventory_items=("高周波电锯",))
+    assert herta._blocked_loadout(prep_state, full.board, {}) == full.board.field[0]
+    assert herta._blocked_loadout(replace(prep_state, inventory_items=()), full.board, {}) is None
+    policy.reset_match()
+    assert policy.decide_inventory_equip(replace(state, inventory=("斩首行动",))).item == "斩首行动"
+
+
+@pytest.mark.parametrize("diamond", ("蓝钻", "红钻"))
+def test_supply_keeps_visible_diamond_unless_emblem_shortage_is_unsatisfied(diamond):
+    policy = herta.HertaAutonomousStrategy()
+    cards = (cw.DialogCard(1, "雪衣", supply_item="生命之花"), cw.DialogCard(2, "花火", supply_item=diamond))
+    state = dialog("补给阶段", *cards, board=board(level=9), refresh_available=True)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    state = replace(state, inventory_items=("蓝钻",))
+    assert policy.decide_dialog(state) == cw.RefreshDialogAction()
+    knife = cw.DialogCard(3, "白露", supply_item="折叠小刀、光能电池")
+    assert policy.decide_dialog(replace(state, cards=(*cards, knife))) == cw.SelectDialogIndicesAction((3,))
+    assert policy.decide_dialog(replace(state, stage="3-2")) == cw.SelectDialogIndicesAction((1,))
+
+
+def test_supply_reallocates_giant_stars_and_counts_selected_items():
+    full = equip_state((), ("大黑塔", ("高周波电锯",) * 3))
+    cards = tuple(cw.DialogCard(i, "白露", supply_item=item)
+                  for i, item in enumerate(("红钻", "光能电池", "生命之花", "幸运星")))
+    state = dialog("补给阶段", *cards, selection_count=3, board=full.board, worn_gear=full.worn_gear)
+    assert POLICY.decide_dialog(state) == cw.SelectDialogIndicesAction((0, 3, 1))
+    box = dialog("简易武装箱", cw.DialogCard(0, "生命之花"), cw.DialogCard(1, "幸运星"),
+                 board=full.board, worn_gear=full.worn_gear, inventory_items=("红钻", "永动机"))
+    assert POLICY.decide_dialog(box) == cw.SelectDialogIndicesAction((1,))
+
+
+@pytest.mark.parametrize("title", ("补给阶段", "进阶武装箱"))
+def test_third_supply_and_advanced_box_prefer_missing_regular_then_extra(title):
+    def choose(*items, stock=()):
+        cards = tuple(cw.DialogCard(i, "白露", supply_item=item) if title == "补给阶段" else cw.DialogCard(i, item)
+                      for i, item in enumerate(items))
+        return POLICY.decide_dialog(dialog(title, *cards, stage="3-3", inventory_items=stock)).indices
+    assert choose("火力风暴潮", "光能盾牌", "很硬的甲") == (2,)
+    assert choose("火力风暴潮", "光能盾牌") == (1,)
+    assert choose("火力风暴潮", "斩首行动") == (1,)
+    assert choose("斩首行动", "光能盾牌", stock=("高周波电锯",) * 3) == (1,)
+
+
+@pytest.mark.parametrize("stage,mode,confirmed,expected", [
+    ("3-6", "normal", True, False), ("3-5", "normal", True, False), ("3-5", "overclock", False, False),
+    ("3-5", "overclock", True, True), ("3-7", "normal", True, True),
+])
+def test_terminal_pairing_requires_final_battle_and_preserves_required_slot(stage, mode, confirmed, expected):
+    policy = herta.HertaAutonomousStrategy()
+    state = equip_state(("量产型装甲", "生命之花"), ("白露", ("绝对热量", "胜利之旗")),
+                        mode=mode, mode_confirmed=confirmed)
+    state = replace(state, board=replace(state.board, stage=stage))
+    assert policy.decide_inventory_equip(state) == cw.SkipEquipAction()
+    state = replace(state, before_battle=True)
+    action = policy.decide_inventory_equip(state)
+    assert action == (cw.CraftEquipmentAction(("生命之花", "量产型装甲"), "痛觉阻断芯片")
+                      if expected else cw.SkipEquipAction())
+    assert policy.decide_inventory_equip(replace(state, inventory=("光能电池", "生命之花"))) == cw.SkipEquipAction()
+    blocked = replace(state, unavailable_actions=frozenset({("craft", "痛觉阻断芯片")}))
+    assert policy.decide_inventory_equip(blocked) == cw.SkipEquipAction()
+
+
+def test_terminal_solver_prioritizes_one_regular_over_two_other_products():
+    state = equip_state(("生命之花", "量产型装甲", "和平手枪", "光能电池"),
+                        ("知更鸟", ()), ("白露", ()), ("千冶·刃", ()))
+    # 芯片与另两件配方争花和甲，电池与手枪无法给当前阵容穿戴。
+    targets = {s.unit.name: s for s in state.board.field}
+    assert herta._terminal_pairs(state, Counter(state.inventory), targets, dict.fromkeys(targets, ())) == (
+        ("白露", "痛觉阻断芯片"),)
+
+
+@pytest.mark.parametrize("stage,mode", [("3-7", "normal"), ("3-5", "overclock")])
+def test_driver_terminal_pairing_uses_all_four_parts_then_advances(monkeypatch, stage, mode):
+    task = SimCurrencyWars(mode)
+    task.mode_confirmed = True
+    task.board = finalized_board(snow=True, level=9, stage=stage, gold=0)
+    task.inventory = ["量产型装甲", "和平手枪", "和平手枪", "折叠小刀"]
+    task.pointer_parked_stage = stage
+    task.deferred_operations.add((stage, "商店"))
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.BATTLE
+    assert not task.inventory and task.events[-1] == "advance"
+    assert {e[1] for e in task.events if e[0] == "craft"} == {"未唱名面具", "武器大师"}
+    assert "未唱名面具" in task.loadouts["知更鸟"]
+    assert any("武器大师" in task.loadouts.get(n, ()) for n in herta.FLEX_OWNERS)
+
+
+def test_driver_reforges_advanced_stock_last_and_preserves_acquisition_history(monkeypatch):
+    task = SimCurrencyWars("normal")
+    task.inventory = ["火力风暴潮", "杀红眼"]
+    task.furnace_charges = 2
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)
+    assert task.furnace_charges == 1 and ("reforge", "火力风暴潮") in task.events
+    assert "杀红眼" in task.inventory
+    assert task.autonomous_strategy.basic_spent == Counter({"折叠小刀": 1, "轮滑鞋": 1})
+
+
+def test_supply_reads_both_diamond_icons_and_combined_text():
+    image = Image.new("RGB", (1920, 1080))
+    patterns = dict(ui._equipment_icon_patterns()[0])
+    for name, y in (("红钻", 630), ("蓝钻", 730)):
+        image.paste(Image.fromarray(patterns[name][0]), (600, y))
+    frame = ui.Frame(image, (ui.Label("白露", (605, 566)), ui.Label("花火", (960, 566)),
+                             ui.Label("蓝钻、生命之花", (960, 695))))
+    cards = frame.supply_cards((605, 960), detailed=True, equipment_icons=("红钻", "蓝钻"))
+    assert [set(item.split("、")) for _, item, _ in cards] == [{"蓝钻", "红钻"}, {"蓝钻", "生命之花"}]
+
+
+def test_terminal_waits_for_shop_and_uses_held_parts_before_smelting():
+    policy = herta.HertaAutonomousStrategy()
+    b = finalized_board(snow=True, level=9, stage="3-7", gold=0)
+    state = prep(b, inventory_items=("火力风暴潮", "量产型装甲", "生命之花"), reforge_charges=2)
+    assert policy.decide_prep(state) == cw.OpenShopAction()
+    state = replace(state, deferred_ops=frozenset(("商店",)))
+    assert policy.decide_prep(state) == cw.RunEquipAction(before_battle=True)
+    equip = cw.InventoryEquipSnapshot(b, state.inventory_items, reforge_charges=2, before_battle=True)
+    assert policy.decide_inventory_equip(equip).result == "痛觉阻断芯片"
+    assert policy.decide_inventory_equip(replace(equip, inventory=("火力风暴潮",))) == cw.ReforgeItemAction("火力风暴潮")
+
+
+def test_transfer_does_not_override_advanced_assignment_or_smelt_status():
+    policy = herta.HertaAutonomousStrategy()
+    policy.record_sale("赛飞儿", "千冶·刃", ("追逐星辰", "火力风暴潮", "流星飞翼"))
+    assert policy.inherited_gear == {"千冶·刃": ["追逐星辰"]}
+    state = equip_state(("火力风暴潮", "流星飞翼"), ("千冶·刃", ()), ("花火", ()))
+    assert policy.decide_inventory_equip(state) == cw.EquipInventoryItemAction(state.board.field[1], "流星飞翼")

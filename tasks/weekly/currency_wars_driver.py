@@ -246,6 +246,7 @@ S2_EMBLEM_RECIPES = {
     (RED_DIAMOND, "折叠小刀"): FLEET_EMBLEM,
     (BLUE_DIAMOND, "生命之花"): SUMMON_EMBLEM,
     (BLUE_DIAMOND, "轮滑鞋"): FOLLOW_UP_EMBLEM,
+    (RED_DIAMOND, "幸运星"): "小小巨人星徽",
 }
 
 
@@ -474,6 +475,8 @@ class InventoryEquipSnapshot:
     reforge_charges: int = 0
     mode_confirmed: bool = True
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
+    before_battle: bool = False
+    inventory_columns: tuple[tuple[str, ...], ...] = ()
 
     @property
     def stage(self) -> str:
@@ -619,6 +622,7 @@ class OpenShopAction:
 @dataclass(frozen=True)
 class RunEquipAction:
     sync_slot: Slot | None = None
+    before_battle: bool = False
 
 
 @dataclass(frozen=True)

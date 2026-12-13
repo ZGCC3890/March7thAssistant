@@ -2705,6 +2705,21 @@ class Frame:
             return cache[key]
         tile = self.crop((x - 141, 605, x + 141, 820))
         found = False
+        if name in (RED_DIAMOND, BLUE_DIAMOND) and tile.std() > 16:
+            # 钻石不在普通散件图集中。只在策略要求详细识别且文字不完整时核对图标。
+            diamonds = dict(_equipment_icon_patterns()[0])
+            other = BLUE_DIAMOND if name == RED_DIAMOND else RED_DIAMOND
+            for art in diamonds[name]:
+                _, score, _, (sx, sy) = cv2.minMaxLoc(cv2.matchTemplate(tile, art, cv2.TM_CCOEFF_NORMED))
+                if score < 0.82:
+                    continue
+                # 同一张卡可能同时显示两色钻石，只比较同一位置的图标。
+                region = tile[sy:sy + art.shape[0], sx:sx + art.shape[1]]
+                competitor = max(cv2.matchTemplate(region, rival, cv2.TM_CCOEFF_NORMED).item()
+                                 for rival in diamonds[other] if rival.shape == art.shape)
+                if score >= competitor + 0.08:
+                    found = True
+                    break
         names = EQUIPMENT_BASIC
         if name in names and tile.std() > 16:
             templates = dict(scaled_equipment_templates(names, (32, 40, 48, 56, 64)))
@@ -2728,11 +2743,12 @@ class Frame:
         equipment = []
         rows = []
         for label in sorted(labels, key=lambda item: (item.point[1], item.point[0])):
-            if label.text in OBSERVED_ITEMS:
+            if label.text in OBSERVED_ITEMS or label.text in (RED_DIAMOND, BLUE_DIAMOND):
                 equipment.append(label.text)
                 rows.append(label.point[1])
             elif label.point[1] >= 595:
                 equipment.extend(EQUIPMENT_TEXT.findall(label.text))
+                equipment.extend(n for n in (RED_DIAMOND, BLUE_DIAMOND) if n in label.text)
         # 只有单装备居中或双装备上下两行均完整命中时才省去图标匹配。
         complete = (len(rows) == len(equipment) and (
             len(rows) == 1 and 674 <= rows[0] < 724

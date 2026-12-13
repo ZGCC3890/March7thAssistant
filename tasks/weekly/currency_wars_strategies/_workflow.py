@@ -3369,13 +3369,16 @@ class StrategyRunner(io.CurrencyWarsIO):
             attempts=2,
         )
 
+    def _reforgeable_items(self):
+        return getattr(self.autonomous_strategy, "reforgeable_items", cw.REFORGEABLE)
+
     def _autonomous_reforge(self, frame, board, target):
         label = "自主"
         point, item = target
         inventory = self._inventory_equipment(frame)
         original = Counter(name for _, name in inventory)
         charges = frame.reforge_charges
-        if item not in cw.REFORGEABLE or not charges:
+        if item not in self._reforgeable_items() or not charges or (item not in cw.REFORGEABLE and charges <= 1):
             log.info(f"{board.stage} {label} 冶金炉未核对到可用次数和材料，保留{item}")
             return frame, False
         previous = None
@@ -7172,7 +7175,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 blocked_sales=blocked_sales, pending_moves=self.deployment_moves,
                 mode_confirmed=self.mode_confirmed, worn_gear=worn_gear, equip_sync_needed=bool(unsynced),
                 reforge_charges=(frame.reforge_charges or 0)
-                if "冶炼" not in deferred and not cw.REFORGEABLE.isdisjoint(inventory) else 0,
+                if "冶炼" not in deferred and not self._reforgeable_items().isdisjoint(inventory) else 0,
                 unavailable_equip_actions=frozenset(self.autonomous_equip_failed),
                 consumables=frame.s2_consumables,
                 acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),
@@ -7283,7 +7286,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     operation = f"穿戴核对:{action.sync_slot.point}"
                     return self._run_autonomous_inventory_equip(frame, board, sync_slot=action.sync_slot)
                 operation = "配装"
-                return self._run_autonomous_inventory_equip(frame, board)
+                return self._run_autonomous_inventory_equip(frame, board, before_battle=action.before_battle)
             if isinstance(action, cw.EnterHaloAction):
                 operation = "光环"
                 return self._enter_autonomous_halo(frame, board)
@@ -7604,7 +7607,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.info(f"{stage} {name} 卡面显示 {slot.unit.equipment} 件，详情复核确认 {len(confirmed)} 件装备")
         return settled or detail, confirmed
 
-    def _run_autonomous_inventory_equip(self, frame, board, *, sync_slot=None):
+    def _run_autonomous_inventory_equip(self, frame, board, *, sync_slot=None, before_battle=False):
         stage = board.stage
         inventory = tuple(name for _, name in self._inventory_equipment(frame) if name)
         unsynced = (sync_slot,) if sync_slot is not None else self._autonomous_loadouts(board, inventory=inventory)[1]
@@ -7658,7 +7661,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 is_boss_stage=stage in BOSS_STAGES.get(self.mode, ()),
                 unavailable_actions=frozenset(self.autonomous_equip_failed),
                 reforge_charges=(frame.reforge_charges or 0)
-                if (stage, "冶炼") not in self.deferred_operations and not cw.REFORGEABLE.isdisjoint(inventory) else 0,
+                if (stage, "冶炼") not in self.deferred_operations and not self._reforgeable_items().isdisjoint(inventory) else 0,
+                before_battle=before_battle,
+                inventory_columns=tuple(tuple(n for (x, _), n in layout if x == col and n)
+                                        for col in dict.fromkeys(p[0] for p, _ in layout)),
                 mode_confirmed=self.mode_confirmed,
                 acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),
             )
