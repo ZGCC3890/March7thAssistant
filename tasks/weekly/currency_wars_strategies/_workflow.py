@@ -123,7 +123,7 @@ MAX_AUTONOMOUS_STEPS = 128
 MAX_ENVIRONMENT_REREADS = 5
 MAX_SUPPLY_REREADS = 5
 SUPPLY_REFRESH_REVIEW_SECONDS = 60
-SUPPLY_REFRESH_RECEIPT_SECONDS = 10
+SUPPLY_REFRESH_RECEIPT_SECONDS = 60
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
 DEFAULT_HALO_REFRESHES = 2
@@ -8035,39 +8035,58 @@ class StrategyRunner(io.CurrencyWarsIO):
         stable = False
         debited = previous_debit = False
 
-        def refreshed(f):
-            nonlocal stage, stage_verified, previous_row, stable, debited, previous_debit
+        receipt_end = time.monotonic() + SUPPLY_REFRESH_RECEIPT_SECONDS
+        if self.deadline is not None:
+            receipt_end = min(receipt_end, self.deadline)
+        reason = "已达到回执复核次数上限，未核对到扣次或稳定的新候选"
+        for attempt in range(1, MAX_SUPPLY_REREADS + 1):
+            started = time.monotonic()
+            if started >= receipt_end:
+                reason = "刷新后读盘超时"
+                break
+            prefix = f"{stage} 补给刷新回执 {attempt}/{MAX_SUPPLY_REREADS}"
+            try:
+                f = self._observe(until=receipt_end)
+            except CurrencyWarsReadTimeout as error:
+                reason = f"刷新后读盘超时，{error}"
+                log.warning(f"{prefix}，耗时 {time.monotonic() - started:.2f} 秒，{reason}")
+                break
             # 刷新不推进节点。弹层迟读到节点号时，把已发出的刷新沿用到该节点。
             if not stage_verified and f.page == Page.CHOICE and f.choice == "补给阶段" and f.stage is not None:
                 stage = self.supply_stage = f.stage
                 stage_verified = True
                 self.deferred_operations.add((stage, "补给刷新"))
             if advanced(f):
-                return True
-            _, row = read_row(f)
-            debit = same_popup(f) and remaining is not None and f.supply_refresh_remaining == remaining - 1
+                log.info(f"{prefix}，耗时 {time.monotonic() - started:.2f} 秒，画面已转场")
+                return f
+            cards, row = read_row(f)
+            quota = f.supply_refresh_remaining if same_popup(f) else None
+            debit = remaining is not None and quota == remaining - 1
             debited = debited or debit and previous_debit
             previous_debit = debit
             stable = bool(row) and row == previous_row
             previous_row = row
-            return stable and row != before
-
-        receipt_end = time.monotonic() + SUPPLY_REFRESH_RECEIPT_SECONDS
-        if self.deadline is not None:
-            receipt_end = min(receipt_end, self.deadline)
-        updated = self._wait(refreshed, SUPPLY_REFRESH_RECEIPT_SECONDS, until=receipt_end)
-        if updated is not None:
-            if same_popup(updated):
+            candidates = "、".join(f"{label.point[0]}:{label.text or '未识别'}/{item or '未识别'}"
+                                   for label, item, _ in cards)
+            now = time.monotonic()
+            log.info(f"{prefix}，耗时 {now - started:.2f} 秒，余次={quota if quota is not None else '未识别'}，"
+                     f"稳定={'是' if stable else '否'}，候选={candidates or '未识别'}")
+            # 图标匹配在 _observe 返回后才执行，也要计入回执时限。
+            if now >= receipt_end:
+                reason = "刷新后识别候选超时"
+                stable = False
+                break
+            if stable and row != before:
                 log.info(f"{stage} 补给已刷新一次，已核对当前候选")
-            else:
-                log.info(f"{stage} 补给刷新已发出，画面已转场")
-            return updated
+                return f
+            if attempt < MAX_SUPPLY_REREADS:
+                time.sleep(min(0.35, receipt_end - now))
         latest = self.frame or frame
         # 扣次可能先于翻牌显示。若牌面始终相同，等回执窗口结束再用已稳定的当前候选。
         if debited and stable and same_popup(latest):
             log.info(f"{stage} 补给刷新已核对扣次，当前候选已稳定")
             return latest
-        return finish_unconfirmed(latest, sent=True, stable=stable, reason="未核对到扣次或稳定的新候选")
+        return finish_unconfirmed(latest, sent=True, stable=stable, reason=reason)
 
     def _autonomous_dialog_snapshot(self, frame, *, attempted=frozenset(), supply_cards=None):
         page = frame.page

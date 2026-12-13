@@ -362,7 +362,7 @@ def settle_deployment(current):
 
 @pytest.mark.parametrize("scenario", (
     "late-shoes", "late-core", "button-late", "new-cards", "quota-only", "no-refresh-partial",
-    "no-button-shoes", "review-timeout", "receipt-timeout",
+    "no-button-shoes", "review-timeout", "receipt-timeout", "slow-receipt",
 ))
 def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(world, monkeypatch, scenario):
     war = world.war
@@ -421,7 +421,7 @@ def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(wo
     picks = []
 
     def observe(*, until=None):
-        world.now[0] += 1
+        world.now[0] += 12 if clicks and scenario == "slow-receipt" else 1
         if scenario == "review-timeout" and world.now[0] == 3:
             assert until == 60
             world.now[0] = until
@@ -452,9 +452,12 @@ def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(wo
         assert clicks == [button_point] and not picks
         return
     assert war._choose(initial).page == Page.BOARD
-    expected_clicks = {"new-cards": [button_point], "button-late": [button_point], "quota-only": [quota_point]}
+    expected_clicks = {"new-cards": [button_point], "button-late": [button_point], "quota-only": [quota_point],
+                       "slow-receipt": [button_point]}
     assert clicks == expected_clicks.get(scenario, [])
     assert picks == [expected]
+    if scenario == "slow-receipt":
+        assert not after and 25 <= world.now[0] < 26
     if scenario == "no-refresh-partial":
         assert world.now[0] == 5
     if scenario == "no-button-shoes":
