@@ -124,6 +124,7 @@ MAX_ENVIRONMENT_REREADS = 5
 MAX_SUPPLY_REREADS = 5
 SUPPLY_REFRESH_REVIEW_SECONDS = 60
 SUPPLY_REFRESH_RECEIPT_SECONDS = 60
+INVESTMENT_REFRESH_RECEIPT_SECONDS = 60
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
 DEFAULT_HALO_REFRESHES = 2
@@ -587,7 +588,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         time.sleep(POINTER_SETTLE_SECONDS)
 
     def _action(self, frame, locate, send, after, message, *, seconds, attempts, retry_after=2.2,
-                track_control=True, same_view=None, until=None, require_same_points=False):
+                track_control=True, same_view=None, until=None, require_same_points=False, receipt_seconds=None):
         """用新画面确认控件稳定，按实际回执推进；只有原操作仍可确认时才重发。"""
         context = frame.action_context
         started = time.monotonic()
@@ -598,6 +599,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         if until is not None:
             action_end = min(action_end, until)
         deadline = min(started + seconds, action_end)
+        receipt_end = None
         stable_since = None
         sent = 0
         left_context = False
@@ -608,11 +610,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.debug(f"货币战争暂未读到操作目标：{error}")
             previous_target = None
         while time.monotonic() < deadline:
-            if until is None:
+            if until is None and receipt_end is None:
                 frame = self._observe()
             else:
                 try:
-                    frame = self._observe(until=action_end)
+                    frame = self._observe(until=receipt_end if receipt_end is not None else action_end)
                 except CurrencyWarsReadTimeout:
                     break
             now = time.monotonic()
@@ -641,13 +643,18 @@ class StrategyRunner(io.CurrencyWarsIO):
                 dispatched = False
 
                 def mark_sent(dispatched_at=None):
-                    nonlocal sent, dispatched
+                    nonlocal sent, dispatched, receipt_end
                     now = time.monotonic() if dispatched_at is None else dispatched_at
                     if now >= deadline:
                         raise CurrencyWarsActionUnready("已到达当前操作时限")
                     if not dispatched:
                         sent += 1
                         dispatched = True
+                        if receipt_seconds is not None and sent == attempts:
+                            # 从最后一次实际输入开始限时，慢截图和迟到回执也计入预算。
+                            receipt_end = now + receipt_seconds
+                            if until is not None:
+                                receipt_end = min(receipt_end, until)
                         log.debug(f"货币战争输入 {sent}/{attempts}，{context[0].value} {context[1] or ''}，{target}")
 
                 try:
@@ -661,14 +668,17 @@ class StrategyRunner(io.CurrencyWarsIO):
                 except Exception as error:
                     state = "输入回执待核对" if dispatched else "暂未发送输入"
                     log.warning(f"货币战争{state}：{error}")
-                if dispatched:
+                if receipt_end is not None:
+                    deadline = receipt_end
+                elif dispatched:
                     deadline = min(retry_end, action_end, time.monotonic() + seconds)
                 stable_since = None
             previous, previous_target = frame, target
-            time.sleep(ACTION_POLL)
+            delay = ACTION_POLL if receipt_end is None else min(ACTION_POLL, max(0, receipt_end - time.monotonic()))
+            time.sleep(delay)
         self._check_budget()
         remaining = min(receipt_grace, action_end - time.monotonic())
-        if sent and remaining > 0:
+        if sent and remaining > 0 and receipt_end is None:
             recovered = self._wait(after, remaining) if until is None else self._wait(after, remaining, until=action_end)
             if recovered is not None:
                 return recovered
@@ -678,7 +688,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         raise error(f"{message}（最后识别为{last.page.value}，已尝试 {sent} 次）")
 
     def _click_to(self, frame, button, after, message, seconds=12, attempts=3, *,
-                  retry_after=2.2, hold=CLICK_HOLD, track_control=True, before_click=None, same_view=None, until=None):
+                  retry_after=2.2, hold=CLICK_HOLD, track_control=True, before_click=None, same_view=None, until=None,
+                  receipt_seconds=None):
         def locate(f):
             return (target,) if (target := button(f)) is not None else None
 
@@ -687,7 +698,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         return self._action(frame, locate, send, after, message,
                             seconds=seconds, attempts=attempts, retry_after=retry_after,
-                            track_control=track_control, same_view=same_view, until=until)
+                            track_control=track_control, same_view=same_view, until=until, receipt_seconds=receipt_seconds)
 
     def _drag_to(self, frame, positions, after, message, *, seconds=8, attempts=3, track_control=True,
                  duration=0.5, end_pause=0.10, require_same_points=False, before_drag=None):
@@ -8588,6 +8599,15 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         dispatched = False
         previous = None
+        columns = ("左栏", "中栏", "右栏")
+        target = "、".join(columns[i] for i in group)
+        last_reason = "刷新前未确认原牌面与刷新控件"
+
+        def describe(names):
+            return "，".join(f"{column}={name or '未识别'}" for column, name in zip(columns, names))
+
+        if not environment:
+            log.info(f"{state.stage} 投资策略刷新前：{describe(titles)}；目标={target}，剩余刷新={count}")
 
         def same_popup(f):
             return f.page == Page.CHOICE and f.choice == state.title and f.stage in (None, state.stage)
@@ -8598,11 +8618,12 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return point
 
         def mark_refresh():
-            nonlocal dispatched
+            nonlocal dispatched, last_reason
             dispatched = True
+            last_reason = "刷新已发出，尚未读取到回执"
 
         def changed(f):
-            nonlocal previous
+            nonlocal previous, last_reason
             if not dispatched:
                 if review is not None:
                     review(f, "刷新前复核", (titles, count))
@@ -8611,22 +8632,37 @@ class StrategyRunner(io.CurrencyWarsIO):
                 review(f, "刷新回执复核")
             if not same_popup(f):
                 previous = None
-                return f.page in PLAY_PAGES - {Page.CHOICE}
+                advanced = f.page in PLAY_PAGES - {Page.CHOICE}
+                if not environment:
+                    last_reason = f"当前页面为{f.choice or f.page.value}，节点={f.stage or '未识别'}"
+                    log.info(f"{state.stage} 投资策略刷新复核：{last_reason}")
+                return advanced
             current = tuple(f.investment_titles())
-            complete = all(current[index] for index in group)
-            preserved = all(after == before for i, (before, after) in enumerate(zip(titles, current))
-                            if i not in group and before)
-            valid = complete and preserved and remaining(f) == count - 1
-            stable = valid and current == previous
-            previous = current if valid else None
+            quota = remaining(f)
+            issues = [f"{columns[i]}卡名未识别" for i in group if not current[i]]
+            issues.extend(f"未刷新{columns[i]}变化（{before} → {after or '未识别'}）"
+                          for i, (before, after) in enumerate(zip(titles, current))
+                          if i not in group and before and before != after)
+            if quota != count - 1:
+                issues.append(f"{target}余次未核对，预期 {count - 1}")
+            stable = not issues and current == previous
+            previous = None if issues else current
+            if not environment:
+                progress = 0 if issues else (2 if stable else 1)
+                last_reason = "、".join(issues) or ("已确认" if stable else "等待卡名连续两帧一致")
+                log.info(f"{state.stage} 投资策略刷新复核：{describe(current)}；"
+                         f"{target}余次 {count} → {quota if quota is not None else '未识别'}，"
+                         f"稳定 {progress}/2，{last_reason}")
             return stable
 
         try:
             updated = self._click_to(frame, available, changed, f"未确认{state.title}刷新扣次或卡名稳定",
-                                     seconds=10, attempts=1, before_click=mark_refresh, same_view=same_popup)
+                                     seconds=10, attempts=1, before_click=mark_refresh, same_view=same_popup,
+                                     receipt_seconds=None if environment else INVESTMENT_REFRESH_RECEIPT_SECONDS)
         except CurrencyWarsRecoverable as error:
             self.deferred_operations.add(key)
-            raise CurrencyWarsPageBlocked(self.frame or frame, f"{state.stage} {state.title}刷新未确认：{error}") from error
+            detail = "" if environment else f"（{target}，{last_reason}）"
+            raise CurrencyWarsPageBlocked(self.frame or frame, f"{state.stage} {state.title}刷新未确认{detail}：{error}") from error
         if environment:
             self.deferred_operations.add(key)
         log.info(f"{state.stage} {state.title}免费刷新组 {group}，次数 {count} → {count - 1}")

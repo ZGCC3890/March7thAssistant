@@ -2076,6 +2076,20 @@ def test_investment_environment_snapshot_uses_same_verified_title_as_receipts():
 
 
 @pytest.mark.parametrize("title", ui.INVESTMENT_CHOICES)
+def test_investment_title_ignores_symbol_icons_without_changing_effects(title, decision_logs):
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), (
+        ui.Label(title, (960, 100)), ui.Label("★★", (460, 355)), ui.Label("人才大礼包+", (460, 408)),
+        ui.Label("效果说明", (460, 510)), ui.Label("+++", (960, 370)), ui.Label("未收录·新策略", (960, 540)),
+        ui.Label("效果说明", (960, 582)), ui.Label("？!", (1466, 354)), ui.Label("星变", (1460, 490)),
+        ui.Label("战斗开始时，使一个随机1费角", (1454, 534)), ui.Label("色变为3星。", (1358, 564)),
+    ))
+    assert frame.investment_titles() == ("人才大礼包+", "未收录·新策略", "星变")
+    assert frame.investment_card_texts(2)[-1].text == "色变为3星。"
+    assert any("右栏忽略纯符号标题：？!，坐标 (1466, 354)" in line for line in decision_logs.info)
+    assert all(any(ch.isalnum() for ch in name) for name in s2_catalog.S2_INVESTMENTS)
+
+
+@pytest.mark.parametrize("title", ui.INVESTMENT_CHOICES)
 def test_investment_strategy_titles_share_paired_snapshot_and_catalog_mapping(title):
     names = ("本金充裕＋", "全员晋升", "天降救兵")
     frame = ui.Frame(Image.new("RGB", (1920, 1080)), (
@@ -5899,6 +5913,66 @@ def test_driver_environment_rerolls_once_then_selects_even_when_more_charges_rem
     assert task._play_step(frame).page == cw.Page.BOARD
     assert events == [ui.ENVIRONMENT_REFRESH, (460, 490), (960, 984)]
     assert (frame.stage, "投资环境免费重选") in task.deferred_operations
+
+
+@pytest.mark.parametrize("timeout", (False, True))
+def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, decision_logs, timeout):
+    task = SimCurrencyWars("normal")
+    groups = ((0,), (1,), (2,))
+    title = "请选择投资策略"
+    names = ("延迟收益", "星级压制", "星变")
+    clicks = []
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def observe(*, until=None):
+        if not clicks:
+            sleep(2)
+            frame = _investment_screen(task, title, names, groups, (1, 1, 1))
+        else:
+            assert until == clicks[0][1] + 60
+            if now + 12 >= until:
+                sleep(until - now)
+                raise runtime.CurrencyWarsReadTimeout("到达复核时限")
+            sleep(12)
+            elapsed = now - clicks[0][1]
+            right = "其他卡" if timeout or elapsed < 25 else "星变"
+            frame = _investment_screen(task, title, ("延迟收益", "人海战术", right), groups,
+                                       (1, int(elapsed < 13), 1))
+        frame.same_control = lambda point, previous, old_point: point == old_point
+        return frame
+
+    def tap(frame, point, *, mark_sent, before_click, **kwargs):
+        clicks.append((point, now))
+        mark_sent()
+        before_click()
+        sleep(0.5)
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(runtime, "input_wait_limit", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(task, "_action", runtime.StrategyRunner._action.__get__(task))
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_tap", tap)
+    frame = observe()
+    state = cw.DialogSnapshot(frame.page, title, frame.stage, groups=groups, refreshable_groups=groups)
+    action = cw.RefreshDialogAction(((1,), (2,)))
+    if timeout:
+        with pytest.raises(CurrencyWarsPageBlocked, match="未刷新右栏变化"):
+            task._refresh_autonomous_investment(frame, state, action)
+        assert now == clicks[0][1] + 60
+        assert (frame.stage, "投资刷新") in task.deferred_operations
+    else:
+        result = task._refresh_autonomous_investment(frame, state, action)
+        assert result.investment_titles() == ("延迟收益", "人海战术", "星变")
+        assert any("稳定 1/2" in line for line in decision_logs.info)
+        assert any("稳定 2/2" in line for line in decision_logs.info)
+    assert clicks == [(frame.investment_refresh_points[1], 4)]
+    info = "\n".join(decision_logs.info)
+    assert "中栏=星级压制" in info and "目标=中栏" in info
+    assert "中栏余次未核对" in info and "未刷新右栏变化（星变 → 其他卡）" in info
 
 
 def test_driver_investment_refresh_replans_after_each_stable_group_and_preserves_new_best(monkeypatch):

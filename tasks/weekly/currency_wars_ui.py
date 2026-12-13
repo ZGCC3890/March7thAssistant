@@ -2349,9 +2349,18 @@ class Frame:
     def investment_card_title(self, column: int) -> Label | None:
         controls = ("投资环境", "确认", *INVESTMENT_CHOICES)
         texts = self.investment_card_texts(column)
-        title = min(texts, key=lambda label: label.point[1], default=None)
         bottom = 420 if self.choice == "投资环境" else (597 if self.paired_investment else 560)
-        if not title or title.text in controls or title.point[1] >= bottom:
+        candidates = []
+        for label in texts:
+            if label.point[1] >= bottom:
+                continue
+            # 「星变」图标可能被读成「？!」。只过滤标题候选，保留完整效果文本。
+            if self.choice in INVESTMENT_CHOICES and not any(ch.isalnum() for ch in label.text):
+                log.info(f"投资策略{'左中右'[column]}栏忽略纯符号标题：{label.text}，坐标 {label.point}")
+                continue
+            candidates.append(label)
+        title = min(candidates, key=lambda label: label.point[1], default=None)
+        if not title or title.text in controls:
             return None
         if self.choice == "投资环境":
             if self.a820:
