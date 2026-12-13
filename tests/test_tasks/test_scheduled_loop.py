@@ -127,6 +127,7 @@ def test_main_loop_waits_then_starts_next_run(loop, trigger):
                                      after_finish_is_loop=game.after_finish_is_loop,
                                      wait_after_cloud_zero_duration=game.wait_after_cloud_zero_duration),
                  cfg=loop.cfg, version=MagicMock(), Daily=MagicMock(), reward=MagicMock(),
+                 run_session=MagicMock(record={}, last_error="step timeout"),
                  notif=game.notif, telemetry=MagicMock(), time=game.time,
                  CloudGameZeroDurationError=game.CloudGameZeroDurationError,
                  GameRecoveryError=GameRecoveryError,
@@ -143,6 +144,9 @@ def test_main_loop_waits_then_starts_next_run(loop, trigger):
         scope["Daily"].start.assert_called_once_with()
         scope["reward"].start.assert_not_called()
     if trigger == "failed":
+        scope["run_session"].update_record.assert_called_once_with(last_failed_round={
+            "error": "step timeout", "screenshot": None, "screenshot_step": None, "frames": [],
+        })
         scope["telemetry"].track_task_complete.assert_called_once_with("main", False, 0)
         game.get_game_controller.return_value.stop_game.assert_called_once_with()
 
@@ -151,7 +155,7 @@ def test_main_loop_waits_then_starts_next_run(loop, trigger):
     ("local", "adb", False), ("adb", "cloud", False), ("cloud", "local", True),
 ])
 def test_loop_rebinds_game_connection_for_the_next_round(loop, monkeypatch, initial, new, zero_duration):
-    from module.config.platform import pin_game_connection
+    from module.config.platform import is_touch_device, pin_game_connection
     from tasks.touch import rewards
     from utils.tasks import task_is_supported
 
@@ -191,6 +195,7 @@ def test_loop_rebinds_game_connection_for_the_next_round(loop, monkeypatch, init
     nodes = [n for n in ast.parse(source.read_text(encoding="utf-8-sig")).body
              if isinstance(n, ast.FunctionDef) and n.name in {"run_main_actions", "_game_connection"}]
     scope = dict(cfg=loop.cfg, contextmanager=contextmanager, pin_game_connection=pin_game_connection,
+                 is_touch_device=is_touch_device,
                  HOST_TASKS=set(), publish_status=publish,
                  task_is_supported=task_is_supported,
                  recover_temporary_graphics=MagicMock(), restore_temporary_graphics=MagicMock(), log=game.log,

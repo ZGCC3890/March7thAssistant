@@ -5,7 +5,8 @@ from app.common.icon import UiIcon
 from app.card.comboboxsettingcard2 import ComboBoxSettingCard2
 from app.card.switchsettingcard1 import SwitchSettingCard1
 from app.card.game_path_setting_card import GamePathSettingCard
-from app.card.adb_setting_cards import AdbDeviceCard, AdbEnvironmentCard, AdbStatusCard, AdbAdvancedCard
+from app.card.adb_setting_cards import AdbDeviceCard, AdbEnvironmentCard, AdbGameClientCard, AdbStatusCard, AdbAdvancedCard
+from app.card.playcover_setting_cards import PlayCoverEnvironmentCard
 from app.card.rangesettingcard1 import RangeSettingCard1
 from app.card.pushsettingcard1 import PushSettingCardEval
 from app.card.expandable_switch_setting_card import ExpandableSwitchSettingCard, ExpandableComboBoxSettingCard
@@ -150,6 +151,13 @@ def build(host):
         '',
         parent=host.card_parent,
     )
+    host.cloudGameUseMobileDataCard = SwitchSettingCard1(
+        FIF.WIFI,
+        tr("允许使用移动数据"),
+        tr("设备没连 Wi-Fi 时，云·星穹铁道会提示正在用流量。关闭时小助手会停止本次任务，打开后继续用流量玩"),
+        "cloud_game_use_mobile_data",
+        parent=host.card_parent,
+    )
     host.cloudGameLoginTimeoutCard = RangeSettingCard1(
         "cloud_game_login_timeout",
         [1, 120],
@@ -159,9 +167,13 @@ def build(host):
         parent=host.card_parent,
     )
     host.adbDeviceCard = AdbDeviceCard(parent=host.card_parent)
+    host.adbGameClientCard = AdbGameClientCard(parent=host.card_parent)
     host.adbEnvironmentCard = AdbEnvironmentCard(blocker=lambda: block_while_running(host.window, tr("环境检查会占用设备，请等任务结束后再检查")), parent=host.card_parent)
     host.adbStatusCard = AdbStatusCard(parent=host.card_parent)
     host.adbAdvancedCard = AdbAdvancedCard(parent=host.card_parent)
+    host.playCoverEnvironmentCard = PlayCoverEnvironmentCard(
+        blocker=lambda: block_while_running(host.window, tr("环境检查会连接游戏，请等任务结束后再检查")),
+        parent=host.card_parent)
     def refresh_mouse_protection_option(*_args):
         host.backgroundMouseProtectionCard.setEnabled(cfg.get_value('local_control_mode') == 'background')
     host.localControlModeCard.currentIndexChanged.connect(refresh_mouse_protection_option)

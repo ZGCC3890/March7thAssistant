@@ -2,17 +2,19 @@ from utils.game_options import game_option_enabled
 from utils.desktop_twin import in_desktop_twin
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QFileSystemWatcher, QObject, QPoint, QSignalBlocker,
                             QSize, QThread, QTimer, Qt, Signal, QVariantAnimation)
-from PySide6.QtGui import QAction, QKeySequence, QPainter, QShortcut
+from PySide6.QtGui import QAction, QIcon, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QGraphicsEffect, QHBoxLayout, QLabel, QStackedWidget,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from .components.evey_decoration import EveyControlDecoration, EveyTitleDecoration
+from .components.window_frame import publish_brand_with_theme
 from .components.window_sidebar import COMPACT_WIDTH, EXPANDED_WIDTH, WindowSidebar
-from .common.accent import MARCH7TH_PINK, EVERNIGHT_RED, set_accent_color
+from .common.accent import default_accent_color, set_accent_color
 
-from qfluentwidgets import NavigationItemPosition, FluentWindow, SplashScreen, isDarkTheme, setThemeColor, themeColor, qconfig
+from qfluentwidgets import NavigationItemPosition, FluentWindow, SplashScreen, Theme, isDarkTheme, setThemeColor, themeColor, qconfig
 from qfluentwidgets import FluentIcon as FIF
-from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, SystemTrayMenu, ToolTipFilter, ToolTipPosition
+from qfluentwidgets import InfoBarIcon, InfoBarPosition, PrimaryPushButton, SystemTrayMenu, ToolTipFilter, ToolTipPosition
+from app.components.notice_bar import InfoBar
 from app.tools.game_starter import GameStartStatus, GameLaunchThread
 
 from .overview_interface import OverviewInterface
@@ -38,7 +40,8 @@ from .components.evey_animation import EveyAnimation
 
 from .card.messagebox_custom import MessageBoxSupport
 from .tools.check_update import checkUpdate
-from .tools.check_theme_change import checkThemeChange, applyTheme
+from .tools.network_check import NetworkCheckThread
+from .tools.check_theme_change import checkThemeChange, applyTheme, resolve_theme
 from .tools.announcement import checkAnnouncement
 from .tools.disclaimer import disclaimer
 
@@ -55,6 +58,9 @@ import os
 import sys
 
 if sys.platform == 'win32':
+    from ctypes.wintypes import MSG
+    import win32con
+
     from .components.windows_resize import handle_resize_message
 
 
@@ -272,6 +278,7 @@ class MainWindow(FluentWindow):
         self._config_reload_timer = QTimer(self)
         self._config_reload_timer.setSingleShot(True)
         self._config_reload_timer.timeout.connect(self._on_config_file_changed)
+        self._quitting = False
         self._startup_checks_timer = QTimer(self)
         self._startup_checks_timer.setSingleShot(True)
         self._startup_checks_timer.timeout.connect(self._runStartupChecks)
@@ -345,9 +352,12 @@ class MainWindow(FluentWindow):
         推迟一拍不影响用户看到界面，提示出现也只是晚了一瞬。用可取消的定时器，
         首次配置向导打开期间要取消，避免向导还没结束就弹出更新提示。
         """
-        self._startup_checks_timer.start(delay)
+        if not self._quitting:
+            self._startup_checks_timer.start(delay)
 
     def _runStartupChecks(self):
+        if self._quitting:
+            return
         try:
             checkUpdate(self, flag=True)
             checkAnnouncement(self)
@@ -386,7 +396,8 @@ class MainWindow(FluentWindow):
         # 要求 PySideSix-Frameless-Window>=0.7.0
         # self.setMicaEffectEnabled(False)
 
-        setThemeColor(EVERNIGHT_RED if self._evernight_active else MARCH7TH_PINK, lazy=True)
+        setThemeColor(default_accent_color(dark=resolve_theme(self) == Theme.DARK,
+                                           evernight=self._evernight_active), lazy=True)
         applyTheme(self)
 
         # 禁用最大化
@@ -478,6 +489,16 @@ class MainWindow(FluentWindow):
     def _assistant_name(self):
         return application_name(self._evernight_active)
 
+    def _publish_window_brand(self):
+        name = self._assistant_name()
+        if self.windowTitle() == name:
+            return
+        self.setWindowTitle(name)
+        # Fluent 同时响应 windowTitleChanged，恢复窗口内带版本号的标题。
+        self.titleBar.setTitle(self._baseTitleBarText())
+        set_application_icon(self, application_icon_path(self._evernight_active), name)
+        self._refreshDesktopTwinIndicators()
+
     def _refreshDesktopTwinBadge(self):
         """分身内的小助手在标题栏标出身份，透过分身画面也能和主桌面的小助手区分开。"""
         if not in_desktop_twin() or not hasattr(getattr(self, 'titleBar', None), 'hBoxLayout'):
@@ -562,12 +583,8 @@ class MainWindow(FluentWindow):
 
     def _apply_ui_theme(self, evernight_selected):
         selection_changed = evernight_selected != self._evernight.selected
-        previous_palette = qconfig.theme
         self._evernight.selected = evernight_selected
-        applyTheme(self)
-        # 深色和长夜共用调色板，切换时 Qt 可能不发出 themeChanged。
-        if selection_changed and qconfig.theme == previous_palette:
-            self._on_theme_changed()
+        applyTheme(self, on_palette_unchanged=self._on_theme_changed if selection_changed else None)
 
     def set_ui_theme(self, preference, *, unlock_evernight=False):
         if cfg.writes_suspended:
@@ -604,13 +621,14 @@ class MainWindow(FluentWindow):
         active = (selected and self._evernight.animation_played
                   and (self._evey_animation is None
                        or self._evey_animation.timeline.currentValue() >= 0.5))
+        target_accent = default_accent_color(dark=isDarkTheme(), evernight=active)
+        if qconfig.get(qconfig.themeColor).name() != target_accent:
+            # Fluent 的 setTheme 在发出 themeChanged 后会统一刷新样式；只换强调色时才需自行刷新。
+            set_accent_color(target_accent, refresh_styles=palette_theme is None)
         if active != self._evernight_active:
             self._evernight_active = active
-            # Fluent 的 setTheme 在发出 themeChanged 后会统一刷新样式；只换强调色时才需自行刷新。
-            set_accent_color(EVERNIGHT_RED if active else MARCH7TH_PINK, refresh_styles=palette_theme is None)
-            self.setWindowTitle(self._assistant_name())
-            self._refreshDesktopTwinIndicators()
-            set_application_icon(self, application_icon_path(active), self._assistant_name())
+            self.titleBar.setIcon(QIcon(application_icon_path(active)))
+            publish_brand_with_theme(self, self._publish_window_brand)
         self._evey_title_decoration.setActive(active)
         self.settingInterface.themeCard.setEvernightMode(active)
         self._evey_settings_decoration.setActive(active)
@@ -932,6 +950,11 @@ class MainWindow(FluentWindow):
         from app.navigation import navigate
         return navigate(self, link)
 
+    def hasHeightForWidth(self):
+        # 主窗口的宽高独立调整，页面内的文字换行只参与内容布局。
+        # 若把当前页的高度约束传给 Windows，横向收放侧栏也会撑高窗口。
+        return False
+
     def resizeEvent(self, e):
         if hasattr(self, 'sidebar'):
             self.sidebar.resizeFromLeft(e.size().width())
@@ -944,8 +967,13 @@ class MainWindow(FluentWindow):
 
     if sys.platform == 'win32':
         def nativeEvent(self, eventType, message):
-            if eventType == b'windows_generic_MSG' and handle_resize_message(self, message):
-                return True, 0
+            if eventType == b'windows_generic_MSG':
+                msg = MSG.from_address(int(message))
+                if msg.message == win32con.WM_NCACTIVATE and not msg.wParam and not self.isMinimized():
+                    # 保留 DWM 的活动窗口 Mica 和阴影。返回 TRUE 让焦点正常转移。
+                    return True, 1
+                if handle_resize_message(self, msg):
+                    return True, 0
             return super().nativeEvent(eventType, message)
 
     def openSetup(self, *, automatic=False):
@@ -1564,11 +1592,20 @@ class MainWindow(FluentWindow):
         """执行退出前的清理并退出程序
         e: 可选的 QCloseEvent，用于调用 e.accept()
         """
+        if self._quitting:
+            if e is not None:
+                e.accept()
+            return
         close_twin = getattr(self.builtPage('toolsInterface'), "closeDesktopTwin", None)
         if close_twin and not close_twin():
             if e is not None:
                 e.ignore()
             return
+        # 保存窗口和清理任务期间会处理 Qt 事件，先停止定时器并拦住已排队的回调。
+        self._quitting = True
+        self._startup_checks_timer.stop()
+        for check in self.findChildren(NetworkCheckThread):
+            check.cancelAndWait()
         self._cancelTaskExit()
         # 保存窗口尺寸和最大化状态
         log.info(f"[config-save] 主程序退出，保存窗口状态 PID={os.getpid()}（更新期间此处会与更新器并发写配置）")
@@ -1671,6 +1708,18 @@ class MainWindow(FluentWindow):
             InfoBar.info(
                 title=tr('Android 设备不需要单独启动游戏'),
                 content=tr('运行任务时会自动在设备上启动游戏'),
+                orient=Qt.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP,
+                duration=5000,
+                parent=self
+            )
+            return
+        if connection.control_backend == "playcover":
+            # 任务进程会自己连接游戏，界面进程不占用 MaaTools 连接。
+            InfoBar.info(
+                title=tr('PlayCover 不需要单独启动游戏'),
+                content=tr('运行任务时会自动在后台启动游戏，也可以直接在 PlayCover 中打开'),
                 orient=Qt.Horizontal,
                 isClosable=True,
                 position=InfoBarPosition.TOP,

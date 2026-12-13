@@ -88,11 +88,11 @@ def expansion_entry_world(runtime, monkeypatch, *, initial=0, fault="normal", ta
     def capture():
         state['captures'] += 1
         clock.sleep(.05)
-        if fault == "stop_before_send" and state['captures'] == 2:
+        if fault == "stop_before_send" and state['captures'] == 1:
             control.checkpoint.side_effect = RunStopRequested()
-        if fault == "lookup_deadline" and state['captures'] == 2:
+        if fault == "lookup_deadline" and state['captures'] == 1:
             clock.sleep(1)
-        if fault == "step_deadline" and state['captures'] == 3:
+        if fault == "step_deadline" and state['captures'] == 2:
             clock.sleep(34.4)
         if fault == "persistent_capture" or fault == "capture" and state['captures'] == 2:
             raise RuntimeError("截图暂不可用")
@@ -886,8 +886,9 @@ def test_actual_entry_runs_three_planes_with_optional_fourth_and_local_faults(ru
     auto.press_key_down.side_effect = hold
     auto.input_handler.press_key_up.side_effect = lambda key: held.discard(key)
     def attack(**kwargs):
-        battles.append(state['index'])
-        state.update(page="battle", battle_frames=0)
+        if state['page'] != "battle":
+            battles.append(state['index'])
+            state.update(page="battle", battle_frames=0)
     auto.press_mouse.side_effect = attack
     monkeypatch.setattr(ui.Frame, "read", lambda image, **kwargs: make_frame())
     monkeypatch.setattr(ui, "find_portals", lambda image: (ui.Portal("purple" if fourth and stages[state['index']].final else "red", (960, 350), 50),))
@@ -1268,12 +1269,11 @@ def normal_defeat_world(runtime, monkeypatch, *, preserve=True, fault="normal", 
 
 
 @pytest.mark.parametrize("preserve", [False, True])
-@pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("plane", [3, 4])
-def test_defeat_settles_and_returns_home_normally_without_counting_a_win(runtime, monkeypatch, preserve, resume, plane):
+def test_defeat_settles_and_returns_home_normally_without_counting_a_win(runtime, monkeypatch, preserve, plane):
     module, _, _, _, _ = runtime
     task, state = normal_defeat_world(runtime, monkeypatch, preserve=preserve, plane=plane)
-    assert task.start(resume=resume)
+    assert task.start(resume=True)
     assert state['page'] == "home" and task.battle_lost
     assert task.completed == task.restarts == 0 and not task.goal_won and not task.fourth_won
     assert task.final_won == (plane == 4)
@@ -1575,7 +1575,7 @@ def test_reenter_uses_leave_and_continue_preserving_match_and_difficulty(runtime
 
 @pytest.mark.parametrize("scenario", ["skip", "dialogue", "transition", "unavailable", "deadline", "stop"])
 def test_leave_recovers_story_with_autoplot_and_shared_limits(runtime, monkeypatch, scenario):
-    from tasks.tool.autoplot._detector import SceneDetector
+    from utils.autoplot_detector import SceneDetector
     from utils.pause import RunStopRequested
 
     module, clock, _, control, auto = runtime
@@ -1710,6 +1710,68 @@ def test_team_selection_preserves_existing_characters(runtime, partial):
     auto.press_key.assert_not_called()
 
 
+def _render_team_slots(filled_indices, *, bg_rgb=(70, 28, 28)):
+    import cv2
+    import numpy as np
+
+    image = Image.new("RGB", (1920, 1080), (20, 15, 18))
+    pixels = np.asarray(image).copy()
+    sample = cv2.cvtColor(ui.template("./assets/images/share/universe/empty_character_slot.png"), cv2.COLOR_BGR2RGB)
+    height, width = sample.shape[:2]
+    for index, x in enumerate(ui.TEAM_SLOTS):
+        pixels[940:995, x-28:x+28] = bg_rgb
+        if index in filled_indices:
+            pixels[949:989, x-20:x+20] = (230, 195, 165)
+        else:
+            top = 967 - height // 2
+            left = x - width // 2
+            patch = np.maximum(np.asarray(bg_rgb, dtype=np.uint8), sample)
+            pixels[top:top+height, left:left+width] = patch
+    return Image.fromarray(pixels)
+
+
+@pytest.mark.parametrize("filled", [(), (0,), (0, 2), (0, 1, 2, 3)])
+def test_team_size_excludes_empty_slots_on_tinted_background(filled):
+    frame = ui.Frame(_render_team_slots(filled, bg_rgb=(70, 28, 28)))
+    assert frame.empty_team is (len(filled) == 0)
+    assert frame.team_size == len(filled)
+
+
+def test_choose_team_downloads_when_empty_slots_sit_on_red_setup_background(runtime):
+    module, _, _, _, _ = runtime
+    task = module.UnknowableDomain()
+    frame = ui.Frame(_render_team_slots((), bg_rgb=(70, 28, 28)), [ui.Label("启动「模拟宇宙」", (1676, 969))])
+    downloaded = SimpleNamespace(page="setup", team_size=4)
+    task._download_team = Mock(return_value=downloaded)
+    assert frame.empty_team is True
+    assert frame.team_size == 0
+    assert task._choose_team(frame) is downloaded
+    task._download_team.assert_called_once_with(frame)
+
+
+def test_configure_tendency_waits_for_close_animation_before_team_check(runtime):
+    module, clock, _, _, auto = runtime
+    task = module.UnknowableDomain()
+    tendency_frame = ui.Frame(auto.screenshot, [
+        ui.Label("请选择倾向", (960, 200)),
+        ui.Label("终结技", (720, 705)),
+        ui.Label("适合以终结技为主的队伍", (960, 885)),
+        ui.Label("确认", (960, 980)),
+    ])
+    setup_labels = [ui.Label("启动「模拟宇宙」", (1676, 969)), ui.Label("终结技", (1300, 845))]
+    fading_setup = ui.Frame(_render_team_slots((0,), bg_rgb=(70, 28, 28)), setup_labels)
+    settled_setup = ui.Frame(_render_team_slots((), bg_rgb=(70, 28, 28)), setup_labels)
+    observed = iter([fading_setup, settled_setup])
+    task._observe = Mock(side_effect=lambda: next(observed))
+    auto.click_element_with_pos.return_value = True
+
+    start = clock.now
+    result = task._configure_tendency(tendency_frame)
+    assert result is settled_setup
+    assert result.empty_team is True and result.team_size == 0
+    assert clock.now - start == pytest.approx(.65)
+
+
 @pytest.mark.parametrize("number", [0, 20])
 def test_invalid_empty_team_preset_is_reported_before_input(runtime, number):
     module, _, config, _, auto = runtime
@@ -1724,11 +1786,13 @@ def team_download_world(runtime, monkeypatch, *, fault="normal", number=1, task_
     from utils.pause import RunStopRequested
 
     module, clock, config, control, auto = runtime
+    from tasks.base import list_drag
+    monkeypatch.setattr(list_drag, "time", module.time)
     config['unknowable_team_number'] = number
     task = (task_class or module.UnknowableDomain)(preserve_run=True)
     task.deadline = clock.now+120
     state = dict(page="home" if chapter else "setup", selected=False, ready_at=0, actions=[], capture_failed=False,
-                 scrolled=False)
+                  scrolled=fault in ("scrolled", "missed_top_drag"), chosen_team=None, reset_drags=0)
 
     def make_frame():
         page = state['page']
@@ -1745,11 +1809,17 @@ def team_download_world(runtime, monkeypatch, *, fault="normal", number=1, task_
                       ui.Label('适合以终结技为主的队伍', (960, 885)), ui.Label("确认", (960, 980))]
         elif page == "scepter":
             labels = [ui.Label("选择权杖", (960, 145))]
+        elif page == "path_switch":
+            labels = [ui.Label("提示", (960, 342)),
+                      ui.Label("是否切换为队伍中预设的命途？", (956, 610)),
+                      ui.Label("请注意不同命途下，角色装备的光锥和遗器各自独立", (960, 642)),
+                      ui.Label("取消", (770, 744)), ui.Label("确认", (1188, 743))]
         elif page in ("characters", "presets"):
             labels += [ui.Label("角色列表", (170, 88)), ui.Label("预设编队", (427, 88))]
             if page == "presets":
                 visible = range(5, 10) if state['scrolled'] else range(1, 5)
-                labels += [ui.Label(f"队伍{i}", (76, 154+207*(i-min(visible)))) for i in visible]
+                labels += [ui.Label(f"自定义编队{i}" if fault == "renamed" else f"队伍{i}",
+                                    (76, 154+207*(i-min(visible)))) for i in visible]
                 if state['selected']:
                     selected_y = 154+207*(number-min(visible))
                     labels.append(ui.Label("已启用", (510, selected_y+(207 if fault == "wrong_badge" else 0))))
@@ -1758,12 +1828,25 @@ def team_download_world(runtime, monkeypatch, *, fault="normal", number=1, task_
         frame.empty_team = not downloaded
         return frame
 
-    def capture():
+    def capture(*args, crop=None):
+        control.checkpoint()
         if fault == "capture" and state['page'] == "characters" and not state['capture_failed']:
             state['capture_failed'] = True
             raise RuntimeError("角色列表首帧暂时不可用")
         if fault == "deadline" and state['page'] == "presets":
             clock.now = task.deadline
+        image = Image.new("RGB", (1920, 1080), (100, 100, 100) if state['scrolled'] else (40, 40, 40))
+        if state['page'] == "presets":
+            image.paste("white", (305, 76, 550, 103))
+        if crop is not None:
+            left, top, width, height = (round(crop[0]*1920), round(crop[1]*1080),
+                                        round(crop[2]*1920), round(crop[3]*1080))
+            auto.screenshot = image.crop((left, top, left+width, top+height))
+            auto.screenshot_pos = (left, top, width, height)
+        else:
+            auto.screenshot = image
+            auto.screenshot_pos = (0, 0, 1920, 1080)
+        return auto.screenshot, auto.screenshot_pos, 1
 
     def click(box, **kwargs):
         point = box[0]
@@ -1790,11 +1873,34 @@ def team_download_world(runtime, monkeypatch, *, fault="normal", number=1, task_
             state['actions'].append("open_presets")
             state['page'] = "presets"
         elif page == "presets":
-            state['actions'].append(f"choose_team_{number}")
+            chosen = 1 if point == ui.FIRST_TEAM else number
+            if chosen == 1:
+                assert not state['scrolled'], "固定点击第一队前必须回到列表顶部"
+            state['actions'].append(f"choose_team_{chosen}")
+            if fault == "missed_click" and state['actions'].count(f"choose_team_{chosen}") == 1:
+                return False
+            state['chosen_team'] = chosen
+            if fault.startswith("path_switch"):
+                state['page'] = "path_switch"
+                return True
             state['selected'] = True
-            state['ready_at'] = clock.now+(2.2 if fault == "late" else 0)
+            state['ready_at'] = clock.now+(2.2 if fault in ("late", "missing_receipt") else 0)
             if fault == "stop":
                 control.checkpoint.side_effect = RunStopRequested()
+            if fault == "missing_receipt":
+                return False
+        elif page == "path_switch":
+            assert point == (1188, 743), "命途切换提示必须点击右侧确认按钮"
+            state['actions'].append("confirm_path_switch")
+            if fault == "path_switch_missed" and state['actions'].count("confirm_path_switch") == 1:
+                return True
+            if fault == "path_switch_stop":
+                control.checkpoint.side_effect = RunStopRequested()
+            if fault == "path_switch_failed":
+                return True
+            state['page'] = "presets"
+            state['selected'] = True
+            state['ready_at'] = clock.now+(2.2 if fault == "path_switch_late" else 0)
         return True
 
     def key(key, **kwargs):
@@ -1802,10 +1908,24 @@ def team_download_world(runtime, monkeypatch, *, fault="normal", number=1, task_
         state['actions'].append("close_presets")
         state['page'] = "setup"
 
-    def drag(*args, **kwargs):
+    def drag(start, end, *args, **kwargs):
+        from module.automation.input_base import input_deadline_reached
+        control.checkpoint()
+        if input_deadline_reached(clock.now):
+            return False
         assert state['page'] == "presets"
         state['actions'].append("scroll_presets")
-        state['scrolled'] = True
+        if end[1] > start[1]:
+            state['reset_drags'] += 1
+            if fault == "missed_top_drag" and state['reset_drags'] == 1:
+                return True
+            if fault == "top_stop":
+                control.checkpoint.side_effect = RunStopRequested()
+            if fault == "top_deadline":
+                clock.now = task.deadline
+            if fault == "top_unavailable":
+                return False
+        state['scrolled'] = end[1] < start[1]
         return True
 
     auto.take_screenshot.side_effect = capture
@@ -1822,7 +1942,7 @@ def test_entry_downloads_empty_team_and_checks_receipt_before_start(runtime, mon
 
     module, _, _, _, auto = runtime
     task, state = team_download_world(runtime, monkeypatch, fault=fault)
-    if fault in ("unavailable", "wrong_badge", "deadline", "stop"):
+    if fault in ("unavailable", "deadline", "stop"):
         error = {"deadline": module.UnknowableTimeout, "stop": RunStopRequested}.get(fault, module.UnknowableError)
         with pytest.raises(error):
             task._enter()
@@ -1830,9 +1950,10 @@ def test_entry_downloads_empty_team_and_checks_receipt_before_start(runtime, mon
         assert state['actions'].count("choose_team_1") <= 2
     else:
         assert task._enter().page == "scepter"
-        assert state['actions'][-5:] == ["open_characters", "open_presets", "choose_team_1", "close_presets", "start"]
+        assert [action for action in state['actions'] if action != "scroll_presets"][-5:] == [
+            "open_characters", "open_presets", "choose_team_1", "close_presets", "start"]
         assert state['actions'].count("choose_team_1") == 1
-        auto.drag_mouse.assert_not_called()
+        assert state['reset_drags'] == 2
 
 
 def test_empty_team_selection_scrolls_to_configured_preset(runtime, monkeypatch):
@@ -1841,14 +1962,127 @@ def test_empty_team_selection_scrolls_to_configured_preset(runtime, monkeypatch)
     assert state['actions'][-5:] == ["open_presets", "scroll_presets", "choose_team_7", "close_presets", "start"]
 
 
-def test_missing_preset_stops_after_bounded_search_without_starting(runtime, monkeypatch):
+@pytest.mark.parametrize("number", [1, 2])
+@pytest.mark.parametrize("fault", ["path_switch", "path_switch_late", "path_switch_missed",
+                                   "path_switch_failed", "path_switch_stop"])
+def test_empty_team_selection_confirms_path_switch_prompt(runtime, monkeypatch, number, fault):
+    from utils.pause import RunStopRequested
+
+    module, _, _, _, _ = runtime
+    task, state = team_download_world(runtime, monkeypatch, number=number, fault=fault)
+    if fault in ("path_switch_failed", "path_switch_stop"):
+        expected = RunStopRequested if fault == "path_switch_stop" else module.UnknowableError
+        with pytest.raises(expected):
+            task._enter()
+        assert "close_presets" not in state['actions'] and "start" not in state['actions']
+    else:
+        assert task._enter().page == "scepter"
+        assert state['chosen_team'] == number
+        assert [action for action in state['actions'] if action != "scroll_presets"][-6:] == [
+            "open_characters", "open_presets", f"choose_team_{number}",
+            *(["confirm_path_switch"] * (2 if fault == "path_switch_missed" else 1)),
+            "close_presets", "start"][-6:]
+        assert state['actions'].count("confirm_path_switch") == (2 if fault == "path_switch_missed" else 1)
+        assert state['actions'].count("start") == 1
+
+
+def test_restart_cancels_stray_path_switch_prompt(runtime):
+    module, _, _, _, auto = runtime
+    task = module.UnknowableDomain()
+    path_switch = ui.Frame(auto.screenshot, [
+        ui.Label("提示", (960, 342)),
+        ui.Label("是否切换为队伍中预设的命途？", (956, 610)),
+        ui.Label("取消", (770, 744)),
+        ui.Label("确认", (1188, 743)),
+    ])
+    home = ui.Frame(auto.screenshot, [ui.Label("不可知域", (153, 80)), ui.Label("谁人的陵寝", (1180, 518))])
+    assert path_switch.page == "path_switch"
+    observed = iter([path_switch, home])
+    task._observe = Mock(side_effect=lambda: next(observed))
+    task._enter = Mock()
+    task._restart()
+    auto.click_element_with_pos.assert_called_once_with(((770, 744), (770, 744)))
+    auto.press_key.assert_not_called()
+
+
+def test_missing_preset_falls_back_to_first_without_changing_configured_number(runtime, monkeypatch):
     module, clock, _, _, _ = runtime
     task, state = team_download_world(runtime, monkeypatch, number=19)
-    with pytest.raises(module.UnknowableError, match="未找到预设队伍 19"):
-        task._enter()
-    assert state['actions'].count("scroll_presets") == 8
-    assert "start" not in state['actions'] and not state['selected']
+    assert task._enter().page == "scepter"
+    assert state['actions'].count("scroll_presets") == 11
+    assert state['chosen_team'] == 1 and task.team_number == 19
+    assert state['actions'].count("start") == 1
     assert clock.now < task.deadline
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_preset_panel_uses_active_tab_instead_of_team_names(selected):
+    image = Image.new("RGB", (1920, 1080))
+    if selected:
+        image.paste("white", (305, 76, 550, 103))
+    frame = ui.Frame(image, [ui.Label("角色列表", (170, 88)), ui.Label("预设编队", (427, 88)),
+                             ui.Label("自定义队名", (76, 154))])
+    assert frame.preset_panel is selected
+
+
+@pytest.mark.parametrize("number", [1, 7])
+def test_renamed_presets_fall_back_to_first_without_reading_its_name(runtime, monkeypatch, number):
+    task, state = team_download_world(runtime, monkeypatch, fault="renamed", number=number)
+    find = ui.Frame.find
+
+    def find_without_first_name(frame, *targets, **kwargs):
+        assert "队伍1" not in targets, "固定位置选择第一队不应查找队名"
+        return find(frame, *targets, **kwargs)
+
+    monkeypatch.setattr(ui.Frame, "find", find_without_first_name)
+    assert task._enter().page == "scepter"
+    assert state['chosen_team'] == 1
+    assert state['actions'].count("choose_team_1") == 1
+    assert state['actions'].count("start") == 1
+
+
+@pytest.mark.parametrize("fault", ["scrolled", "missed_top_drag", "missing_receipt", "missed_click"])
+def test_first_preset_recovers_list_position_and_missing_input_receipts(runtime, monkeypatch, fault):
+    task, state = team_download_world(runtime, monkeypatch, fault=fault)
+    assert task._enter().page == "scepter"
+    assert state['chosen_team'] == 1 and not state['scrolled']
+    assert state['actions'].count("choose_team_1") == (2 if fault == "missed_click" else 1)
+    assert state['actions'].count("start") == 1
+
+
+def test_first_preset_unconfirmed_top_warns_and_continues(runtime, monkeypatch):
+    module, _, _, _, _ = runtime
+    task, state = team_download_world(runtime, monkeypatch, fault="top_unavailable")
+    assert task._enter().page == "scepter"
+    assert state['actions'].count("choose_team_1") == state['actions'].count("start") == 1
+    assert any("按已到顶继续" in item.args[0] for item in module.log.warning.call_args_list)
+    assert not any("列表已回到顶部" in item.args[0] for item in module.log.info.call_args_list)
+
+
+@pytest.mark.parametrize("fault", ["top_stop", "top_deadline"])
+def test_first_preset_does_not_click_or_start_after_reset_stops(runtime, monkeypatch, fault):
+    from utils.pause import RunStopRequested
+    module, _, _, _, _ = runtime
+    task, state = team_download_world(runtime, monkeypatch, fault=fault)
+    error = {"top_stop": RunStopRequested, "top_deadline": module.UnknowableTimeout}.get(
+        fault, module.UnknowableError)
+    with pytest.raises(error):
+        task._enter()
+    assert not state['selected'] and state['reset_drags'] == 1
+    assert "start" not in state['actions']
+
+
+@pytest.mark.parametrize("page", ["setup", "presets"])
+def test_existing_downloaded_characters_are_kept_without_preset_selection(runtime, monkeypatch, page):
+    task, state = team_download_world(runtime, monkeypatch, fault="renamed")
+    state.update(page=page, selected=True)
+    frame = task._choose_team(task._observe())
+    assert frame.team_size == 4 and not frame.team_panel
+    assert task._enter().page == "scepter"
+    assert state['actions'].count("start") == 1
+    assert state['actions'].count("close_presets") == int(page == "presets")
+    assert not any(action in ("open_characters", "open_presets") or action.startswith("choose_team_")
+                   for action in state['actions'])
 
 
 @pytest.mark.parametrize("opening", ["event", "domain_tutorial"])
@@ -2075,11 +2309,13 @@ def test_portal_scan_reenters_once_without_extending_operation_budget(runtime, m
     field.match = lambda *args, **kwargs: None
     frame_after_reset.match = lambda path, *args, **kwargs: (1095, 612) if path.endswith("interact.png") else None
     task._observe = Mock(return_value=field)
+    task._capture_portal_frame = task._observe
     task._rotate = Mock(side_effect=lambda offset: clock.sleep(1))
     def reset(*args, **kwargs):
         assert task.operation_deadline == 240
         clock.sleep(20)
-        return frame_after_reset
+        task._observe.return_value = frame_after_reset
+        return field
     task._reenter_area = Mock(side_effect=reset)
     def interact(frame, old, budget):
         assert task.operation_deadline == 240 and budget['left'] == 60
@@ -2088,6 +2324,8 @@ def test_portal_scan_reenters_once_without_extending_operation_budget(runtime, m
     monkeypatch.setattr(ui, "portal_targets", lambda frame: ())
     assert task._next_region(field) == "advanced"
     task._reenter_area.assert_called_once()
+    auto.press_key_down.assert_called_once_with("w")
+    auto.input_handler.press_key_up.assert_called_once_with("w")
     assert task._rotate.call_count == 36
 
 
@@ -2099,6 +2337,7 @@ def test_portal_scan_stops_after_one_unsuccessful_reentry(runtime, monkeypatch):
     frame = ui.Frame(auto.screenshot, [ui.Label("(1/8)第二位面-区域-遭遇", (168, 28))])
     frame.match = lambda *args, **kwargs: None
     task._observe = Mock(return_value=frame)
+    task._capture_portal_frame = task._observe
     task._rotate = Mock()
     task._reenter_area = Mock(return_value=frame)
     monkeypatch.setattr(ui, "portal_targets", lambda frame: ())
@@ -2559,6 +2798,7 @@ def test_lost_portal_recovers_toward_last_target_or_taps_forward_when_aligned(ru
     task._rotate = Mock()
     task._walk_portal = Mock(return_value=missing[0])
     task._observe = Mock(side_effect=(missing[1:] if centered else missing)+[ready])
+    task._capture_portal_frame = task._observe
     task._interact_portal = Mock(return_value='entered')
     monkeypatch.setattr(ui, 'portal_targets', lambda frame: (ui.Portal('red', (960 if centered else 660, 350), 60),)
                         if frame is before else ())
@@ -2583,13 +2823,14 @@ def test_return_to_blue_fallback_stops_as_soon_as_image_or_f_prompt_is_seen(runt
     ready = ui.Frame(auto.screenshot, [base, ui.Label('区域-事件', (1270, 613))])
     task._prompt = lambda frame: frame is ready
     task._rotate = Mock()
-    task._observe = Mock(side_effect=[empty]*36+[ready])
+    task._observe = Mock(side_effect=[empty]*37+[ready])
+    task._capture_portal_frame = task._observe
     task._interact_portal = Mock(return_value='entered')
     monkeypatch.setattr(ui, 'portal_targets', lambda frame: (ui.Portal('blue', (700, 350), 60),)
                         if frame is before or image_visible and frame is ready else ())
     assert task._next_region(before) == 'entered'
     turns = [call.args[0] for call in task._rotate.call_args_list]
-    assert turns == [570]*36+[-570]
+    assert turns == [-570]*36+[570]
 
 
 def test_scepter_replacement_chooses_worst_owned_tags_and_confirms_once(runtime, monkeypatch):
@@ -2618,6 +2859,102 @@ def test_scepter_replacement_chooses_worst_owned_tags_and_confirms_once(runtime,
     assert task._replace_scepter(observe()).page == 'close'
     assert task._click.call_count == 5
     assert state['confirmed']
+
+
+def test_replacement_selected_and_focused_distinguish_mint_and_gold_borders():
+    import numpy as np
+
+    image = Image.new("RGB", (1920, 1080), (20, 20, 20))
+    pixels = np.asarray(image).copy()
+    # 0 号槽位绿色替换边框，1 号槽位金色详情括号，2 号槽位无高亮。
+    pixels[532-40:532+40, 80:95] = (90, 235, 200)
+    pixels[669-40:669+40, 80:95] = (235, 175, 45)
+    frame = ui.Frame(Image.fromarray(pixels))
+    assert [ui.replacement_selected(frame, i) for i in range(3)] == [True, False, False]
+    assert [ui.replacement_focused(frame, i) for i in range(3)] == [False, True, False]
+
+
+@pytest.mark.parametrize("locked_index", [0, 1])
+def test_scepter_replacement_confirms_locked_target_when_other_rows_only_focus(runtime, monkeypatch, locked_index):
+    module, _, _, _, _ = runtime
+    task = module.UnknowableDomain()
+    state = dict(focused=None, selected=locked_index, confirmed=False)
+
+    def observe():
+        if state['confirmed']:
+            return SimpleNamespace(page='field')
+        shown = locked_index if state['focused'] is None else state['focused']
+        return SimpleNamespace(
+            page='scepter_replace', focused=state['focused'], selected=state['selected'],
+            texts=lambda area: (ui.Label(f'旧权杖{shown}', (1450, 490)),),
+            light_button=lambda area: True,
+            find=lambda *args, **kwargs: ui.Label('确认', (1184, 979)) if '确认' in args else ui.Label('放弃', (794, 980)),
+        )
+
+    def click(frame, point):
+        if point[0] == 230:
+            state['focused'] = (532, 669, 807).index(point[1])
+        else:
+            assert point == (1184, 979)
+            assert state['selected'] == locked_index
+            state['confirmed'] = True
+
+    task._click = Mock(side_effect=click)
+    task._observe = observe
+    monkeypatch.setattr(ui, 'replacement_selected', lambda frame, index: frame.selected == index)
+    monkeypatch.setattr(ui, 'replacement_focused', lambda frame, index: frame.focused == index)
+    monkeypatch.setattr(ui, 'green_tag_rank', lambda frame, area, tendency: (0, 0))
+    assert task._replace_scepter(observe()).page == 'field'
+    assert state['confirmed']
+
+
+def test_scepter_replacement_abandons_when_no_slot_can_be_selected(runtime, monkeypatch):
+    module, _, _, _, _ = runtime
+    task = module.UnknowableDomain()
+    state = dict(focused=None, abandoned=False)
+
+    def observe():
+        if state['abandoned']:
+            return SimpleNamespace(page='field')
+        return SimpleNamespace(
+            page='scepter_replace', focused=state['focused'],
+            texts=lambda area: (ui.Label('旧权杖', (1450, 490)),),
+            light_button=lambda area: False,
+            find=lambda *args, **kwargs: ui.Label('放弃', (794, 980)) if '放弃' in args else None,
+        )
+
+    def click(frame, point):
+        if point[0] == 230:
+            state['focused'] = (532, 669, 807).index(point[1])
+        else:
+            assert point == (794, 980)
+            state['abandoned'] = True
+
+    task._click = Mock(side_effect=click)
+    task._observe = observe
+    monkeypatch.setattr(ui, 'replacement_selected', lambda frame, index: False)
+    monkeypatch.setattr(ui, 'replacement_focused', lambda frame, index: frame.focused == index)
+    assert task._replace_scepter(observe()).page == 'field'
+    assert state['abandoned']
+
+
+def test_restart_abandons_scepter_replace_instead_of_looping_esc(runtime):
+    module, _, _, _, auto = runtime
+    task = module.UnknowableDomain()
+    scepter_replace = ui.Frame(auto.screenshot, [
+        ui.Label("替换权杖", (961, 82)),
+        ui.Label("放弃", (794, 980)),
+        ui.Label("确认", (1184, 979)),
+    ])
+    field = ui.Frame(auto.screenshot, [ui.Label("(5/8)第二位面-区域-战斗", (170, 28))])
+    exit_menu = ui.Frame(auto.screenshot, [ui.Label("结束并结算", (1200, 900))])
+    home = ui.Frame(auto.screenshot, [ui.Label("不可知域", (153, 80)), ui.Label("谁人的陵寝", (1180, 518))])
+    observed = iter([scepter_replace, field, exit_menu, home])
+    task._observe = Mock(side_effect=lambda: next(observed))
+    task._enter = Mock()
+    task._restart()
+    assert [call.args[0][0] for call in auto.click_element_with_pos.call_args_list] == [(794, 980), (1200, 900)]
+    auto.press_key.assert_called_once_with("esc", wait_time=.12)
 
 
 def test_rest_workbench_approaches_before_searching_for_nearby_text(runtime):
@@ -3106,3 +3443,288 @@ def test_same_run_workbench_rechecks_missing_stage_before_further_input(runtime,
     else:
         assert not task.workbench_done
         task._next_region.assert_not_called()
+
+
+def _render_hud_chevron(*, expanded):
+    import cv2
+    import numpy as np
+
+    image = Image.new("RGB", (1920, 1080), (20, 20, 20))
+    pixels = np.asarray(image).copy()
+    sample = cv2.cvtColor(ui.template("./assets/images/screen/divergent_universe/show.png"), cv2.COLOR_BGR2RGB)
+    if not expanded:
+        sample = sample[::-1]
+    height, width = sample.shape[:2]
+    pixels[57:105, 383:454] = (212, 193, 148)
+    pixels[72:72+height, 407:407+width] = sample
+    return Image.fromarray(pixels)
+
+
+def test_hud_collapse_button_matches_only_expanded_chevron():
+    expanded = ui.Frame(_render_hud_chevron(expanded=True))
+    collapsed = ui.Frame(_render_hud_chevron(expanded=False))
+    blank = ui.Frame(Image.new("RGB", (1920, 1080)))
+    assert expanded.hud_collapse_button == (416, 82)
+    assert collapsed.hud_collapse_button is None
+    assert blank.hud_collapse_button is None
+
+
+def test_run_one_collapses_expanded_hud_with_alt_click_before_field_action(runtime):
+    module, _, _, _, auto = runtime
+    task = module.UnknowableDomain()
+    header = [ui.Label("(5/8)第二位面-区域-战斗", (170, 28))]
+    expanded = ui.Frame(_render_hud_chevron(expanded=True), header)
+    collapsed = ui.Frame(_render_hud_chevron(expanded=False), header)
+    events = []
+    auto.press_key_down.side_effect = lambda key: events.append(("down", key))
+    auto.input_handler.press_key_up.side_effect = lambda key: events.append(("up", key))
+    auto.click_element_with_pos.side_effect = lambda box: events.append(("click", box[0])) or True
+    observed = iter([expanded, collapsed])
+    task._observe = Mock(side_effect=lambda: next(observed))
+    task._fight = Mock(side_effect=EventHandoffStop("fight_started"))
+
+    with pytest.raises(EventHandoffStop, match="fight_started"):
+        task._run_one()
+
+    assert events == [("down", "alt"), ("click", (416, 82)), ("up", "alt")]
+    assert not task.held
+    task._fight.assert_called_once_with(collapsed)
+
+
+@pytest.mark.parametrize("fault", ["missed_once", "persistent_failure", "window_lost"])
+def test_collapse_hud_releases_alt_on_fault_and_avoids_infinite_retry(runtime, fault):
+    module, _, _, _, auto = runtime
+    task = module.UnknowableDomain()
+    header = [ui.Label("(5/8)第二位面-区域-战斗", (170, 28))]
+    next_header = [ui.Label("(6/8)第二位面-区域-战斗", (170, 28))]
+    expanded = ui.Frame(_render_hud_chevron(expanded=True), header)
+    collapsed = ui.Frame(_render_hud_chevron(expanded=False), header)
+    next_expanded = ui.Frame(_render_hud_chevron(expanded=True), next_header)
+    next_collapsed = ui.Frame(_render_hud_chevron(expanded=False), next_header)
+    clicks = []
+
+    def click(box):
+        clicks.append(box[0])
+        if fault == "window_lost":
+            raise module.GameWindowLost("窗口已关闭")
+        if fault == "missed_once" and len(clicks) == 1:
+            return False
+        return True
+
+    auto.click_element_with_pos.side_effect = click
+    if fault == "missed_once":
+        frames = [expanded] + [expanded] * 8 + [collapsed]
+        task._observe = Mock(side_effect=lambda: frames.pop(0) if frames else collapsed)
+        task._fight = Mock(side_effect=EventHandoffStop("fight_started"))
+        with pytest.raises(EventHandoffStop):
+            task._run_one()
+        assert len(clicks) == 2
+        assert auto.input_handler.press_key_up.call_count == 2
+        assert not task.held
+        task._fight.assert_called_once_with(collapsed)
+    elif fault == "window_lost":
+        task._observe = Mock(return_value=expanded)
+        with pytest.raises(module.GameWindowLost):
+            task._run_one()
+        auto.input_handler.press_key_up.assert_called_once_with("alt")
+        assert not task.held
+    else:
+        stage_state = dict(stage=0)
+        def observe():
+            if stage_state['stage'] == 0:
+                return expanded
+            return next_collapsed if len(clicks) >= 3 else next_expanded
+        def fight(frame):
+            if stage_state['stage'] == 0:
+                stage_state['stage'] = 1
+                return expanded  # 同区域再次回到 field 不应反复尝试收起
+            if stage_state['stage'] == 1:
+                stage_state['stage'] = 2
+                return next_expanded  # 进入新区域后应恢复尝试收起
+            raise EventHandoffStop("done")
+        task._observe = Mock(side_effect=observe)
+        task._fight = Mock(side_effect=fight)
+        with pytest.raises(EventHandoffStop, match="done"):
+            task._run_one()
+        assert len(clicks) == 3  # 原区域失败 2 次后跳过；换到新区域再尝试 1 次并成功
+        assert auto.input_handler.press_key_up.call_count == 3
+        assert not task.held
+        assert task._fight.call_args_list[0].args == (expanded,)
+        assert task._fight.call_args_list[1].args == (expanded,)
+        assert task._fight.call_args_list[2].args == (next_collapsed,)
+
+
+@pytest.mark.parametrize("initial_labels", [
+    pytest.param([ui.Label("点击领取今日补给", (960, 880))], id="monthly_card"),
+    pytest.param([ui.Label("点击空白处关闭", (960, 880))], id="close_popup"),
+    pytest.param([ui.Label("(1/4)第一位面-区域-战斗", (168, 28))], id="field"),
+    pytest.param([ui.Label("战斗失败", (960, 260))], id="defeat"),
+    pytest.param([ui.Label("暂离", (1350, 897))], id="exit"),
+])
+def test_non_takeover_start_always_enters_via_navigation_instead_of_in_match_loop(runtime, monkeypatch, initial_labels):
+    """按设置运行不检测游戏内对局，遇到月卡弹窗或局内画面也必须先走常规入口导航。"""
+    module, _, _, _, auto = runtime
+    task = module.UnknowableDomain(preserve_run=True)
+    initial = ui.Frame(auto.screenshot, initial_labels)
+    initial.match = lambda *args, **kwargs: None
+    state = dict(page="initial")
+    frames = {
+        "initial": initial,
+        "expansion": ui.Frame(auto.screenshot, [ui.Label("扩展装置", (126, 65)), ui.Label("不可知域", (920, 560))]),
+        "home": ui.Frame(auto.screenshot, [ui.Label("不可知域", (153, 80)), ui.Label("重整模型", (120, 1001)),
+                                           ui.Label("谁人的陵寝", (1180, 518))]),
+        "setup": ui.Frame(auto.screenshot, [ui.Label("启动「模拟宇宙」", (1676, 969))]),
+        "field": ui.Frame(auto.screenshot, [ui.Label("(1/4)第一位面-区域-战斗", (168, 28))]),
+    }
+    for current in frames.values():
+        current.match = lambda *args, **kwargs: None
+
+    task._observe = Mock(side_effect=lambda: frames[state["page"]])
+    task._configure_difficulty = task._configure_tendency = task._choose_team = lambda frame: frame
+    task._run_one = Mock()
+    auto.click_element_with_pos.side_effect = lambda box, **_: state.update(
+        page={"expansion": "home", "home": "setup", "setup": "field"}[state["page"]]
+    ) or True
+    navigate = Mock(side_effect=lambda target: state.update(page="expansion"))
+    monkeypatch.setattr(module, "screen", SimpleNamespace(change_to=navigate))
+
+    assert task.start(resume=False) is True
+    navigate.assert_called_once_with("universe_expansion")
+    task._run_one.assert_called_once_with()
+    assert state["page"] == "field"
+
+
+@pytest.mark.parametrize("stage_text,stage,fourth", [
+    pytest.param("(6/6)第三位面-区域-首领", ui.Stage(3, 6, "首领"), False, id="plane3_boss"),
+    pytest.param("(1/1)第四位面-区域-谬误", ui.Stage(4, 1, "谬误"), True, id="plane4_boss"),
+])
+def test_final_victory_esc_waits_for_exit_menu_instead_of_repressing_on_stale_field(runtime, stage_text, stage, fourth):
+    """最终首领胜利后按 Esc，若首帧仍截到旧的大世界画面或过渡黑屏，只继续等待而不重复按 Esc 关掉菜单。"""
+    module, clock, _, _, auto = runtime
+    task = module.UnknowableDomain(preserve_run=True)
+    task.fourth_plane = fourth
+    task.stage = stage
+    task.finished_stage = stage.key
+    task.final_won = True
+    task.fourth_won = fourth
+
+    frames = {
+        "field": ui.Frame(auto.screenshot, [ui.Label(stage_text, (170, 28))]),
+        "unknown": ui.Frame(auto.screenshot, []),
+        "exit": ui.Frame(auto.screenshot, [ui.Label("暂离", (1440, 865)), ui.Label("结束并结算", (1480, 960))]),
+        "confirm": ui.Frame(auto.screenshot, [ui.Label("进行结算并重置进度，您确认结束进程吗？", (960, 420)),
+                                              ui.Label("取消", (755, 780)), ui.Label("确认", (1180, 780))]),
+        "result": ui.Frame(auto.screenshot, [ui.Label("返回主界面", (960, 970))]),
+        "home": ui.Frame(auto.screenshot, [ui.Label("不可知域", (153, 80)), ui.Label("重整模型", (120, 1001)),
+                                           ui.Label("谁人的陵寝", (1180, 518))]),
+    }
+    for current in frames.values():
+        current.match = lambda *args, **kwargs: None
+
+    state = dict(page="field", after_esc=[], clicks=[])
+
+    def press_key(key, wait_time=.12):
+        clock.sleep(wait_time)
+        assert key == "esc"
+        # 模拟按 Esc 后菜单尚未展开完，前两帧仍读到旧 field、随后一帧过渡态 unknown，最后才出现 exit 菜单。
+        state["after_esc"] = ["field", "field", "unknown", "exit"]
+        return True
+
+    def observe():
+        clock.sleep(1.8)
+        if state["after_esc"]:
+            state["page"] = state["after_esc"].pop(0)
+        return frames[state["page"]]
+
+    def click(box, **kwargs):
+        state["clicks"].append((state["page"], box[0]))
+        if state["page"] == "exit":
+            state["page"] = "confirm"
+        elif state["page"] == "confirm":
+            state["page"] = "result"
+        elif state["page"] == "result":
+            state["page"] = "home"
+        return True
+
+    auto.press_key.side_effect = press_key
+    auto.click_element_with_pos.side_effect = click
+    task._observe = Mock(side_effect=observe)
+
+    assert task._run_one() is True
+    auto.press_key.assert_called_once_with("esc", wait_time=.12)
+    assert [page for page, _ in state["clicks"]] == ["exit", "confirm", "result"]
+
+
+def test_final_victory_esc_timeout_retries_when_keypress_is_dropped(runtime):
+    """按 Esc 后超过等待时限仍停留在 field 时，应走复核重试而非静默死循环。"""
+    module, clock, _, _, auto = runtime
+    task = module.UnknowableDomain(preserve_run=False)
+    task.stage = ui.Stage(3, 6, "首领")
+    task.finished_stage = task.stage.key
+    task.final_won = True
+
+    frames = {
+        "field": ui.Frame(auto.screenshot, [ui.Label("(6/6)第三位面-区域-首领", (170, 28))]),
+        "exit": ui.Frame(auto.screenshot, [ui.Label("暂离", (1440, 865)), ui.Label("结束并结算", (1480, 960))]),
+        "result": ui.Frame(auto.screenshot, [ui.Label("返回主界面", (960, 970))]),
+        "home": ui.Frame(auto.screenshot, [ui.Label("不可知域", (153, 80)), ui.Label("重整模型", (120, 1001)),
+                                           ui.Label("谁人的陵寝", (1180, 518))]),
+    }
+    for current in frames.values():
+        current.match = lambda *args, **kwargs: None
+
+    state = dict(page="field", esc_count=0)
+
+    def press_key(key, wait_time=.12):
+        clock.sleep(wait_time)
+        assert key == "esc"
+        state["esc_count"] += 1
+        if state["esc_count"] >= 2:
+            state["page"] = "exit"
+        return True
+
+    def click(box, **kwargs):
+        state["page"] = "result" if state["page"] == "exit" else "home"
+        return True
+
+    auto.press_key.side_effect = press_key
+    auto.click_element_with_pos.side_effect = click
+    task._observe = Mock(side_effect=lambda: frames[state["page"]])
+
+    assert task._run_one() is True
+    assert state["esc_count"] == 2
+    assert any("当前步骤超时" in str(call.args[0]) for call in module.log.warning.call_args_list)
+
+
+@pytest.mark.parametrize("start_page,labels", [
+    pytest.param("bench_menu", [ui.Label("造物调试台", (165, 79)), ui.Label("权杖改装", (1260, 712))], id="disabled_workbench"),
+    pytest.param("weekly_reward", [ui.Label("积分奖励", (155, 339)), ui.Label("一键领取", (1640, 728))], id="weekly_reward"),
+    pytest.param("score_update", [ui.Label("积分线已更新", (960, 539))], id="score_update"),
+])
+def test_run_one_esc_on_disabled_workbench_and_popups_waits_for_page_leave(runtime, start_page, labels):
+    """主循环按 Esc 关闭禁用调试台或积分弹窗时，首帧仍见原页或过渡帧不应重复按 Esc。"""
+    module, clock, _, _, auto = runtime
+    task = module.UnknowableDomain(preserve_run=True)
+    task.workbench_enabled = False
+
+    start_frame = ui.Frame(auto.screenshot, labels)
+    unknown_frame = ui.Frame(auto.screenshot, [])
+    field_frame = ui.Frame(auto.screenshot, [ui.Label("(1/4)第一位面-区域-战斗", (168, 28))])
+    for current in (start_frame, unknown_frame, field_frame):
+        current.match = lambda *args, **kwargs: None
+    assert start_frame.page == start_page
+
+    class StopAfterField(BaseException):
+        pass
+
+    sequence = iter([start_frame, start_frame, unknown_frame, field_frame])
+    task._observe = Mock(side_effect=lambda: next(sequence, field_frame))
+    task._fight = Mock(side_effect=StopAfterField())
+
+    with pytest.raises(StopAfterField):
+        task._run_one()
+
+    auto.press_key.assert_called_once_with("esc", wait_time=.12)
+    task._fight.assert_called_once_with(field_frame)
+
+

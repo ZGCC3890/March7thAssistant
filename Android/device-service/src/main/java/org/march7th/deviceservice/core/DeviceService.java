@@ -83,6 +83,8 @@ public final class DeviceService implements Watchdog.Host {
     private volatile VirtualScreen screen;
     private volatile Watchdog watchdog;
     private final DisplayFocusRecovery focusRecovery = new DisplayFocusRecovery();
+    private final SdkExitRecovery sdkExitRecovery = new SdkExitRecovery();
+    private final GameExitDiagnostics exitDiagnostics = new GameExitDiagnostics();
     private String lastLaunched; // displayLock
     private volatile boolean shutdownRequested;
     private volatile boolean closed;
@@ -99,7 +101,7 @@ public final class DeviceService implements Watchdog.Host {
         injector = new InputInjector();
         captureThread.start();
         captureHandler = new Handler(captureThread.getLooper());
-        sideEffects = new SideEffects(cleanupJarPath);
+        sideEffects = new SideEffects(cleanupJarPath, injector, this::emit);
     }
 
     public Session openSession(EventSink sink, boolean subscribe) {
@@ -132,11 +134,13 @@ public final class DeviceService implements Watchdog.Host {
             }
             closed = true;
         }
+        sideEffects.stopAutoWake();
         Watchdog dog = watchdog;
         watchdog = null;
         if (dog != null) {
             dog.stop();
         }
+        exitDiagnostics.close();
         injector.close();
         releaseDisplay();
         sideEffects.restoreAll();
@@ -190,20 +194,27 @@ public final class DeviceService implements Watchdog.Host {
                     return new Message(configureWatchdog(session, header));
                 case "events":
                     return new Message(events(session, header));
+                case "game_exit_diagnostics":
+                    return new Message(gameExitDiagnostics(header));
                 case "startup_evidence":
-                    return new Message(startupEvidence(Message.ok(header)));
+                    return new Message(startupEvidence(Message.ok(header), header));
                 case "recover_display_focus":
                     return new Message(recoverDisplayFocus(session, header));
+                case "cancel_sdk_exit":
+                    return new Message(cancelSdkExit(session, header));
                 case "screen_power":
                     return new Message(screenPower(header));
                 case "keep_awake":
                     sideEffects.setKeepAwake(header.getBoolean("on"));
-                    return new Message(Message.ok(header));
+                    return new Message(Message.ok(header).put("keep_awake", sideEffects.keepAwakeStatus()));
+                case "wake":
+                    return new Message(wake(header));
                 case "mute":
                     return new Message(mute(header));
                 case "shutdown":
                     Logger.i("shutdown requested by session " + session.id);
                     shutdownRequested = true;
+                    sideEffects.stopAutoWake();
                     return new Message(Message.ok(header));
                 default:
                     return new Message(Message.error(header, Protocol.E_UNKNOWN_COMMAND, "unknown command: " + command));
@@ -255,8 +266,10 @@ public final class DeviceService implements Watchdog.Host {
         out.put("encodings", new JSONArray(java.util.Arrays.asList(
                 FrameEncoder.RGBA, FrameEncoder.RGB, FrameEncoder.RGB_ZLIB, FrameEncoder.RGBA_ZLIB)));
         out.put("features", new JSONArray(java.util.Arrays.asList(
-                "screen_power", "mute", "stop_app", "events", "focus", "frame_after_ns", "keep_awake", "startup_snapshot",
-                "display_focus_recovery", "clipboard", "multiple_main_activities")));
+                "screen_power", "mute", "stop_app", "events", "focus", "frame_after_ns", "keep_awake", "auto_wake",
+                "startup_snapshot", "display_focus_recovery", "clipboard", "multiple_main_activities",
+                "sdk_exit_recovery", "game_exit_diagnostics", "launch_user", "stale_hidden_task_recovery",
+                "cloud_cold_start", "sdk_virtual_manual_timeout")));
         out.put("default_tap_ms", DEFAULT_TAP_MS);
         return out;
     }
@@ -303,6 +316,7 @@ public final class DeviceService implements Watchdog.Host {
     }
 
     private JSONObject status(JSONObject out) throws JSONException {
+        out.put("device_ms", SystemClock.elapsedRealtime());
         VirtualScreen current = screen;
         out.put("display", describeScreen(current));
         out.put("frame", describeFrame(current));
@@ -314,6 +328,7 @@ public final class DeviceService implements Watchdog.Host {
             power.put("error", Logger.describe(e));
         }
         power.put("panel_off", sideEffects.panelOff());
+        power.put("keep_awake", sideEffects.keepAwakeStatus());
         out.put("power", power);
         Watchdog dog = watchdog;
         out.put("watchdog", dog == null ? new JSONObject().put("enabled", false) : dog.describe());
@@ -422,8 +437,27 @@ public final class DeviceService implements Watchdog.Host {
             if (current == null) {
                 throw new CommandException(Protocol.E_BAD_REQUEST, "launch_if_missing needs a watchdog");
             }
-            if (current.hasGameTask(component, displayId) || !SystemApis.interactive() || SystemApis.keyguardLocked()) {
+            boolean allowStaleHidden = request.optBoolean("allow_stale_hidden_task", false);
+            if (current.hasGameTask(component, displayId, allowStaleHidden) || !SystemApis.interactive() || SystemApis.keyguardLocked()) {
                 return out.put("launched", false);
+            }
+        }
+        boolean coldRestarted = false;
+        if (!onlyIfMissing && request.has("cold_start_unless_activity")) {
+            String keepActivity = request.optString("cold_start_unless_activity", "").trim();
+            if (!keepActivity.isEmpty() && !COMPONENT.matcher(keepActivity).matches()) {
+                throw new CommandException(Protocol.E_BAD_REQUEST, "cold_start_unless_activity must look like package/class");
+            }
+            String pkg = component.substring(0, component.indexOf('/'));
+            Watchdog current = watchdog;
+            if (current != null && current.shouldColdRestartBeforeLaunch(pkg, displayId, keepActivity.isEmpty() ? null : keepActivity)) {
+                forceStopPackage(pkg);
+                long stopDeadline = SystemClock.elapsedRealtime() + 2000L;
+                while (SystemClock.elapsedRealtime() < stopDeadline && current.hasRunningProcess(pkg)) {
+                    Thread.sleep(100);
+                }
+                coldRestarted = true;
+                Logger.i("cold-restarted off-display non-streaming process before launch: " + pkg);
             }
         }
         String output = startActivity(component, displayId, wait, timeout);
@@ -437,20 +471,62 @@ public final class DeviceService implements Watchdog.Host {
         out.put("output", output);
         out.put("seq", sequencer.latest());
         out.put("launched", true);
+        if (coldRestarted) {
+            out.put("cold_restarted", true);
+        }
         return out;
+    }
+
+    private static int resolveLaunchUserId(String packageName) {
+        try {
+            int userId = SystemApis.currentUserId();
+            if (userId >= 0 && SystemApis.packageUid(packageName, userId) >= 0) {
+                return userId;
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Logger.w("cannot resolve current user for " + packageName + ", falling back to default user", e);
+        }
+        return -1;
+    }
+
+    static String[] buildStartActivityCommand(String component, int displayId, boolean wait, int userId) {
+        java.util.List<String> args = new java.util.ArrayList<>(12);
+        args.add("cmd");
+        args.add("activity");
+        args.add("start-activity");
+        if (userId >= 0) {
+            args.add("--user");
+            args.add(Integer.toString(userId));
+        }
+        if (wait) {
+            args.add("-W");
+        }
+        args.add("--display");
+        args.add(Integer.toString(displayId));
+        args.add("-a");
+        args.add("android.intent.action.MAIN");
+        args.add("-c");
+        args.add("android.intent.category.LAUNCHER");
+        args.add("-n");
+        args.add(component);
+        return args.toArray(new String[0]);
+    }
+
+    static String[] buildStopAppCommand(String packageName, int userId) {
+        if (userId >= 0) {
+            return new String[]{"cmd", "activity", "force-stop", "--user", Integer.toString(userId), packageName};
+        }
+        return new String[]{"cmd", "activity", "force-stop", packageName};
     }
 
     private String startActivity(String component, int displayId, boolean wait, int timeoutMs)
             throws CommandException, InterruptedException {
+        String packageName = component.substring(0, component.indexOf('/'));
+        int userId = resolveLaunchUserId(packageName);
+        String[] command = buildStartActivityCommand(component, displayId, wait, userId);
         Shell.Result result;
         try {
-            if (wait) {
-                result = Shell.run(timeoutMs, "cmd", "activity", "start-activity", "-W", "--display", Integer.toString(displayId),
-                        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", component);
-            } else {
-                result = Shell.run(timeoutMs, "cmd", "activity", "start-activity", "--display", Integer.toString(displayId),
-                        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", component);
-            }
+            result = Shell.run(timeoutMs, command);
         } catch (java.io.IOException e) {
             throw new CommandException(Protocol.E_LAUNCH_FAILED, e.getMessage());
         }
@@ -458,7 +534,7 @@ public final class DeviceService implements Watchdog.Host {
         if (!result.ok() || text.contains("Error:") || text.contains("Exception")) {
             throw new CommandException(Protocol.E_LAUNCH_FAILED, text);
         }
-        Logger.i("launched " + component + " on display " + displayId);
+        Logger.i("launched " + component + " on display " + displayId + (userId >= 0 ? " user " + userId : ""));
         return text;
     }
 
@@ -467,20 +543,26 @@ public final class DeviceService implements Watchdog.Host {
         startActivity(component, displayId, false, 15000);
     }
 
-    private JSONObject stopApp(JSONObject request) throws CommandException, InterruptedException {
-        String packageName = request.optString("package", "");
-        if (!PACKAGE.matcher(packageName).matches()) {
-            throw new CommandException(Protocol.E_BAD_REQUEST, "package is required");
-        }
+    private void forceStopPackage(String packageName) throws CommandException, InterruptedException {
+        int userId = resolveLaunchUserId(packageName);
+        String[] command = buildStopAppCommand(packageName, userId);
         try {
-            Shell.Result result = Shell.run(10000, "cmd", "activity", "force-stop", packageName);
+            Shell.Result result = Shell.run(10000, command);
             if (!result.ok()) {
                 throw new CommandException(Protocol.E_INTERNAL, result.toString());
             }
         } catch (java.io.IOException e) {
             throw new CommandException(Protocol.E_INTERNAL, e.getMessage());
         }
-        Logger.i("force-stopped " + packageName);
+        Logger.i("force-stopped " + packageName + (userId >= 0 ? " user " + userId : ""));
+    }
+
+    private JSONObject stopApp(JSONObject request) throws CommandException, InterruptedException {
+        String packageName = request.optString("package", "");
+        if (!PACKAGE.matcher(packageName).matches()) {
+            throw new CommandException(Protocol.E_BAD_REQUEST, "package is required");
+        }
+        forceStopPackage(packageName);
         return Message.ok(request);
     }
 
@@ -495,17 +577,18 @@ public final class DeviceService implements Watchdog.Host {
         if (current == null || current.displayId != displayId) {
             return new Message(header);
         }
-        double scale = Math.min(1, Math.min((double) Protocol.PREVIEW_WIDTH / current.width,
-                (double) Protocol.PREVIEW_HEIGHT / current.height));
-        int width = Math.max(1, (int) Math.round(current.width * scale));
-        int height = Math.max(1, (int) Math.round(current.height * scale));
+        int width = current.width;
+        int height = current.height;
+        if (width > Protocol.PREVIEW_WIDTH || height > Protocol.PREVIEW_HEIGHT) {
+            return new Message(Message.error(request, Protocol.E_BAD_REQUEST, "display exceeds game preview dimensions"));
+        }
         FrameSequencer.Frame frame;
         synchronized (sequencer) {
             frame = current.latestFrame();
             if (frame == null || frame.seq <= afterSeq) {
                 return new Message(header);
             }
-            current.copyThumbnail(width, height, pixels);
+            current.copyLatest(0, 0, width, height, 4, pixels);
         }
         header.put("seq", frame.seq);
         header.put("width", width);
@@ -737,6 +820,49 @@ public final class DeviceService implements Watchdog.Host {
         return out;
     }
 
+    private JSONObject cancelSdkExit(Session session, JSONObject request) throws CommandException, JSONException {
+        int displayId = targetDisplay(request);
+        VirtualScreen current = requireScreen();
+        Watchdog dog = watchdog;
+        int taskId = JsonIntegers.id(request.opt("task_id"), "task_id", Integer.MAX_VALUE);
+        String activity = request.getString("activity");
+        long since = request.getLong("sdk_window_since_ms");
+        long frameSeq = request.getLong("frame_seq");
+        int attempt = JsonIntegers.id(request.opt("attempt_id"), "attempt_id", 3);
+        float x = (float) request.getDouble("x"), y = (float) request.getDouble("y");
+        if (attempt < 1 || !Float.isFinite(x) || !Float.isFinite(y) || x < 0 || y < 0 || x >= current.width || y >= current.height) {
+            throw new CommandException(Protocol.E_BAD_REQUEST, "cancel point is outside the virtual display");
+        }
+        if (dog == null || current.displayId != displayId || displayId <= 0) {
+            return Message.ok(request).put("recovery", new JSONObject().put("attempted", false).put("status", "display_changed"));
+        }
+        String key = displayId + "/" + taskId + "/" + activity + "/" + since;
+        JSONObject report = sdkExitRecovery.cancel(key, attempt, request.getLong("deadline_ms"), new SdkExitRecovery.Host() {
+            public long now() { return SystemClock.elapsedRealtime(); }
+
+            public String problem() throws Exception {
+                if (closed || shutdownRequested) return "stopped";
+                if (screen != current || watchdog != dog) return "context_changed";
+                String problem = dog.sdkExitRecoveryProblem(displayId, taskId, activity, since);
+                if (problem != null) return problem;
+                synchronized (sequencer) {
+                    FrameSequencer.Frame latest = current.latestFrame();
+                    if (latest == null || latest.seq < frameSeq || now() - latest.acquiredMs > 15000) return "frame_unavailable";
+                }
+                return null;
+            }
+
+            public boolean tap(BooleanSupplier allowed) throws Exception {
+                synchronized (injector) {
+                    if (injector.hasActiveGesture(displayId) || !allowed.getAsBoolean()) return false;
+                    return injector.tap(displayId, 0, x, y, DEFAULT_TAP_MS, session.id, null);
+                }
+            }
+        });
+        emit("sdk_exit_cancel", report);
+        return inputResult(request, displayId, report.optBoolean("delivered")).put("recovery", report);
+    }
+
     private JSONObject swipe(Session session, JSONObject request) throws CommandException, JSONException, InterruptedException {
         int displayId = targetDisplay(request);
         JSONArray points = request.getJSONArray("points");
@@ -913,6 +1039,24 @@ public final class DeviceService implements Watchdog.Host {
         return out;
     }
 
+    private JSONObject gameExitDiagnostics(JSONObject request) throws Exception {
+        long sequence = request.getLong("event_seq");
+        JSONObject observation = null;
+        synchronized (eventLog) {
+            for (JSONObject event : eventLog) {
+                if (event.optLong("event_seq") == sequence && "game_exited".equals(event.optString("event"))) {
+                    observation = event.optJSONObject("observation");
+                    break;
+                }
+            }
+        }
+        if (observation == null) {
+            throw new CommandException(Protocol.E_BAD_REQUEST, "game exit event is no longer available");
+        }
+        int timeout = clamp(request.optInt("timeout_ms", 1500), 100, 1500);
+        return Message.ok(request).put("diagnostics", exitDiagnostics.collect(observation, timeout));
+    }
+
     private JSONObject events(Session session, JSONObject request) throws JSONException {
         if (request.has("subscribe")) {
             session.subscribed = request.optBoolean("subscribe", false);
@@ -965,13 +1109,19 @@ public final class DeviceService implements Watchdog.Host {
         return out;
     }
 
-    private JSONObject startupEvidence(JSONObject out) throws JSONException {
+    private JSONObject startupEvidence(JSONObject out, JSONObject request) throws JSONException {
         Watchdog dog = watchdog;
         VirtualScreen current = screen;
         if (dog == null || current == null) return out;
-        out.put("device_ms", SystemClock.elapsedRealtime());
+        int timeout = clamp(request.optInt("timeout_ms", 8000), 500, 15000);
+        long now = SystemClock.elapsedRealtime();
+        long deadline = now + timeout;
+        out.put("device_ms", now);
         out.put("display_now", current.diagnostics());
-        return StartupDiagnostics.collect(out, dog.describe(), current.displayId);
+        out.put("frame", describeFrame(current));
+        JSONObject dogState = dog.describe();
+        StartupDiagnostics.collect(out, dogState, current.displayId, deadline);
+        return StartupDiagnostics.collectDisplayEvidence(out, dogState, deadline);
     }
 
     private JSONObject recoverDisplayFocus(Session session, JSONObject request) throws CommandException, JSONException {
@@ -992,7 +1142,6 @@ public final class DeviceService implements Watchdog.Host {
         Watchdog dog = watchdog;
         VirtualScreen current = screen;
         if (displayId <= 0 || dog == null || current == null || current.displayId != displayId
-                || (!dog.emulatorAutoFocus() && Build.VERSION.SDK_INT != 31 && Build.VERSION.SDK_INT != 32)
                 || ("move_back".equals(reason) && !dog.emulatorAutoFocus())) {
             return out.put("recovery", new JSONObject().put("status", "unsupported").put("attempted", false));
         }
@@ -1110,6 +1259,13 @@ public final class DeviceService implements Watchdog.Host {
     }
 
     @Override
+    public void onDeviceAsleep() {
+        if (!closed && !shutdownRequested) {
+            sideEffects.requestAutoWake("watchdog");
+        }
+    }
+
+    @Override
     public int currentDisplayId() {
         VirtualScreen current = screen;
         return current == null ? -1 : current.displayId;
@@ -1127,6 +1283,21 @@ public final class DeviceService implements Watchdog.Host {
     }
 
     // ---- 面板与静音 ----
+
+    private JSONObject wake(JSONObject request) throws CommandException, JSONException {
+        int timeoutMs = clamp(request.optInt("timeout_ms", 3000), 500, 10000);
+        String reason = request.optString("reason", "client");
+        JSONObject result = sideEffects.wake(reason, timeoutMs);
+        JSONObject out = Message.ok(request);
+        Iterator<String> keys = result.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            out.put(key, result.get(key));
+        }
+        out.put("frame_seq", sequencer.latest());
+        out.put("device_ms", SystemClock.elapsedRealtime());
+        return out;
+    }
 
     private JSONObject screenPower(JSONObject request) throws CommandException, JSONException {
         if (!request.has("on")) {

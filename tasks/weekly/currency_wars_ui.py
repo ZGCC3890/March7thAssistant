@@ -50,7 +50,6 @@ RANK_STEP_DOWN = (960, 845)
 RANK_RETURN = (1250, 925, 1495, 998)
 WEEKLY_TITLE = reward_ui.WEEKLY_TITLE
 WEEKLY_SCORE = reward_ui.WEEKLY_SCORE
-WEEKLY_CLAIM = reward_ui.WEEKLY_CLAIM
 REWARD_DISMISS = reward_ui.REWARD_DISMISS
 BOARD_STAGE = (226, 25, 558, 122)
 BOARD_CAPACITY = (850, 215, 1050, 290)
@@ -502,7 +501,6 @@ def scaled_equipment_name(tile, names, sizes, threshold, margin):
 class Frame:
     a820 = False
     synthesis_preview_on_board = False
-    recognize_reward_cleanup = True
     encounter_icons_only = False
     equipment_option_recipes = None
 
@@ -568,9 +566,9 @@ class Frame:
 
     normalize_local_text = staticmethod(normalized)
 
-    def read_local(self, area: Area, *, recognition_only=False) -> str | None:
+    def read_local(self, area: Area, *, recognition_only=False, all_lines=False) -> str | None:
         try:
-            value = CurrencyWarsIO.read_region_text(self.crop(area), recognition_only=recognition_only)
+            value = CurrencyWarsIO.read_region_text(self.crop(area), recognition_only=recognition_only, all_lines=all_lines)
             return self.normalize_local_text(value) if value is not None else None
         except Exception as error:
             log.debug(f"货币战争局部文字暂未识别（{area}）：{error}")
@@ -893,8 +891,6 @@ class Frame:
             return Page.DISCONNECTED
         if reward_ui.fuel_ticket_limit(self):
             return Page.REWARD_LIMIT
-        if self.recognize_reward_cleanup and reward_ui.cleanup_confirmation(self):
-            return Page.REWARD_CLEANUP_CONFIRM
         cancel = self.find("取消", area=(552, 631, 930, 720))
         halo_replace = cancel and self.has("替换该角色原有光环", area=(713, 453, 1210, 565), contains=True)
         fight_prompt = self.find("本局不再提示", area=(730, 480, 1150, 730)) and self.find(
@@ -1752,16 +1748,6 @@ class Frame:
     def reward_close(self) -> Point | None:
         return reward_ui.reward_close(self)
 
-    def reward_limit_cleanup(self) -> Point | None:
-        if self.page == Page.REWARD_LIMIT:
-            return reward_ui.cleanup_button(self)
-        return None
-
-    def reward_cleanup_confirm(self) -> Point | None:
-        if self.page == Page.REWARD_CLEANUP_CONFIRM:
-            return reward_ui.confirmation_button(self)
-        return None
-
     def reward_limit_close(self) -> Point | None:
         if self.page != Page.REWARD_LIMIT:
             return None
@@ -1781,12 +1767,6 @@ class Frame:
 
     def duplicate_deployment(self) -> bool:
         return self.has("无法上阵同名角色", "同名角色无法上阵", area=(580, 215, 1345, 455), contains=True)
-
-    def claim_button_visible(self) -> bool:
-        return reward_ui.claim_button_visible(self)
-
-    def claim_available(self) -> bool | None:
-        return reward_ui.claim_available(self)
 
     @cached_property
     def precision_wrench(self) -> Point | None:
@@ -2825,9 +2805,10 @@ class Frame:
             return None
         # 提示的位置会随奇遇而变，且会与后台角色卡重叠。
         prompt = "点击空白处继续"
-        for area, recognition_only in ((PARTNER_REVEAL_CONTINUE, True),
-                                       (PARTNER_REVEAL_CONTINUE_WIDE, False)):
-            if self.read_local(area, recognition_only=recognition_only) == prompt:
+        for area, options in ((PARTNER_REVEAL_CONTINUE, {"recognition_only": True}),
+                              (PARTNER_REVEAL_CONTINUE_WIDE, {"all_lines": True})):
+            # 卡片可能遮住其余文字，保留关卡和奇遇标题的前置检查后只要求读到“白”。
+            if "白" in (self.read_local(area, **options) or ""):
                 left, top, right, bottom = area
                 return Label(prompt, ((left + right) // 2, (top + bottom) // 2))
         return None

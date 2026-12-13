@@ -141,6 +141,19 @@ def test_power_summary_follows_the_order_of_use():
     assert cards.summary("power", cfg) == "体力计划 · 1 项"
 
 
+def test_echo_summary_names_the_instance_it_will_fight():
+    cfg = _Config(**YAML(typ="safe").load(Path("assets/config/config.example.yaml")))
+    cfg.echo_of_war_start_day_of_week, cfg.instance_names = 4, {"历战余响": "寒潮的落幕"}
+    assert cards.summary("echo", cfg) == "寒潮的落幕 · 周4起执行"
+    cfg.instance_names = {"历战余响": "无"}
+    assert cards.summary("echo", cfg) == "未选择 · 周4起执行"
+    cfg.build_target_enable = True
+    assert cards.summary("echo", cfg) == "培养目标 · 周4起执行"
+    cfg.control_backend, cfg.ui_profile = "cloud", "touch_720"
+    assert cards.summary("echo", cfg, touch=True) == "未选择 · 周4起执行"
+    assert cards.summary("relic_cleanup", cfg) == "周1起执行"
+
+
 def test_currency_wars_summary_shows_mode_and_rank_difficulty():
     cfg = _Config(**YAML(typ="safe").load(Path("assets/config/config.example.yaml")))
     assert cards.summary("weekly_currencywars", cfg) == "超频博弈 · 最低职级"
@@ -255,6 +268,9 @@ def test_shortcuts_hidden_by_the_connection_are_not_reported_as_missing(backend,
 
 
 def test_recording_does_not_change_action_result(monkeypatch):
+    from utils import screenshot_util
+
+    monkeypatch.setattr(screenshot_util, "save_error_screenshot", Mock())
     session = runs.RunSession({"run_id": "20261123-100000-abcd"})
     monkeypatch.setattr(runs, "_current_session", session)
     monkeypatch.setattr(session, "_save", lambda: None)

@@ -50,6 +50,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # 同一分支或 PR 又有新提交时取消还没跑完的旧 CI；发版调用（带 version-code）不取消。
+    concurrency:
+      group: android-${{ inputs.version-code && 'release' || 'ci' }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ !inputs.version-code }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -103,7 +107,8 @@ jobs:
           gradle_log="$RUNNER_TEMP/android-gradle.log"
           refresh=()
           for attempt in 1 2 3; do
-            if ./gradlew --no-daemon "${refresh[@]}" "${tasks[@]}" "-Pm7a.hostPython=$python" "-Pm7a.versionCode=$APK_VERSION_CODE" 2>&1 | tee "$gradle_log"; then
+            # CI 同时处理通用 Debug 和 Release 包，D8 合并依赖时需要更大的堆。
+            if ./gradlew --no-daemon '-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8' "${refresh[@]}" "${tasks[@]}" "-Pm7a.hostPython=$python" "-Pm7a.versionCode=$APK_VERSION_CODE" 2>&1 | tee "$gradle_log"; then
               break
             else
               status=$?

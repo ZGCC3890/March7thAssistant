@@ -14,6 +14,7 @@ from module.config.platform import get_control_backend, get_ui_profile
 from module.game import get_game_controller
 from module.logger import log
 from module.screen import screen
+from tasks.base.list_drag import drag_to_edge
 from tasks.base.task_steps import GameRecoveryError
 from tasks.base.universe_expansion import ExpansionSelectionError, select_expansion, selected_expansion
 from tasks.weekly import unknowable_ui as ui
@@ -43,12 +44,12 @@ class UnknowableStoryRequired(UnknowableUnavailable):
     notification_message = "不可知域已停止：请手动完成「混沌涟漪」后再运行。"
 
 
-class UnknowableDomain:
-    @staticmethod
-    def game_screen_ready():
-        auto.take_screenshot()
-        return ui.Frame.read(auto.screenshot).page != "unknown"
+class UnknowableTombLocked(UnknowableUnavailable):
+    reason = "unknowable_tomb_locked"
+    notification_message = "不可知域已停止：主界面尚未解锁「谁人的陵寝」，请先手动通关前置剧情关卡后再运行。"
 
+
+class UnknowableDomain:
     def __init__(self, *, preserve_run=None):
         self.preserve_run = cfg.get_value("unknowable_debug", False) if preserve_run is None else preserve_run
         self.mode = cfg.get_value("unknowable_mode", "分形档案")
@@ -91,6 +92,8 @@ class UnknowableDomain:
         self.event_battle_finished = None
         self._fourth_entry_sent = False
         self.fourth_skipped = False
+        self._hud_collapse_failed_stage = None
+        self._workbench_switched_slot = False
         self.session = SessionContext.from_environment()
         pause_ctl.register_input(self)
 
@@ -221,7 +224,15 @@ class UnknowableDomain:
                 self._sleep(.25)
                 frame = None
 
-    def _action(self, frame, locate, done, message, *, seconds=15, attempts=3, receipt_seconds=3):
+    def _escape_page(self, page, seconds=10, *, settle=.4):
+        """按 Esc 切换页面后等待离开原页且跨过过渡帧，避免动画或慢 OCR 期间重复按 Esc。"""
+        with self._operation(seconds):
+            self._key("esc")
+            self._sleep(settle)
+            return self._wait(lambda f: f.page not in (page, "unknown"), seconds)
+
+    def _action(self, frame, locate, done, message, *, seconds=15, attempts=3, receipt_seconds=3,
+                wait_on_input_error=False):
         """一个操作共用发送、等待和重试预算，先等迟到回执再考虑重发。"""
         with self._operation(seconds):
             sent_count = 0
@@ -234,7 +245,13 @@ class UnknowableDomain:
                     self._sleep(.4)
                     frame = self._observe()
                     continue
-                self._click(frame, point)
+                try:
+                    self._click(frame, point)
+                except UnknowableError:
+                    if not wait_on_input_error:
+                        raise
+                    self._check()
+                    log.warning("选队输入回执缺失，等待实际画面确认")
                 sent_count += 1
                 until = min(time.monotonic()+receipt_seconds, self.operation_deadline)
                 while time.monotonic() < until:
@@ -317,10 +334,7 @@ class UnknowableDomain:
                 self._check()
                 try:
                     if needs_entry:
-                        frame = self._observe()
-                        if frame.page not in ("field", "battle", "scepter", "component", "curio", "event", "close", "exit",
-                                             "fourth_entry", "domain_tutorial", "scepter_replace", "defeat"):
-                            self._enter()
+                        self._enter()
                         needs_entry = False
                     self._run_one()
                     if self.battle_lost:
@@ -341,7 +355,7 @@ class UnknowableDomain:
                     if self.completed < count:
                         self._reset_match()
                         needs_entry = True
-                except (UnknowableStoryRequired, UnknowableReviewRequired, UnknowableTimeout,
+                except (UnknowableStoryRequired, UnknowableTombLocked, UnknowableReviewRequired, UnknowableTimeout,
                         GameWindowLost, InputInterrupted):
                     raise
                 except Exception as exc:
@@ -372,6 +386,8 @@ class UnknowableDomain:
             return True
         except UnknowableStoryRequired as exc:
             raise self._terminal(exc, UnknowableStoryRequired) from exc
+        except UnknowableTombLocked as exc:
+            raise self._terminal(exc, UnknowableTombLocked) from exc
         except UnknowableTimeout as exc:
             raise self._terminal(exc, UnknowableTimeout) from exc
         finally:
@@ -387,6 +403,8 @@ class UnknowableDomain:
         self.event_battle_finished = None
         self._fourth_entry_sent = False
         self.fourth_skipped = False
+        self._hud_collapse_failed_stage = None
+        self._workbench_switched_slot = False
         if self.match_minutes is not None:
             self._start_match_timer()
 
@@ -451,6 +469,7 @@ class UnknowableDomain:
     def _choose_team(self, frame):
         """与差分宇宙、饰品提取一样，空队伍时从预设编队下载角色。"""
         if frame.team_size:
+            log.info(f"不可知域已有 {frame.team_size} 名角色，沿用当前编队")
             if frame.team_panel:
                 self._key("esc")
                 return self._wait(lambda f: f.page == "setup" and not f.team_panel and f.team_size > 0, 10)
@@ -460,27 +479,57 @@ class UnknowableDomain:
         return self._download_team(frame)
 
     def _download_team(self, frame):
-        with self._operation(65):
+        with self._operation(90):
+            log.info(f"不可知域当前编队为空，尝试预设队伍 {self.team_number}")
             if not frame.team_panel:
                 frame = self._action(frame, lambda f: (1150, 969) if f.page == "setup" and f.empty_team else None,
                                      lambda f: f.team_panel, "未能打开下载角色列表", attempts=2)
-            frame = self._text_action(frame, "预设编队", lambda f: any(
-                f.has(f"队伍{number}", area=(0, 115, 350, 1015)) for number in range(1, 20)),
+            frame = self._text_action(frame, "预设编队", lambda f: f.preset_panel,
                 "未能打开预设编队", area=(0, 0, 580, 170), attempts=2)
-            for _ in range(8):
-                if frame.has(f"队伍{self.team_number}", area=(0, 115, 350, 1015)):
-                    break
-                self._send(auto.drag_mouse, (430/1920, 850/1080), (430/1920, 350/1080), duration=.6)
-                self._sleep(.6)
+            team = self.team_number
+            if team != 1:
+                for _ in range(8):
+                    if frame.has(f"队伍{team}", area=(0, 115, 350, 1015)):
+                        break
+                    self._send(auto.drag_mouse, (430/1920, 850/1080), (430/1920, 350/1080), duration=.6)
+                    self._sleep(.6)
+                    frame = self._observe()
+                else:
+                    log.warning(f"未找到不可知域预设队伍 {team}，尝试固定位置选择第一队")
+                    team = 1
+            if team == 1:
+                self._check()
+                at_top = drag_to_edge(auto, (430/1920, 350/1080), (430/1920, 850/1080),
+                                      crop=(20/1920, 130/1080, 540/1920, 870/1080),
+                                      max_drags=12, duration=.6, end_pause=.2, settle=.4)
+                self._check()
+                if not at_top:
+                    log.warning("未能确认不可知域预设编队列表已到顶部，按已到顶继续选择第一队")
+                else:
+                    log.info("不可知域预设编队列表已回到顶部，按固定位置选择第一队")
                 frame = self._observe()
+                locate = lambda f: ui.FIRST_TEAM if f.preset_panel else None
             else:
-                raise UnknowableError(f"未找到预设队伍 {self.team_number}，请检查该队伍是否已配置")
-            frame = self._text_action(frame, f"队伍{self.team_number}", lambda f: f.preset_enabled(self.team_number),
-                                      f"预设队伍 {self.team_number} 未确认启用或下载角色",
-                                      area=(0, 115, 350, 1015), seconds=15, attempts=2)
-            self._key("esc")
-            frame = self._wait(lambda f: f.page == "setup" and not f.team_panel and f.team_size > 0, 10)
-            log.info(f"已下载预设队伍 {self.team_number}，确认 {frame.team_size} 名角色可用")
+                locate = lambda f: label.point if f.preset_panel and (
+                    label := f.find(f"队伍{team}", area=(0, 115, 350, 1015))) else None
+            frame = self._action(
+                frame, locate,
+                lambda f: f.page == "path_switch" or f.page == "setup" and f.team_size > 0,
+                f"预设队伍 {team} 未确认下载角色", seconds=15, attempts=2,
+                wait_on_input_error=True)
+            if frame.page == "path_switch":
+                log.info("检测到预设编队命途切换提示，确认切换命途")
+                frame = self._action(
+                    frame,
+                    lambda f: label.point if f.page == "path_switch" and (
+                        label := f.find("确认", "确认启用", area=(960, 660, 1450, 880))) else None,
+                    lambda f: f.page == "setup" and f.team_size > 0,
+                    f"预设队伍 {team} 确认切换命途后未确认下载角色", seconds=15, attempts=3,
+                    wait_on_input_error=True)
+            if frame.team_panel:
+                self._key("esc")
+                frame = self._wait(lambda f: f.page == "setup" and not f.team_panel and f.team_size > 0, 10)
+            log.info(f"已下载预设队伍 {team}，确认 {frame.team_size} 名角色可用")
             return frame
 
     def _quick_office_entry(self, frame):
@@ -525,6 +574,64 @@ class UnknowableDomain:
                                      lambda f: f.page == "home", "进入不可知域失败", seconds=20)
         return frame
 
+    def _tomb_locked_error(self, frame, *, resume_only=False):
+        chapters = "、".join(ui.FRACTAL_STORY_LEVELS)
+        in_progress = frame.has("进行中", area=(300, 150, 1700, 950))
+        if resume_only:
+            reason = f"「{ui.TOMB_LEVEL}」与「庸众集」均尚未解锁" if self.mode == "庸众集" else f"暂离重进仅支持「{ui.TOMB_LEVEL}」"
+            return UnknowableTombLocked(
+                f"暂离后回到不可知域主界面，未检测到「{ui.TOMB_LEVEL}」（该关卡尚未解锁），"
+                f"{reason}，无法自动继续前置剧情关卡（{chapters}）的进度。"
+                f"请先在游戏内手动点击主界面「进行中」关卡的「继续进度」完成当前对局，"
+                f"并手动通关前置剧情关卡解锁「{ui.TOMB_LEVEL}」后再运行；"
+                f"若希望继续辅助当前剧情关卡，请手动继续进度进入区域后再使用「中途接管」（unknowabletemp），"
+                f"遇到剧情或暂离回主界面时需人工处理")
+        if self.mode == "庸众集":
+            return UnknowableTombLocked(
+                f"在不可知域主界面未检测到「{ui.TOMB_LEVEL}」（该关卡尚未解锁），「庸众集」也尚未解锁。"
+                f"请先在游戏内手动通关前置剧情关卡（{chapters}），解锁并完成「{ui.TOMB_LEVEL}」及后续「混沌涟漪」剧情，"
+                f"开启「庸众集」后再运行不可知域任务")
+        if in_progress:
+            return UnknowableTombLocked(
+                f"在不可知域主界面未检测到「{ui.TOMB_LEVEL}」（该关卡尚未解锁），前置剧情关卡（{chapters}）尚未适配，无法自动进入或继续。"
+                f"主界面存在「进行中」的剧情关卡进度，请先在游戏内手动点击该关卡继续并通关前置剧情关卡，"
+                f"解锁「{ui.TOMB_LEVEL}」后再运行；"
+                f"若希望辅助当前剧情关卡，请先手动进入关卡区域后再使用「中途接管」（unknowabletemp），"
+                f"遇到剧情或暂离回主界面时需人工处理")
+        return UnknowableTombLocked(
+            f"在不可知域主界面未检测到「{ui.TOMB_LEVEL}」（该关卡尚未解锁），前置剧情关卡（{chapters}）尚未适配，无法自动进入。"
+            f"请先在游戏内手动通关前置剧情关卡解锁「{ui.TOMB_LEVEL}」后再运行不可知域任务；"
+            f"若希望辅助剧情关卡，请先手动进入关卡区域后再使用「中途接管」（unknowabletemp），"
+            f"但遇到剧情或暂离回主界面时需人工处理")
+
+    def _ensure_tomb_unlocked(self, frame, *, resume_only=False, wait_for_tomb=True):
+        """确认主界面已出现「谁人的陵寝」；仅见前置剧情关卡时连续多帧复核后停止。"""
+        def unlocked(current):
+            if current.page != "home" or getattr(current, "home_mode", None) == "庸众集":
+                return True
+            if not hasattr(current, "has"):
+                return True
+            return (current.has(ui.TOMB_LEVEL, area=(300, 150, 1700, 950))
+                    or self.mode == "庸众集" and current.has("庸众集", area=(1550, 860, 1910, 1040), contains=True))
+
+        if unlocked(frame) or not wait_for_tomb and not getattr(frame, "tomb_missing_on_home", False):
+            return frame
+        with self._operation(15):
+            missing_streak = 0
+            while True:
+                if unlocked(frame):
+                    return frame
+                if getattr(frame, "tomb_missing_on_home", False):
+                    missing_streak += 1
+                    if missing_streak >= 3:
+                        raise self._tomb_locked_error(frame, resume_only=resume_only)
+                else:
+                    if not wait_for_tomb:
+                        return frame
+                    missing_streak = 0
+                self._sleep(.4)
+                frame = self._observe()
+
     def _enter(self, *, resume_only=False):
         if self.mode == "庸众集":
             from tasks.weekly.unknowable_collection import CollectionRun
@@ -532,12 +639,17 @@ class UnknowableDomain:
         frame = self._observe()
         if resume_only and frame.page in ("field", "battle", "scepter", "component", "curio", "event", "close", "domain_tutorial"):
             return frame
+        if frame.page in ("setup", "resume") and (getattr(frame, "story_chapter", None) or getattr(frame, "collection_level", None)):
+            self._key("esc")
+            frame = self._wait(lambda f: f.page == "home", 15)
         frame = self._open_home(frame)
         if frame.page == "home" and frame.home_mode == "庸众集":
             frame = self._text_action(frame, "分形档案", lambda f: f.page == "home" and f.home_mode == "分形档案",
                                       "未能切换到分形档案", area=(1550, 860, 1910, 1040), contains=True, seconds=20)
         if frame.page == "home":
-            frame = self._text_action(frame, "谁人的陵寝", lambda f: f.page in ("setup", "resume"),
+            frame = self._ensure_tomb_unlocked(frame, resume_only=resume_only, wait_for_tomb=True)
+        if frame.page == "home":
+            frame = self._text_action(frame, ui.TOMB_LEVEL, lambda f: f.page in ("setup", "resume"),
                                       "无法进入谁人的陵寝", area=(300, 150, 1700, 950))
         if frame.page == "resume":
             self.actual_difficulty = frame.difficulty
@@ -575,7 +687,11 @@ class UnknowableDomain:
                 lambda f: f.page == "setup" and f.collection_level == level and f.selected_tendency == desired,
                 "演算倾向未确认，已保留当前页面，未启动对局", seconds=15, attempts=2, receipt_seconds=6)
             self.tendency = desired
-            return frame
+            # 等演算倾向弹窗关闭动画散去后再读后续画面，避免残影影响角色槽识别。
+            self._sleep(.35)
+            return self._wait(
+                lambda f: f.page == "setup" and f.collection_level == level and f.selected_tendency == desired,
+                5)
 
     def _select(self, frame):
         with self._operation(35):
@@ -652,28 +768,89 @@ class UnknowableDomain:
 
     def _replace_scepter(self, frame):
         with self._operation(60):
+            done_pages = ("field", "close", "component", "scepter", "curio", "event", "domain_tutorial")
             choices = []
             for index, y in enumerate((532, 669, 807)):
                 self._click(frame, (230, y))
                 self._sleep(.2)
-                frame = self._wait(lambda f, index=index: f.page == "scepter_replace"
-                                   and ui.replacement_selected(f, index)
-                                   and bool(f.texts((1260, 450, 1690, 530))), 8)
-                name = frame.texts((1260, 450, 1690, 530))[0].text
+                frame = self._wait(
+                    lambda f, index=index: f.page == "scepter_replace"
+                    and (ui.replacement_selected(f, index) or ui.replacement_focused(f, index))
+                    and bool(f.texts((1260, 450, 1690, 530))),
+                    8)
+                if not ui.replacement_selected(frame, index):
+                    # 仅移动了详情金框而未出现替换绿框：再点并复核一次，区分二次选中与锁定槽位（如同名权杖）。
+                    self._sleep(.2)
+                    self._click(frame, (230, y))
+                    self._sleep(.3)
+                    frame = self._observe()
+                    if frame.page != "scepter_replace":
+                        return frame
+                    if not ui.replacement_selected(frame, index):
+                        continue
+                titles = frame.texts((1260, 450, 1690, 530))
+                if not titles:
+                    frame = self._wait(
+                        lambda f: f.page != "scepter_replace" or bool(f.texts((1260, 450, 1690, 530))), 4)
+                    if frame.page != "scepter_replace":
+                        return frame
+                    titles = frame.texts((1260, 450, 1690, 530))
+                name = titles[0].text
                 tendency, green = ui.green_tag_rank(frame, (1280, 790, 1690, 870), self.tendency)
                 choices.append(ui.Choice(index, (230, y), name, tendency=tendency, green=green))
-            # 旧权杖都已持有，图鉴相同；替换词条优先级最低的一件，并沿用三选中的平局规则。
-            choice = min(choices, key=lambda item: (item.rank, item.index != 1, item.index))
-            self._click(frame, choice.point)
-            self._sleep(.2)
-            frame = self._wait(lambda f: f.page == "scepter_replace" and ui.replacement_selected(f, choice.index)
-                               and f.light_button((980, 955, 1360, 1015)), 8)
+            if not choices:
+                locked = next((index for index in range(3) if ui.replacement_selected(frame, index)), None)
+                if locked is not None and frame.light_button((980, 955, 1360, 1015)):
+                    choice = ui.Choice(locked, (230, (532, 669, 807)[locked]), f"第{locked+1}号权杖")
+                else:
+                    label = frame.find("放弃", area=(560, 930, 930, 1030))
+                    if not label:
+                        raise UnknowableError("未找到可替换权杖槽位，且未找到放弃按钮")
+                    self._click(frame, label.point)
+                    frame = self._wait(lambda f: f.page in done_pages or f.page.startswith("bench_"), 18)
+                    log.info("无可替换权杖槽位，已放弃新权杖")
+                    return frame
+            else:
+                # 旧权杖都已持有，图鉴相同；替换词条优先级最低的一件，并沿用三选中的平局规则。
+                choice = min(choices, key=lambda item: (item.rank, item.index != 1, item.index))
+                if not (ui.replacement_selected(frame, choice.index) and frame.light_button((980, 955, 1360, 1015))):
+                    self._click(frame, choice.point)
+                    self._sleep(.2)
+                    frame = self._wait(lambda f: f.page == "scepter_replace" and ui.replacement_selected(f, choice.index)
+                                       and f.light_button((980, 955, 1360, 1015)), 8)
             label = frame.find("确认", area=(970, 930, 1370, 1030))
             if not label:
                 raise UnknowableError("未找到权杖替换确认按钮")
             self._click(frame, label.point)
-            frame = self._wait(lambda f: f.page in ("field", "close", "component", "scepter", "curio", "event"), 18)
+            frame = self._wait(lambda f: f.page in done_pages or f.page.startswith("bench_"), 18)
             log.info(f"已替换权杖：{choice.name}，原组件由游戏继承")
+            return frame
+
+    def _collapse_hud(self, frame):
+        """左上角信息栏展开时按 Alt 点击收起，避免遮挡场景识别。"""
+        with self._operation(15):
+            for _ in range(2):
+                point = getattr(frame, "hud_collapse_button", None)
+                if frame.page != "field" or not point:
+                    return frame
+                try:
+                    self._hold("alt")
+                    self._sleep(.4)
+                    self._click(frame, point)
+                    self._sleep(.2)
+                except UnknowableError as exc:
+                    log.warning(f"收起不可知域左上角信息栏输入未确认：{exc}")
+                finally:
+                    self._release("alt")
+                until = min(time.monotonic() + 2, self.operation_deadline)
+                while time.monotonic() < until:
+                    self._sleep(.25)
+                    frame = self._observe()
+                    if frame.page != "field" or not getattr(frame, "hud_collapse_button", None):
+                        log.info("已收起不可知域左上角信息栏")
+                        return frame
+            self._hud_collapse_failed_stage = self.stage.key if self.stage else None
+            log.warning("未能确认收起不可知域左上角信息栏，继续当前区域流程")
             return frame
 
     def _run_one(self):
@@ -698,8 +875,7 @@ class UnknowableDomain:
                     if self.workbench_enabled:
                         frame = self._use_workbench(frame)
                     else:
-                        self._key("esc")
-                        frame = self._observe()
+                        frame = self._escape_page(page, 8)
                 elif page == "close":
                     label = frame.find("点击空白处关闭", "点击领取今日补给", area=(700, 740, 1220, 1080))
                     frame = self._text_action(frame, label.text, lambda f: f.page != "close", "奖励弹窗未关闭")
@@ -708,11 +884,11 @@ class UnknowableDomain:
                 elif page in ("weekly_reward", "score_update"):
                     if self.settlement_ready:
                         return self._finish_home(frame)
-                    self._key("esc")
-                    frame = self._observe()
+                    frame = self._escape_page(page, 8)
                 elif page == "field":
                     if self.stage is None or self.stage.key != frame.stage.key:
                         self.stage = frame.stage
+                        self._hud_collapse_failed_stage = None
                         if self.event_battle_finished != self.stage.key:
                             self.event_battle_finished = None
                         if self.stage.plane == 4:
@@ -722,6 +898,13 @@ class UnknowableDomain:
                         if self.reward_finished:
                             self._record_victory()
                             self.reward_finished = False
+                    if (getattr(frame, "hud_collapse_button", None)
+                            and self._hud_collapse_failed_stage != self.stage.key):
+                        frame = self._collapse_hud(frame)
+                        if frame.page != "field":
+                            failures = 0
+                            unknown_since = time.monotonic()
+                            continue
                     if self.finished_stage == self.stage.key and (not self.stage.final or self.final_won):
                         if self.workbench_enabled and self.stage.key in ((1, 4), (2, 8)) and self.stage.key not in self.workbench_done:
                             frame = self._use_workbench(frame)
@@ -731,8 +914,7 @@ class UnknowableDomain:
                         if self.stage.final and self.fourth_plane and not self.fourth_won and not self.fourth_skipped:
                             frame = self._next_region(frame, preferred="purple")
                         elif self.stage.final or self.stage.plane == 4 and self.fourth_won:
-                            self._key("esc")
-                            frame = self._observe()
+                            frame = self._escape_page("field", 10, settle=.5)
                         else:
                             frame = self._next_region(frame)
                     elif self.stage.kind in ("遭遇", "事件", "奖励"):
@@ -773,6 +955,7 @@ class UnknowableDomain:
                     if self.stage is not None:
                         frame = self._enter(resume_only=True)
                         continue
+                    self._ensure_tomb_unlocked(frame, resume_only=False, wait_for_tomb=False)
                     raise UnknowableError("当前对局已结束，未确认通关")
                 else:
                     if time.monotonic() - unknown_since > 35:
@@ -782,7 +965,7 @@ class UnknowableDomain:
                     continue
                 failures = 0
                 unknown_since = time.monotonic()
-            except (UnknowableStoryRequired, UnknowableReviewRequired, UnknowableTimeout,
+            except (UnknowableStoryRequired, UnknowableTombLocked, UnknowableReviewRequired, UnknowableTimeout,
                     GameWindowLost, InputInterrupted):
                 raise
             except Exception as exc:
@@ -876,6 +1059,9 @@ class UnknowableDomain:
                 old_page = frame.page
                 frame = self._text_action(frame, text, lambda f: f.page != old_page, "结算弹窗未关闭")
 
+    def _blind_advance_stage(self):
+        return bool(self.stage and not self.stage.boss and self.stage.kind in ("战斗", "精英"))
+
     def _opening_attack(self):
         if self._opener_sent:
             return
@@ -884,6 +1070,15 @@ class UnknowableDomain:
             self._send(auto.press_mouse, wait_time=.08)
         finally:
             self._release()
+        if self._blind_advance_stage():
+            for _ in range(4):
+                self._sleep(.25)
+                try:
+                    self._hold("w")
+                    self._sleep(.5)
+                    self._send(auto.press_mouse, wait_time=.08)
+                finally:
+                    self._release()
 
     def _fight(self, frame):
         old = self.stage.key
@@ -938,11 +1133,22 @@ class UnknowableDomain:
                 self._approach_kind = None
                 self._release()
             if frame.page == "field":
-                for _ in range(15):
+                if self._opener_sent:
+                    self._sleep(.25)
+                blind_w = self._blind_advance_stage()
+                followups_left = 11 if (self._opener_sent and blind_w) else 15
+                while followups_left > 0:
                     frame = self._observe()
                     if frame.page != "field":
                         break
-                    self._send(auto.press_mouse, wait_time=.08)
+                    if frame.stage.key != self.stage.key:
+                        return frame, False
+                    if not self._opener_sent and frame.target_locked:
+                        self._opening_attack()
+                        followups_left = min(followups_left - 1, 11) if blind_w else followups_left - 1
+                    else:
+                        self._send(auto.press_mouse, wait_time=.08)
+                        followups_left -= 1
                     self._sleep(.25)
             try:
                 frame = self._wait(lambda f: f.page in ("battle", "component", "curio", "scepter", "close", "defeat"), 25)
@@ -996,6 +1202,50 @@ class UnknowableDomain:
             self._send(ctypes.windll.user32.mouse_event, 0x0001, dx, 0, 0, 0)
         self._sleep(.12)
 
+    def _switch_to_slot2_for_rotation(self, frame, *, settle=.4, state=None):
+        """1 号位为星神★阿哈时，转圈前先切到 2 号位，避免待机动作遮挡视野。"""
+        if not ui.first_slot_is_aha(frame):
+            return False
+        log.info("检测到 1 号位为星神★阿哈，转圈前先尝试切换至 2 号位避免待机动作遮挡视野")
+        self._key("2")
+        if state is not None:
+            state["switched"] = True
+            state["frame"] = frame
+        if settle > 0:
+            self._sleep(settle)
+        return True
+
+    def _restore_slot1_after_rotation(self, frame=None, *, exc=None):
+        """转圈结束且确认仍在区域内大世界画面时切回 1 号位；致命中断不补发键，也不掩盖原异常。"""
+        if isinstance(exc, (UnknowableUnavailable, GameWindowLost, InputInterrupted)) or (
+                exc is not None and not isinstance(exc, Exception)):
+            return False
+        current = frame if frame is not None else self.frame
+        if current is None:
+            return False
+        try:
+            self._release()
+            with self._operation(8):
+                self._check()
+                if not getattr(current, "ocr_read", True):
+                    if getattr(current, "battle", False):
+                        return False
+                    current = self._read_portal_frame(current)
+                if current.page != "field":
+                    return False
+                self._key("1")
+                self._sleep(.3)
+            log.info("转圈结束，已切回 1 号位")
+            return True
+        except (UnknowableUnavailable, GameWindowLost, InputInterrupted):
+            if exc is None:
+                raise
+            return False
+        except Exception as restore_exc:
+            if exc is None:
+                log.warning(f"转圈结束后切回 1 号位未完成，继续后续流程：{restore_exc}")
+            return False
+
     def _prompt(self, frame):
         key = cfg.get_game_hotkey("hotkey_interact", "f")
         path = f"./assets/images/share/base/key_prompts/{key}.png"
@@ -1035,6 +1285,68 @@ class UnknowableDomain:
                 error = exc
                 self._sleep(.1)
         raise UnknowableError(f"连续无法读取交互键提示，已停止前进：{error}")
+
+    def _capture_portal_frame(self):
+        """转向后只取新画面用于纯视觉入口与交互键检测，不调用全图 OCR。"""
+        error = None
+        for _ in range(3):
+            self._check()
+            remaining = min(value for value in (3, (self.deadline or float('inf'))-time.monotonic(),
+                                                (self.operation_deadline or float('inf'))-time.monotonic()))
+            try:
+                with screenshot_retry_timeout(max(0, remaining)):
+                    if auto.take_screenshot() is False:
+                        raise UnknowableError("转向后截图未返回新画面")
+                self._check()
+                frame = ui.Frame(auto.screenshot.copy(), ocr_read=False)
+                self._check()
+                self.frame = frame
+                return frame
+            except (GameWindowLost, InputInterrupted):
+                raise
+            except UnknowableUnavailable:
+                self._release()
+                raise
+            except Exception as exc:
+                self._release()
+                error = exc
+                self._sleep(.1)
+        raise UnknowableError(f"连续无法取得转向后画面：{error}")
+
+    def _read_portal_frame(self, frame):
+        """仅在需要核对页面、交互面板或悬浮文字时，对当前截图补跑一次完整 OCR。"""
+        if getattr(frame, "ocr_read", True):
+            return frame
+        self._check()
+        try:
+            full = ui.Frame.read(frame.image)
+            self._check()
+            self.frame = full
+            if full.page == "story_required":
+                raise UnknowableStoryRequired(
+                    "检测到「混沌涟漪」剧情关卡，该剧情尚未适配，任务已停止。"
+                    "请自行完成剧情关卡及后续对话，再重新运行不可知域任务。"
+                    "请勿在剧情关卡中强行使用「中途接管」（unknowabletemp），可能出现未预期的问题")
+            return full
+        except (GameWindowLost, InputInterrupted):
+            raise
+        except UnknowableUnavailable:
+            self._release()
+            raise
+        except Exception:
+            self._release()
+            self._sleep(.25)
+            return self._observe()
+
+    @staticmethod
+    def _portal_targets(frame, *, colors=None, stop_on_match=False):
+        if ui.portal_targets is ui._BASE_PORTAL_TARGETS:
+            return ui.portal_targets(frame, colors=colors, stop_on_match=stop_on_match)
+        result = ui.portal_targets(frame)
+        if colors is not None:
+            allowed = set(colors)
+            result = tuple(item for item in result if item.color in allowed)
+        return result
 
     def _walk_portal(self, frame, old, color, budget):
         """视角确定后每步只检测 F；满十步或出现 F 才结束靠近并完整复核。"""
@@ -1128,104 +1440,234 @@ class UnknowableDomain:
                     self._check()
                     if frame.page != "field" or frame.stage.key != old:
                         return frame
+                    # 暂离重进后回到出生点通常离出口较远，先沿初始朝向前进 2 秒再开始后续流程。
+                    self._key("w", 2)
+                    frame = self._wait(lambda f: f.page != "unknown", 6)
+                    if frame.page != "field" or frame.stage.key != old:
+                        return frame
 
     def _navigate_portal(self, frame, *, preferred, budget):
         old = self.stage.key
+        # 首轮扫描跳过每步全图 OCR，仅靠纯视觉快速筛门；若触发暂离重进，二轮恢复全量 OCR 兜底悬浮文字。
+        fast_scan = not budget.get("reentered")
+        rotation_state = {"switched": False, "frame": None}
+        result = None
+        caught = None
         with self._operation(140):
-            panel = frame.find(*ui.PORTAL_LABELS, area=(1130, 550, 1650, 720))
-            if panel and ui.portal_color(panel.text) == preferred and self._prompt(frame):
-                return self._interact_portal(frame, old, budget)
-            # 一圈扫描优先找红色；只有扫描完仍没有红色才使用蓝色。
-            fallback = None
-            fallback_offset = 0
-            for scan in range(36):
-                targets = ui.portal_targets(frame)
-                red = next((target for target in targets if target.color == preferred), None)
-                if red:
-                    break
-                green = next((target for target in targets if target.color == "green"), None)
-                blue = next((target for target in targets if target.color == "blue"), None)
-                if green:
-                    fallback = scan, "green"
-                    fallback_offset = green.point[0]-960
-                    if old == (3, 4):
-                        break
-                elif blue and (fallback is None or fallback[1] != "green"):
-                    fallback = scan, "blue"
-                    fallback_offset = blue.point[0]-960
-                self._rotate(570)
-                frame = self._observe()
-                if frame.page != "field":
-                    return frame
+            try:
+                result = self._navigate_portal_loop(
+                    frame, old=old, preferred=preferred, budget=budget,
+                    fast_scan=fast_scan, rotation_state=rotation_state)
+                return result
+            except BaseException as exc:
+                caught = exc
+                raise
+            finally:
+                if rotation_state["switched"]:
+                    restore_frame = result if result is not None else (self.frame or rotation_state["frame"])
+                    self._restore_slot1_after_rotation(restore_frame, exc=caught)
+
+    def _navigate_portal_loop(self, frame, *, old, preferred, budget, fast_scan, rotation_state):
+        panel = frame.find(*ui.PORTAL_LABELS, area=(1130, 550, 1650, 720))
+        if panel and ui.portal_color(panel.text) == preferred and self._prompt(frame):
+            return self._interact_portal(frame, old, budget)
+        # 一圈扫描优先找红色；只有扫描完仍没有红色才使用蓝色。
+        fallback = None
+        fallback_offset = 0
+        cached_targets = None
+        waited_before_rotate = False
+        scan = 0
+        while scan < 36:
+            if scan > 0 or waited_before_rotate:
+                if not getattr(frame, "ocr_read", True):
+                    if frame.battle:
+                        frame = self._read_portal_frame(frame)
+                        if frame.page != "field" or frame.stage.key != old:
+                            return frame
+                    elif self._prompt(frame):
+                        frame = self._read_portal_frame(frame)
+                if getattr(frame, "ocr_read", True):
+                    if frame.page != "field" or frame.stage.key != old:
+                        return frame
+                    if self._prompt(frame):
+                        panel = frame.find(*ui.PORTAL_LABELS, area=(1130, 550, 1650, 720))
+                        if panel:
+                            panel_color = ui.portal_color(panel.text)
+                            if panel_color == preferred:
+                                return self._interact_portal(frame, old, budget)
+                            if panel_color == "green":
+                                fallback = scan, "green"
+                                fallback_offset = 0
+                                if old == (3, 4):
+                                    red = None
+                                    break
+                            elif panel_color == "blue" and (fallback is None or fallback[1] != "green"):
+                                fallback = scan, "blue"
+                                fallback_offset = 0
+            if preferred == "purple":
+                scan_colors = ("purple",)
+            elif fallback is not None and fallback[1] == "green":
+                scan_colors = (preferred, "green")
             else:
-                red = None
-                if fallback is None or preferred == "purple":
-                    raise UnknowableError("未找到下一区域交互点")
-                # 回看备用入口时逐步取新画面，见到目标即停，不能按次数连续转过头。
-                for _ in range(36-fallback[0]):
-                    self._rotate(-570)
-                    frame = self._observe()
+                scan_colors = (preferred, "green", "blue")
+            targets = self._portal_targets(frame, colors=scan_colors, stop_on_match=True)
+            red = next((target for target in targets if target.color == preferred), None)
+            if red:
+                cached_targets = [target for target in targets if target.color == preferred]
+                break
+            green = next((target for target in targets if target.color == "green"), None)
+            blue = next((target for target in targets if target.color == "blue"), None)
+            if green:
+                fallback = scan, "green"
+                fallback_offset = green.point[0]-960
+                if old == (3, 4):
+                    cached_targets = [target for target in targets if target.color == "green"]
+                    break
+            elif blue and (fallback is None or fallback[1] != "green"):
+                fallback = scan, "blue"
+                fallback_offset = blue.point[0]-960
+            if not waited_before_rotate:
+                # 战斗或事件刚结束时出口可能尚未加载完成，首次旋转前先等待 2 秒并复查当前视野。
+                waited_before_rotate = True
+                if not rotation_state["switched"]:
+                    self._switch_to_slot2_for_rotation(frame, settle=0, state=rotation_state)
+                self._sleep(2)
+                frame = self._capture_portal_frame() if fast_scan else self._observe()
+                if getattr(frame, "ocr_read", True) and (frame.page != "field" or frame.stage.key != old):
+                    return frame
+                continue
+            self._rotate(-570)
+            scan += 1
+            frame = self._capture_portal_frame() if fast_scan else self._observe()
+            if getattr(frame, "ocr_read", True) and (frame.page != "field" or frame.stage.key != old):
+                return frame
+        else:
+            red = None
+            if fallback is None or preferred == "purple":
+                if not getattr(frame, "ocr_read", True):
+                    frame = self._read_portal_frame(frame)
+                    if frame.page != "field" or frame.stage.key != old:
+                        return frame
+                raise UnknowableError("未找到下一区域交互点")
+            # 回看备用入口时逐步取新画面，见到目标即停，不能按次数连续转过头。
+            fb_color = fallback[1]
+            for _ in range(36-fallback[0]):
+                self._rotate(570)
+                frame = self._capture_portal_frame() if fast_scan else self._observe()
+                if getattr(frame, "ocr_read", True):
+                    if frame.page != "field" or frame.stage.key != old:
+                        return frame
+                elif frame.battle:
+                    frame = self._read_portal_frame(frame)
+                    if frame.page != "field" or frame.stage.key != old:
+                        return frame
+                fb_targets = [target for target in self._portal_targets(frame, colors=(fb_color,))
+                              if target.color == fb_color]
+                if fb_targets:
+                    cached_targets = fb_targets
+                    break
+                if self._prompt(frame):
+                    frame = self._read_portal_frame(frame)
                     if frame.page != "field" or frame.stage.key != old:
                         return frame
                     panel = frame.find(*ui.PORTAL_LABELS, area=(1130, 550, 1650, 720))
-                    if (any(target.color == fallback[1] for target in ui.portal_targets(frame))
-                            or panel and ui.portal_color(panel.text) == fallback[1] and self._prompt(frame)):
+                    if panel and ui.portal_color(panel.text) == fb_color:
                         break
-            color = preferred if red else fallback[1]
-            last_offset = red.point[0]-960 if red else fallback_offset
-            lost = 0
-            lost_probe_done = False
+        color = preferred if red else fallback[1]
+        last_offset = red.point[0]-960 if red else fallback_offset
+        lost = 0
+        lost_probe_done = False
+        turning_since = None
+        best_offset = None
+        last_target = red
+        expected_point = red.point if red else None
+        tracking_reads = 0
+
+        def turn(offset):
+            nonlocal expected_point
+            self._rotate(offset)
+            if expected_point is not None:
+                expected_point = (expected_point[0]-self._rotation_delta(offset), expected_point[1])
+
+        def bypass(reason):
+            nonlocal turning_since, best_offset, lost, lost_probe_done, last_offset, last_target, expected_point, tracking_reads
+            used = budget.get("bypasses", 0)
+            if used >= 2:
+                raise UnknowableError("已尝试两次侧移绕行，仍无法对准出口")
+            budget["bypasses"] = used+1
+            self._release()
+            log.info(f"{reason}，尝试 A 0.5 秒、W 0.5 秒绕行（{used+1}/2）")
+            self._key("a", .5)
+            self._key("w", .5)
             turning_since = None
             best_offset = None
-            last_target = red
-            expected_point = red.point if red else None
+            lost = 0
+            lost_probe_done = False
+            last_offset = None  # 侧移后目标位置改变，重新定位前不能沿旧视角盲目前进。
+            last_target = expected_point = None
             tracking_reads = 0
+            current = self._observe()
+            return self._wait(lambda f: f.page != "unknown", 6, frame=current)
 
-            def turn(offset):
-                nonlocal expected_point
-                self._rotate(offset)
-                if expected_point is not None:
-                    expected_point = (expected_point[0]-self._rotation_delta(offset), expected_point[1])
-
-            def bypass(reason):
-                nonlocal turning_since, best_offset, lost, lost_probe_done, last_offset, last_target, expected_point, tracking_reads
-                used = budget.get("bypasses", 0)
-                if used >= 2:
-                    raise UnknowableError("已尝试两次侧移绕行，仍无法对准出口")
-                budget["bypasses"] = used+1
-                self._release()
-                log.info(f"{reason}，尝试 A 0.5 秒、W 0.5 秒绕行（{used+1}/2）")
-                self._key("a", .5)
-                self._key("w", .5)
-                turning_since = None
-                best_offset = None
-                lost = 0
-                lost_probe_done = False
-                last_offset = None  # 侧移后目标位置改变，重新定位前不能沿旧视角盲目前进。
-                last_target = expected_point = None
-                tracking_reads = 0
-                current = self._observe()
-                return self._wait(lambda f: f.page != "unknown", 6, frame=current)
-
-            while True:
+        while True:
+            if getattr(frame, "ocr_read", True):
                 if frame.page != "field" or frame.stage.key != old:
                     self.reward_finished = False
                     return frame
-                # 到达交互范围后图案可能超出画面。先核对交互面板，立即松开 W。
+            elif frame.battle:
+                frame = self._read_portal_frame(frame)
+                if frame.page != "field" or frame.stage.key != old:
+                    self.reward_finished = False
+                    return frame
+            # 到达交互范围后图案可能超出画面。先核对交互面板，立即松开 W。
+            if self._prompt(frame):
+                frame = self._read_portal_frame(frame)
+                if frame.page != "field" or frame.stage.key != old:
+                    self.reward_finished = False
+                    return frame
                 label = frame.find(*ui.PORTAL_LABELS,
                                    area=(1130, 550, 1650, 720))
-                if self._prompt(frame) and label:
-                    selected_color = ui.portal_color(label.text)
-                    if selected_color == color:
+                if label and ui.portal_color(label.text) == color:
+                    return self._interact_portal(frame, old, budget)
+            if cached_targets is not None:
+                targets, cached_targets = cached_targets, None
+            else:
+                targets = [target for target in self._portal_targets(frame, colors=(color,)) if target.color == color]
+            if targets:
+                tracking_reads = 0
+            elif tracking_reads < 8 and (tracked := ui.track_portal(frame, last_target, expected_point)):
+                if not tracking_reads:
+                    log.info("出口图案暂被遮挡，沿已确认入口的位置继续对准")
+                tracking_reads += 1
+                targets = [tracked]
+            if not targets and not getattr(frame, "ocr_read", True):
+                # 图案与红块跟踪均未命中时，对同一张截图补跑 OCR，核对悬浮文字、调试台遮挡与当前页面。
+                frame = self._read_portal_frame(frame)
+                if frame.page != "field" or frame.stage.key != old:
+                    self.reward_finished = False
+                    return frame
+                if self._prompt(frame):
+                    label = frame.find(*ui.PORTAL_LABELS, area=(1130, 550, 1650, 720))
+                    if label and ui.portal_color(label.text) == color:
                         return self._interact_portal(frame, old, budget)
-                targets = [target for target in ui.portal_targets(frame) if target.color == color]
+                if ui.portal_targets is ui._BASE_PORTAL_TARGETS:
+                    targets = list(ui.portal_text_targets(frame, colors=(color,)))
+                else:
+                    targets = [target for target in self._portal_targets(frame, colors=(color,)) if target.color == color]
                 if targets:
                     tracking_reads = 0
-                elif tracking_reads < 8 and (tracked := ui.track_portal(frame, last_target, expected_point)):
-                    if not tracking_reads:
-                        log.info("出口图案暂被遮挡，沿已确认入口的位置继续对准")
-                    tracking_reads += 1
-                    targets = [tracked]
+            need_full_check = not targets or any(abs(item.point[0]-960) <= 65 for item in targets)
+            if need_full_check and not getattr(frame, "ocr_read", True):
+                # 对准完毕、准备前进或检查挡路前，先用当前截图补跑完整 OCR 确认状态。
+                frame = self._read_portal_frame(frame)
+                if frame.page != "field" or frame.stage.key != old:
+                    self.reward_finished = False
+                    return frame
+                if self._prompt(frame):
+                    label = frame.find(*ui.PORTAL_LABELS, area=(1130, 550, 1650, 720))
+                    if label and ui.portal_color(label.text) == color:
+                        return self._interact_portal(frame, old, budget)
+            if need_full_check:
                 # 转向一次就可能从画面边缘来到中央，挡路判定使用当前名称位置，不沿用旧偏移。
                 world_table = next((item for item in frame.texts((100, 90, 1920, 850))
                                     if "调试台" in item.text and not (
@@ -1234,71 +1676,67 @@ class UnknowableDomain:
                                       and 160 <= world_table.point[1] < 650)
                 obscures_exit = bool(world_table and 860 <= world_table.point[0] < 1060
                                      and 160 <= world_table.point[1] < 650)
-                aligned = not targets or any(abs(item.point[0]-960) <= 65 for item in targets)
-                blocked_prompt = (aligned and frame.has("调试台", contains=True, area=(1130, 550, 1650, 720))
+                blocked_prompt = (frame.has("调试台", contains=True, area=(1130, 550, 1650, 720))
                                   and (world_table is None or table_in_route))
                 if (self.stage.key == (3, 5) or self.stage.key in self.workbench_done) and (
                         blocked_prompt or not targets and obscures_exit):
                     frame = bypass("出口路线被造物调试台挡住")
                     continue
-                if not targets:
-                    self._release()
-                    lost += 1
-                    if lost > (18 if last_offset is None else 6):
-                        if turning_since is not None and time.monotonic()-turning_since >= 10:
-                            frame = bypass("转向后持续未能重新确认出口")
-                            continue
-                        raise UnknowableError("传送点离开视野，无法继续靠近")
-                    if lost <= 2:
-                        self._sleep(.15)
-                    elif last_offset is None:
-                        # A 侧移后入口向右偏移，先转向找回图案或 F 提示，不重复旧的前进探测。
-                        turn(160)
-                    elif abs(last_offset) <= 65 and not lost_probe_done:
-                        # 靠近后图案可能超出视野，再探一组；仍未恢复则停止盲目前进。
-                        lost_probe_done = True
-                        frame = self._walk_portal(frame, old, color, budget)
+            if not targets:
+                self._release()
+                lost += 1
+                if lost > (18 if last_offset is None else 6):
+                    if turning_since is not None and time.monotonic()-turning_since >= 10:
+                        frame = bypass("转向后持续未能重新确认出口")
                         continue
-                    elif abs(last_offset) > 65:
-                        turn(160 if last_offset > 0 else -160)
-                    else:
-                        self._sleep(.15)
-                    frame = self._observe()
-                    continue
-                lost = 0
-                lost_probe_done = False
-                target = min(targets, key=lambda item: abs(item.point[0]-960))
-                last_target = target
-                expected_point = target.point
-                offset = target.point[0]-960
-                last_offset = offset
-                if abs(offset) > 65:
-                    self._release()
-                    if (turning_since is None or best_offset is None
-                            or abs(offset) <= best_offset-max(8, best_offset*.12)):
-                        turning_since = time.monotonic()
-                        best_offset = abs(offset)
-                    elif time.monotonic()-turning_since >= 10:
-                        frame = bypass("连续调整视角 10 秒仍无对准进展")
-                        continue
-                    turn(offset)
-                elif self._prompt(frame):
-                    turning_since = None
-                    best_offset = None
-                    self._release()
-                    label = frame.find(*ui.PORTAL_LABELS,
-                                       area=(1130, 550, 1650, 720))
-                    if label and ui.portal_color(label.text) == color:
-                        return self._interact_portal(frame, old, budget)
+                    raise UnknowableError("传送点离开视野，无法继续靠近")
+                if lost <= 2:
+                    self._sleep(.15)
+                elif last_offset is None:
+                    # A 侧移后入口向右偏移，先转向找回图案或 F 提示，不重复旧的前进探测。
+                    turn(160)
+                elif abs(last_offset) <= 65 and not lost_probe_done:
+                    # 靠近后图案可能超出视野，再探一组；仍未恢复则停止盲目前进。
+                    lost_probe_done = True
                     frame = self._walk_portal(frame, old, color, budget)
                     continue
+                elif abs(last_offset) > 65:
+                    turn(160 if last_offset > 0 else -160)
                 else:
-                    turning_since = None
-                    best_offset = None
-                    frame = self._walk_portal(frame, old, color, budget)
+                    self._sleep(.15)
+                frame = self._capture_portal_frame() if last_offset is None or abs(last_offset) > 65 else self._observe()
+                continue
+            lost = 0
+            lost_probe_done = False
+            target = min(targets, key=lambda item: abs(item.point[0]-960))
+            last_target = target
+            expected_point = target.point
+            offset = target.point[0]-960
+            last_offset = offset
+            if abs(offset) > 65:
+                self._release()
+                if (turning_since is None or best_offset is None
+                        or abs(offset) <= best_offset-max(8, best_offset*.12)):
+                    turning_since = time.monotonic()
+                    best_offset = abs(offset)
+                elif time.monotonic()-turning_since >= 10:
+                    frame = bypass("连续调整视角 10 秒仍无对准进展")
                     continue
-                self._sleep(.12)
-                frame = self._observe()
+                turn(offset)
+                frame = self._capture_portal_frame()
+            elif self._prompt(frame):
+                turning_since = None
+                best_offset = None
+                self._release()
+                label = frame.find(*ui.PORTAL_LABELS,
+                                   area=(1130, 550, 1650, 720))
+                if label and ui.portal_color(label.text) == color:
+                    return self._interact_portal(frame, old, budget)
+                frame = self._walk_portal(frame, old, color, budget)
+            else:
+                turning_since = None
+                best_offset = None
+                frame = self._walk_portal(frame, old, color, budget)
 
     def _detect_event(self, *, all_targets=False):
         self._check()
@@ -1337,7 +1775,7 @@ class UnknowableDomain:
 
     def _wait_after_leave(self):
         """暂离可能触发剧情，复用自动对话后再继续原对局。"""
-        from tasks.tool.autoplot._detector import SceneDetector
+        from utils.autoplot_detector import SceneDetector
 
         def detect(function, *args, **kwargs):
             self._check()
@@ -1619,6 +2057,8 @@ class UnknowableDomain:
 
         key = self.stage.key if self.stage else None
         bench = None
+        result = None
+        caught = None
         try:
             with self._operation(450):
                 if frame.page == "bench_preview":
@@ -1630,7 +2070,8 @@ class UnknowableDomain:
                 if frame.page == "field":
                     if key:
                         self.workbench_done.add(key)
-                    return frame
+                    result = frame
+                    return result
                 if not frame.page.startswith("bench_"):
                     raise UnknowableError("未确认造物调试台界面")
                 budget = number(frame, (1660, 25, 1810, 95))
@@ -1643,17 +2084,30 @@ class UnknowableDomain:
                 if key == (4, 1) and frame.page == "field":
                     # 第四位面只有一场战斗；调试台改变了方向，重进后从已验证的出生方向开战。
                     frame = self._reenter_area(frame, reason="第四位面调试完成，暂离并继续进度以恢复面向首领的方向")
-                return frame
-        except (UnknowableUnavailable, GameWindowLost, InputInterrupted):
+                result = frame
+                return result
+        except (UnknowableUnavailable, GameWindowLost, InputInterrupted) as exc:
+            caught = exc
             raise
         except Exception as exc:
             log.warning(f"本次调试台流程暂未完成，尝试按 Esc 退出，保留已确认的操作并继续挑战：{exc}")
-            return self._recover_workbench(key)
+            try:
+                result = self._recover_workbench(key)
+                return result
+            except BaseException as recover_exc:
+                caught = recover_exc
+                raise
+        except BaseException as exc:
+            caught = exc
+            raise
         finally:
             if bench:
                 for name in self.workbench_counts:
                     self.workbench_counts[name] += getattr(bench, name)
                 publish_progress(unknowable_workbench=dict(self.workbench_counts))
+            if self._workbench_switched_slot:
+                self._workbench_switched_slot = False
+                self._restore_slot1_after_rotation(result, exc=caught)
 
     def _recover_workbench(self, key):
         self._release()
@@ -1742,69 +2196,93 @@ class UnknowableDomain:
             raise UnknowableError("不可知域教程超过允许页数，已保留当前画面")
 
     def _open_workbench(self, frame):
+        self._workbench_switched_slot = False
+        rotation_state = {"switched": False, "frame": None}
+        result = None
+        caught = None
         with self._operation(75):
-            old = self.stage.key
-            def observe():
-                # 转向、短步后区域标题可能短暂漏读；停步等新画面，沿用当前操作预算。
-                return self._wait(lambda f: f.page != "unknown", 6)
+            try:
+                result = self._open_workbench_loop(frame, rotation_state=rotation_state)
+                return result
+            except BaseException as exc:
+                caught = exc
+                raise
+            finally:
+                if rotation_state["switched"]:
+                    if caught is None and result is not None and result.page.startswith("bench_"):
+                        self._workbench_switched_slot = True
+                    else:
+                        restore_frame = result if result is not None else (self.frame or rotation_state["frame"])
+                        restored = self._restore_slot1_after_rotation(restore_frame, exc=caught)
+                        if (not restored and isinstance(caught, Exception)
+                                and not isinstance(caught, (UnknowableUnavailable, GameWindowLost, InputInterrupted))):
+                            self._workbench_switched_slot = True
 
-            def abandon(reason):
-                self._release()
-                log.info(f"{reason}，放弃本次造物调试台，继续挑战")
+    def _open_workbench_loop(self, frame, *, rotation_state):
+        old = self.stage.key
+        def observe():
+            # 转向、短步后区域标题可能短暂漏读；停步等新画面，沿用当前操作预算。
+            return self._wait(lambda f: f.page != "unknown", 6)
+
+        def abandon(reason):
+            self._release()
+            log.info(f"{reason}，放弃本次造物调试台，继续挑战")
+            return frame
+
+        if self.stage.kind == "休整" and not frame.has("调试台", contains=True):
+            # 休整区出生点看不到调试台文字，先沿初始朝向接近，再按文字短步交互。
+            self._key("w", 2)
+            frame = observe()
+            if frame.page != "field" or frame.stage.key != old:
                 return frame
-
-            if self.stage.kind == "休整" and not frame.has("调试台", contains=True):
-                # 休整区出生点看不到调试台文字，先沿初始朝向接近，再按文字短步交互。
-                self._key("w", 2)
-                frame = observe()
-                if frame.page != "field" or frame.stage.key != old:
-                    return frame
+        for scan in range(36):
+            panel = frame.find("调试台", area=(1130, 550, 1650, 720), contains=True)
+            if panel:
+                self._key(cfg.get_game_hotkey("hotkey_interact", "f"))
+                return self._wait(lambda f: f.page.startswith("bench_"), 15)
+            label = next((label for label in frame.texts((100, 90, 1620, 850))
+                          if "调试台" in label.text and not (1020 <= label.point[0] < 1620 and 550 <= label.point[1] < 720)), None)
+            if label:
+                break
+            if scan == 0:
+                self._switch_to_slot2_for_rotation(frame, settle=.4, state=rotation_state)
+            self._rotate(570)
+            frame = observe()
+            if frame.page != "field" or frame.stage.key != old:
+                return frame
+        else:
+            # 后续休整区按初始朝向直行，搜索失败也必须恢复搜索前的视角。
             for _ in range(36):
-                panel = frame.find("调试台", area=(1130, 550, 1650, 720), contains=True)
-                if panel:
-                    self._key(cfg.get_game_hotkey("hotkey_interact", "f"))
-                    return self._wait(lambda f: f.page.startswith("bench_"), 15)
-                label = next((label for label in frame.texts((100, 90, 1620, 850))
-                              if "调试台" in label.text and not (1020 <= label.point[0] < 1620 and 550 <= label.point[1] < 720)), None)
-                if label:
-                    break
-                self._rotate(570)
+                self._rotate(-570)
+            frame = observe()
+            return abandon("当前视野未找到造物调试台")
+        misses = forward_steps = 0
+        for _ in range(50):
+            if frame.page != "field" or frame.stage.key != old:
+                return frame
+            if frame.has("调试台", area=(1130, 550, 1650, 720), contains=True):
+                self._key(cfg.get_game_hotkey("hotkey_interact", "f"))
+                return self._wait(lambda f: f.page.startswith("bench_"), 15)
+            label = next((label for label in frame.texts((100, 90, 1620, 850))
+                          if "调试台" in label.text and not (1020 <= label.point[0] < 1620 and 550 <= label.point[1] < 720)), None)
+            if label is None:
+                misses += 1
+                if misses >= 3:
+                    return abandon("靠近时连续丢失调试台文字")
+                self._sleep(.2)
                 frame = observe()
-                if frame.page != "field" or frame.stage.key != old:
-                    return frame
+                continue
+            misses = 0
+            if forward_steps >= 20:
+                return abandon("短步前进后仍无法靠近调试台，可能被障碍物挡住")
+            offset = label.point[0]-960
+            if abs(offset) > 65:
+                self._rotate(offset)
             else:
-                # 后续休整区按初始朝向直行，搜索失败也必须恢复搜索前的视角。
-                for _ in range(36):
-                    self._rotate(-570)
-                frame = observe()
-                return abandon("当前视野未找到造物调试台")
-            misses = forward_steps = 0
-            for _ in range(50):
-                if frame.page != "field" or frame.stage.key != old:
-                    return frame
-                if frame.has("调试台", area=(1130, 550, 1650, 720), contains=True):
-                    self._key(cfg.get_game_hotkey("hotkey_interact", "f"))
-                    return self._wait(lambda f: f.page.startswith("bench_"), 15)
-                label = next((label for label in frame.texts((100, 90, 1620, 850))
-                              if "调试台" in label.text and not (1020 <= label.point[0] < 1620 and 550 <= label.point[1] < 720)), None)
-                if label is None:
-                    misses += 1
-                    if misses >= 3:
-                        return abandon("靠近时连续丢失调试台文字")
-                    self._sleep(.2)
-                    frame = observe()
-                    continue
-                misses = 0
-                if forward_steps >= 8:
-                    return abandon("短步前进后仍无法靠近调试台，可能被障碍物挡住")
-                offset = label.point[0]-960
-                if abs(offset) > 65:
-                    self._rotate(offset)
-                else:
-                    self._key("w", .15)
-                    forward_steps += 1
-                frame = observe()
-            return abandon("靠近调试台达到本次尝试上限")
+                self._key("w", .15)
+                forward_steps += 1
+            frame = observe()
+        return abandon("靠近调试台达到本次尝试上限")
 
     def _exit_menu(self, frame, *, finish):
         if not finish:
@@ -1844,8 +2322,16 @@ class UnknowableDomain:
                     label = frame.find("返回主界面", area=(450, 880, 1500, 1050))
                 elif frame.page in ("close", "unlock"):
                     label = frame.find("点击空白处关闭", "点击领取今日补给", "确认")
-                elif frame.page in ("exit", "defeat") or frame.has("是否结束", "是否退出", "是否撤退", "确认撤退", "撤退后", contains=True):
-                    label = frame.find("结束并结算", "结束探索", "确认结算", "确认", "确定", contains=True)
+                elif frame.page == "path_switch":
+                    label = frame.find("取消", "取消启用", area=(500, 660, 960, 880))
+                elif frame.page == "scepter_replace":
+                    label = frame.find("放弃", area=(560, 930, 930, 1030))
+                elif frame.page == "fourth_entry":
+                    label = frame.find("取消", area=(580, 690, 980, 810))
+                elif frame.page in ("exit", "defeat") or frame.has("是否结束", "是否退出", "是否撤退", "确认撤退", "撤退后", "是否放弃", "确认放弃", contains=True):
+                    # 弹窗正文也有“您确认结束进程吗”，只在按钮区域精确匹配。
+                    label = (frame.find("确认", "确定", area=(600, 600, 1600, 1050))
+                             or frame.find("结束并结算", "结束探索", "确认结算", area=(100, 600, 1840, 1050)))
                 else:
                     label = None
                 if label:

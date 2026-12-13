@@ -106,9 +106,7 @@ def test_task_entry_uses_selected_module_for_start_resume_weekly_and_loop(monkey
     monkeypatch.setattr(entry.cfg, "get_value", lambda name, *args: key if name == "currencywars_strategy" else get_value(name, *args))
     calls = []
     monkeypatch.setattr(selected.RUNNER, "start", lambda self, **kwargs: calls.append((self, kwargs)) or True)
-    monkeypatch.setattr(selected.RUNNER, "game_screen_ready", staticmethod(lambda: True))
     task = entry.CurrencyWars()
-    assert task.game_screen_ready()
     for options in ({}, {"resume": True}, {"weekly": True}, {"loop": True}, {"loop": True}):
         assert task.start(**options)
         runner, received = calls[-1]

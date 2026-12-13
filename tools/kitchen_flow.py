@@ -76,7 +76,7 @@ UPGRADE_PROMPT = (.36, .45, .64, .50)
 KNOWN_GOALS = (400, 800, 1200, 1800, 2400, 3300, 4200, 4400, 5100, 6000, 6500, 10000, 18888)
 RECIPE_GUIDE_TITLE = (.32, .192, .68, .232)
 RECIPE_GUIDE_CLOSE = (.45, .80, .55, .85)
-HEAT_INTRO_RULE = (.44, .319, .54, .342)
+HEAT_INTRO_RULE = (.43, .310, .56, .350)
 
 
 @dataclass(frozen=True)
@@ -504,7 +504,8 @@ def identify_page(image) -> KitchenPage:
             action = "close-recipe-guide"
         return KitchenPage(f"菜谱说明 {page}/{count}", action, guide_page=page)
     if friend_intro:
-        if "火爆" in _read_label(image, HEAT_INTRO_RULE):
+        heat_rule = _read_label(image, HEAT_INTRO_RULE)
+        if "火爆" in heat_rule or ("爆" in heat_rule and "状态" in heat_rule):
             return KitchenPage("火爆教学", "heat-intro")
         if _tofu_intro_order(image) and _read_label(image, TOFU_KEY_LABEL) == "E":
             return KitchenPage("豆豆豆教学", "tofu-intro", 3300)
@@ -602,6 +603,14 @@ def _current_page(image) -> KitchenPage:
     if page.name == "未识别画面" and (_has_dialog_controls(image) or _story_skip_confirm(image)):
         return KitchenPage("剧情对话", "story")
     return page
+
+
+def game_screen_ready():
+    """补充通用启动检查的活动画面识别，保留已进入厨房的进度。"""
+    from tools.kitchen_entry import inspect_entry
+
+    _, (image, _, _) = capture_game()
+    return inspect_entry(image).kind != "other" or _current_page(image).name != "未识别画面"
 
 
 PAGE_CLICKS = {

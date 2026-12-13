@@ -285,22 +285,42 @@ def detail_state(key, cfg, *, now=None, backend="local", headless=lambda: False)
     return "pending"
 
 
+def completed_retry_state(key, cfg, *, touch=False, now=None):
+    """Only short-circuit steps the runtime would already omit from this retry."""
+    if key not in plan_order(cfg, touch):
+        return None
+    state = entry_state(key, cfg, touch=touch, now=now)
+    if state == "pending" and key in ("ember", "relic_cleanup"):
+        # These two runtime checks use per-item or scheduled weekly timestamps
+        # that the general entry check does not inspect.
+        state = detail_state(key, cfg, now=now)
+    return state if state in ("done_day", "done_week", "done_month") else None
+
+
 def select_steps(order, cfg, actions, *, full_run=True, touch=False, only=None):
-    from utils.runs import observe_step
+    from utils.runs import note_run_error, observe_step
 
     steps = []
     # 单项重试仅附带该项本来需要的准备工作，不启动同组的其他任务。
     prerequisites = set()
-    if only in ("echo", "power", "activity") and only in order:
-        if entry_state(only, cfg, full_run=full_run, touch=touch) != "pending":
+    if only is not None and only in order:
+        state = entry_state(only, cfg, full_run=full_run, touch=touch)
+        if state != "pending":
+            from module.logger import log
+            from .cards import STATUS_TEXT
+
+            message = f"未执行「{STEP_NAMES[only]}」：{STATUS_TEXT[state]}"
+            note_run_error(message)
+            log.error(message)
             return []
-        prerequisites.add("support")
-        if build_target_supported(cfg, touch=touch):
-            prerequisites.add("build_target")
+        if only in ("echo", "power", "activity"):
+            prerequisites.add("support")
+            if build_target_supported(cfg, touch=touch):
+                prerequisites.add("build_target")
     for key in order:
         if only and key != only and key not in prerequisites and not (key == "prepare" and only in PREPARATION):
             continue
-        if entry_state(key, cfg, full_run=full_run, touch=touch) == "pending":
+        if key == only or entry_state(key, cfg, full_run=full_run, touch=touch) == "pending":
             action = actions[key]
             if key != "prepare":
                 def skipped(key=key):

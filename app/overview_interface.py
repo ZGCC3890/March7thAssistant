@@ -4,7 +4,8 @@ import importlib.util
 import os
 
 from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtWidgets import QBoxLayout, QFileDialog, QGridLayout, QVBoxLayout, QWidget
+from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtWidgets import QBoxLayout, QFileDialog, QGridLayout, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import Action, FluentIcon as FIF, MenuAnimationType, RoundMenu, qconfig
 
 from module.localization import tr
@@ -12,7 +13,7 @@ from module.logger import log
 from module.overview.labels import post_action_label
 from module.overview.snapshot import THEME_BUTTON_USED
 
-from .common.design_tokens import CARD_SPACING, PAGE_MARGIN
+from .common.design_tokens import CARD_SPACING, EVERNIGHT_LAVENDER, PAGE_MARGIN
 from .common.icon import UiIcon
 from .common.scroll_area import PageScrollArea
 from .overview.cards import ChecksCard, LastRunCard, PlanCard, PowerCard, ShortcutsCard, StatCard
@@ -22,6 +23,64 @@ from .overview.style import bar_success, brand, format_when, palette
 WIDE_LAYOUT = 860
 NAVIGATION_ACTIONS = {"configure", "view_reason", "view_result", "view_run"}
 THEME_LINK = "setting:ui_theme"
+
+
+class OverviewContent(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.greeting = GreetingCard(self)
+        self._overhang = None
+        self.greeting.mascot.frameChanged.connect(self._updateTopMargin)
+
+    def _updateTopMargin(self):
+        self.update(0, 0, self.width(), self.greeting.y())
+        # 页面上边距之外的部分画在主窗口上，覆盖标题栏时不接收鼠标事件。
+        mascot = self.greeting.mascot
+        window = self.window()
+        origin = mascot.mapTo(window, QPoint())
+        top = max(0, origin.y() + mascot.mask().boundingRect().top())
+        height = self.parentWidget().mapTo(window, QPoint()).y() - top
+        if height <= 0 or not mascot.isVisible() or (self.y() < 0 and not mascot._rise):
+            if self._overhang is not None:
+                self._overhang.hide()
+            return
+        if self._overhang is None:
+            self._overhang = QLabel(window)
+            self._overhang.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self.destroyed.connect(self._overhang.deleteLater)
+        ratio = mascot.devicePixelRatioF()
+        image = QPixmap(round(mascot.width() * ratio), round(height * ratio))
+        image.setDevicePixelRatio(ratio)
+        image.fill(Qt.GlobalColor.transparent)
+        with QPainter(image) as painter:
+            painter.translate(0, origin.y() - top)
+            mascot.paintArtwork(painter)
+        self._overhang.setGeometry(origin.x(), top, mascot.width(), height)
+        self._overhang.setPixmap(image)
+        self._overhang.raise_()
+        self._overhang.show()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        # 按住不动时弹簧可能已停，滚动页面仍需同步标题栏上的伞尖。
+        if self.greeting.mascot._rise or (self._overhang is not None and self._overhang.isVisible()):
+            self.greeting.mascot.place()
+
+    def hideEvent(self, event):
+        if self._overhang is not None:
+            self._overhang.hide()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        mascot = self.greeting.mascot
+        if mascot.isHidden() or event.rect().top() >= self.greeting.y() or not mascot.drawsAboveCard():
+            return
+        # Qt 将子控件裁在横幅内。在页面的上边距接着画同一帧，点击区域仍属于横幅。
+        painter = QPainter(self)
+        painter.setClipRect(0, 0, self.width(), self.greeting.y())
+        painter.translate(mascot.mapTo(self, QPoint()))
+        mascot.paintArtwork(painter)
 
 
 class OverviewInterface(PageScrollArea):
@@ -34,14 +93,14 @@ class OverviewInterface(PageScrollArea):
         self._snapshot = None
         self._evernight = False
         self._wide = None
-        self.view = QWidget(self)
+        self.view = OverviewContent(self)
         self.view.setObjectName("view")
         self.setWidget(self.view)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setStyleSheet("#homeInterface, #view { background: transparent; border: none; }")
 
-        self.greeting = GreetingCard(self.view)
+        self.greeting = self.view.greeting
         self.powerCard = PowerCard(UiIcon.BATTERY_CHARGE, self.view)
         self.dailyCard = StatCard(UiIcon.CLIPBOARD_TASK, self.view)
         self.weeklyCard = StatCard(FIF.CALENDAR, self.view)
@@ -176,15 +235,16 @@ class OverviewInterface(PageScrollArea):
 
     def _renderWeekly(self, weekly, unavailable):
         card = self.weeklyCard
+        fill = EVERNIGHT_LAVENDER if self._evernight else palette().sky_blue
         if unavailable or weekly is None:
             card.setValue("—")
-            card.meter.setSegments((), palette().sky_blue)
+            card.meter.setSegments((), fill)
             card.setNote(tr("暂时读不到周常进度"))
             return
         enabled = [item for item in weekly if item.enabled]
         done = [item for item in enabled if item.completed]
         card.setValue(str(len(done)), tr("/ {count} 项").format(count=len(enabled)))
-        card.meter.setSegments([item.completed for item in enabled], palette().sky_blue)
+        card.meter.setSegments([item.completed for item in enabled], fill)
         remaining = [item.name for item in enabled if not item.completed]
         if remaining:
             card.setNote(tr("剩余：{names}").format(names=" · ".join(remaining)))
@@ -255,6 +315,10 @@ class OverviewInterface(PageScrollArea):
             return
         if button.id in NAVIGATION_ACTIONS:
             self._navigate(button.link)
+            return
+        if button.id == "report_issue":
+            from .run.report import open_report
+            open_report(self.window(), button.target)
             return
         model = self.model
         if model is None:

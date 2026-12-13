@@ -6,6 +6,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TaskModelTest {
+    @Test
+    fun renamedEchoKeepsStoredSelectionPlanAndTeam() {
+        val config = decodeTaskConfig("""{
+            "instanceNames":{"ECHO":"蛀星的旧靥"},
+            "powerPlan":[["ECHO","蛀星的旧靥",2]],
+            "teamRules":[["蛀星的旧靥",3]]
+        }""")
+        val updated = "蛀星的旧魇"
+        val updatedCatalog = Catalog(mapOf(InstanceType.ECHO to items("毁灭的开端", updated)), emptyList())
+        assertEquals(updated, config.instanceName(InstanceType.ECHO, updatedCatalog))
+        assertEquals(listOf(PlanItem(InstanceType.ECHO, updated, 2)), config.powerPlan)
+        assertEquals(listOf(TeamRule(updated, 3)), config.teamRules)
+    }
+
     private val catalog = Catalog(
         mapOf(
             InstanceType.GOLDEN_CALYX to items("回忆之蕾", "以太之蕾", "藏珍之蕾"),
@@ -63,11 +77,19 @@ class TaskModelTest {
         "already_used_codes" to emptyList<Any>(),
         "daily_enable" to true,
         "daily_material_enable" to true,
+        "adb_game_client" to "cn",
+        "cloud_game_use_paid_time" to false,
+        "cloud_game_max_queue_time" to 60,
+        "cloud_game_use_mobile_data" to false,
     )
 
     private val custom = TaskConfig(
         panelOff = true,
         muteGame = false,
+        gameClient = GameClient.CLOUD,
+        cloudPaidTime = true,
+        cloudQueueMinutes = 90,
+        cloudMobileData = true,
         powerEnable = false,
         powerPlan = listOf(
             PlanItem(InstanceType.CRIMSON_CALYX, "支援舱段", 6),
@@ -117,7 +139,7 @@ class TaskModelTest {
         val settings = TaskConfig().toSettings(catalog)
 
         assertEquals(defaultSettings, settings)
-        assertEquals(37, settings.size)
+        assertEquals(41, settings.size)
         assertEquals("6", settings["instance_team_number"])
     }
 
@@ -167,6 +189,10 @@ class TaskModelTest {
             "already_used_codes" to listOf("OLD1", "OLD2"),
             "daily_enable" to false,
             "daily_material_enable" to false,
+            "adb_game_client" to "cloud",
+            "cloud_game_use_paid_time" to true,
+            "cloud_game_max_queue_time" to 90,
+            "cloud_game_use_mobile_data" to true,
         )
 
         assertEquals(expected, custom.toSettings(catalog))
@@ -190,6 +216,39 @@ class TaskModelTest {
             Json.decode(Json.encode(custom.toSettings(catalog))),
             Json.decode(Json.encode(decodeTaskConfig(custom.encode()).toSettings(catalog))),
         )
+    }
+
+    @Test
+    fun bilibiliSettingsSurviveAPreferenceRoundTrip() {
+        val settings = custom.copy(gameClient = GameClient.BILIBILI)
+        val decoded = decodeTaskConfig(settings.encode())
+
+        assertEquals(settings, decoded)
+        assertTrue(decoded.isValid)
+        assertEquals("bilibili", decoded.toSettings(catalog)["adb_game_client"])
+    }
+
+    @Test
+    fun globalSettingsSurviveAPreferenceRoundTrip() {
+        val settings = custom.copy(gameClient = GameClient.GLOBAL)
+        val decoded = decodeTaskConfig(settings.encode())
+
+        assertEquals(settings, decoded)
+        assertTrue(decoded.isValid)
+        assertEquals("global", decoded.toSettings(catalog)["adb_game_client"])
+    }
+
+    @Test
+    fun unsupportedClientsAndQueueLimitsFallBackToDefaults() {
+        val stored = custom.encode().replace("\"CLOUD\"", "\"UNKNOWN_CLIENT\"").replace("\"cloudQueueMinutes\":90", "\"cloudQueueMinutes\":600")
+        val decoded = decodeTaskConfig(stored)
+
+        assertEquals(GameClient.CN, decoded.gameClient)
+        assertEquals(TaskConfig.DEFAULT_QUEUE_MINUTES, decoded.cloudQueueMinutes)
+        assertTrue(decoded.cloudPaidTime)
+        assertTrue(decoded.cloudMobileData)
+        assertFalse(custom.copy(cloudQueueMinutes = 0).isValid)
+        assertTrue(custom.isValid)
     }
 
     @Test
@@ -271,6 +330,35 @@ class TaskModelTest {
         )
         assertEquals(TaskConfig.MAX_CODES, TaskConfig().withFetchedCodes(List(30) { "NEW$it" }).redemptionCodes.size)
         assertTrue(config.withFetchedCodes(listOf("NEW1")).isValid)
+
+        val globalConfig = TaskConfig(
+            gameClient = GameClient.GLOBAL,
+            usedCodes = listOf("SHARED", "global:GLOBALUSED"),
+        )
+        assertEquals(
+            listOf("SHARED", "GLOBALNEW"),
+            globalConfig.withFetchedCodes(listOf("SHARED", "GLOBALUSED", "GLOBALNEW")).redemptionCodes,
+        )
+
+        val cnWithCodes = TaskConfig(gameClient = GameClient.CN, redemptionCodes = listOf("SR8888"))
+        assertEquals(listOf("SR8888"), cnWithCodes.withGameClient(GameClient.BILIBILI).redemptionCodes)
+        assertEquals(emptyList<String>(), cnWithCodes.withGameClient(GameClient.GLOBAL).redemptionCodes)
+    }
+
+    @Test
+    fun usedCodesDisplayAndClearStayScopedToCurrentServer() {
+        val mixed = listOf("CN1", "global:STARRAILGIFT", "CN2", "global:GLOBAL2")
+        val cnConfig = TaskConfig(gameClient = GameClient.CN, usedCodes = mixed)
+        val globalConfig = TaskConfig(gameClient = GameClient.GLOBAL, usedCodes = mixed)
+
+        assertTrue(cnConfig.isValid)
+        assertTrue(globalConfig.isValid)
+        assertEquals(listOf("CN1", "CN2"), cnConfig.usedCodesForCurrentServer())
+        assertEquals(listOf("STARRAILGIFT", "GLOBAL2"), globalConfig.usedCodesForCurrentServer())
+        assertEquals(listOf("global:STARRAILGIFT", "global:GLOBAL2"), cnConfig.withoutCurrentServerUsedCodes().usedCodes)
+        assertEquals(listOf("CN1", "CN2"), globalConfig.withoutCurrentServerUsedCodes().usedCodes)
+        assertTrue(cnConfig.withoutCurrentServerUsedCodes().isValid)
+        assertTrue(globalConfig.withoutCurrentServerUsedCodes().isValid)
     }
 
     @Test

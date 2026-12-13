@@ -36,17 +36,23 @@ class ExchangeUI:
         self.polls = self.input_polls = 0
 
     def find_element(self, target, kind, *args, **kwargs):
+        if isinstance(target, str) and target.endswith("confirm.png"):
+            return ((490, 447), (790, 493)) if self.page in ("input", "result") else None
         if isinstance(target, str) and target.endswith("clear.png"):
             # PC 内部 find_element 的多次截图在这里一并模拟。
             self.input_polls += kwargs.get("max_retries", 1)
-            return self.page == "input" and not self.permission and self.input_polls >= self.input_delay
+            if self.page == "input" and not self.permission and self.input_polls >= self.input_delay:
+                return ((1000, 330), (1020, 350))
+            return None
         if target == redemption.CLIPBOARD_PROMPT:
             return self.permission and self.index in self.pastes
         if target == "兑换提示":
             return self.page == "result" and self.outcomes[self.index] == "兑换成功"
         assert target[0] in ("兑换成功", "兑换码已过期")
-        if self.stop:
+        if self.stop and self.page == "result":
             raise RunStopRequested()
+        if self.page != "result":
+            return False
         self.polls += 1
         if self.polls >= self.result_delay and self.outcomes[self.index]:
             # 1280×720 实机：成功文字在弹窗正文，已使用等错误在输入框下方的提示条。
@@ -81,6 +87,15 @@ class ExchangeUI:
         self.keys.append(key)
         self.page = "menu"
 
+    def click_element_with_pos(self, coordinates):
+        assert coordinates == ((490, 447), (790, 493))
+        target = "./assets/images/zh_CN/base/confirm.png" if self.page == "input" else "确认"
+        return self.click_element(target, "text")
+
+    def check_screen(self, target):
+        assert target in ("menu", "redemption")
+        return self.page == ("input" if target == "redemption" else target)
+
     def wait_for_screen_change(self, target):
         assert target == self.page == "menu"
 
@@ -95,9 +110,14 @@ def install(monkeypatch, backend, outcomes, **options):
     monkeypatch.setattr(redemption, "auto", ui)
     monkeypatch.setattr(redemption, "screen", ui)
     monkeypatch.setattr(redemption, "get_game_controller", lambda: game)
-    monkeypatch.setattr(redemption, "time", SimpleNamespace(sleep=lambda _: None))
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(redemption, "time", SimpleNamespace(
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds), monotonic=lambda: clock.now,
+    ))
     monkeypatch.setattr("tasks.reward.start_specific", mail)
     monkeypatch.setattr("tasks.touch.rewards.claim_mail", mail)
+    if backend == "local" and redemption.sys.platform == "win32":
+        monkeypatch.setattr("utils.registry.star_rail_setting.get_server_by_registry", lambda: "cn")
     return config, ui, game, mail
 
 
@@ -194,6 +214,29 @@ def test_adb_automatic_fetch_uses_cn_server_and_leaves_unknown_codes_for_next_ti
     assert redemption.Redemption.get() is False
     fetch.assert_called_once_with("cn")
     assert cfg.already_used_codes == ["CODE1"]
+
+
+def test_adb_global_client_fetches_global_server_codes(monkeypatch):
+    cfg, _, _, _ = install(monkeypatch, "adb", ["兑换成功", "兑换成功"])
+    cfg.adb_game_client = "global"
+    cfg.already_used_codes = ["SHARED"]
+    fetch = Mock(return_value=["SHARED", "GLOBAL1"])
+    monkeypatch.setattr(redemption, "valid_codes_for_server", fetch)
+    assert redemption.Redemption.get() is True
+    fetch.assert_called_once_with("global")
+    assert cfg.already_used_codes == ["SHARED", "global:SHARED", "global:GLOBAL1"]
+
+
+def test_adb_global_start_stores_prefixed_keys_and_notifies_raw_codes(monkeypatch):
+    cfg, _, _, _ = install(monkeypatch, "adb", ["兑换成功", "兑换码已过期"])
+    cfg.adb_game_client = "global"
+    notify = Mock()
+    monkeypatch.setattr(redemption.notif, "notify", notify)
+    assert redemption.Redemption.start(["STARRAILGIFT", "EXPIRED"], send_notification=True) is True
+    assert cfg.already_used_codes == ["global:STARRAILGIFT", "global:EXPIRED"]
+    notify.assert_called_once()
+    assert "STARRAILGIFT" in notify.call_args.kwargs["content"]
+    assert "global:" not in notify.call_args.kwargs["content"]
 
 
 def test_adb_catalog_opens_manual_and_automatic_redemption():

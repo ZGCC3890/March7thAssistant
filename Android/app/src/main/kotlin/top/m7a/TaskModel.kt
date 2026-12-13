@@ -67,8 +67,8 @@ data class Support(val key: String, val owner: String = "")
 /** 给某个副本单独指定队伍。Python 只按副本名称匹配。 */
 data class TeamRule(val instance: String, val team: Int)
 
-/** 可选的副本或角色。id 写入配置，title 和 detail 用于显示。 */
-class CatalogItem(val id: String, val title: String, val detail: String? = null)
+/** 可选的副本或角色。id 写入配置，title 和 detail 用于显示。enabled 为 false 的显示为灰色，不能选。 */
+class CatalogItem(val id: String, val title: String, val detail: String? = null, val enabled: Boolean = true)
 
 /** 随 APK 打包的游戏数据里可选的副本和支援角色。 */
 class Catalog(val instances: Map<InstanceType, List<CatalogItem>>, val characters: List<CatalogItem>)
@@ -77,6 +77,13 @@ class Catalog(val instances: Map<InstanceType, List<CatalogItem>>, val character
 data class TaskConfig(
     val panelOff: Boolean = false,
     val muteGame: Boolean = true,
+    /** 手机上用来玩的游戏。下面三项只对云·星穹铁道生效。 */
+    val gameClient: GameClient = GameClient.CN,
+    /** 允许用星云币时长：排队走快速通道，免费时长用完时继续。 */
+    val cloudPaidTime: Boolean = false,
+    val cloudQueueMinutes: Int = DEFAULT_QUEUE_MINUTES,
+    /** 云·星穹铁道提示正在用移动数据时继续玩；关闭时停止本轮。 */
+    val cloudMobileData: Boolean = false,
     val powerEnable: Boolean = true,
     val powerPlan: List<PlanItem> = emptyList(),
     val planKeep: Boolean = false,
@@ -122,7 +129,9 @@ data class TaskConfig(
 ) {
     /** 是否都在 Windows 设置页允许的范围内。 */
     val isValid: Boolean
-        get() = powerPlan.size <= MAX_PLAN_ITEMS &&
+        get() = gameClient.available &&
+            cloudQueueMinutes in 1..MAX_QUEUE_MINUTES &&
+            powerPlan.size <= MAX_PLAN_ITEMS &&
             powerPlan.all { it.count in 1..MAX_PLAN_COUNT && it.name.isNotBlank() } &&
             instanceType != InstanceType.ECHO &&
             instanceNames.values.all { it.isNotBlank() } &&
@@ -161,6 +170,9 @@ data class TaskConfig(
         const val MAX_CODES = 20
         const val MAX_CODE_LENGTH = 32
         const val MAX_USED_CODES = 200
+        /** 与电脑版「最大排队等待时间（分钟）」的范围相同。 */
+        const val DEFAULT_QUEUE_MINUTES = 60
+        const val MAX_QUEUE_MINUTES = 120
 
         // 取自 config.example.yaml。模板里凝滞虚影是「无」，没有记录时取清单第一项。
         val DEFAULT_INSTANCE_NAMES = mapOf(
@@ -191,10 +203,39 @@ fun parseRedemptionCodes(text: String): List<String> = text.split(CODE_SEPARATOR
 fun parseUsedCodes(value: Any?): List<String>? = (value as? List<*>)
     ?.filterIsInstance<String>()?.filter { it.isNotBlank() }?.distinct()?.takeLast(TaskConfig.MAX_USED_CODES)
 
+internal const val GLOBAL_USED_CODE_PREFIX = "global:"
+
+internal fun usedCodeKey(code: String, server: String): String =
+    if (server == "global") "$GLOBAL_USED_CODE_PREFIX$code" else code
+
+/** 当前客户端服务器对应的已使用兑换码，展示和复制时隐藏内部 global: 前缀。 */
+fun TaskConfig.usedCodesForCurrentServer(): List<String> =
+    if (gameClient.server == "global") {
+        usedCodes.mapNotNull { entry ->
+            entry.takeIf { it.startsWith(GLOBAL_USED_CODE_PREFIX) }
+                ?.removePrefix(GLOBAL_USED_CODE_PREFIX)
+                ?.takeIf { it.isNotBlank() }
+        }
+    } else {
+        usedCodes.filterNot { it.startsWith(GLOBAL_USED_CODE_PREFIX) }
+    }
+
+/** 只清空当前客户端服务器的已使用兑换码，保留另一服务器的记录。 */
+fun TaskConfig.withoutCurrentServerUsedCodes(): TaskConfig {
+    val isGlobal = gameClient.server == "global"
+    return copy(usedCodes = usedCodes.filter { it.startsWith(GLOBAL_USED_CODE_PREFIX) != isGlobal })
+}
+
+/** 切换游戏客户端；跨服务器切换时清空待兑换列表，避免将旧服务器专属兑换码提交到新服务器。 */
+fun TaskConfig.withGameClient(client: GameClient): TaskConfig =
+    if (client.server != gameClient.server) copy(gameClient = client, redemptionCodes = emptyList())
+    else copy(gameClient = client)
+
 /** 获取到的兑换码并入待兑换列表：原有的排在前面，已使用的都去掉。 */
 fun TaskConfig.withFetchedCodes(fetched: List<String>): TaskConfig {
     val used = usedCodes.toSet()
-    val codes = (redemptionCodes + fetched).filterNot { it in used }
+    val server = gameClient.server
+    val codes = (redemptionCodes + fetched).filterNot { usedCodeKey(it, server) in used }
     return copy(redemptionCodes = parseRedemptionCodes(codes.joinToString("\n")))
 }
 
@@ -238,6 +279,10 @@ fun TaskConfig.toSettings(catalog: Catalog): Map<String, Any> = linkedMapOf(
     "already_used_codes" to usedCodes,
     "daily_enable" to dailyEnable,
     "daily_material_enable" to synthesis,
+    "adb_game_client" to gameClient.id,
+    "cloud_game_use_paid_time" to cloudPaidTime,
+    "cloud_game_max_queue_time" to cloudQueueMinutes,
+    "cloud_game_use_mobile_data" to cloudMobileData,
 )
 
 /** 保存到偏好的写法。枚举存名称，读取见 [decodeTaskConfig]。 */
@@ -245,6 +290,10 @@ fun TaskConfig.encode(): String = Json.encode(
     linkedMapOf(
         "panelOff" to panelOff,
         "muteGame" to muteGame,
+        "gameClient" to gameClient.name,
+        "cloudPaidTime" to cloudPaidTime,
+        "cloudQueueMinutes" to cloudQueueMinutes,
+        "cloudMobileData" to cloudMobileData,
         "powerEnable" to powerEnable,
         "powerPlan" to powerPlan.map { listOf(it.type.name, it.name, it.count) },
         "planKeep" to planKeep,
@@ -285,6 +334,10 @@ fun TaskConfig.encode(): String = Json.encode(
     )
 )
 
+/** 3.2 关卡更名，保证旧设置仍能在新副本清单中找到。 */
+private fun canonicalInstanceName(name: String): String =
+    if (name == "蛀星的旧靥") "蛀星的旧魇" else name
+
 /** 读不出或超出范围的项用默认值，整份读不出时返回默认设置。 */
 fun decodeTaskConfig(text: String?): TaskConfig {
     val root = text?.let { runCatching { Json.decode(it) }.getOrNull() } as? Map<*, *> ?: return TaskConfig()
@@ -299,11 +352,11 @@ fun decodeTaskConfig(text: String?): TaskConfig {
         val type = type(row.getOrNull(0))
         val name = row.getOrNull(1) as? String
         val count = (row.getOrNull(2) as? Long)?.takeIf { it in 1L..TaskConfig.MAX_PLAN_COUNT }
-        if (row.size == 3 && type != null && !name.isNullOrBlank() && count != null) PlanItem(type, name, count.toInt()) else null
+        if (row.size == 3 && type != null && !name.isNullOrBlank() && count != null) PlanItem(type, canonicalInstanceName(name), count.toInt()) else null
     }.take(TaskConfig.MAX_PLAN_ITEMS)
     val names = (root["instanceNames"] as? Map<*, *>).orEmpty().mapNotNull { (key, value) ->
         val type = type(key)
-        if (type != null && value is String && value.isNotBlank()) type to value else null
+        if (type != null && value is String && value.isNotBlank()) type to canonicalInstanceName(value) else null
     }.toMap()
     val counts = (root["challengeCounts"] as? Map<*, *>).orEmpty().mapNotNull { (key, value) ->
         val type = type(key)
@@ -312,7 +365,7 @@ fun decodeTaskConfig(text: String?): TaskConfig {
     val rules = rows("teamRules").mapNotNull { row ->
         val instance = row.getOrNull(0) as? String
         val team = (row.getOrNull(1) as? Long)?.takeIf { it in 1L..TaskConfig.MAX_TEAM }
-        if (row.size == 2 && !instance.isNullOrBlank() && team != null) TeamRule(instance, team.toInt()) else null
+        if (row.size == 2 && !instance.isNullOrBlank() && team != null) TeamRule(canonicalInstanceName(instance), team.toInt()) else null
     }.distinctBy { it.instance }
     val supports = rows("supports").mapNotNull { row ->
         val key = row.getOrNull(0) as? String
@@ -323,6 +376,10 @@ fun decodeTaskConfig(text: String?): TaskConfig {
     return TaskConfig(
         panelOff = flag("panelOff", default.panelOff),
         muteGame = flag("muteGame", default.muteGame),
+        gameClient = GameClient.entries.firstOrNull { it.name == root["gameClient"] && it.available } ?: default.gameClient,
+        cloudPaidTime = flag("cloudPaidTime", default.cloudPaidTime),
+        cloudQueueMinutes = number("cloudQueueMinutes", 1..TaskConfig.MAX_QUEUE_MINUTES, default.cloudQueueMinutes),
+        cloudMobileData = flag("cloudMobileData", default.cloudMobileData),
         powerEnable = flag("powerEnable", default.powerEnable),
         powerPlan = plan,
         planKeep = flag("planKeep", default.planKeep),

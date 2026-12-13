@@ -3958,7 +3958,7 @@ def test_driver_equips_a_uniquely_inferred_craft_product(monkeypatch, fault):
     monkeypatch.setattr(task, "_drag", drag_item)
     monkeypatch.setattr(task, "_action", action)
     recovery = []
-    monkeypatch.setattr(task, "_save_failure", lambda: recovery.append("screenshot"))
+    monkeypatch.setattr(task, "_save_failure", lambda error: recovery.append("screenshot"))
     monkeypatch.setattr(task, "_recover_equipment_menu", lambda stage: recovery.append("recover") or task.frame)
     monkeypatch.setattr(task, "_wait", wait_for_receipt)
     task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)

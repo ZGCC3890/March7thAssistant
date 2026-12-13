@@ -24,11 +24,9 @@ from tasks.weekly.currency_wars_catalog import (
 )
 from tasks.weekly.currency_wars_driver import EQUIPMENT_SPREAD_HP
 from logging import DEBUG
-from utils.date import Date
-from module.automation.background_input import GameWindowLost
+from tasks.base.task_steps import FATAL_GAME_ERRORS
 from module.notification.notification import NotificationLevel
 from module.config import cfg
-from datetime import datetime
 from utils.game_options import game_option_enabled
 from module.config.platform import get_ui_profile
 from module.logger import log
@@ -49,7 +47,7 @@ from tasks.weekly.currency_wars_strategies._workflow import (
     DANCE_CARD_SECONDS, DANCE_CONFIRM_SECONDS, DANCE_SECONDS, DEFAULT_HALO_REFRESHES,
     DEFAULT_OPENING_RECRUITMENT, EMBLEM_PREFERENCES, EVENT_RISKS, EXPERIENCE_LATE_SECONDS, EXPERIENCE_PER_PURCHASE, HALO_EXIT_PAGES,
     HALO_FOLLOWUP_SECONDS, IDENTITY_PORTRAIT_SCORE, IDENTITY_SETTLE_SECONDS, IDENTITY_STABLE_DIFF,
-    INVESTMENT_BLACKLIST, INVESTMENT_RESTRICTIONS, MATCH_UNIDENTIFIED_SECONDS, MAX_AUTO_ATTEMPTS,
+    INVESTMENT_RESTRICTIONS, MATCH_UNIDENTIFIED_SECONDS, MAX_AUTO_ATTEMPTS,
     MAX_CAPTURE_ATTEMPTS, MAX_WEEKLY_MATCHES, NEUTRAL_ENVIRONMENTS, PLAY_PAGES,
     POINTER_REST, POINTER_SETTLE_SECONDS, PROMOTION_CAP_ENEMY_RANK, PurchasedCard, RESULT_ACTIONS,
     REWARD_CHOICES, REWARD_PAGES, ReserveSaleAttempt, SAFE_BENEFITS, SHOP_FORCED_REFRESH_SECONDS,
@@ -3190,7 +3188,6 @@ class FireflyAssetChanged(Exception):
 WEEKLY_TITLE = (55, 302, 260, 364)
 
 
-WEEKLY_SCORE = (135, 710, 415, 780)
 
 
 
@@ -3310,7 +3307,6 @@ def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=
 
 class Frame(ui.Frame):
     synthesis_preview_on_board = True
-    recognize_reward_cleanup = False
     encounter_icons_only = True
     equipment_option_recipes = BASE_RECIPES
 
@@ -3397,6 +3393,9 @@ class HaloSelection:
 
 
 class FireflyExecutor(SharedExecutor):
+    # 「藏一手」由 investment_cost_text 单独识别免死效果，仍要核对同栏是否有出售等额外代价。
+    investment_whitelist = SharedExecutor.investment_whitelist - {"藏一手"}
+
     def __init__(self):
         super().__init__()
         self.deadline = None
@@ -3475,10 +3474,7 @@ class FireflyExecutor(SharedExecutor):
         self.battle_auto_attempts = 0
         self.battle_auto_retry_at = None
         self.deferred_operations = set()
-        self.reward_claim_score = None
-        self.reward_claim_notified = False
         self.weekly_score = None
-        self.weekly_reward_pending = False
         self._start_match_sent = False
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
@@ -3493,7 +3489,7 @@ class FireflyExecutor(SharedExecutor):
     def _capture():
         return SharedExecutor._capture_frame(Frame)
 
-    def _observe(self, *, startup=False, until=None):
+    def _observe(self, *, until=None):
         def check_time():
             self._check_budget()
             now = time.monotonic()
@@ -3518,14 +3514,12 @@ class FireflyExecutor(SharedExecutor):
                 raise
             except Exception as error:
                 check_time()
-                if startup and isinstance(error, GameWindowLost):
-                    raise
                 if attempts == MAX_CAPTURE_ATTEMPTS:
                     raise CurrencyWarsUnavailable(f"连续无法获取或识别游戏画面：{error}") from error
                 log.warning(f"货币战争截图或识别暂时失败，重新获取：{error}")
             else:
                 check_time()
-                if page == Page.DISCONNECTED and not startup:
+                if page == Page.DISCONNECTED:
                     if not confirming_disconnect:
                         confirming_disconnect = True
                         # 即使断开提示出现在首帧重试的最后一次，也留出复核时间。
@@ -3581,7 +3575,7 @@ class FireflyExecutor(SharedExecutor):
         log.debug(f"{stage}开始备战前已把指针移到左上角")
         time.sleep(POINTER_SETTLE_SECONDS)
 
-    def _homepage(self, frame, *, keep_weekly=False):
+    def _homepage(self, frame, *, keep_weekly=False, autotry=False):
         for _ in range(3):
             page = frame.page
             if page == Page.REWARD_LIMIT:
@@ -3598,6 +3592,8 @@ class FireflyExecutor(SharedExecutor):
         if frame.page in (Page.REWARD_RECEIPT, Page.REWARD_LIMIT):
             raise CurrencyWarsReadTimeout("多次关闭后仍显示货币战争领奖提示")
         if frame.page == Page.END_MATCH_CONFIRM:
+            if self._native_exit_prompt(frame):
+                raise CurrencyWarsError("当前存在进行中的货币战争对局，请使用「货币战争中途接管」继续")
             frame = self._cancel_end_match(frame)
         elif frame.page == Page.RANK:
             frame = self._go_back(frame, Page.MODES)
@@ -3609,7 +3605,7 @@ class FireflyExecutor(SharedExecutor):
             return frame
         if frame.page in ACTIVE_PAGES:
             raise CurrencyWarsError("当前存在进行中的货币战争对局，请使用「货币战争中途接管」继续")
-        screen.change_to("currency_wars_homepage", max_recursion=0, autotry=False,
+        screen.change_to("currency_wars_homepage", max_recursion=0, autotry=autotry,
                          on_timeout=self._recover_homepage_entry)
         return self._expect(lambda f: f.page == Page.HOME, 10, "未识别到「货币战争·入画奇航」首页")
 
@@ -7058,18 +7054,6 @@ class FireflyExecutor(SharedExecutor):
         stage = stage or self.last_result_stage or (board.stage if board else None) or "1-1"
         return investment_fit(effect, stage, board, BOSS_STAGES[self.mode])
 
-    @staticmethod
-    def _blacklisted_investment_columns(frame):
-        blocked = set()
-        for group in frame.investment_groups:
-            for index in group:
-                text = "".join(label.text for label in frame.investment_card_texts(index))
-                if any(name in text for name in INVESTMENT_BLACKLIST):
-                    # 泡泡狼右侧卡片会成组领取，同组另一张也不能代选。
-                    blocked.update(group)
-                    break
-        return blocked
-
     def _supply_finishers(self, frame):
         # 补给页看不到背包。用出战前同一张棋盘核实已穿件、材料和换装次数。
         board = self.last_board
@@ -7237,8 +7221,7 @@ class FireflyExecutor(SharedExecutor):
             if group[0] in blocked_columns:
                 continue
             if investment:
-                card_effects = ["".join(label.text for label in frame.investment_card_texts(index))
-                                for index in group]
+                card_effects, costs, _, _ = self._investment_effects(frame, group)
                 effect = "。".join(card_effects)
             else:
                 left, right = columns[group[0]]
@@ -7246,7 +7229,7 @@ class FireflyExecutor(SharedExecutor):
                 effect = "".join(label.text for label in column)
             cost_text = effect
             if investment and self.lineup and self.lineup.core == "流萤":
-                cost_text = "。".join(investment_cost_text(text) for text in card_effects)
+                cost_text = "。".join(investment_cost_text(text) for text in costs)
             cost_text = cost_text.replace("消耗品", "").replace("未损失小队生命值", "")
             lower_difficulty = self.lineup is not None and re.search(r"敌人难度降低[1-9]", effect)
             if lower_difficulty:
@@ -8440,8 +8423,7 @@ class FireflyExecutor(SharedExecutor):
                 self._check_budget()
                 if page == Page.MATCH_RESULT and not ending_saved_match and self.result is not None:
                     outcome = "胜利" if self.result else "战败"
-                    self.weekly_reward_pending = True
-                    raise CurrencyWarsUnavailable(f"货币战争已确认整局{outcome}，未识别结算操作，周奖励待核对，保留当前现场")
+                    raise CurrencyWarsUnavailable(f"货币战争已确认整局{outcome}，未识别结算操作，保留当前现场")
                 raise CurrencyWarsReadTimeout("结算操作按钮未显示")
             if frame.page != page:
                 return frame
@@ -8694,89 +8676,6 @@ class FireflyExecutor(SharedExecutor):
         recoverable = PLAY_PAGES | {Page.HOME, Page.CONFIRM_FIGHT, Page.DETAIL, Page.PARTNER_DETAIL, Page.EQUIPMENT}
         return self._expect(lambda f: f.page in recoverable, 20, f"货币战争页面未确认（{page.value}）")
 
-    def get_reward(self, frame):
-        """返回首页、奖励已处理时的积分与本次是否领取到奖励。"""
-        if frame.page == Page.HOME:
-            frame = self._click_to(
-                frame, lambda f: ui.point(f.find("积分", area=ui.HOME_POINTS)),
-                lambda f: f.page == Page.WEEKLY, "未打开货币战争积分奖励", seconds=7, attempts=2,
-            )
-        score = available = None
-
-        def read_status(f):
-            nonlocal score, available
-            if f.page != Page.WEEKLY:
-                return False
-            score = f.ratio(WEEKLY_SCORE)
-            if score is not None:
-                self.weekly_score = score
-            available = f.claim_available() if score is not None else None
-            return score is not None and available is not None
-
-        frame = self._expect(read_status, 7, "积分或领奖状态未识别")
-        score_observed_at = datetime.now().timestamp()
-        receipt = None
-        if available:
-            def credited(f):
-                return f.page == Page.WEEKLY and f.claim_available() is False and f.ratio(WEEKLY_SCORE) == score
-
-            if self.reward_claim_score is not None:
-                raise CurrencyWarsReceiptTimeout("上次领奖尚待核对，保留当前奖励")
-
-            def claim_button(f):
-                return (1640, 728) if f.claim_available() is True and f.ratio(WEEKLY_SCORE) == score else None
-
-            def mark_claim():
-                self.reward_claim_score = score
-
-            frame = self._click_to(
-                frame, claim_button,
-                lambda f: f.page in (Page.REWARD_RECEIPT, Page.REWARD_LIMIT) or credited(f),
-                "货币战争积分奖励未确认领取", seconds=12, attempts=1, before_click=mark_claim,
-            )
-            if frame.page == Page.REWARD_LIMIT:
-                raise CurrencyWarsReceiptTimeout("助燃券已达上限，货币战争积分奖励仍待领取")
-            receipt = frame.image
-        elif self.reward_claim_score is not None and self.reward_claim_score == score:
-            # 回执可能漏读。积分一致且可领档位已清空时采用新画面确认。
-            receipt = frame.image
-
-        claimed = receipt is not None
-        if claimed and not self.reward_claim_notified:
-            self.reward_claim_score = score
-            self.reward_claim_notified = True
-            self._notify("货币战争奖励已领取", NotificationLevel.ALL, receipt)
-
-        more_rewards_available = False
-        if frame.page == Page.REWARD_RECEIPT:
-            frame = self._click_to(
-                frame, lambda f: f.reward_close(), lambda f: f.page in REWARD_PAGES - {Page.REWARD_RECEIPT},
-                "领奖后未确认返回积分页", seconds=12,
-            )
-            if frame.page == Page.REWARD_LIMIT:
-                raise CurrencyWarsReceiptTimeout("助燃券已达上限，货币战争积分奖励仍待领取")
-            # 一键领取已确认到账。仅在画面明确显示还有奖励时保留本周待办。
-            more_rewards_available = frame.page == Page.WEEKLY and frame.claim_button_visible()
-        if frame.page != Page.HOME:
-            frame = self._go_back(frame, Page.HOME)
-        self.reward_claim_score = None
-        self.reward_claim_notified = False
-        if Date.is_next_mon_x_am(score_observed_at, cfg.refresh_hour):
-            self.weekly_score = None
-            raise CurrencyWarsActionUnready("货币战争积分处理期间跨周重置，请重新核对本周积分")
-        if more_rewards_available:
-            log.warning("货币战争已领取本次奖励，仍有可领取档位")
-            return frame, None, claimed
-
-        reward_status = "已领取本次奖励" if claimed else "当前无待领奖励"
-        log.info(f"货币战争积分 {score[0]}/{score[1]}，{reward_status}")
-        if score[0] == score[1]:
-            try:
-                cfg.save_timestamp("currencywars_timestamp")
-            except OSError as error:
-                log.warning(f"货币战争周积分与奖励已核对，写入完成时间失败：{error}")
-        return frame, score, claimed
-
     def start(self, *, weekly=False, resume=False, loop=False):
         """开始或接管一局，或在同一个总时限内处理本周积分奖励。循环入口跨调用保留局号。"""
         configured = cfg.get_value("currencywars_strategy", DEFAULT_STRATEGY)
@@ -8806,10 +8705,7 @@ class FireflyExecutor(SharedExecutor):
         limit = task_limit_seconds(cfg.get_value("currencywars_time_limit"))
         self.deadline = None if limit is None else started + limit
         log.info("货币战争总时限：不限" if limit is None else f"货币战争总时限：{limit // 60} 分钟")
-        self.reward_claim_score = None
-        self.reward_claim_notified = False
         self.weekly_score = None
-        self.weekly_reward_pending = False
         self.result = None
         self.screenshot = None
         self.mode = mode
@@ -8871,7 +8767,7 @@ class FireflyExecutor(SharedExecutor):
                     score = latest_score
                 success = self.result is True
                 if weekly:
-                    success = score is not None and score[0] == score[1] and not self.weekly_reward_pending
+                    success = score is not None and score[0] == score[1]
                 if claimed and cfg.currencywars_bonus_enable:
                     self._check_budget()
                     try:
@@ -8880,9 +8776,6 @@ class FireflyExecutor(SharedExecutor):
                         log.warning(f"货币战争已结算，饰品快速提取未完成：{error}")
                 if matches:
                     message = "货币战争已完成" if success else "货币战争未完成"
-                    if score is None or self.weekly_reward_pending:
-                        result = {True: "胜利", False: "战败", None: "胜负待核对"}[self.result]
-                        message = f"货币战争已结算（{result}），周奖励待核对"
                     self._notify(
                         message, NotificationLevel.ALL if success or self.result is True else NotificationLevel.ERROR,
                         self.screenshot,
@@ -8890,6 +8783,8 @@ class FireflyExecutor(SharedExecutor):
                 return success
         except CurrencyWarsTerminalError as exc:
             log.warning(f"货币战争本次运行结束：{exc}")
+            raise
+        except FATAL_GAME_ERRORS:
             raise
         except Exception as exc:
             raise CurrencyWarsUnavailable(f"流萤策略运行失败：{exc}") from exc
@@ -9025,12 +8920,7 @@ class FireflyExecutor(SharedExecutor):
 
     @staticmethod
     def _can_take_over(frame, *, resume):
-        if frame.page not in ACTIVE_PAGES:
-            return False
-        if not resume and frame.page in (Page.BATTLE, Page.NODE_RESULT):
-            # 通用战斗和结算画面也可能显示自动战斗或继续挑战。
-            return frame.combat_progress
-        return True
+        return resume and frame.page in ACTIVE_PAGES
 
     def _enter_match(self, frame, *, resume, weekly_entry=False):
         self._start_match_sent = False
@@ -9047,9 +8937,10 @@ class FireflyExecutor(SharedExecutor):
                 return frame
             return self._resume_saved_match(frame, expected_mode=self.mode)
         if weekly_entry:
-            return self._homepage(frame, keep_weekly=True)
-        if frame.page not in (Page.MODES, Page.RANK, Page.END_MATCH_CONFIRM):
-            frame = self._homepage(frame)
+            return self._homepage(frame, keep_weekly=True, autotry=not resume)
+        if (frame.page not in (Page.MODES, Page.RANK, Page.END_MATCH_CONFIRM)
+                or self._native_exit_prompt(frame) and not resume):
+            frame = self._homepage(frame, autotry=not resume)
         if frame.page == Page.RANK and (resume or frame.rank_mode not in (None, self.mode)):
             frame = self._go_back(frame, Page.MODES)
         return self._launch(frame, resume)
