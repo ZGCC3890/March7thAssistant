@@ -542,6 +542,55 @@ def test_opening_formation_uses_only_designated_members(members, formed):
     assert policy.formation_reached is formed
 
 
+def test_one_three_levels_to_five_then_deploys_guinaifen_to_stop_search():
+    policy = herta.HertaAutonomousStrategy()
+    front = tuple(slot("front", i, name, front=True, back=False)
+                  for i, name in enumerate(("灵砂", "那刻夏", "长夜月", "海瑟音")))
+    guinaifen = slot("bench", 0, "桂乃芬", front=True, back=True)
+    back = slot("back", 0)
+    b = board(*front, back, guinaifen, slot("bench", 1), stage="1-3", level=4, capacity=4, exp=(4, 6), gold=14)
+    core = offer("大黑塔", 2, front=True, back=False)
+    assert shop(b, core, policy=policy, experience_cost=4) == cw.CloseShopAction()
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.BuyExpAction()
+    assert not policy.opening_search_done
+
+    upgraded = replace(b, level=5, capacity=5, gold=10)
+    assert policy.decide_prep(prep(upgraded)) == cw.MoveUnitAction(guinaifen, back)
+    deployed = herta._after_move(upgraded, guinaifen, back)
+    assert herta._transition_value(herta._names(deployed.field), 5)[0] == 3
+    assert shop(deployed, policy=policy) == cw.CloseShopAction()
+    assert policy.opening_search_done
+
+
+@pytest.mark.parametrize("stage,final_node", [
+    ("1-3", "3-7"), ("1-4", "3-7"), ("1-5", "3-7"), ("1-6", "3-7"),
+    ("1-3", "3-5"), ("1-4", "3-5"),
+])
+def test_opening_waits_for_level_five_but_still_buys_natural_offers(stage, final_node):
+    b = board(slot("front", 0, "灵砂", front=True, back=True), slot("bench", 0),
+              stage=stage, final_node=final_node, level=4, capacity=4, exp=(0, 8), gold=6)
+    core = offer("大黑塔", 2, front=True, back=False)
+    assert herta._exp_action(b, 4, frozenset()) is None
+    assert herta._exp_action(replace(b, gold=8), 4, frozenset()) == cw.BuyExpAction(2)
+    assert shop(b, core, experience_cost=4) == cw.BuyShopOfferAction(core)
+    assert not herta._can_refresh(b, 2, False, False)
+    assert shop(b, experience_cost=4) == cw.CloseShopAction()
+    assert shop(b, price=0) == cw.CloseShopAction()
+    assert shop(replace(b, level=None), price=0) == cw.CloseShopAction()
+    assert shop(replace(b, level=5, capacity=5)) == cw.RefreshShopAction()
+
+
+def test_opening_does_not_lock_three_points_before_level_five():
+    policy = herta.HertaAutonomousStrategy()
+    b = board(*(slot("front", i, name, front=True, back=True)
+                for i, name in enumerate(("黑天鹅", "桂乃芬", "娜塔莎"))),
+              slot("bench", 0), stage="1-3", level=4, capacity=4, gold=3)
+    assert shop(b, price=0, policy=policy, experience_cost=4) == cw.CloseShopAction()
+    assert not policy.opening_search_done
+    assert shop(replace(b, level=5, capacity=5), policy=policy) == cw.CloseShopAction()
+    assert policy.opening_search_done
+
+
 def test_one_six_reopens_after_three_points_then_locks_at_four():
     policy = herta.HertaAutonomousStrategy()
     b = board(slot("front", 0, "桂乃芬", front=True, back=False),
@@ -572,7 +621,7 @@ def test_quintet_beats_three_dot_even_after_stopping_search():
                   for i, name in enumerate(("桂乃芬", "黑天鹅", "娜塔莎")))
     bench = tuple(slot("bench", i, name, front=True, back=True)
                   for i, name in enumerate(("景元", "镜流", "白露")))
-    b = board(*field, *bench, slot("bench", 3), stage="1-3", level=4, capacity=3)
+    b = board(*field, *bench, slot("bench", 3), stage="1-3", level=5, capacity=3)
     assert shop(b, policy=policy) == cw.CloseShopAction()
     assert isinstance(policy.decide_prep(prep(b)), cw.MoveUnitAction)
     info, debug = trace_text(policy)
@@ -585,7 +634,7 @@ def test_one_six_cannot_sum_mutually_exclusive_bonds():
     field = tuple(slot("front", i, name, front=True, back=True)
                   for i, name in enumerate(("桂乃芬", "黑天鹅", "娜塔莎")))
     b = board(*field, slot("bench", 0, "灵砂", front=True, back=True),
-              slot("bench", 1), stage="1-6", level=4, capacity=3)
+              slot("bench", 1), stage="1-6", level=5, capacity=3)
     assert shop(b) == cw.RefreshShopAction()
 
 
@@ -643,11 +692,11 @@ def test_opening_buys_worthwhile_offers_then_locks_when_owned_cards_can_activate
                   for i, name in enumerate(members))
     duplicates = tuple(replace(s, unit=slots[0].unit) for s in slots)
     vacancy = slot("bench", len(slots))
-    b = board(*duplicates, vacancy, stage="1-3", level=4, capacity=4)
+    b = board(*duplicates, vacancy, stage="1-3", level=5, capacity=4)
     assert shop(b, policy=policy) == cw.RefreshShopAction()
     awaiting_deployment = board(*(herta._empty(s) for s in slots), vacancy,
                                 *(slot("bench", i, s.unit.name, front=s.unit.front, back=s.unit.back)
-                                  for i, s in enumerate(slots)), stage="1-4", level=4, capacity=4)
+                                  for i, s in enumerate(slots)), stage="1-4", level=5, capacity=4)
     core = offer("大黑塔", 2, front=True, back=False)
     assert shop(awaiting_deployment, core, policy=policy) == cw.BuyShopOfferAction(core)
     assert not policy.opening_search_done
@@ -671,7 +720,7 @@ def test_opening_fleet_and_express_only_score_two_and_keep_searching():
     welt = slot("front", 1, "瓦尔特", front=True, back=True)
     march = slot("back", 1, "三月七", front=True, back=True)
     b = board(*fleet, welt, slot("bench", 0, "三月七", front=True, back=True),
-              slot("bench", 1), stage="1-3", level=4, capacity=4)
+              slot("bench", 1), stage="1-3", level=5, capacity=4)
     assert shop(b, policy=policy) == cw.RefreshShopAction()
     assert not policy.opening_search_done
     targets, _ = herta._search_targets(b, formed=False, opening_done=False)
@@ -679,7 +728,8 @@ def test_opening_fleet_and_express_only_score_two_and_keep_searching():
     b = board(*fleet, welt, march, slot("bench", 0), stage="1-2", level=4, capacity=4)
     assert shop(b, policy=policy) == cw.CloseShopAction()
     assert not policy.opening_search_done
-    assert shop(replace(b, stage="1-3"), policy=policy) == cw.RefreshShopAction()
+    assert shop(replace(b, stage="1-3"), policy=policy) == cw.CloseShopAction()
+    assert shop(replace(b, stage="1-3", level=5), policy=policy) == cw.RefreshShopAction()
     assert not policy.opening_search_done
 
 
@@ -689,7 +739,7 @@ def test_opening_does_not_lock_for_owned_cards_that_cannot_be_deployed(protectio
                  halo=protection == "halo")
     rear = (slot("back", 0, "桂乃芬", front=True, back=True), slot("back", 1, "海瑟音", front=False, back=True))
     reserve = slot("bench", 0, "娜塔莎", front=False, back=protection != "position")
-    b = board(front, *rear, reserve, slot("bench", 1), stage="1-3", level=4, capacity=3)
+    b = board(front, *rear, reserve, slot("bench", 1), stage="1-3", level=5, capacity=3)
     if protection == "bench":
         # 所有部署位与备战位都满，只有零个可用暂存位。
         b = replace(b, slots=b.slots[:-1])
@@ -1065,7 +1115,7 @@ def test_overclock_mapping_requires_confirmation_or_board_metadata():
                   slot("back", 0, "灵砂", front=False, back=True),
                   slot("front", 1, "瓦尔特", front=True, back=True),
                   slot("back", 1, "三月七", front=True, back=True))
-    b = board(*transition, slot("bench", 0), stage="1-5", level=4)
+    b = board(*transition, slot("bench", 0), stage="1-5", level=5)
     assert shop(b) == cw.RefreshShopAction()
     assert shop(replace(b, final_node="3-5")) == cw.CloseShopAction()
 
@@ -1446,7 +1496,7 @@ def test_opening_deployment_can_stage_two_safe_swaps_from_fleet_to_dot():
              slot("back", 1, "娜塔莎", front=False, back=True))
     black_swan = slot("bench", 0, "黑天鹅", front=True, back=True)
     hysilens = slot("bench", 1, "海瑟音", front=True, back=True)
-    b = board(*field, black_swan, hysilens, slot("bench", 2), stage="1-3", level=4, capacity=3)
+    b = board(*field, black_swan, hysilens, slot("bench", 2), stage="1-3", level=5, capacity=3)
     policy = herta.HertaAutonomousStrategy()
     assert herta.disposable_bench(b, formed=False) == ()
     failures = frozenset((hysilens.point, target.point) for target in field)
@@ -1465,7 +1515,7 @@ def test_opening_deployment_can_complete_three_swaps_to_prioritize_dot(size):
     reserves = (slot("bench", 0, "黑天鹅", front=True, back=False),
                 slot("bench", 1, "海瑟音", front=True, back=True),
                 slot("bench", 2, "娜塔莎", front=False, back=True))
-    b = board(*field, *reserves, slot("bench", 3), stage="1-3", level=4, capacity=size)
+    b = board(*field, *reserves, slot("bench", 3), stage="1-3", level=5, capacity=size)
     policy = herta.HertaAutonomousStrategy()
     if size == 4:
         assert herta._transition_value(herta._names(b.field), size)[0] == 2
@@ -1839,7 +1889,7 @@ def test_opening_sells_covered_sustain_only_if_the_better_reserve_can_deploy(bet
     reserve = slot("bench", 0, "真珠", front=True, back=True, stars=2)
     back = slot("back", 0)
     b = board(slot("front", 0, "花火", front=True, back=True), back,
-              reserve, better, slot("bench", 2), stage="1-3", level=4, capacity=2)
+              reserve, better, slot("bench", 2), stage="1-3", level=4, capacity=2, gold=3)
     policy = herta.HertaAutonomousStrategy()
     assert reserve in herta.disposable_bench(b, formed=False)
     assert policy.decide_prep(prep(b)) == cw.MoveUnitAction(better, back)
@@ -4885,11 +4935,11 @@ def test_hard_step_limit_and_dynamic_guide_restore(monkeypatch):
 def test_prep_trace_reports_overview_and_locks_opening_once(members, trigger):
     policy = herta.HertaAutonomousStrategy()
     b = board(*(slot("front", i, name, front=True, back=True) for i, name in enumerate(members)),
-              stage="1-3", level=4)
+              stage="1-3", level=5)
     state = prep(b, deferred_ops=frozenset({"商店", "部署"}))
     assert policy.decide_prep(state) == cw.AdvanceBoardAction()
     info, debug = trace_text(policy)
-    assert all(word in info for word in ("节点概览", "模式 高难", "等级 4", "经验 0/4", "金币 24", "血量 95",
+    assert all(word in info for word in ("节点概览", "模式 高难", "等级 5", "经验 0/4", "金币 24", "血量 95",
                                          "人口", "连击", "群攻", "生存位", "opening_search_done 锁定", trigger, "推进出战"))
     assert "在场名单" in debug and "备战席名单" in debug and "装备 0" in debug
     assert "在场名单" not in info

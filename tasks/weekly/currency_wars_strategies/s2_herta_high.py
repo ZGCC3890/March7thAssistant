@@ -479,7 +479,8 @@ def _transition_roster_value(board: Board, names: set[str]) -> tuple:
 
 def _opening_threshold(board: Board) -> int | None:
     plane, node = _progress(board)
-    if plane == 1 and 3 <= node < _opening_nodes(board)[0]:
+    # 升 5 后用新人口重算羁绊，低等级时既不搜牌也不提前锁定停搜。
+    if plane == 1 and 3 <= node < _opening_nodes(board)[0] and (board.level or 0) >= 5:
         return 4 if node == 6 else 3
     return None
 
@@ -893,14 +894,14 @@ def _level_due(board: Board) -> bool:
     level = board.level
     if not level or level >= 10 or board.stage in RESTRICTED_STAGES:
         return False
-    if level < 5 and board.stage in ("1-1", "1-2"):
-        return level < (4 if board.stage == "1-1" else 5)
+    if level < 5:
+        return level < 4 if board.stage == "1-1" else _progress(board) >= (1, 2)
     if level == 9:
         return _final(board)
     if level == 8 and not LEVEL_NINE_REQUIRED <= _names(board.slots):
         return False
     schedule = LEVEL_STAGES["3-5" if board.final_node == "3-5" else "3-7"]
-    return _progress(board) >= schedule[max(6, level + 1)]
+    return _progress(board) >= schedule[level + 1]
 
 
 def _exp_action(board: Board, price: int | None, deferred: frozenset[str]) -> BuyExpAction | None:
@@ -1083,6 +1084,8 @@ def _search_targets(board: Board, formed: bool, opening_done: bool) -> tuple[set
 def _refresh_budget(board: Board, price: int | None, targets: set[str], interest: int) -> tuple[int | None, str]:
     if board.stage in RESTRICTED_STAGES:
         return None, "限消费节点只买自然商品，禁止刷新"
+    if _progress(board) >= (1, 3) and (board.level or 0) < 5:
+        return None, "未确认达到 5 级，只买自然商品，暂停刷新"
     if price is None or price < 0:
         return None, "未核对刷新报价"
     if not targets:
