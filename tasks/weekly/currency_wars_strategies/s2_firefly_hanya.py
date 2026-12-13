@@ -258,7 +258,7 @@ OPENING_CARRIES = frozenset(("瓦尔特", "那刻夏", "波提欧", "云璃", "�
 
 LINEUP = Lineup(("流萤",), ("流萤", "波提欧", "雪衣", "花火", "大丽花"),
                ("大丽花", "忘归人", "乱破", "翡翠", "千冶·刃", "寒鸦", "风堇", "白露", "藿藿", "灵砂", "缇宝"),
-               (("流萤", 3), ("波提欧", 2), ("忘归人", 2), ("大丽花", 2), ("乱破", 2)),
+               (("流萤", 3), ("波提欧", 2), ("忘归人", 2), ("大丽花", 3), ("乱破", 2)),
                frozenset(("波提欧", "雪衣", "花火", "大丽花", "椒丘")), level_from=(1, 2), three_star_level=6,
                combo=FIREFLY_BREAK, combo_goal=2, key_supports=("波提欧", "忘归人", "大丽花", "雪衣", "乱破"),
                emblems=("击破星徽", "治疗星徽"), dancers=("流萤", "波提欧"))
@@ -388,6 +388,12 @@ def firefly_supply_need(board: Board | None, name: str) -> int:
     owned = {u.name for u in board.units}
     if name == board.core and not any(u.unit.stars == 3 for u in copies):
         return 9 if not board.core_upgraded else 6
+    if name == "大丽花" and (count := _dahlia_count(board)) is not None:
+        if count in (2, 8):
+            return 9
+        if count < 3:
+            return 8
+        return 5 if count < 9 else 0
     if name in board.sustain:
         own = owned & board.sustain
         if not own:
@@ -606,6 +612,15 @@ def firefly_copy_count(board: Board, name: str) -> int | None:
     return sum(3 ** (s.unit.stars - 1) for s in copies)
 
 
+def _dahlia_count(board: Board) -> int | None:
+    """流萤至少二星后才专门追大丽花。锁定或星级未明时不推算缺口。"""
+    if board.core != "流萤" or not board.core_upgraded:
+        return None
+    if any(s.blocked and s.unit and s.unit.name == "大丽花" for s in board.slots):
+        return None
+    return firefly_copy_count(board, "大丽花")
+
+
 def firefly_tool_target(board: Board, kind: str) -> Slot | None:
 
     if board.core != "流萤":
@@ -624,7 +639,9 @@ def firefly_tool_target(board: Board, kind: str) -> Slot | None:
         else:
             if _first_plane(board) and not core:
                 continue
-            if u.stars >= (3 if u.name in {board.core, "雪衣"} else 2) or (u.name not in FIREFLY_BREAK and not final and u.name not in board.lineup.preferences):
+            finish_dahlia = u.name == "大丽花" and _dahlia_count(board) == 8
+            target = 3 if u.name in {board.core, "雪衣"} or finish_dahlia else 2
+            if u.stars >= target or (u.name not in FIREFLY_BREAK and not final and u.name not in board.lineup.preferences):
                 continue
             cost = u.cost
             if cost is None:
@@ -797,6 +814,10 @@ def surplus_support_copies(board: Board) -> tuple[Slot, ...]:
     capped = {s.unit.name for s in board.field if s.unit and (s.unit.stars or 0) >= 2 and not s.blocked}
     capped.intersection_update(board.lineup.preferences)
     capped.difference_update(SPECIAL | {"流萤", "雪衣"})
+    # 终战不再从四五张起步追九张，回收无法兑现的一星副本。
+    retire_dahlia = board.stage == board.final_node and _dahlia_count(board) in (4, 5)
+    if not retire_dahlia and not any(s.unit.stars == 3 for s in _owned(board, "大丽花")):
+        capped.discard("大丽花")
     return tuple(s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit
                  and s.unit.name in capped and s.unit.stars == 1 and s.unit.equipment == 0 and not s.unit.has_halo)
 
@@ -1514,6 +1535,53 @@ def priority_deployment(board, front, rear, spare, candidates, field_names):
     return xueyi_deployment(board, candidates, field_names)
 
 
+def _dahlia_has_space(board: Board, count: int) -> bool:
+    """非即时合成至少留一格调位。流萤已有两个二星时，给两人各留到合成前一张。"""
+    if count in (2, 5, 8):
+        return True
+    free = len(board.empty_bench)
+    if free < (3 if count in (3, 4) else 2):
+        return False
+    # 八级后还没拿到寒鸦，先给她留一格，再考虑第四张大丽花。
+    if count == 3 and free == 3 and (board.level or 0) >= 8 and not _owned(board, "寒鸦"):
+        return False
+    fly = firefly_copy_count(board, board.core)
+    if count >= 3 and fly in (6, 7):
+        dahlia_slots = 2 if count in (3, 6) else 1
+        return free >= (8 - fly) + dahlia_slots
+    return True
+
+
+def _dahlia_roll_budget(board: Board) -> int | None:
+    """只为二星或最后三张主动搜牌，预留从当前张数补齐目标的最低买价。"""
+    count = _dahlia_count(board)
+    if count not in (0, 1, 2, 6, 7, 8) or not _dahlia_has_space(board, count):
+        return None
+    return (3 - count if count < 3 else 9 - count) * SUPPLY_COST["大丽花"]
+
+
+def _last_upgrade_cost(board: Board) -> int:
+    if firefly_copy_count(board, board.core) == 8:
+        return COSTS[board.core]
+    return SUPPLY_COST["大丽花"] if _dahlia_count(board) in (2, 8) else 0
+
+
+def _search_dahlia(board, price, refreshes, experience_price):
+    if not board.core_ready or (board.level or 0) < 6 or board.used < board.capacity:
+        return False
+    if _first_plane(board) and board.stage not in ("1-7", board.first_boss):
+        return False
+    budget = _dahlia_roll_budget(board)
+    if budget is None or not any(s.unit and s.unit.name in board.sustain for s in board.field):
+        return False
+    if should_buy_exp(board, experience_price) or should_probe_exp(board, experience_price):
+        return False
+    if price == 0:
+        return refreshes < 12 and board.gold >= budget
+    reserve = 30 if board.stage == "1-7" else 50
+    return refreshes < 3 and board.gold >= reserve + price + budget
+
+
 def refresh_override(board, price, refreshes, experience_price):
 
     plane, node, final = _progress(board)
@@ -1522,6 +1590,10 @@ def refresh_override(board, price, refreshes, experience_price):
         return False
     if price > 0 and _buy_firefly_shop_six(board, experience_price):
         return False
+    if (not board.has_bench_space and _dahlia_count(board) == 6
+            and not any(_merge_ready(_owned(board, name)) for name in board.lineup.preferences)):
+        # 满席可以直接买货架上的二星大丽花，不专门刷新等二星商品。
+        return False
     if final:
         if not (board.has_bench_space or has_merge_pair(board)):
             return False
@@ -1529,7 +1601,7 @@ def refresh_override(board, price, refreshes, experience_price):
             return refreshes < 32
         if should_buy_exp(board, experience_price) and (board.level == 8 or _open_field_count(board)):
             return False
-        return board.gold >= price
+        return board.gold >= price + _last_upgrade_cost(board)
     if board.stage == "3-5" and board.final_node in (None, "3-7"):
         # 遭遇前集中搜主队。
         if (board.level or 0) < 9 and should_buy_exp(board, experience_price):
@@ -1539,13 +1611,14 @@ def refresh_override(board, price, refreshes, experience_price):
         carry = any((n := firefly_copy_count(board, name)) is not None and n < 9 for name in ("流萤", "雪衣"))
         allies = any(s.unit and s.unit.stars == 1 and s.unit.name in LINEUP.preferences for s in board.field)
         missing = any(not _owned(board, name) for name in ("寒鸦", "翡翠"))
-        if not (carry or allies or missing):
+        buy_budget = _last_upgrade_cost(board) or (5 if carry or allies or missing else _dahlia_roll_budget(board))
+        if not buy_budget:
             return False
-        last_core = (_copies_short(board, board.core, 3) == 1 and one_loss_from_exit(board))
-        buy_budget = COSTS[board.core] if last_core else 5
         if price == 0:
             return refreshes < 32 and board.gold >= buy_budget
         return board.gold >= price + buy_budget
+    if _search_dahlia(board, price, refreshes, experience_price):
+        return True
     danger = one_loss_from_exit(board)
     if not board.has_bench_space and not (danger and has_merge_pair(board)):
         if not ((plane >= 2 or board.stage == "1-7") and _merge_ready(_owned(board, board.core))):
@@ -1706,6 +1779,47 @@ def first_high_cost(offer, copies):
     return not copies and fee in (4, 5)
 
 
+def _dahlia_offer(board, offer, offers, copies, level_budget):
+    count = _dahlia_count(board)
+    if count is None:
+        return None, "大丽花有锁定卡或星级未确认"
+    if count + 3 ** (offer.stars - 1) > 9:
+        return None, "大丽花已够三星或购买后会超出九张"
+    merging = merge_purchase(board, offer)
+    if not board.has_bench_space and not merging:
+        return None, "备战席已满且买入无法立即合成"
+    pair = same_shop_merge(board, offer, offers, copies)
+    # 第六张只会多出一个二星。第三、九张才会提高场上星级。
+    finish = (offer.stars == 2 and (count < 3 or count == 6)
+              or count in (2, 8) and merging or count in (1, 7) and pair)
+    if finish:
+        return 159, None
+    if not count:
+        return 149, None
+    if not pair and not _dahlia_has_space(board, count):
+        return None, "保留调位和流萤合星需要的备战席"
+    if level_budget is not None and board.gold >= level_budget > board.gold - offer.cost:
+        return None, "保留本轮整级经验预算"
+    if count < 3:
+        if board.gold < 2 * offer.cost:
+            return None, "留足合成二星大丽花的购卡金"
+        return 114, None
+
+    # 第二个二星用余钱攒，已有两个二星才集中补最后三张。
+    if count < 6:
+        reserve = 20 if (board.level or 0) >= 9 or (board.stage.startswith("3-") and merging) else 50
+        # 攒第四、五张前，先算上补完三星流萤和第二个二星大丽花的卡钱。
+        if count < 5:
+            reserve += _copies_short(board, board.core, 3) * COSTS[board.core]
+        purchase = max(offer.cost, (6 - count) * SUPPLY_COST["大丽花"])
+        if board.stage == board.final_node or board.gold < reserve + purchase:
+            return None, "暂不动用升本或终战资金攒第二个二星大丽花"
+        return 72, None
+    if board.gold < (9 - count) * SUPPLY_COST["大丽花"]:
+        return None, "剩余金币不足以补齐三星大丽花"
+    return 114, None
+
+
 def natural_offer(board, offer, copies, field, experience_price):
     """给自然货架上的核心牌定价，也可返回这张牌应跳过的原因。"""
     plane, _, _ = _progress(board)
@@ -1733,6 +1847,8 @@ def natural_offer(board, offer, copies, field, experience_price):
         if count is None or count >= 9 or any(s.blocked and s.unit and s.unit.name == name for s in board.slots):
             return None, "真实三星已齐或现有张数未核实"
         if open_bench or offer.stars == 1 and _merge_ready(copies):
+            if name == board.core and count + 3 ** (offer.stars - 1) == 9:
+                return 160, None
             return (158 if name == board.core else 150), None
         return None, "备战席已满且买入无法立即合成"
     if plane == 1 and open_bench and board.capacity >= 4 and first_firefly_member(board, name):
@@ -2403,7 +2519,12 @@ def should_probe_exp(board: Board, price: int | None) -> bool:
 
 
 def merge_purchase(board: Board, offer: Offer) -> bool:
-    return board.lineup is not None and offer.stars == 1 and _merge_ready(_owned(board, offer.name))
+    if not board.lineup:
+        return False
+    copies = _owned(board, offer.name)
+    if offer.name == "大丽花" and offer.stars == 2:
+        return sum(s.unit.stars == 2 for s in copies) == 2
+    return offer.stars == 1 and _merge_ready(copies)
 
 
 def has_merge_pair(board: Board) -> bool:
@@ -2412,13 +2533,17 @@ def has_merge_pair(board: Board) -> bool:
         return False
     # 按攻略停搜的阵容对没设星级目标的阵容角色也补能立即合成的第三张。
     names = lineup.preferences if lineup.combo_goal else tuple(name for name, _ in lineup.stars)
-    return any(_merge_ready(_owned(board, name)) for name in names)
+    return _dahlia_count(board) == 6 or any(_merge_ready(_owned(board, name)) for name in names)
 
 
 def _high_target(board: Board, name: str, stars: int, copies: tuple[Slot, ...]) -> int:
     plane, node, _ = _progress(board)
     lineup = board.lineup
     urgent = board.hp is not None and board.hp <= 55
+    if name == "大丽花" and board.core == "流萤":
+        if board.core_upgraded:
+            return stars
+        return 1 if plane == 1 else min(stars, 2)
     if _first_plane(board) and name != board.core:
         return 1
     if name == "流萤" and board.core == name and stars >= 3 and (board.level or 0) < 8 and not _progress(board)[2]:
@@ -2486,6 +2611,32 @@ def _field_star_targets(board: Board) -> dict[str, int]:
     return targets
 
 
+def _late_copy_skip_reason(board, offer, offers, copies, final, last_cost):
+    """末段先保留一次刷新和最后一张的买价，同页就能升星的牌仍可买。"""
+    name = offer.name
+    if not copies:
+        return None
+    if name in {"流萤", "雪衣", "大丽花"} and any(s.zone != "bench" for s in copies):
+        count = firefly_copy_count(board, name)
+        if count is None:
+            return None
+        needed = (3 if count < 3 else 9) - count
+        if final and board.used == board.capacity and board.gold < needed * SUPPLY_COST[name]:
+            return "终战剩余金币不足以让场上角色升星"
+        # 第六张只合出第二个二星。第三、九张才能让场上角色升星。
+        if needed <= 3 ** (offer.stars - 1) or needed == 2 and same_shop_merge(board, offer, offers, copies):
+            return None
+        cost = offer.cost
+    elif (name not in {board.core, "大丽花"} and offer.stars == 1
+          and not _merge_ready(copies) and not same_shop_merge(board, offer, offers, copies)):
+        cost = 2 * offer.cost
+    else:
+        return None
+    if last_cost and board.gold < cost + 2 + last_cost:
+        return "保留刷新和补齐流萤或大丽花最后一张的金币"
+    return None
+
+
 def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: int | None,
                    skipped: dict[Offer, str] | None) -> Offer | None:
     def skip(offer: Offer, reason: str):
@@ -2507,7 +2658,15 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
     economy = 0 if urgent or final else 2 if plane == 1 else 4
     if expand and (_valuable_expansion(board) or _quality_pressure(board) < 3):
         economy = max(economy, level_budget)
-    holds = sum(slot.zone == "bench" and slot.unit is not None and not slot.blocked for slot in board.slots)
+    # 两人一起追三星时，副本不算作待上场的候补，避免因此跳过首张寒鸦。实际空位仍由 open_bench 检查。
+    dahlia = _dahlia_count(board)
+    chasing = {"大丽花"} if dahlia else set()
+    if dahlia and dahlia >= 6:
+        chasing.add(board.core)
+    chasing.intersection_update(field)
+    holds = sum(slot.zone == "bench" and slot.unit is not None and not slot.blocked
+                and slot.unit.name not in chasing for slot in board.slots)
+    last_cost = _last_upgrade_cost(board) if final or board.stage == "3-5" else 0
     choices = []
     for offer in offers:
         name = offer.name
@@ -2517,7 +2676,7 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
         if name == "乱破" and name in field and name in board.sold_transition:
             skip(offer, "本节点已出售这张副输出备份，为扩人口腾出资金")
             continue
-        base_cost = SUPPLY_COST.get(name) if board.core == "流萤" and name in {"流萤", "雪衣"} else COSTS.get(name)
+        base_cost = SUPPLY_COST.get(name) if board.core == "流萤" and name in {"流萤", "雪衣", "大丽花"} else COSTS.get(name)
         expected = base_cost * 3 if base_cost is not None and offer.stars == 2 else base_cost
         front_support = (name == "椒丘" and board.core == "流萤" and plane >= 2 and (board.level or 0) >= 7
                          and (board.hp is not None and 0 < board.hp < 2 * board.recent_loss
@@ -2547,11 +2706,18 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
             skip(offer, "金币不足")
             continue
         copies = _owned(board, name)
+        if final or last_cost:
+            if reason := _late_copy_skip_reason(board, offer, offers, copies, final, last_cost):
+                skip(offer, reason)
+                continue
         if front_support or dance_support:
             choices.append((48, False, -offer.cost, -offer.column, offer))
             continue
         if board.core == LINEUP.core:
-            priority, reason = natural_offer(board, offer, copies, field, experience_price)
+            if name == "大丽花" and board.core_upgraded:
+                priority, reason = _dahlia_offer(board, offer, offers, copies, level_budget)
+            else:
+                priority, reason = natural_offer(board, offer, copies, field, experience_price)
             if reason:
                 skip(offer, reason)
                 continue
@@ -2634,7 +2800,9 @@ def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: in
                 value = 108
             elif preferred:
                 key = name in lineup.key_supports
-                if holds >= 5 and board.used == board.capacity and name not in targets and not key:
+                urgent_hanya = (name == "寒鸦" and one_loss_from_exit(board)
+                                and board.gold >= offer.cost + 2 + last_cost)
+                if holds >= 5 and board.used == board.capacity and name not in targets and not key and not urgent_hanya:
                     skip(offer, "已满编且候补较多，暂缓未设追星目标的角色")
                     continue
                 if offer.cost >= 4 and not board.core_ready and board.level is not None and board.level < 5:
@@ -2752,6 +2920,11 @@ def _high_refresh(board: Board, price: int, refreshes: int, experience_price: in
     lost_health = board.core == "流萤" and plane == 3 and board.recent_loss >= 10
     if board.core == "流萤" and not final:
         targets[board.core] = _firefly_roll_target(board)
+        # 健康时已按大丽花的次数和预算判断过，不能在通用逻辑里再为她付费刷新。
+        if board.core_upgraded and price > 0 and not danger:
+            targets.pop("大丽花", None)
+        elif targets.get("大丽花") == 3 and not (danger and _dahlia_count(board) == 8):
+            targets["大丽花"] = 2
         if danger:
             if _copies_short(board, board.core, 3) <= 2:
                 targets[board.core] = 3
@@ -3893,7 +4066,7 @@ class FireflyExecutor(SharedExecutor):
             if restores_halo and not f.assigned_halo(destination.point):
                 return False
             if original_face is not None:
-                return (not f.slot_occupied(source.point) and f.card_equipment(destination) == 3
+                return (not f.slot_occupied(source.point) and f.card_equipment(destination) == source.unit.equipment
                         and self._card_stars(f, destination) == source.unit.stars
                         and f.slot_portrait_score(destination.point, original_face) >= IDENTITY_PORTRAIT_SCORE)
             if not f.slot_occupied(source.point):
@@ -4022,7 +4195,7 @@ class FireflyExecutor(SharedExecutor):
                 keep = best_sustain(board)
                 leftovers = tuple(slot for slot in board.slots if slot.zone == "bench" and not slot.blocked
                                   and slot != keep and slot.unit and slot.unit.stars == 1 and slot.unit.equipment == 0
-                                  and slot.unit.name not in SPECIAL | {board.core, "昔涟", "砂金·戏浪"})
+                                  and slot.unit.name not in SPECIAL | {board.core, "大丽花", "昔涟", "砂金·戏浪"})
                 usual = (*usual, *(slot for slot in leftovers if slot not in usual))
         reserves = overflow_reserves(board) if overflow else ()
         candidates = (*usual, *(slot for slot in reserves if slot not in usual))
@@ -4258,12 +4431,18 @@ class FireflyExecutor(SharedExecutor):
                 minimum_gold = before.gold - offer.cost
                 merge_pair = merge_purchase(shop_board, offer)
                 pressed = False
+                # 终战偶有合星点击未生效。只有余额买不起第二张、原来两张卡都还在时才允许重按一次。
+                pair = [s for s in _owned(shop_board, offer.name) if s.unit.stars == offer.stars] if merge_pair else []
+                retry_merge = (board.stage == board.final_node and len(pair) == 2
+                               and before.gold < 2 * offer.cost and before.stage == board.stage)
 
                 def same_offer(f):
                     return next((card for card in f.offers if (card.name, card.cost, card.column)
                                  == (offer.name, offer.cost, offer.column) and card.stars == offer.stars), None)
 
                 def locate(f):
+                    if pressed and not retry_merge:
+                        return None
                     if (f.gold == before.gold and (card := same_offer(f)) is not None
                             and (not self.default_strategy or card.front)):
                         return (card.point,)
@@ -4277,15 +4456,37 @@ class FireflyExecutor(SharedExecutor):
                 def buy(f, point, *, mark_sent):
                     return self._tap(f, point, mark_sent=mark_sent, before_click=mark_purchase)
 
+                arrival = None
+
                 def sold(f):
-                    return (f.page == Page.SHOP and f.shop_changed(before, offer.column)
-                            and same_offer(f) is None
-                            and (f.gold == minimum_gold or f.shop_slot_empty(offer.column)))
+                    nonlocal arrival, retry_merge
+                    if pressed and retry_merge:
+                        # 扣过款、换过商品或合星卡位有任何变化，即使后续又读到原值也不再重发。
+                        retry_merge = (f.page == Page.SHOP and f.stage == board.stage and f.gold == before.gold
+                                       and same_offer(f) is not None and not f.shop_catalog_changed(before)
+                                       and all(f.slot_occupied(s.point) and f.slot_portrait_score(
+                                           s.point, before.slot_mark(s.point)) >= IDENTITY_PORTRAIT_SCORE for s in pair)
+                                       and not any(f.slot_occupied(s.point) for s in board.empty_bench))
+                    if f.page != Page.SHOP:
+                        return False
+                    if f.shop_changed(before, offer.column) and same_offer(f) is None:
+                        return f.gold == minimum_gold or f.shop_slot_empty(offer.column)
+                    # 实机曾在购入灵砂后原栏仍有同名商品。精确扣款且唯一空格变有卡时核对实物。
+                    if (not pressed or merge_pair or f.gold != minimum_gold or f.stage != board.stage
+                            or same_offer(f) is None):
+                        return False
+                    fresh = [s for s in board.empty_bench if not before.slot_occupied(s.point)
+                             and f.slot_occupied(s.point)]
+                    if len(fresh) == 1:
+                        arrival = fresh[0]
+                        return True
+                    return False
 
                 frame = self._action(
                     frame, locate, buy,
                     lambda f: f.page in PREP_OVERLAYS - {Page.SHOP} or sold(f),
-                    f"购买{offer.name}后未确认扣费和商店卡位变化", seconds=8, attempts=1,
+                    f"购买{offer.name}后未确认扣费和商店卡位变化", seconds=8,
+                    attempts=2 if retry_merge else 1, retry_after=4,
                 )
                 if frame.page != Page.SHOP:
                     if pressed:
@@ -4293,6 +4494,15 @@ class FireflyExecutor(SharedExecutor):
                     return frame, refreshes, False
                 balance = frame.gold
                 frame = self._close_shop(frame)
+                if arrival is not None:
+                    if (frame.page != Page.BOARD or frame.stage != board.stage or frame.gold != minimum_gold
+                            or not frame.slot_occupied(arrival.point) or self._card_stars(frame, arrival) != offer.stars):
+                        raise CurrencyWarsUnavailable(f"购买{offer.name}后原栏仍有同名卡，扣款或新卡星级未确认，停止购买")
+                    detail = self._open_detail(frame, arrival, check_portrait=True)
+                    if detail.page != Page.DETAIL or detail.employee_name(local=True) != offer.name:
+                        raise CurrencyWarsUnavailable(f"已扣费，但备战席第 {arrival.index + 1} 格未确认是{offer.name}，停止购买")
+                    frame = self._close_detail(detail)
+                    log.info(f"{board.stage} 原栏仍有同名卡，已核对扣费和备战席新增的{offer.name}")
                 if frame.page == Page.BOARD and (balance is None or balance < minimum_gold
                                                 or frame.gold is not None and frame.gold < minimum_gold):
                     # 卡位已售空，关闭商店后从另一种底色的金币栏复核，再决定下一笔。
@@ -4306,7 +4516,8 @@ class FireflyExecutor(SharedExecutor):
                     stars = f"{offer.stars} 星" if offer.stars > 1 else ""
                     log.info(f"已购买{stars}{offer.name}，金币 {before.gold} → {balance}")
                     # 买走的一栏变空，其余商品不变。下次是否还要打开商店由剩余商品复算。
-                    self._remember_catalog(before, board.stage, offers, refreshes, sold=offer)
+                    if arrival is None:
+                        self._remember_catalog(before, board.stage, offers, refreshes, sold=offer)
                     if natural_only:
                         log.info(f"{board.stage} 奖励节点自然货架买入{offer.name}，未刷新")
                     if not merge_pair and not self.default_strategy:
@@ -4877,17 +5088,24 @@ class FireflyExecutor(SharedExecutor):
             return None
         return cached[2] if self._worn_icons_match(frame, fly, marks, cached[1], cached[2]) else None
 
+    @staticmethod
+    def _dance_beam(frame, slot):
+        # 共舞连线可能斜穿卡片左侧，也可能从装备正下方通往后台。避开装备图标本身。
+        x, y = slot.point
+        red, green, blue = frame.crop((x-140, y+55, x+85, y+160)).astype(np.int16).transpose(2, 0, 1)
+        beam = (red > 125) & (blue > 185) & (red-green > 16) & (blue-green > 35)
+        if np.count_nonzero(beam[:, :65].sum(axis=0) >= 3) >= 35:
+            return True
+        below = beam[52:, 55:]
+        return slot.zone == "front" and np.count_nonzero(below.sum(axis=1) >= 2) >= 45
+
     def _worn_icons_match(self, frame, slot, marks, previous, names):
         if self._same_gear_marks(marks, previous, frame.blade_empowered(slot)):
             return True
         if (not names or not all(names) or len(names) != len(marks) or len(previous) != len(marks)
                 or not self.last_board or not any(s.unit.name == "花火" for s in self.last_board.field if s.unit)):
             return False
-        # 共舞连线会扫过图标。先在卡片左下方的空棋盘核实光束，再逐格核实装备。
-        x, y = slot.point
-        red, green, blue = frame.crop((x-140, y+55, x-75, y+160)).astype(np.int16).transpose(2, 0, 1)
-        beam = (red > 125) & (blue > 185) & (red-green > 16) & (blue-green > 35)
-        if np.count_nonzero(beam.sum(axis=0) >= 3) < 35:
+        if not self._dance_beam(frame, slot):
             return False
         visible = frame.field_equipment(slot)
         if len(visible) != len(marks):
@@ -5796,8 +6014,10 @@ class FireflyExecutor(SharedExecutor):
                 return ((name is not None or len(remaining) < len(inventory))
                         and sum(n == name for _, n in remaining) < sum(n == name for _, n in inventory))
 
+            # 实机偶尔松手后装备仍在原格。仅单件定向穿戴可重拖，避免同名装备补位后重复穿戴。
+            retry = bool(only_items and name and sum(n == name for _, n in inventory) == 1)
             frame = self._action(frame, locate, self._drag, received, f"未确认{slot.unit.name}穿戴{item}",
-                                 seconds=12, attempts=1, track_control=False)
+                                 seconds=12, attempts=2 if retry else 1, track_control=False)
             rejected = {entry for entry in rejected if entry[0] != point}
             if core:
                 worn_names = (*worn_names, name)
@@ -6304,13 +6524,15 @@ class FireflyExecutor(SharedExecutor):
         inputs = (board.stage, board.slots, board.used, board.capacity, board.level, board.hp,
                   board.consecutive_losses, low_gold, bag, tool, frame.smelting_furnace)
         marks = []
-        flame_icons = set()
+        animated_icons = set()
+        sparkle = any(s.unit and s.unit.name == "花火" for s in board.field)
         for slot in board.slots:
             if slot.unit and not slot.blocked and slot.unit.equipment:
                 start = len(marks)
                 marks.extend(self._gear_icon_marks(frame, slot, slot.unit.equipment))
-                if slot.zone != "bench" and frame.blade_empowered(slot):
-                    flame_icons.update(range(start, len(marks)))
+                if slot.zone != "bench" and (frame.blade_empowered(slot)
+                        or sparkle and slot.zone == "front" and self._dance_beam(frame, slot)):
+                    animated_icons.update(range(start, len(marks)))
         for point, name in bag:
             if name is None:
                 x, y = point
@@ -6319,7 +6541,7 @@ class FireflyExecutor(SharedExecutor):
         if tool:
             x, y = tool
             marks.append(cv2.resize(frame.crop((x + 6, y + 4, x + 41, y + 39)), (16, 12)).astype(np.int16))
-        return inputs, marks, flame_icons
+        return inputs, marks, animated_icons
 
     def _firefly_assets(self, frame, board):
         economy_only = self.equipment_economy_stage == board.stage
@@ -6335,8 +6557,8 @@ class FireflyExecutor(SharedExecutor):
         state = self._firefly_equipment_state(frame, board, bag, tool)
         previous = self.firefly_equipment_state
         if previous and previous[0] == state[0] and len(state[1]) == len(previous[1]):
-            flames = state[2] | previous[2] if economy_only else set()
-            if all(self._same_gear_marks((a,), (b,), i in flames)
+            animated = state[2] | previous[2] if economy_only else set()
+            if all(self._same_gear_marks((a,), (b,), i in animated)
                    for i, (a, b) in enumerate(zip(state[1], previous[1]))):
                 return frame, False
         self.firefly_equipment_state = None
@@ -6657,6 +6879,11 @@ class FireflyExecutor(SharedExecutor):
         if key in self.deferred_operations or spare is None:
             return None
         holder = holders[0]
+        frame, worn = self._read_firefly_gear(frame, fly)
+        if frame.page != Page.BOARD or frame.stage != board.stage:
+            return frame
+        if not worn or len(worn) != 3 or not all(worn):
+            return None
         confirmed = self._wait(lambda f: f.page == Page.BOARD and f.stage == board.stage and not f.shop_open
                                and f.capacity == frame.capacity and not f.blade_empowered(fly)
                                and f.blade_empowered(holder) and f.card_equipment(fly) == 3, 3)
@@ -6664,12 +6891,24 @@ class FireflyExecutor(SharedExecutor):
             return None
         self.deferred_operations.add(key)
         face = confirmed.slot_mark(fly.point).copy()
+        bag = Counter(n for _, n in confirmed.visible_inventory_equipment())
+
+        def detached_item(f):
+            # 暂存时第三件成装可能退回背包。只认背包净增一件且原本穿在流萤身上的成装。
+            after = Counter(n for _, n in f.visible_inventory_equipment())
+            extra = after - bag
+            if bag <= after and extra.total() == 1:
+                item = next(iter(extra))
+                if item in worn and item in FIREFLY_GOAL_GEAR:
+                    return item
+            return None
 
         def returned(f):
             return (f.page == Page.BOARD and f.stage == board.stage and f.capacity == (board.used, board.capacity)
                     and f.slot_occupied(fly.point) and not f.slot_occupied(spare.point)
                     and f.slot_portrait_score(fly.point, face) >= IDENTITY_PORTRAIT_SCORE
-                    and f.card_equipment(fly) == 3 and self._card_stars(f, fly) == fly.unit.stars
+                    and self._card_stars(f, fly) == fly.unit.stars
+                    and (f.card_equipment(fly) == 3 or f.card_equipment(fly) == 2 and detached_item(f) is not None)
                     and (not fly.unit.has_halo or f.assigned_halo(fly.point)))
 
         self.held_deployment = (fly, spare)
@@ -6679,7 +6918,8 @@ class FireflyExecutor(SharedExecutor):
             origin = next((s for s in reread.slots if s.point == fly.point), None) if reread else None
             parked = next((s for s in reread.slots if s.point == spare.point), None) if reread else None
             if (not parked or not parked.unit or parked.unit.name != fly.unit.name
-                    or parked.unit.stars != fly.unit.stars or parked.unit.equipment != 3 or not origin or origin.occupied):
+                    or parked.unit.stars != fly.unit.stars or not origin or origin.occupied
+                    or not (parked.unit.equipment == 3 or parked.unit.equipment == 2 and detached_item(current))):
                 raise CurrencyWarsActionUnready("流萤暂存后的原位、星级或装备未确认")
             current = self._move(current, reread, parked, origin, restore=True, original_face=face)
         except CurrencyWarsRecoverable as error:
@@ -6694,6 +6934,18 @@ class FireflyExecutor(SharedExecutor):
                 if current is None:
                     raise CurrencyWarsUnavailable("流萤暂存后回原位尚未核实，保留现场") from error
         self.held_deployment = None
+        if current.card_equipment(fly) == 2:
+            item = detached_item(current)
+            if not item or not returned(current):
+                raise CurrencyWarsUnavailable("流萤回场后缺一件装备，背包和原卡未核实，停止出战")
+            current, remaining = self._read_firefly_gear(current, fly)
+            if (not remaining or Counter(remaining) + Counter((item,)) != Counter(worn)
+                    or not returned(current) or detached_item(current) != item):
+                raise CurrencyWarsUnavailable("流萤回场后的两件装备与退回背包的成装不匹配，停止出战")
+            current = self._distribute_equipment(current, board, core=fly, worn_names=remaining, only_items=(item,))
+            if current.card_equipment(fly) != 3 or not returned(current):
+                raise CurrencyWarsUnavailable(f"流萤回场后未确认重新穿戴{item}，停止出战")
+            log.info(f"{board.stage} 千冶·刃强化：已将暂存时退回背包的{item}装回流萤")
         aligned = self._wait(lambda f: f.page == Page.BOARD and f.stage == board.stage and
                              f.slot_occupied(fly.point) and f.card_equipment(fly) == 3 and f.blade_empowered(fly), 4)
         log.info(f"{board.stage} 千冶·刃强化：流萤原位回场，" +
@@ -6859,6 +7111,8 @@ class FireflyExecutor(SharedExecutor):
 
     def _should_refresh_firefly_supply(self, _frame, cards):
         board = self.last_board
+        if board and _dahlia_count(board) in (2, 8) and any(label.text == "大丽花" for label, _, _ in cards):
+            return False
         if board and _first_plane(board) and board.recent_loss and any(label.text == board.core for label, _, _ in cards):
             copies = _owned(board, board.core)
             if not copies or not board.core_upgraded and _merge_ready(copies):

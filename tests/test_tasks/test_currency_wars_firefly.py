@@ -938,6 +938,37 @@ def test_xueyi_handoff_checks_one_bag_icon_and_waits_for_her_own_gear_slot(monke
     assert world.war._distribute_equipment(before, team, recipient=snow, only_items=(item,)) is after
 
 
+@pytest.mark.parametrize("outcome", ["retry", "duplicate", "moved", "equipped", "timeout"])
+def test_targeted_gear_retries_once_only_with_the_original_empty_slot(monkeypatch, world, outcome):
+    healer = slot("back", 0, replace(BAILU, equipment=0))
+    team = board(healer, stage="1-3", used=1, capacity=1, lineup=policy.LINEUP)
+    point, item = (1844, 325), "蓄能帆"
+    bag = ((point, item),)
+    if outcome == "duplicate":
+        bag += (((1844, 402), item),)
+    before, pending, after = (page(Page.BOARD, stage=team.stage, capacity=(1, 1)) for _ in range(3))
+    for frame, count, items in ((before, 0, bag), (pending, int(outcome == "equipped"), bag), (after, 1, ())):
+        monkeypatch.setattr(frame, "slot_occupied", lambda _: True)
+        monkeypatch.setattr(frame, "slot_portrait_matches", lambda *args: True)
+        monkeypatch.setattr(frame, "card_equipment", lambda _, n=count: n)
+        monkeypatch.setattr(frame, "inventory_item_mark", lambda _: None)
+        monkeypatch.setattr(frame, "visible_inventory_equipment", lambda items=items: items)
+    if outcome == "moved":
+        monkeypatch.setattr(pending, "visible_inventory_equipment", lambda: (((1844, 402), item),))
+    state = drive(monkeypatch, world, before)
+
+    def drag(*args, **kwargs):
+        state.frame = after if outcome == "retry" and state.frame is pending else pending
+
+    world.auto.drag_mouse.side_effect = drag
+    if outcome == "retry":
+        assert world.war._distribute_equipment(before, team, recipient=healer, only_items=(item,)) is after
+    else:
+        with pytest.raises(task.CurrencyWarsReceiptTimeout, match="白露穿戴蓄能帆"):
+            world.war._distribute_equipment(before, team, recipient=healer, only_items=(item,))
+    assert world.auto.drag_mouse.call_count == (2 if outcome in ("retry", "timeout") else 1)
+
+
 def test_refit_keeps_last_slot_for_craftable_second_boot(monkeypatch, world):
     fly = slot("front", 0, replace(CORE, name="流萤", equipment=2))
     b = board(fly, used=1, capacity=1, lineup=registry.load_strategy(registry.HIGH_FIREFLY).LINEUP)
@@ -1413,6 +1444,276 @@ def test_firefly_team_duplicates_wait_until_second_plane(stage, stars):
     assert policy.shop_purchase(b, (card,)) == (card if stage == "2-1" else None)
     main = policy.Offer("流萤", 2, (0, 0), 0, front=True)
     assert policy.shop_purchase(b, (main,)) == main
+
+
+DAHLIA = policy.Offer("大丽花", 3, (800, 194), 1)
+
+
+def dahlia_team(*stars, firefly=2, empty=3, **changes):
+    """六人口四击破，第一张大丽花在场，后续同名卡在候补。"""
+    fly = slot("front", 0, replace(CORE, name="流萤", stars=firefly))
+    other = [slot("front", 1, replace(CORE, name="波提欧")), slot("front", 2, replace(CORE, name="花火")),
+             slot("back", 0, replace(CER, name="忘归人", stars=2)), slot("back", 1, replace(BAILU, stars=2))]
+    flower = replace(FILLER, name="大丽花", cost=3, equipment=0)
+    field = slot("back", 2, replace(flower, stars=stars[0]) if stars else replace(CER, name="乱破", stars=2))
+    bench = [slot("bench", i, replace(flower, stars=n)) for i, n in enumerate(stars[1:])]
+    return replace(board(fly, *other, field, *bench, *(slot("bench", len(bench) + i) for i in range(empty)),
+                         lineup=policy.LINEUP, stage="2-1", final_node="3-7", used=6, capacity=6,
+                         level=6, exp=(0, 40), gold=65), **changes)
+
+
+@pytest.mark.parametrize("firefly", [None, 1, 2, 3])
+def test_dahlia_pair_starts_after_two_star_firefly(firefly):
+    state = dahlia_team(1, firefly=firefly, stage="1-7", gold=38)
+    assert policy.shop_purchase(state, (DAHLIA,)) == (DAHLIA if firefly in (2, 3) else None)
+    assert policy.shop_purchase(replace(state, gold=5), (DAHLIA,)) is None
+    assert policy.shop_purchase(state, (replace(DAHLIA, cost=2),)) is None
+
+
+def test_dahlia_natural_pair_and_immediate_upgrade_before_nine():
+    # 3-1 曾在 50 金时跳过第二张，随后免费刷新，直到 3-2 才重新凑齐三张。
+    state = dahlia_team(1, stage="3-1", level=8, gold=50, exp=(4, 72), hp=52)
+    state = replace(state, used=8, capacity=8, slots=(*state.slots, slot("back", 3, replace(CER, name="寒鸦")),
+                                                     slot("back", 4, replace(CER, name="乱破"))))
+    assert policy.shop_purchase(state, (DAHLIA,), experience_price=4) == DAHLIA
+    assert policy.shop_purchase(dahlia_team(1, gold=90), (DAHLIA,), experience_price=4) is None
+    assert policy.shop_purchase(dahlia_team(1, empty=1), (DAHLIA,)) is None
+    both = (DAHLIA, replace(DAHLIA, column=2))
+    assert policy.shop_purchase(dahlia_team(1, empty=1, gold=6, stage="1-9"), both) == DAHLIA
+    ally = replace(DAHLIA, name="流萤", cost=2, column=3)
+    assert policy.shop_purchase(dahlia_team(1, 1, gold=3), (ally, DAHLIA)) == DAHLIA
+    assert policy.shop_purchase(dahlia_team(1, 1, empty=0, gold=3), (DAHLIA,)) == DAHLIA
+
+
+def test_dahlia_rolls_after_three_star_firefly_on_1_7(world):
+    state = dahlia_team(1, 1, stage="1-7", firefly=3, gold=35, empty=0)
+    assert policy.should_refresh(state, 2, 2, experience_price=4)
+    assert not policy.should_refresh(replace(state, gold=34), 2, 0, experience_price=4)
+    assert not policy.should_refresh(state, 2, 3, experience_price=4)
+    assert not policy.should_refresh(dahlia_team(2, stage="1-7", firefly=3), 2, 0)
+    world.war.shop_catalog = task.ShopCatalog(state.stage, (), 2, 2)
+    assert world.war._shop_needs_visit(state, 2, 4)
+
+
+@pytest.mark.parametrize("stars, cost", [((), 9), ((1,), 6), ((1, 1), 3), ((2, 2), 9), ((2, 2, 1, 1), 3)])
+def test_dahlia_short_search_reserves_purchase_and_stops_for_level(stars, cost):
+    state = dahlia_team(*stars, gold=50 + 2 + cost)
+    assert policy.should_refresh(state, 2, 2, experience_price=4)
+    assert not policy.should_refresh(state, 2, 3, experience_price=4)
+    assert not policy.should_refresh(replace(state, gold=state.gold - 1), 2, 0, experience_price=4)
+    assert not policy.should_refresh(replace(state, gold=90), 2, 0, experience_price=4)
+    assert not policy.should_refresh(replace(state, stage="2-6"), 0, 0)
+
+
+def test_dahlia_does_not_roll_for_intermediate_copies_or_sell_them():
+    for stars in ((2,), (2, 1), (2, 1, 1)):
+        state = dahlia_team(*stars, gold=72)
+        assert policy.shop_purchase(state, (DAHLIA,)) == DAHLIA
+        assert policy.shop_purchase(replace(state, gold=52), (DAHLIA,)) is None
+        assert not policy.should_refresh(state, 2, 0, experience_price=4)
+        assert not policy.surplus_support_copies(state)
+        assert not policy.overflow_reserves(state)
+    assert policy.shop_purchase(dahlia_team(2, 2, 1, 1, empty=0, gold=3), (DAHLIA,)) == DAHLIA
+    assert policy.shop_purchase(dahlia_team(3), (DAHLIA,)) is None
+    assert policy.surplus_support_copies(dahlia_team(3, 1))[0].unit.name == "大丽花"
+    assert policy.surplus_support_copies(dahlia_team(2, 1, stage="3-7"))[0].unit.name == "大丽花"
+
+
+def test_dahlia_stockpiling_leaves_room_and_gold_for_firefly():
+    # 流萤还缺六张，50 金之外还要有 12 金给流萤、9 金给第二个二星大丽花。
+    assert policy.shop_purchase(dahlia_team(2, gold=70), (DAHLIA,)) is None
+    assert policy.shop_purchase(dahlia_team(2, gold=71), (DAHLIA,)) == DAHLIA
+    assert policy.shop_purchase(dahlia_team(2, gold=80, empty=2), (DAHLIA,)) is None
+    state = dahlia_team(2, 2, empty=3)
+    fly = state.slots[0].unit
+    state = replace(state, slots=(*state.slots, slot("bench", 4, fly)))
+    assert policy.shop_purchase(state, (DAHLIA,)) is None
+    assert not policy.should_refresh(state, 2, 0, experience_price=4)
+    assert policy.shop_purchase(replace(state, slots=(*state.slots, slot("bench", 5))), (DAHLIA,)) == DAHLIA
+
+
+def test_last_firefly_survives_the_dahlia_upgrade_and_other_pairs():
+    # 3-5 双方各差最后一张。满席可先合大丽花，剩余金币先留给流萤。
+    state = dahlia_team(2, 2, 1, 1, empty=0, level=8, stage="3-5", hp=18, recent_loss=33, gold=12)
+    fly = state.slots[0].unit
+    reserves = [slot("bench", i, replace(fly, stars=n)) for i, n in enumerate((2, 1, 1), 3)]
+    state = replace(state, slots=(*state.slots, *reserves))
+    fly_offer = replace(DAHLIA, name="流萤", cost=2, column=2)
+    assert policy.shop_purchase(state, (DAHLIA, fly_offer)) == fly_offer
+    assert policy.shop_purchase(state, (DAHLIA,)) == DAHLIA
+    upgraded = dahlia_team(3, empty=3, stage="3-5", level=8, hp=18, recent_loss=33, gold=9)
+    upgraded = replace(upgraded, slots=(*upgraded.slots, *reserves, slot("back", 3, replace(CER, name="寒鸦"))),
+                       used=7, capacity=7)
+    assert policy.shop_purchase(upgraded, (replace(DAHLIA, name="寒鸦", cost=4),)) is None
+    assert policy.should_refresh(replace(upgraded, gold=4), 2, 9)
+    assert policy.shop_purchase(replace(upgraded, gold=2), (fly_offer,)) == fly_offer
+
+
+def test_chasing_both_three_stars_does_not_block_first_hanya():
+    state = dahlia_team(2, 2, empty=2, stage="3-5", level=8, gold=24)
+    fly = state.slots[0].unit
+    bench = [slot("bench", i, replace(fly, stars=n)) for i, n in enumerate((2, 1, 1), 3)]
+    state = replace(state, slots=(*state.slots, *bench, slot("bench", 6, replace(CER, name="翡翠"))))
+    hanya = replace(DAHLIA, name="寒鸦", cost=4)
+    assert policy.shop_purchase(state, (hanya,)) == hanya
+    full = replace(state, slots=tuple(s for s in state.slots if s.occupied))
+    assert policy.shop_purchase(full, (hanya,)) is None
+
+
+def test_dahlia_stockpile_keeps_a_seat_for_first_hanya_at_eight():
+    state = dahlia_team(2, empty=3, stage="3-4", level=8, gold=80)
+    assert policy.shop_purchase(state, (DAHLIA,)) is None
+    assert policy.shop_purchase(replace(state, slots=(*state.slots, slot("bench", 3))), (DAHLIA,)) == DAHLIA
+    only_three = replace(state, slots=(*state.slots, slot("bench", 3, replace(CER, name="寒鸦"))))
+    assert policy.shop_purchase(only_three, (DAHLIA,)) == DAHLIA
+
+
+def test_danger_with_a_crowded_bench_can_still_buy_first_hanya():
+    # 3-5 还有三个空格，旧逻辑把待合星的三张流萤都当成不同的待上阵角色。
+    state = dahlia_team(2, 1, empty=3, stage="3-5", level=8, hp=18, recent_loss=33, gold=21)
+    fly = state.slots[0].unit
+    bench = [slot("bench", i, replace(fly, stars=n)) for i, n in enumerate((2, 1, 1), 4)]
+    bench.extend((slot("bench", 7, replace(CER, name="千冶·刃")), slot("bench", 8, FILLER)))
+    state = replace(state, slots=(*state.slots, *bench))
+    hanya = replace(DAHLIA, name="寒鸦", cost=4)
+    assert policy.shop_purchase(state, (hanya,)) == hanya
+    assert policy.shop_purchase(replace(state, gold=7), (hanya,)) is None
+    assert policy.shop_purchase(replace(state, recent_loss=0), (hanya,)) is None
+    crowded = replace(state, slots=tuple(s for s in state.slots if s.occupied or s.index == 1))
+    assert policy.shop_purchase(crowded, (hanya,)) is None
+
+
+def test_dahlia_two_star_offer_and_uncertain_copies():
+    two = replace(DAHLIA, stars=2, cost=9)
+    state = dahlia_team(2, 2, empty=0, gold=9)
+    assert policy.has_merge_pair(state) and policy.merge_purchase(state, two)
+    assert policy.shop_purchase(state, (two,)) == two
+    assert not policy.should_refresh(replace(state, stage="3-7"), 2, 0)
+    assert policy.shop_purchase(dahlia_team(2, 2, 1), (two,)) is None
+    unknown = dahlia_team(2, None)
+    known = dahlia_team(2, 1, gold=80)
+    locked = replace(known, slots=tuple(replace(s, blocked=True) if s.zone == "bench" and s.unit else s
+                                       for s in known.slots))
+    for team in (unknown, locked):
+        assert policy.shop_purchase(team, (DAHLIA, two)) is None
+        assert not policy.should_refresh(team, 2, 0, experience_price=4)
+
+
+def test_dahlia_last_copy_from_supply_projector_and_final_shop(world):
+    state = dahlia_team(2, 2, 1, 1, stage="3-2", empty=0)
+    world.war.last_board = state
+    assert not world.war._should_refresh_firefly_supply(None, [(Label("大丽花", (1, 1)), "", False)])
+    assert policy.firefly_supply_need(state, "大丽花") > policy.firefly_supply_need(state, "流萤")
+    assert policy.firefly_tool_target(state, "员工投影仪").unit.name == "大丽花"
+    final = replace(state, stage="3-7", gold=5)
+    assert policy.should_refresh(final, 2, 0)
+    assert not policy.should_refresh(replace(final, gold=4), 2, 0)
+    assert policy.shop_purchase(replace(final, gold=3), (DAHLIA,)) == DAHLIA
+
+
+@pytest.mark.parametrize("stage", ["3-5", "3-7"])
+@pytest.mark.parametrize("stars", [(1, 1), (2, 2, 1, 1)])
+def test_last_dahlia_roll_is_not_spent_on_a_spare_firefly(stage, stars):
+    # 还剩 5 金，刷新一次后正好能买下第三或第九张大丽花。
+    state = dahlia_team(*stars, stage=stage, gold=5, level=9)
+    fly = replace(DAHLIA, name="流萤", cost=2, column=2)
+    assert policy.shop_purchase(state, (fly,)) is None
+    assert policy.should_refresh(state, 2, 0)
+    assert policy.shop_purchase(replace(state, gold=3), (DAHLIA,)) == DAHLIA
+    assert policy.shop_purchase(replace(state, gold=12), (fly,)) == fly
+    assert policy.shop_purchase(replace(state, stage="2-7"), (fly,)) == fly
+
+
+def test_final_roll_only_buys_affordable_star_upgrades_for_deployed_carries():
+    state = dahlia_team(2, stage="3-7", gold=11, level=9)
+    fly = replace(DAHLIA, name="流萤", cost=2)
+    # 已有二星，另买六张至少要 12 金。买到第二个二星也不会让场上的流萤升星。
+    assert policy.shop_purchase(state, (fly,)) is None
+    assert policy.shop_purchase(replace(state, gold=12), (fly,)) == fly
+    reserves = tuple(slot("bench", i, replace(state.slots[0].unit, stars=1)) for i in (3, 4))
+    five = replace(state, slots=(*state.slots, *reserves), gold=7)
+    assert policy.shop_purchase(five, (fly,)) is None
+    assert policy.shop_purchase(replace(five, gold=8), (fly,)) == fly
+    snow = replace(fly, name="雪衣", cost=5)
+    snow_field = slot("front", 3, replace(state.slots[0].unit, name="雪衣", stars=1))
+    snow_team = replace(state, slots=(*state.slots, snow_field), used=7, capacity=7, gold=9)
+    assert policy.shop_purchase(snow_team, (snow,)) is None
+    assert policy.shop_purchase(replace(snow_team, gold=10), (snow,)) == snow
+    assert policy.shop_purchase(state, (snow,)) == snow
+
+
+@pytest.mark.parametrize("case", ["confirmed", "wrong_name", "wrong_stars", "no_charge", "two_new"])
+def test_same_shop_card_requires_exact_debit_and_a_verified_bench_arrival(world, monkeypatch, case):
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.default_strategy = False
+    offer = policy.Offer("灵砂", 1, (1280, 194), 3)
+    spare = slot("bench", 0)
+    b = board(slot("front", 0, FILLER), spare, slot("bench", 1), stage="1-1", gold=11, lineup=policy.LINEUP)
+    balance = 11 if case == "no_charge" else 10
+    shop, paid = (page(Page.SHOP, stage=b.stage, offers=(offer,), gold=g, active_reward_node=True) for g in (11, balance))
+    returned = page(Page.BOARD, stage=b.stage, gold=balance, active_reward_node=True)
+    detail = page(Page.DETAIL, stage=b.stage)
+    monkeypatch.setattr(shop, "slot_occupied", lambda _: False)
+    for frame in (paid, returned):
+        monkeypatch.setattr(frame, "slot_occupied", lambda pt: case == "two_new" or pt == spare.point)
+    monkeypatch.setattr(detail, "employee_name", lambda **kw: "瓦尔特" if case == "wrong_name" else "灵砂")
+    monkeypatch.setattr(war, "_card_stars", lambda *a: 2 if case == "wrong_stars" else 1)
+    monkeypatch.setattr(war, "_open_shop", lambda f: shop)
+    monkeypatch.setattr(war, "_settle_shop", lambda f: f)
+    monkeypatch.setattr(war, "_close_shop", lambda f: returned)
+    monkeypatch.setattr(war, "_open_detail", lambda f, s, **kw: detail if s == spare else None)
+    monkeypatch.setattr(war, "_close_detail", lambda f: returned)
+    state = drive(monkeypatch, world, shop, on_click=lambda s, pt: setattr(s, "frame", paid))
+    if case == "confirmed":
+        assert war._shop(returned, b, 0) == (returned, 0, True)
+        assert war.shop_catalog is None
+    else:
+        error = task.CurrencyWarsReceiptTimeout if case in ("no_charge", "two_new") else task.CurrencyWarsUnavailable
+        with pytest.raises(error, match="灵砂"):
+            war._shop(returned, b, 0)
+    assert state.clicks == [(Page.SHOP, offer.point)]
+
+
+@pytest.mark.parametrize("case", ["miss", "twice", "debit", "portrait", "bench", "catalog", "rich", "earlier"])
+def test_final_hanya_merge_only_retries_an_unchanged_unpaid_click(world, monkeypatch, case):
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.default_strategy = False
+    offer = policy.Offer("寒鸦", 4, (1280, 194), 3, front=False, back=True)
+    hanya = replace(BAILU, name="寒鸦", cost=4)
+    b = dahlia_team(2, stage="3-5" if case == "earlier" else "3-7", level=9, gold=8 if case == "rich" else 6,
+                    used=7, capacity=7, empty=1)
+    b = replace(b, slots=(*b.slots, slot("back", 3, hanya), slot("bench", 1, hanya)))
+    shop = page(Page.SHOP, stage=b.stage, offers=(offer,), gold=b.gold, active_reward_node=False)
+    paid = page(Page.SHOP, stage=b.stage, offers=(), gold=b.gold - 4)
+    returned = page(Page.BOARD, stage=b.stage, gold=paid.gold, active_reward_node=False)
+    monkeypatch.setattr(war, "_open_shop", lambda f: shop)
+    monkeypatch.setattr(war, "_settle_shop", lambda f: f)
+    monkeypatch.setattr(war, "_close_shop", lambda f: returned)
+    monkeypatch.setattr(war, "_verify_merge", lambda team, name: returned)
+    monkeypatch.setattr(paid, "shop_changed", lambda *a: True)
+    monkeypatch.setattr(shop, "shop_catalog_changed", lambda f: case == "catalog")
+    monkeypatch.setattr(shop, "slot_portrait_score", lambda *a: 0.1 if case == "portrait" else 1.0)
+    monkeypatch.setattr(shop, "slot_occupied", lambda pt: case == "bench" or pt != b.empty_bench[0].point)
+    debited = page(Page.SHOP, stage=b.stage, offers=(offer,), gold=paid.gold)
+
+    def capture(state):
+        if case == "debit" and state.clicks:
+            # 一度读到扣款，之后金币数字又变回原值，也不应再买。
+            state.frame = debited if world.now[0] < 1 else shop
+
+    def click(state, point):
+        if case == "miss" and len(state.clicks) == 2:
+            state.frame = paid
+
+    state = drive(monkeypatch, world, shop, click, capture)
+    if case == "miss":
+        assert war._shop(returned, b, 0) == (returned, 0, True)
+    else:
+        with pytest.raises(task.CurrencyWarsReceiptTimeout, match="寒鸦"):
+            war._shop(returned, b, 0)
+    assert state.clicks == [(Page.SHOP, offer.point)] * (2 if case in ("miss", "twice") else 1)
 
 
 def test_firefly_missing_main_uses_welt_and_lingsha_on_first_plane():
@@ -3575,7 +3876,8 @@ def test_snow_inherits_two_storms_and_saw_from_actual_holders(world, monkeypatch
 
 
 @pytest.mark.parametrize("late_receipt",(False,True))
-def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,late_receipt):
+@pytest.mark.parametrize("detached", (None, "火力风暴潮", "不匹配"))
+def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,late_receipt,detached):
     ff = policy
     war=world.war
     f=page(Page.BOARD,stage="3-7",shop_open=False,capacity=(3,3))
@@ -3586,19 +3888,35 @@ def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,la
     b=board(fly,wind,blade,spare,stage=f.stage,lineup=ff.LINEUP,used=3,capacity=3)
     active=[fly.point]
     monkeypatch.setattr(f,"blade_empowered",lambda s:s.point==active[0])
-    monkeypatch.setattr(f,"card_equipment",lambda s:s.unit.equipment)
+    worn = ("光速螺旋桨", "反重力皮靴", "火力风暴潮")
+    bag = []
+    monkeypatch.setattr(f, "visible_inventory_equipment", lambda: tuple(bag))
+    monkeypatch.setattr(f,"card_equipment",lambda s:2 if s == fly and bag else s.unit.equipment)
+    def read_gear(frame, slot):
+        if bag and detached == "不匹配":
+            return frame, ("反重力皮靴", "反重力皮靴")
+        return frame, worn[:2] if bag else worn
+    monkeypatch.setattr(war, "_read_firefly_gear", read_gear)
+    def refit(frame, board, *, core, worn_names, only_items):
+        assert core == fly and worn_names == worn[:2] and only_items == (worn[2],)
+        bag.clear()
+        return frame
+    equip = Mock(side_effect=refit)
+    monkeypatch.setattr(war, "_distribute_equipment", equip)
     monkeypatch.setattr(f,"slot_occupied",lambda pt:pt!=spare.point)
     monkeypatch.setattr(war,"_wait",lambda fn,secs:f if fn(f) else None)
     monkeypatch.setattr(f,"slot_portrait_score",lambda *args:0.91)
     monkeypatch.setattr(f,"assigned_halo",lambda pt:pt==fly.point)
     monkeypatch.setattr(war,"_card_stars",lambda frame,s:fly.unit.stars)
-    parked=replace(spare,occupied=True,unit=fly.unit)
+    parked=replace(spare,occupied=True,unit=replace(fly.unit, equipment=2 if detached else 3))
     empty=replace(fly,occupied=False,unit=None)
     moved=replace(b,used=2,slots=(empty,wind,blade,parked))
     monkeypatch.setattr(war,"_read_board",lambda frame:(frame,moved))
     calls=[]
     def move(frame,board,src,dst,**opts):
         calls.append((src.point,dst.point,opts))
+        if detached and dst.point == spare.point:
+            bag.append(((1844, 248), worn[2]))
         if dst.point==fly.point:
             active[0]=fly.point
             if late_receipt:
@@ -3607,7 +3925,13 @@ def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,la
     monkeypatch.setattr(war,"_move",move)
     assert war._check_blade_empowerment(f,b) is None
     active[0]=wind.point
+    if detached == "不匹配":
+        with pytest.raises(task.CurrencyWarsUnavailable, match="装备与退回背包的成装不匹配"):
+            war._check_blade_empowerment(f,b)
+        equip.assert_not_called()
+        return
     assert war._check_blade_empowerment(f,b) is f
+    assert equip.call_count == int(bool(detached))
     assert calls[0]==(fly.point,spare.point,{"refresh_blade":True})
     assert calls[1][:2]==(spare.point,fly.point) and calls[1][2]["restore"]
     np.testing.assert_array_equal(calls[1][2]["original_face"],f.slot_mark(fly.point))
@@ -3777,7 +4101,8 @@ def test_unverified_confirmation_returns_to_board(world, monkeypatch):
     assert not state.clicks
 
 
-def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world, monkeypatch):
+@pytest.mark.parametrize("below", (False, True))
+def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world, monkeypatch, below):
     war = world.war
     fly = replace(slot("front", 0, replace(CORE, name="流萤", stars=3, equipment=3)), point=(745, 405))
     war.last_board = board(fly, slot("front", 2, replace(CER, name="花火")), stage="3-7", lineup=policy.LINEUP)
@@ -3786,6 +4111,13 @@ def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world,
     for i in range(2):
         canvas = CANVAS.copy()
         canvas.paste(strip.crop((0, i*105, 240, (i+1)*105)), (600, 460))
+        if below:
+            # 3-5 前台第二格和后台第三格共舞，光束穿过图标下方，左侧没有紫光。
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle((605, 460, 669, 564), fill=(35, 30, 74))
+            draw.rectangle((660, 512, 829, 564), fill=(35, 30, 74))
+            assert not war._dance_beam(Frame(canvas.copy(), ()), fly)
+            draw.line((766, 512, 739, 564), fill=(165, 70, 233), width=4)
         frame = Frame(canvas, ())
         frame.__dict__["stage"] = "3-7"
         assert not frame.blade_empowered(fly)
