@@ -1045,10 +1045,10 @@ def _core_offer(offer: Offer) -> bool:
 
 
 def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
-                   *, natural=True, released=False,
+                   *, fillers_released=False, tribbie_released=False,
                    carriers: frozenset[str] = frozenset(("瓦尔特",)),
                    evaluated: dict[int, tuple[str, tuple | None]] | None = None) -> Offer | None:
-    if board.gold is None or (not natural and board.stage in RESTRICTED_STAGES):
+    if board.gold is None:
         return None
     owned = _owned_by_name(board)
     names = set(owned)
@@ -1056,7 +1056,6 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
     transition = _transition_roster_value(board, names) if opening_transition else ()
     plane, _ = _progress(board)
     missing = _lineup_targets(board) - names
-    search_eight = plane >= 2 and board.level == 8 and not _final(board) and not natural
     ranked = []
     full = not board.has_bench_space
 
@@ -1085,34 +1084,29 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
         chasing = bool(copies)
         successor = _successor(name, names) if name in PREDECESSORS else None
         if name in STAR_TARGETS:
-            if name == "缇宝" and (released or chasing and not _chase_tribbie(board, natural)
-                                 or not natural and not _final(board) and _capacity(board) < 10):
+            if name == "缇宝" and (tribbie_released or chasing and not _chase_tribbie(board)):
                 record(offer, "当前人口无需补缇宝或追星")
                 continue
             if name != CORE and chasing and not _needs_upgrade(board, name):
                 record(offer, f"已达{STAR_TARGETS[name]}★或现有星级待核对")
                 continue
             key_first = plane >= 2 and not chasing and name in LEVEL_NINE_REQUIRED
-            if search_eight and name != CORE and not key_first and board.gold - offer.cost < INTEREST_CAP:
-                record(offer, "8 级主动搜牌时，只有两张必要首张与大黑塔可以动用 50 金")
-                continue
             reason = ("补升 9 必要首张" if key_first else "补正式成员" if not chasing
                       else "大黑塔追 3★" if name == CORE else "追星")
             tier = 6 if not chasing else 5 if name == CORE else 1
             priority = (tier, _role_gain(name, names, formed=formed), merges, offer.stars, -offer.cost)
-        elif name in PREDECESSORS and (chasing or not opening_transition or successor
-                                       or natural and name in carriers):
+        elif name in PREDECESSORS and (chasing or not opening_transition or successor):
             active = not successor
-            filler = missing and name in _fillers(names, released)
+            filler = missing and name in _fillers(names, fillers_released)
             if chasing:
-                if not active or not natural or any(s.unit.stars != 1 for s in copies):
-                    record(offer, "非现役群攻、非自然商品或无需追星")
+                if not active or any(s.unit.stars != 1 for s in copies):
+                    record(offer, "非现役群攻或无需追星")
                     continue
-                reason, priority = "阶段群攻自然追 2★", (1, -1, merges)
-            elif active and (natural or not opening_transition and (_capacity(board) <= 7 or _first_boss(board))):
+                reason, priority = "阶段群攻追 2★", (1, -1, merges)
+            elif active:
                 reason, priority = "补阶段群攻", (3, -AOE_CHAIN.index(name))
-            elif natural and (filler or name in carriers):
-                reason = "自然补位" if filler else "自然购买好运令牌目标"
+            elif filler or name in carriers:
+                reason = "阵容补位" if filler else "购买好运令牌目标"
                 priority = (2, -AOE_CHAIN.index(name))
             else:
                 record(offer, "无需补位或已由上位成员接替")
@@ -1154,9 +1148,10 @@ def _lineup_targets(board: Board) -> set[str]:
     return targets
 
 
-def _chase_tribbie(board: Board, natural: bool) -> bool:
-    return _capacity(board) >= 10 or (
-        natural and _capacity(board) == 9 and not _owned(board, "雪衣")
+def _chase_tribbie(board: Board) -> bool:
+    capacity = _capacity(board)
+    return capacity >= 10 or (
+        capacity == 9 and not _owned(board, "雪衣")
         and any(s.zone == "front" for s in _owned(board, "缇宝")))
 
 
@@ -1183,9 +1178,9 @@ def _search_targets(board: Board, formed: bool, opening_done: bool) -> tuple[set
 def _refresh_budget(board: Board, price: int | None, targets: set[str], interest: int) -> tuple[int | None, str]:
     progress = _progress(board)
     if board.stage in RESTRICTED_STAGES:
-        return None, "限消费节点只买自然商品，禁止刷新"
+        return None, "限消费节点只买当前商品，禁止刷新"
     if progress >= (1, 3) and (board.level or 0) < 5:
-        return None, "未确认达到 5 级，只买自然商品，暂停刷新"
+        return None, "未确认达到 5 级，只买当前商品，暂停刷新"
     if price is None or price < 0:
         return None, "未核对刷新报价"
     if not targets:
@@ -1313,7 +1308,8 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
                      blocked_points: frozenset[Point] = frozenset(),
                      failed_moves: frozenset[tuple[Point, Point]] = frozenset(),
                      carriers: frozenset[str] = frozenset(("瓦尔特",)),
-                     released=False, core_conflict=False, worn_gear=(), debug: list[str] | None = None) -> tuple[Slot, ...]:
+                     fillers_released=False, tribbie_released=False, core_conflict=False, worn_gear=(),
+                     debug: list[str] | None = None) -> tuple[Slot, ...]:
     """常规清仓只售 0 级。满席只取一张，过渡期只在备战席比较保留档。"""
     early = board.stage in EARLY_STAGES
     crowded = overflow or not board.has_bench_space
@@ -1326,7 +1322,7 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
     rank_bench = crowded and opening
     transition = _transition_roster_value(board, names) if opening and not early else ()
     token_points = _carrier_points(board, carriers)
-    fillers = _retained_reserves(board, names, released=released)
+    fillers = _retained_reserves(board, names, released=fillers_released)
     gear = dict(worn_gear)
     rows = _preferred_rows(board)
     target = _deployment_rows(board) if not opening and _capacity(board) >= 6 else ((), ())
@@ -1354,7 +1350,7 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
                 return 0, "已有三星大黑塔，出售前再次核实"
             return None, "大黑塔主卡及追星副本"
         successor = _successor(name, names)
-        formal = name in STAR_TARGETS and not (name == "缇宝" and released)
+        formal = name in STAR_TARGETS and not (name == "缇宝" and tribbie_released)
         protected_main = formal or name in PREDECESSORS and not successor
         if slot == main and (protected_main or name in target[0] + target[1]):
             return None, "主力首张或现役群攻"
@@ -1368,7 +1364,7 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
             return None, "保留必要羁绊、生存或站位"
         protections = [(0, "无保护")]
         if (slot != main and main.unit.stars == unit.stars == 1 and protected_main
-                and (name != "缇宝" or _chase_tribbie(board, True))):
+                and (name != "缇宝" or _chase_tribbie(board))):
             protections.append((_copy_protection(board, main), "普通追星副本"))
         if slot.point in token_points:
             protections.append((3, "好运令牌"))
@@ -3111,6 +3107,14 @@ class HertaAutonomousStrategy:
         if self._stopping_at_nine and _capacity(board) == 9 and _owned(board, "雪衣"):
             self._fillers_released = True
 
+    def _tribbie_released(self, board: Board | None) -> bool:
+        """确认停在九级后，按当前可合法部署的正式阵容复核缇宝主卡。"""
+        if (not self._stopping_at_nine or board is None or not _final(board)
+                or board.level != 9 or _capacity(board) != 9):
+            return False
+        front, back = _deployment_rows(board)
+        return _lineup_targets(board).issubset(front + back)
+
     @staticmethod
     def emblem_wearer(slot: Slot) -> bool:
         return slot.zone != "bench" and _name(slot.unit.name) not in {CORE, *GEAR_SUSTAINS, *SPECIAL}
@@ -3217,20 +3221,21 @@ class HertaAutonomousStrategy:
         deferred = state.deferred_ops
         early = board.stage in EARLY_STAGES
         shop_allowed = "商店" not in deferred and board.gold is not None
+        tribbie_released = self._tribbie_released(board)
         cached = state.cached_shop
         same_batch = cached and cached.stage == board.stage and cached.refreshes == state.refreshes_used
         buy = None
         if same_batch:
             self._check_core_offers(board, cached.offers, trace)
         if shop_allowed and same_batch:
-            buy = _shop_purchase(board, cached.offers, formed, natural=not cached.refreshes,
-                                 released=self._fillers_released, carriers=carriers)
+            buy = _shop_purchase(board, cached.offers, formed, carriers=carriers,
+                                 fillers_released=self._fillers_released, tribbie_released=tribbie_released)
         # 开局只在同批商品已读全、且按当前余额没有可买角色时补经验。
         exp = None
         if not self._stopping_at_nine and (not early or shop_allowed and same_batch and not buy):
             exp = _exp_action(board, state.experience_cost, deferred)
         can_merge = buy and not board.has_bench_space and _can_merge(buy, _owned(board, _name(buy.name)))
-        merge = can_merge and not exp and not cleanup
+        merge = can_merge and not cleanup
         fill = ()
         if (not state.pending_moves and not board.has_bench_space and board.used < board.capacity
                 and ("部署" not in deferred or full_opening and not board.front_count)):
@@ -3240,12 +3245,14 @@ class HertaAutonomousStrategy:
                                  core_conflict=self.core_star_conflict,
                                  can_free_slot=bool(fill or merge), include_field=True,
                                  failed_moves=state.failed_moves, carriers=carriers, debug=trace.debug,
-                                 released=self._fillers_released, worn_gear=state.worn_gear)
+                                 fillers_released=self._fillers_released, tribbie_released=tribbie_released,
+                                 worn_gear=state.worn_gear)
         self._log_prep_options(state, board, trace, exp, sales)
 
         if state.pending_moves:
             return self._pending_move(state, board, trace, in_transition)
-        if not sales and merge:
+        # 可合星时先保留副本，领奖并复核升本后再开店，避免提前判定终局停在九级。
+        if not sales and merge and not exp and not state.has_uncollected_rewards:
             return trace.choose(OpenShopAction(), "打开商店", f"{buy.name}可直接合星，无需先卖副本")
         if not sales and fill:
             return trace.choose(MoveUnitAction(*fill[0], hold_step=len(fill) == 2, remaining=fill[1:]),
@@ -3316,7 +3323,7 @@ class HertaAutonomousStrategy:
         released = self._fillers_released
         self._finish_leveling(board, state.experience_cost)
         if self._fillers_released and not released:
-            # 先重算清仓，不能把刚解除保护的缇宝当成 10 人阵容的预留卡。
+            # 停级后重算补位保护，缇宝另外核对九人主力是否齐备。
             return self.decide_prep(state)
 
         if (buy and board.has_bench_space and formed and board.used == board.capacity
@@ -3397,7 +3404,7 @@ class HertaAutonomousStrategy:
         if shop_allowed:
             if not same_batch:
                 if self._last_shop_stage != board.stage:
-                    reason = "首次开店核对自然商品"
+                    reason = "首次开店核对当前商品"
                 elif cached is None or cached.stage != board.stage:
                     reason = "本节点没有完整商品缓存，重读商店栏位"
                 else:
@@ -3480,8 +3487,8 @@ class HertaAutonomousStrategy:
         evaluated: dict[int, tuple[str, tuple | None]] = {}
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
         self._finish_leveling(board, state.experience_cost)
-        buy = _shop_purchase(board, offers, formed, natural=not state.refreshes_used,
-                             released=self._fillers_released, carriers=carriers, evaluated=evaluated)
+        buy = _shop_purchase(board, offers, formed, carriers=carriers, evaluated=evaluated,
+                             fillers_released=self._fillers_released, tribbie_released=self._tribbie_released(board))
         exp_first = (not self._stopping_at_nine and not (board.stage in EARLY_STAGES and buy)
                      and _exp_action(board, state.experience_cost, frozenset()))
         targets, interest = _search_targets(board, formed, opening_done)
@@ -3489,9 +3496,7 @@ class HertaAutonomousStrategy:
         trace.debug.append(f"_search_targets={_items(sorted(targets))}，利息保留={interest}，"
                            f"预算阈值={minimum if minimum is not None else '不刷新'}（{budget}）")
         for o in state.offers:
-            skipped = ("已停用该栏" if o.column in state.unavailable_columns
-                       else "限消费节点只买自然商品" if board.stage in RESTRICTED_STAGES and state.refreshes_used
-                       else "金币未识别")
+            skipped = "已停用该栏" if o.column in state.unavailable_columns else "金币未识别"
             reason, key = evaluated.get(o.column, (skipped, None))
             result = ("跳过" if key is None else "入选" if o == buy and not exp_first
                       else "经验优先，暂缓购买" if exp_first else "顺位落后")
@@ -3555,7 +3560,7 @@ class HertaAutonomousStrategy:
 
     def _decide_supply(self, state: DialogSnapshot, cards: tuple[DialogCard, ...], trace: _Decision) -> DialogAction:
         board = state.board
-        excluded = SPECIAL | ({"缇宝"} if self._fillers_released else set())
+        excluded = SPECIAL | ({"缇宝"} if self._tribbie_released(board) else set())
         eligible = [c for c in cards if not c.selected and _name(c.title) not in excluded
                     and (c.supply_item or _name(c.title) in DIALOG_PREFERENCES)]
         observed = [c for c in state.cards if c.selected or c.index in state.attempted_indices]
@@ -3602,7 +3607,7 @@ class HertaAutonomousStrategy:
         def supply_rank(card: DialogCard) -> tuple:
             name = _name(card.title)
             needed = name in STAR_TARGETS and (board is None or _needs_upgrade(board, name))
-            if name == "缇宝" and name in owned_names and (not board or not _chase_tribbie(board, True)):
+            if name == "缇宝" and name in owned_names and (not board or not _chase_tribbie(board)):
                 needed = False
             items = tuple(base_equipment_name(item) for item in card.supply_item.split("、"))
             if third_plane:
@@ -3747,7 +3752,8 @@ class HertaAutonomousStrategy:
                         return (1, FOUR_COST_RECRUITS.index(name), card.index)
                 return (2, name in SPECIAL, name not in SUSTAINS, card.index)
 
-            eligible = tuple(c for c in cards if not (self._fillers_released and _name(c.title) == "缇宝"))
+            released = self._tribbie_released(dialog_board)
+            eligible = tuple(c for c in cards if not (released and _name(c.title) == "缇宝"))
             return select(eligible, four_cost_rank, "四费按千冶·刃、寒鸦、缇宝先补首张再追二星")
         if title == "专家邀请函" or "招募" in title or "聘用" in title:
             return select(cards, lambda c: (_name(c.title) in SPECIAL, _index(order, _name(c.title)),
@@ -3986,7 +3992,8 @@ class HertaAutonomousStrategy:
                                  core_conflict=self.core_star_conflict,
                                  can_free_slot=bool(moves), include_field=True,
                                  blocked_points=state.blocked_points, failed_moves=state.failed_moves, debug=trace.debug,
-                                 released=self._fillers_released, worn_gear=state.worn_gear)
+                                 fillers_released=self._fillers_released, tribbie_released=self._tribbie_released(available),
+                                 worn_gear=state.worn_gear)
         purpose = "预留备战位" if state.optional else "备战席空位不足，需要为待安放角色腾位"
         trace.info.append(f"{purpose}，备战席可用空格 {len(board.empty_bench)}；"
                           f"候选 移位={_plan_text(moves) or '无'}，经验={'可买' if exp else '暂缓'}，"
