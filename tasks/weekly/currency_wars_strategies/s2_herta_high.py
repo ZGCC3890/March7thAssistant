@@ -117,6 +117,10 @@ class _Decision:
         self.info.append(f"选择 {choice}，理由：{reason}")
         return action
 
+    def pick(self, chosen: tuple[DialogCard, ...], reason: str) -> SelectDialogIndicesAction:
+        return self.choose(SelectDialogIndicesAction(tuple(c.index for c in chosen)),
+                           _items(map(_dialog_card_text, chosen)) if chosen else "暂不点选", reason)
+
     def freeze(self) -> DecisionTrace:
         return DecisionTrace(
             tuple(f"{self.prefix} {line}" for line in self.info),
@@ -184,8 +188,12 @@ def _progress(board: Board) -> tuple[int, int]:
     return (int(plane), int(node)) if plane.isdecimal() and node.isdecimal() else (0, 0)
 
 
+def _final_node(board: Board) -> str:
+    return "3-5" if board.final_node == "3-5" else "3-7"
+
+
 def _final(board: Board) -> bool:
-    return board.stage == ("3-5" if board.final_node == "3-5" else "3-7")
+    return board.stage == _final_node(board)
 
 
 def _opening_nodes(board: Board) -> tuple[int, int]:
@@ -216,6 +224,17 @@ def _names(slots: tuple[Slot, ...]) -> set[str]:
 
 def _owned(board: Board, name: str) -> tuple[Slot, ...]:
     return tuple(s for s in _identified(board.slots) if _name(s.unit.name) == name)
+
+
+def _owned_by_name(board: Board) -> dict[str, list[Slot]]:
+    owned = {}
+    for slot in _identified(board.slots):
+        owned.setdefault(_name(slot.unit.name), []).append(slot)
+    return owned
+
+
+def _main_card_priority(slot: Slot) -> tuple[int, bool, int]:
+    return slot.unit.stars or 0, slot.zone != "bench", -slot.index
 
 
 def _preferred_rows(board: Board) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -666,7 +685,7 @@ def _transition_plan(board: Board, failed_moves: frozenset[tuple[Point, Point]] 
 
 def _field_value(board: Board) -> tuple:
     field = _identified(board.field)
-    names = _names(field)
+    names = {_name(s.unit.name) for s in field}
     front, back = _preferred_rows(board)
     rows = {"front": front, "back": back}
     preferred = set(front + back) - {""}
@@ -746,8 +765,9 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
             debug.append(f"过渡目标={_items(sorted(target))}，可达 {points} 分{goal}，"
                          f"部署结果 {_plan_text(moves) or '保持原阵'}")
         return moves or _population_plan(board, failed_moves, overflow=overflow, transition=True)
-    field = _identified(board.field)
-    bench = tuple(s for s in _identified(board.slots) if s.zone == "bench")
+    identified = _identified(board.slots)
+    field = tuple(s for s in identified if s.zone != "bench")
+    bench = tuple(s for s in identified if s.zone == "bench")
     vacancies = tuple(s for s in board.slots if s.zone != "bench" and not s.occupied and not s.blocked)
     first = next((s for s in board.slots if s.zone == "front" and s.index == 0 and not s.blocked), None)
     current = _field_value(board)
@@ -804,7 +824,8 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
         return best
 
     spare = board.empty_bench[0]
-    owned = _names(board.slots)
+    owned = {_name(s.unit.name) for s in identified}
+    field_names = {_name(s.unit.name) for s in field}
     level = board.capacity
     for victim in field:
         if (upgrade := _stronger_copy(board, victim)) and upgrade.unit.name == victim.unit.name and _can_move(
@@ -821,8 +842,9 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
         vacancy = _empty(victim)
         back_to_front = tuple(s for s in field if s.zone == "back"
                               and _name(s.unit.name) in (*front_order, BACK_LEAD)) if victim.zone == "front" else ()
+        required = successor if successor not in field_names else None
         for incoming in (*bench, *back_to_front):
-            if successor and successor not in _names(board.field) and _name(incoming.unit.name) != successor:
+            if required and _name(incoming.unit.name) != required:
                 continue
             for target in (vacancy, *vacancies):
                 if _can_move(withdrawn, incoming, target):
@@ -900,7 +922,7 @@ def _level_due(board: Board) -> bool:
         return _final(board)
     if level == 8 and not LEVEL_NINE_REQUIRED <= _names(board.slots):
         return False
-    schedule = LEVEL_STAGES["3-5" if board.final_node == "3-5" else "3-7"]
+    schedule = LEVEL_STAGES[_final_node(board)]
     return _progress(board) >= schedule[level + 1]
 
 
@@ -918,19 +940,17 @@ def _exp_action(board: Board, price: int | None, deferred: frozenset[str]) -> Bu
     return None
 
 
-def _can_merge(board: Board, offer: Offer) -> bool:
-    name = _name(offer.name)
-    return sum(s.unit.stars == offer.stars for s in _owned(board, name)) >= 2 and (
-        offer.stars == 1 or offer.stars == 2 and name == CORE
+def _can_merge(offer: Offer, copies: tuple[Slot, ...] | list[Slot]) -> bool:
+    return (offer.stars == 1 or offer.stars == 2 and _name(offer.name) == CORE) and (
+        sum(s.unit.stars == offer.stars for s in copies) >= 2
     )
 
 
 def merge_purchase(board: Board, offer: Offer) -> bool:
     # 合成回执按商店的原名匹配已看到的卡位。不同 OCR 别名按同一角色计数，
     # 缺少相同原名时使用购买回执，回棋盘后再读星级。
-    return _can_merge(board, offer) and any(
-        s.unit.name == offer.name for s in _owned(board, _name(offer.name))
-    )
+    copies = _owned(board, _name(offer.name))
+    return _can_merge(offer, copies) and any(s.unit.name == offer.name for s in copies)
 
 
 def _role_gain(name: str, names: set[str], *, formed: bool) -> int:
@@ -945,7 +965,8 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
                    evaluated: dict[int, tuple[str, tuple | None]] | None = None) -> Offer | None:
     if board.gold is None or (not natural and board.stage in RESTRICTED_STAGES):
         return None
-    names = _names(board.slots)
+    owned = _owned_by_name(board)
+    names = set(owned)
     opening_transition = _opening_transition(board, formed)
     transition = _transition_roster_value(board, names) if opening_transition else ()
     plane, _ = _progress(board)
@@ -974,14 +995,16 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
         if offer.cost > board.gold:
             record(offer, "金币不足")
             continue
-        merges = _can_merge(board, offer)
-        chasing = name in names
+        copies = owned.get(name, ())
+        merges = _can_merge(offer, copies)
+        chasing = bool(copies)
+        successor = _successor(name, names) if name in PREDECESSORS else None
         if name in STAR_TARGETS:
             if name == "缇宝" and (released or chasing and not _chase_tribbie(board, natural)
                                  or not natural and not _final(board) and board.capacity < 10):
                 record(offer, "当前人口无需补缇宝或追星")
                 continue
-            if not _needs_upgrade(board, name):
+            if chasing and not _needs_upgrade(board, name):
                 record(offer, f"已达{STAR_TARGETS[name]}★或现有星级待核对")
                 continue
             key_first = plane >= 2 and not chasing and name in LEVEL_NINE_REQUIRED
@@ -1001,12 +1024,12 @@ def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
             else:
                 tier = 1 if chasing else 4
             priority = (tier, _role_gain(name, names, formed=formed), merges, offer.stars, -offer.cost)
-        elif name in PREDECESSORS and (chasing or not opening_transition or _successor(name, names)
+        elif name in PREDECESSORS and (chasing or not opening_transition or successor
                                        or natural and name in carriers):
-            active = not _successor(name, names)
+            active = not successor
             filler = missing and name in _fillers(names, released)
             if chasing:
-                if not active or not natural or any(s.unit.stars != 1 for s in _owned(board, name)):
+                if not active or not natural or any(s.unit.stars != 1 for s in copies):
                     record(offer, "非现役群攻、非自然商品或无需追星")
                     continue
                 reason, priority = "阶段群攻自然追 2★", (1, -1, merges)
@@ -1082,9 +1105,10 @@ def _search_targets(board: Board, formed: bool, opening_done: bool) -> tuple[set
 
 
 def _refresh_budget(board: Board, price: int | None, targets: set[str], interest: int) -> tuple[int | None, str]:
+    progress = _progress(board)
     if board.stage in RESTRICTED_STAGES:
         return None, "限消费节点只买自然商品，禁止刷新"
-    if _progress(board) >= (1, 3) and (board.level or 0) < 5:
+    if progress >= (1, 3) and (board.level or 0) < 5:
         return None, "未确认达到 5 级，只买自然商品，暂停刷新"
     if price is None or price < 0:
         return None, "未核对刷新报价"
@@ -1103,14 +1127,14 @@ def _refresh_budget(board: Board, price: int | None, targets: set[str], interest
             return None, "备战席满，搜牌目标中没有能够直接合成的牌"
     else:
         costs = [HERTA_COSTS.get(name, 1) for name in targets]
-    if _progress(board)[0] == 1:
+    if progress[0] == 1:
         return price + interest, f"刷新 {price} 金、刷新后留 {interest} 金"
     reserve = min(costs)
     return price + interest + reserve, f"刷新 {price} 金、利息保留 {interest} 金、买卡预留 {reserve} 金"
 
 
 def _can_refresh(board: Board, price: int | None, formed: bool, opening_done: bool) -> bool:
-    if board.gold is None or price is None or price < 0:
+    if board.gold is None:
         return False
     targets, interest = _search_targets(board, formed, opening_done)
     minimum, _ = _refresh_budget(board, price, targets, interest)
@@ -1141,37 +1165,32 @@ def _role_reserve_can_deploy(board: Board, slot: Slot, formed: bool, sale: Slot,
     return False
 
 
-def _bench_cover_reason(board: Board, slot: Slot, formed: bool,
-                        *, rank_bench: bool, failed_moves: frozenset[tuple[Point, Point]]) -> str | None:
-    name = _name(slot.unit.name)
-    field = _names(board.field)
-    copies = tuple(s for s in _owned(board, name) if s.point != slot.point)
+def _bench_role_covered(board: Board, slot: Slot, owned: list[Slot], field: set[str], formed: bool,
+                        *, rank_bench: bool, failed_moves: frozenset[tuple[Point, Point]]) -> bool:
+    copies = [s for s in owned if s.point != slot.point]
     if copies:
-        if any(s.unit.stars is not None and s.unit.stars >= slot.unit.stars for s in copies):
-            return "已有同星或高星副本"
-        return None
-    if _role_gain(name, field, formed=formed) > 0:
-        reserves = tuple(s for s in _identified(board.slots) if s.zone == "bench" and s != slot
-                         and s.unit.stars is not None and s.unit.equipment is not None)
-        goals = ROLE_GOALS if formed else OPENING_ROLE_GOALS
-        for members, order, goal in goals:
-            if (name not in members
-                    or _role_value(field | {name}, members, order, goal) == _role_value(field, members, order, goal)):
-                continue
+        return any(s.unit.stars >= slot.unit.stars for s in copies)
+    name = _name(slot.unit.name)
+    goals = ROLE_GOALS if formed else OPENING_ROLE_GOALS
+    for members, order, goal in goals:
+        if (name not in members
+                or _role_value(field | {name}, members, order, goal) == _role_value(field, members, order, goal)):
+            continue
 
-            def priority(s: Slot) -> tuple:
-                return _role_rank(order, _name(s.unit.name)), s.unit.stars, -s.index
+        def priority(s: Slot) -> tuple:
+            return _role_rank(order, _name(s.unit.name)), s.unit.stars, -s.index
 
-            # 过渡满席只检查职责是否有人接替，不能用生存等单项偏好倒置羁绊保留顺序。
-            covered = {member for member in field & members
-                       if rank_bench or _role_rank(order, member) >= _role_rank(order, name)}
-            covered.update(_name(s.unit.name) for s in reserves
-                           if _name(s.unit.name) in members and (rank_bench or priority(s) > priority(slot))
-                           and _role_reserve_can_deploy(board, s, formed, slot, failed_moves))
-            if len(covered) < goal:
-                return None
-        return "已有足够的在场成员或可上场候补承担职责"
-    return "当前阵容已覆盖该卡职责或过渡需求"
+        # 过渡满席只检查职责是否有人接替，不能用生存等单项偏好倒置羁绊保留顺序。
+        covered = {member for member in field & members
+                   if rank_bench or _role_rank(order, member) >= _role_rank(order, name)}
+        covered.update(_name(s.unit.name) for s in _identified(board.slots)
+                       if s.zone == "bench" and s != slot and s.unit.stars is not None
+                       and s.unit.equipment is not None and _name(s.unit.name) in members
+                       and (rank_bench or priority(s) > priority(slot))
+                       and _role_reserve_can_deploy(board, s, formed, slot, failed_moves))
+        if len(covered) < goal:
+            return False
+    return True
 
 
 def _copy_protection(board: Board, main: Slot) -> int:
@@ -1203,6 +1222,12 @@ def _field_can_yield(board: Board, victim: Slot, formed: bool, failed_moves) -> 
     return False
 
 
+def _sale_action(board: Board, slot: Slot, *, overflow=False) -> SellUnitAction | OverflowSellAction:
+    successor = _successor(_name(slot.unit.name), _names(board.slots))
+    action = OverflowSellAction if overflow else SellUnitAction
+    return action(slot, allow_equipped=bool(successor or slot.unit.equipment), inherit_to=successor)
+
+
 def disposable_bench(board: Board, *, formed: bool, overflow=False, include_field=False, can_free_slot=False,
                      blocked_points: frozenset[Point] = frozenset(),
                      failed_moves: frozenset[tuple[Point, Point]] = frozenset(),
@@ -1211,7 +1236,11 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
     """常规清仓只售 0 级。满席只取一张，过渡期只在备战席比较保留档。"""
     early = board.stage in EARLY_STAGES
     crowded = overflow or not board.has_bench_space
-    names = _names(board.slots)
+    by_name = _owned_by_name(board)
+    names = set(by_name)
+    main_cards = {name: max(copies, key=_main_card_priority) for name, copies in by_name.items()
+                  if all(s.unit.stars in (1, 2, 3) for s in copies)}
+    field = _names(board.field)
     opening = _opening_transition(board, formed)
     rank_bench = crowded and opening
     transition = _transition_roster_value(board, names) if opening and not early else ()
@@ -1234,29 +1263,28 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
             return None, "开局带装保护"
         if not early and not _can_fill_population(board, slot):
             return None, "售出后无法补满当前人口"
-        owned = _owned(board, name)
-        if any(s.unit.stars not in (1, 2, 3) for s in owned):
+        main = main_cards.get(name)
+        if main is None:
             return None, "同名主卡星级待核实"
-        main = max(owned, key=lambda s: (s.unit.stars, s.zone != "bench", -s.index))
         if name == CORE:
             if slot.zone == "bench" and main.unit.stars == 3 and unit.stars < 3 and not unit.equipment:
                 return 0, "已有三星大黑塔，出售前再次核实"
             return None, "大黑塔主卡及追星副本"
         successor = _successor(name, names)
         formal = name in STAR_TARGETS and not (name == "缇宝" and released)
-        if slot == main and (formal or name in PREDECESSORS and not successor):
+        protected_main = formal or name in PREDECESSORS and not successor
+        if slot == main and protected_main:
             return None, "主力首张或现役群攻"
         if early and not rank_bench and slot == main and name in TRANSITION | LINEUP_CANDIDATES:
             return None, "开局过渡或主力保护"
         if slot.zone != "bench" and not _field_can_yield(board, slot, formed, failed_moves):
             return None, "不能安全换下并补满"
         if (slot.zone == "bench" and (not early or rank_bench) and (not successor or not formed)
-                and not _bench_cover_reason(board, slot, formed,
+                and not _bench_role_covered(board, slot, by_name[name], field, formed,
                                             rank_bench=rank_bench, failed_moves=failed_moves)):
             return None, "保留必要羁绊、生存或站位"
         protections = [(0, "无保护")]
-        if (slot != main and main.unit.stars == unit.stars == 1
-                and (formal or name in PREDECESSORS and not successor)
+        if (slot != main and main.unit.stars == unit.stars == 1 and protected_main
                 and (name != "缇宝" or _chase_tribbie(board, True))):
             protections.append((_copy_protection(board, main), "普通追星副本"))
         if slot.point in token_points:
@@ -1280,7 +1308,7 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
                 keep = 1
             elif rank:
                 keep = 2 + TRANSITION_KEEP.get(name, 0)
-            elif (name in TRANSITION_KEEP and len(_owned(board, name)) == 1
+            elif (name in TRANSITION_KEEP and len(by_name[name]) == 1
                   and (early or _transition_roster_value(board, names - {name}) < transition)):
                 keep = 2 + TRANSITION_KEEP[name]
                 reason = "过渡羁绊保护"
@@ -1387,13 +1415,13 @@ def _fortune_carriers(inventory, worn_gear) -> frozenset[str]:
 
 
 def _carrier_points(board: Board, carriers) -> frozenset[Point]:
-    return frozenset(max(owned, key=lambda s: (s.unit.stars or 0, s.zone != "bench", -s.index)).point
+    return frozenset(max(owned, key=_main_card_priority).point
                      for name in carriers if (owned := _owned(board, name)))
 
 
 def _consumable_target(board: Board, name: str) -> Slot | None:
     return max((s for s in _owned(board, name) if s.unit.stars in (1, 2, 3)),
-               key=lambda s: (s.unit.stars, s.zone != "bench", -s.index), default=None)
+               key=_main_card_priority, default=None)
 
 
 def _fortune_target(board: Board, totals: Counter[str], *, formed=False) -> Slot | None:
@@ -1486,10 +1514,6 @@ def _emblem_reserve(plan: EmblemPlan) -> Counter[str]:
     return Counter(EMBLEM_INGREDIENTS[item][1] for item, source in plan if source)
 
 
-def _emblem_shortages(plan: EmblemPlan, stock: Counter[str]) -> tuple[str, ...]:
-    return tuple(_emblem_reserve(plan) - stock)
-
-
 def _core_emblem_equip(slot: Slot, worn: tuple[str, ...], stock, unavailable) -> EquipInventoryItemAction | None:
     if len(worn) < 3:
         for emblem in CORE_EMBLEMS:
@@ -1524,13 +1548,23 @@ def _usable_core_stock(worn: tuple[str, ...], stock: Counter[str]) -> int:
         stock[item] > 0 and item not in worn for item in CORE_EMBLEMS
     )
 
+
+def _core_room(loadouts: dict, stock: Counter) -> int:
+    worn = loadouts.get(CORE, ())
+    return max(0, 3 - _core_output_count(worn) - _usable_core_stock(worn, stock))
+
+
 def _gear_missing(loadouts: dict[str, tuple[str, ...]], stock: Counter, *,
                   include_full=False) -> set[tuple[str, str]]:
     # 闲置成品按顺位抵扣一次，避免把同一双星航履同时算给寒鸦和花火。
     unused = stock.copy()
-    core_stock = _usable_core_stock(loadouts.get(CORE, ()), unused)
+    core_room = _core_room(loadouts, stock)
     missing = set()
     for name, item in GEAR_ORDER:
+        if name == CORE:
+            if core_room:
+                missing.add((name, item))
+            continue
         group = GEAR_GROUPS.get(name, (name,))
         group_loadouts = tuple(loadouts[member] for member in group if member in loadouts)
         if any(item in worn for worn in group_loadouts) and name in GEAR_GROUPS:
@@ -1539,10 +1573,6 @@ def _gear_missing(loadouts: dict[str, tuple[str, ...]], stock: Counter, *,
         need = _gear_need(name, item, worn)
         if include_full and REQUIRED_GEAR.get(name) == item and _needs_reserved_slot(name, worn):
             need = 1
-        if name == CORE:
-            if 3 - _core_output_count(worn) > core_stock:
-                missing.add((name, item))
-            continue
         covered = min(need, unused[item])
         unused[item] -= covered
         if need > covered:
@@ -1654,21 +1684,15 @@ def _equipment_final(state: InventoryEquipSnapshot) -> bool:
     return state.stage == "3-7" or (state.stage == "3-5" and state.mode_confirmed and state.mode == "overclock")
 
 
-def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
-                          acquired: Counter[str], inherited_gear: dict[str, list[str]],
-                          conflicts: set[tuple[str, str]], formed: bool, pending_core_merge: bool,
-                          smelt_finishers: int, terminal_wearers: dict[str, str]) -> InventoryEquipAction:
-    raw_stock = Counter(item for item in state.inventory if item)
-    stock = _equipment_totals(state.inventory, ())
-    stock[FINISHER] -= min(stock[FINISHER], smelt_finishers)
-    ending = _equipment_final(state)
-    gear = dict(state.worn_gear)
-    verified = {slot: worn for slot in _identified(state.board.slots)
-                if (worn := _known_worn(slot, gear)) is not None}
+def _equipment_priority(slot: Slot) -> tuple[bool, int]:
+    return slot.zone == "bench", -(slot.unit.stars or 0)
+
+
+def _inventory_loadouts(slots: tuple[Slot, ...], verified: dict[Slot, tuple[str, ...]]):
     targets = {}
     loadouts = {}
     unverified = set()
-    for slot in sorted(_identified(state.board.slots), key=lambda s: (s.zone == "bench", -(s.unit.stars or 0))):
+    for slot in sorted(slots, key=_equipment_priority):
         name = _name(slot.unit.name)
         if name not in EQUIPMENT_TARGETS or name in loadouts:
             continue
@@ -1680,10 +1704,52 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
             unverified.add(name)
             if slot.unit.equipment == 3 or (name == CORE and slot.unit.equipment in (1, 2)):
                 loadouts[name] = ("",) * slot.unit.equipment
+    return targets, loadouts, unverified
+
+
+def _craft_reservations(loadouts: dict, stock: Counter, emblem_reserve: Counter) -> tuple[Counter, Counter]:
+    core_room, saws, blades = _core_supply_needs(loadouts, stock, emblem_reserve)
+    core_reserved = Counter({"折叠小刀": 2 * core_room - saws, "幸运星": core_room - blades})
+    core_reserved.update(emblem_reserve)
+    reserved = core_reserved.copy()
+    for name, item in _gear_missing(loadouts, stock, include_full=True):
+        if name != CORE and item not in DEFENSE:
+            reserved.update(GEAR_RECIPES[item])
+    return core_reserved, reserved
+
+
+def _reforge_excess(state: InventoryEquipSnapshot, trace: _Decision, stock: Counter,
+                    raw_stock: Counter, reserved: Counter, smelt_finishers: int) -> ReforgeItemAction | None:
+    for item in reversed(BASIC_EQUIPMENT_ORDER):
+        action = ReforgeItemAction(item)
+        if item not in (FLOWER, ARMOR) and stock[item] > reserved[item] and action.key not in state.unavailable_actions:
+            return trace.choose(action, f"冶炼{item}", "已为合成链预留材料，冶炼一件闲置散件")
+    if state.reforge_charges > 1:
+        for item in raw_stock:
+            action = ReforgeItemAction(item)
+            pending = item in SMELT_ONLY or (item == FINISHER and smelt_finishers)
+            if pending and action.key not in state.unavailable_actions:
+                return trace.choose(action, f"冶炼{item}", "转钻和闲置散件均已处理，保留最后一次冶炼")
+    return None
+
+
+def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
+                          acquired: Counter[str], inherited_gear: dict[str, list[str]],
+                          conflicts: set[tuple[str, str]], formed: bool, pending_core_merge: bool,
+                          smelt_finishers: int, terminal_wearers: dict[str, str]) -> InventoryEquipAction:
+    raw_stock = Counter(item for item in state.inventory if item)
+    stock = _equipment_totals(state.inventory, ())
+    stock[FINISHER] -= min(stock[FINISHER], smelt_finishers)
+    ending = _equipment_final(state)
+    gear = dict(state.worn_gear)
+    slots = _identified(state.board.slots)
+    verified = {s: worn for s in slots if (worn := _known_worn(s, gear)) is not None}
+    targets, loadouts, unverified = _inventory_loadouts(slots, verified)
     trace.debug.append(f"已穿戴 {loadouts}，闲置背包 {dict(stock)}")
     trace.info.append(_acquired_text(acquired))
     core_slot = targets.get(CORE) or next((s for s in verified if _name(s.unit.name) == CORE
                       and tuple(map(base_equipment_name, verified[s])) == loadouts.get(CORE)), None)
+
     def equip(slot, item):
         found = sorted((name for name, qty in raw_stock.items() if qty and base_equipment_name(name) == item),
                        key=lambda name: name == item)
@@ -1694,7 +1760,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
             and (action := _core_emblem_equip(core_slot, verified[core_slot], raw_stock, state.unavailable_actions))):
         return trace.choose(action, f"{CORE}穿戴{action.item}", "专属星徽优先于普通输出装")
 
-    core_pending = pending_core_merge or any(s not in verified for s in _owned(state.board, CORE))
+    core_pending = pending_core_merge or any(s not in verified for s in slots if _name(s.unit.name) == CORE)
     full = not core_pending and len(loadouts.get(CORE, ())) == 3
     plan = _emblem_plan(stock, _equipment_totals((), state.worn_gear), state.reforge_charges, full=full)
     emblem_reserve = _emblem_reserve(plan)
@@ -1717,7 +1783,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
             if action.key not in state.unavailable_actions:
                 return trace.choose(action, f"合成{item}", "按大黑塔实际穿戴件数选择星徽配方")
 
-    field = tuple(s for s in _identified(state.board.field) if _name(s.unit.name) not in SPECIAL)
+    field = tuple(s for s in slots if s.zone != "bench" and _name(s.unit.name) not in SPECIAL)
     flexible = tuple((s, _flex_room(_name(s.unit.name), tuple(map(base_equipment_name, verified[s]))))
                      for s in field if s in verified and HertaAutonomousStrategy.emblem_wearer(s))
     opening = _opening_transition(state.board, formed)
@@ -1759,7 +1825,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
     if state.fast_mode and not _equipment_boss(state.stage, state.mode, state.mode_confirmed, state.is_boss_stage):
         return trace.choose(SkipEquipAction(), "跳过配装", "快速模式在非首领节点保留装备")
 
-    roster = _names(state.board.slots)
+    roster = {_name(s.unit.name) for s in slots}
     active = {name: next((member for member in group[:2] if member in roster), name)
               for name, group in GEAR_GROUPS.items()}
     pending_groups = {name for name, group in GEAR_GROUPS.items() if not unverified.isdisjoint(group)}
@@ -1792,7 +1858,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
         if name in GEAR_GROUPS and any(item in loadouts.get(member, ()) for member in GEAR_GROUPS[name]):
             continue
         need = _gear_need(name, item, loadouts[owner])
-        assigned = min(available[item], max(0, need))
+        assigned = min(available[item], need)
         available[item] -= assigned
         if owner not in targets or name in pending_groups or not assigned:
             continue
@@ -1815,13 +1881,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
     craft_stock = stock.copy()
     craft_stock[FINISHER] = 0
     missing = _gear_missing(loadouts, craft_stock)
-    core_room, saws, blades = _core_supply_needs(loadouts, stock, emblem_reserve)
-    core_reserved = Counter({"折叠小刀": 2 * core_room - saws, "幸运星": core_room - blades})
-    core_reserved.update(emblem_reserve)
-    reserved = core_reserved.copy()
-    for name, item in _gear_missing(loadouts, stock, include_full=True):
-        if name != CORE and item not in DEFENSE:
-            reserved.update(GEAR_RECIPES[item])
+    core_reserved, reserved = _craft_reservations(loadouts, stock, emblem_reserve)
     for target in GEAR_ORDER:
         name, item = target
         if item in DEFENSE or (core_pending and (name == CORE or "幸运星" in GEAR_RECIPES[item])):
@@ -1884,16 +1944,8 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
                                 "解除散件预留，优先规范配装，再最大化可穿戴总件数")
 
     if state.reforge_charges > 0 and not core_pending:
-        for item in reversed(BASIC_EQUIPMENT_ORDER):
-            action = ReforgeItemAction(item)
-            if item not in (FLOWER, ARMOR) and stock[item] > reserved[item] and action.key not in state.unavailable_actions:
-                return trace.choose(action, f"冶炼{item}", "已为合成链预留材料，冶炼一件闲置散件")
-        if state.reforge_charges > 1:
-            for item in raw_stock:
-                action = ReforgeItemAction(item)
-                pending = item in SMELT_ONLY or (item == FINISHER and smelt_finishers)
-                if pending and action.key not in state.unavailable_actions:
-                    return trace.choose(action, f"冶炼{item}", "转钻和闲置散件均已处理，保留最后一次冶炼")
+        if action := _reforge_excess(state, trace, stock, raw_stock, reserved, smelt_finishers):
+            return action
     return trace.choose(SkipEquipAction(), "跳过配装", "当前没有可执行的背包配装操作")
 
 
@@ -1956,7 +2008,7 @@ def _blocked_loadout(state: PrepSnapshot, board: Board, transfers: dict[str, lis
 
 
 def _primary_core(board: Board) -> Slot | None:
-    return min(_owned(board, CORE), key=lambda s: (s.zone == "bench", -(s.unit.stars or 0)), default=None)
+    return min(_owned(board, CORE), key=_equipment_priority, default=None)
 
 
 def _reward_loadouts(state: DialogSnapshot) -> dict[str, tuple[str, ...]]:
@@ -1979,8 +2031,7 @@ def _reward_loadouts(state: DialogSnapshot) -> dict[str, tuple[str, ...]]:
 
 def _core_supply_needs(loadouts: dict[str, tuple[str, ...]], stock: Counter[str],
                        reserve: Counter[str] | None = None) -> tuple[int, int, int]:
-    core_worn = _core_output_count(loadouts.get(CORE, ()))
-    core_room = max(0, 3 - core_worn - _usable_core_stock(loadouts.get(CORE, ()), stock))
+    core_room = _core_room(loadouts, stock)
     if reserve is None:
         reserve = _emblem_reserve(_emblem_plan(stock, loadouts.get(CORE, ()), full=len(loadouts.get(CORE, ())) == 3))
     knife = max(0, stock["折叠小刀"] - reserve["折叠小刀"])
@@ -2001,7 +2052,7 @@ def _supply_gear_order(loadouts: dict[str, tuple[str, ...]], stock: Counter[str]
     for item, source in plan:
         if not source:
             priority.append(EMBLEM_INGREDIENTS[item][0])
-    priority.extend(_emblem_shortages(plan, stock))
+    priority.extend(reserve - stock)
     if core_room > saws + blades:
         priority.extend((*CORE_GEAR, "折叠小刀"))
         if star < core_room:
@@ -2037,7 +2088,7 @@ def _reward_products(loadouts: dict, stock: Counter) -> tuple[str, ...]:
 def _extra_rewards(loadouts: dict, stock: Counter) -> set[str]:
     extra = set()
     for item, owners in EXTRA_GEAR.items():
-        if item == FINISHER and _core_supply_needs(loadouts, stock)[0] == 0:
+        if item == FINISHER and not _core_room(loadouts, stock):
             continue
         if sum(_gear_need(n, item, loadouts.get(n, ())) for n in owners) > stock[item]:
             extra.add(item)
@@ -2076,7 +2127,7 @@ def _early_equipment_order(loadouts: dict, stock: Counter, acquired: Counter, pl
     rest = sorted(BASIC_EQUIPMENT_ORDER[1:-2], key=acquired.__getitem__)
     rest.extend(BASIC_EQUIPMENT_ORDER[-2:])
     rest.extend(_reward_products(loadouts, stock))
-    return _EarlyRewards(_emblem_shortages(plan, stock), tuple(output),
+    return _EarlyRewards(tuple(reserve - stock), tuple(output),
                          not (stock["永动机"] or worn["永动机"]), tuple(rest))
 
 
@@ -2615,8 +2666,6 @@ SAFE_BENEFITS = ("免费刷新", "额外金币", "获得金币", "简易装备",
                  "初始能量", "降低敌人属性")
 EVENT_PRIORITIES = ("降低敌人属性", "初始能量提升", "免费刷新", "行动提前", "幸运一击率提升",
                     "幸运一击伤害提升", *SAFE_BENEFITS, "获得更多", "获得额外")
-RECRUIT_CHOICES = ("员工招募书", "员工聘用书", "专家邀请函")
-ITEM_CHOICES = ("武装箱", "重装武装箱", "火力武装箱", "星徽秘典", "选择装备", "为阿哈选择1件简易装备")
 SIMPLE_ITEM_CHOICES = ("简易武装箱", "阿哈·简易武装箱", "为阿哈选择1件简易装备")
 HALO_RISKS = (
     "熄火", "只能造成1", "变为", "无法", "献祭", "离场", "乱披风拳法", "优先施放普攻", "优先施放普通攻击",
@@ -2672,7 +2721,7 @@ def _halo_candidate(slot: Slot) -> bool:
             and (slot.unit is None or not slot.unit.has_halo and _name(slot.unit.name) not in SPECIAL))
 
 
-def _investment_score(text: str, hp: int | None, *, exclusions: list[str]) -> int | None:
+def _event_score(text: str, hp: int | None, *, exclusions: list[str]) -> int | None:
     normalized = (text.replace("消耗品", "").replace("未损失小队生命值", "")
                   .replace("已损失小队生命值", ""))
     safe_text = re.sub(r"敌人难度(?:降低|[-－−])[1-9]\d*|降低敌人难度", "", normalized)
@@ -3012,12 +3061,7 @@ class HertaAutonomousStrategy:
         self.opening_search_done = True
         trace.info.append(f"opening_search_done 锁定，命中 {reason}")
 
-    def decide_prep(self, state: PrepSnapshot) -> PrepAction:
-        self._reforge_charges = state.reforge_charges
-        trace = self._begin(state.stage, "备战")
-        board = replace(state.board, lineup=HERTA_LINEUP)
-        if state.mode_confirmed and state.mode == "overclock":
-            board = replace(board, final_node="3-5")
+    def _log_prep_view(self, state: PrepSnapshot, board: Board, trace: _Decision) -> None:
         view = state.stage, state.mode, state.mode_confirmed
         if view != self._last_prep_view:
             self._last_prep_view = view
@@ -3029,37 +3073,10 @@ class HertaAutonomousStrategy:
             trace.info.append(f"节点概览 模式 {mode}{'' if state.mode_confirmed else '（待确认）'}，"
                               f"等级 {_known(board.level)}，经验 {experience}，金币 {_known(board.gold)}，"
                               f"血量 {_known(board.hp)}，人口 {board.used}/{board.capacity}；{roles}")
-        self._sync(board, trace)
-        formed, opening_done = self._formed(board), self.opening_search_done
-        in_transition = _opening_transition(board, formed)
-        cleanup = _opening_cleanup(board)
-        full_opening = in_transition and not board.has_bench_space
-        bench = tuple(s for s in board.slots if s.zone == "bench")
-        trace.debug.extend((f"在场名单 {_roster_text(board.field)}", f"备战席名单 {_roster_text(bench)}"))
-        carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
+
+    def _log_prep_options(self, state: PrepSnapshot, board: Board, trace: _Decision,
+                          exp: BuyExpAction | None, sales: tuple[Slot, ...]) -> None:
         deferred = state.deferred_ops
-        early = board.stage in EARLY_STAGES
-        shop_allowed = "商店" not in deferred and board.gold is not None
-        cached = state.cached_shop
-        same_batch = cached and cached.stage == board.stage and cached.refreshes == state.refreshes_used
-        buy = None
-        if shop_allowed and same_batch:
-            buy = _shop_purchase(board, cached.offers, formed, natural=not cached.refreshes,
-                                 released=self._fillers_released, carriers=carriers)
-        # 开局只在同批商品已读全、且按当前余额没有可买角色时补经验。
-        exp = None
-        if not self._stopping_at_nine and (not early or shop_allowed and same_batch and not buy):
-            exp = _exp_action(board, state.experience_cost, deferred)
-        merge = buy and not board.has_bench_space and not exp and not cleanup and _can_merge(board, buy)
-        fill = ()
-        if (not state.pending_moves and not board.has_bench_space and board.used < board.capacity
-                and ("部署" not in deferred or full_opening and not board.front_count)):
-            fill = (_population_plan(board, state.failed_moves, overflow=True, transition=True) if in_transition
-                    else deployment(board, formed=formed, failed_moves=state.failed_moves, debug=trace.debug))
-        sales = disposable_bench(board, formed=formed, blocked_points=state.blocked_sales,
-                                 can_free_slot=bool(fill or merge), include_field=True,
-                                 failed_moves=state.failed_moves, carriers=carriers, debug=trace.debug,
-                                 released=self._fillers_released, worn_gear=state.worn_gear)
         deployment_status = ("两步调位待完成" if state.pending_moves else
                              "已延后" if "部署" in deferred and board.front_count else "可评估")
         trace.info.append(
@@ -3076,22 +3093,66 @@ class HertaAutonomousStrategy:
         trace.debug.append(f"经验报价={_known(state.experience_cost)}，达到升本条件={_level_due(board)}，"
                            f"延后操作={_items(sorted(deferred))}，待完成调位={_plan_text(state.pending_moves) or '无'}")
 
+    @staticmethod
+    def _pending_move(state: PrepSnapshot, board: Board, trace: _Decision, in_transition: bool) -> PrepAction:
+        source, target = state.pending_moves[0]
+        actual = {s.point: s for s in board.slots}
+        current_source, current_target = actual.get(source.point), actual.get(target.point)
+        if (current_source and current_target and current_source.unit and source.unit
+                and current_source.unit.name == source.unit.name
+                and current_source.unit.stars == source.unit.stars
+                and (source.point, target.point) not in state.failed_moves
+                and (_can_move(board, current_source, current_target, population_fill=True)
+                     if current_source.zone == "bench" and board.used < board.capacity
+                     else _transition_move_allowed(board, current_source, current_target, fallback=True)
+                     if in_transition else _can_move(board, current_source, current_target))):
+            return trace.choose(MoveUnitAction(current_source, current_target),
+                                _plan_text(((current_source, current_target),)), "完成两步保底换阵的第二步")
+        # 驱动看到暂存调位的第二步不再合法时，会先恢复原位再重新规划。
+        return trace.choose(AdvanceBoardAction(), "回退暂存调位", "第二步当前无法安全执行，先恢复原位")
+
+    def decide_prep(self, state: PrepSnapshot) -> PrepAction:
+        self._reforge_charges = state.reforge_charges
+        trace = self._begin(state.stage, "备战")
+        final_node = "3-5" if state.mode_confirmed and state.mode == "overclock" else state.board.final_node
+        board = replace(state.board, lineup=HERTA_LINEUP, final_node=final_node)
+        self._log_prep_view(state, board, trace)
+        self._sync(board, trace)
+        formed, opening_done = self._formed(board), self.opening_search_done
+        in_transition = _opening_transition(board, formed)
+        cleanup = _opening_cleanup(board)
+        full_opening = in_transition and not board.has_bench_space
+        bench_text = _roster_text(s for s in board.slots if s.zone == "bench")
+        trace.debug.extend((f"在场名单 {_roster_text(board.field)}", f"备战席名单 {bench_text}"))
+        carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
+        deferred = state.deferred_ops
+        early = board.stage in EARLY_STAGES
+        shop_allowed = "商店" not in deferred and board.gold is not None
+        cached = state.cached_shop
+        same_batch = cached and cached.stage == board.stage and cached.refreshes == state.refreshes_used
+        buy = None
+        if shop_allowed and same_batch:
+            buy = _shop_purchase(board, cached.offers, formed, natural=not cached.refreshes,
+                                 released=self._fillers_released, carriers=carriers)
+        # 开局只在同批商品已读全、且按当前余额没有可买角色时补经验。
+        exp = None
+        if not self._stopping_at_nine and (not early or shop_allowed and same_batch and not buy):
+            exp = _exp_action(board, state.experience_cost, deferred)
+        can_merge = buy and not board.has_bench_space and _can_merge(buy, _owned(board, _name(buy.name)))
+        merge = can_merge and not exp and not cleanup
+        fill = ()
+        if (not state.pending_moves and not board.has_bench_space and board.used < board.capacity
+                and ("部署" not in deferred or full_opening and not board.front_count)):
+            fill = (_population_plan(board, state.failed_moves, overflow=True, transition=True) if in_transition
+                    else deployment(board, formed=formed, failed_moves=state.failed_moves, debug=trace.debug))
+        sales = disposable_bench(board, formed=formed, blocked_points=state.blocked_sales,
+                                 can_free_slot=bool(fill or merge), include_field=True,
+                                 failed_moves=state.failed_moves, carriers=carriers, debug=trace.debug,
+                                 released=self._fillers_released, worn_gear=state.worn_gear)
+        self._log_prep_options(state, board, trace, exp, sales)
+
         if state.pending_moves:
-            source, target = state.pending_moves[0]
-            actual = {s.point: s for s in board.slots}
-            current_source, current_target = actual.get(source.point), actual.get(target.point)
-            if (current_source and current_target and current_source.unit and source.unit
-                    and current_source.unit.name == source.unit.name
-                    and current_source.unit.stars == source.unit.stars
-                    and (source.point, target.point) not in state.failed_moves
-                    and (_can_move(board, current_source, current_target, population_fill=True)
-                         if current_source.zone == "bench" and board.used < board.capacity
-                         else _transition_move_allowed(board, current_source, current_target, fallback=True)
-                         if in_transition else _can_move(board, current_source, current_target))):
-                return trace.choose(MoveUnitAction(current_source, current_target),
-                                    _plan_text(((current_source, current_target),)), "完成两步保底换阵的第二步")
-            # 驱动看到暂存调位的第二步不再合法时，会先恢复原位再重新规划。
-            return trace.choose(AdvanceBoardAction(), "回退暂存调位", "第二步当前无法安全执行，先恢复原位")
+            return self._pending_move(state, board, trace, in_transition)
         if not sales and merge:
             return trace.choose(OpenShopAction(), "打开商店", f"{buy.name}可直接合星，无需先卖副本")
         if not sales and fill:
@@ -3099,11 +3160,10 @@ class HertaAutonomousStrategy:
                                 _plan_text(fill), "部署候补腾出备战空格")
 
         def sell(sale: Slot, reason: str) -> SellUnitAction:
-            successor = _successor(_name(sale.unit.name), _names(board.slots))
-            if successor:
-                reason += f"，交接装备给{successor}"
-            return trace.choose(SellUnitAction(sale, allow_equipped=bool(successor or sale.unit.equipment),
-                                               inherit_to=successor), f"出售{_slot_text(sale)}", reason)
+            action = _sale_action(board, sale)
+            if action.inherit_to:
+                reason += f"，交接装备给{action.inherit_to}"
+            return trace.choose(action, f"出售{_slot_text(sale)}", reason)
 
         if full_opening and sales:
             return sell(sales[0], "过渡期满席，按角色保留顺序腾一格")
@@ -3142,6 +3202,7 @@ class HertaAutonomousStrategy:
             if f"穿戴核对:{merged.point}" not in deferred:
                 return trace.choose(RunEquipAction(merged), f"核对{_slot_text(merged)}穿戴", "升星后重新确认主核星徽")
         names = _names(board.slots)
+        field_names = _names(board.field)
         protected = _carrier_points(board, carriers) | _retained_reserves(board, names, released=self._fillers_released)
         for slot in _identified(board.slots):
             name = _name(slot.unit.name)
@@ -3151,7 +3212,7 @@ class HertaAutonomousStrategy:
                     and name not in SPECIAL | NON_CHARACTERS and _known_worn(slot, worn) is None
                     and "配装" not in deferred and f"穿戴核对:{slot.point}" not in deferred):
                 return trace.choose(RunEquipAction(slot), f"核对{_slot_text(slot)}穿戴", "出售或交接前核实穿戴")
-            if state.disassembly_tool_ready and slot.point in protected and (successor := _successor(name, _names(board.field))):
+            if state.disassembly_tool_ready and slot.point in protected and (successor := _successor(name, field_names)):
                 if action := _inherit_disassembly(slot, successor, state, worn, trace):
                     return action
         if sales:
@@ -3168,7 +3229,6 @@ class HertaAutonomousStrategy:
 
         if buy and board.has_bench_space and formed and board.used == board.capacity and not cleanup:
             return trace.choose(OpenShopAction(), "打开商店", f"复核同批剩余目标 {buy.name}")
-        plane, node = _progress(board)
         if not full_opening and ("部署" not in deferred or not board.front_count or board.used < board.capacity):
             searching_opening = in_transition and _opening_threshold(board) is not None and not opening_done
             moves = deployment(board, formed=formed, searching_opening=searching_opening,
@@ -3195,7 +3255,7 @@ class HertaAutonomousStrategy:
             trace.debug.append("部署已延后，保留当前阵容")
         if cleanup and state.has_uncollected_rewards:
             return trace.choose(CollectRewardsAction(), "领取奖励", "1-8 已处理可安全清仓的角色，再领取武装箱或晶矿")
-        if cleanup and buy and not board.has_bench_space and _can_merge(board, buy):
+        if cleanup and can_merge:
             return trace.choose(OpenShopAction(), "打开商店", f"{buy.name}可直接合星，无需先卖副本")
         if not in_transition and state.disassembly_tool_ready and board.has_bench_space:
             for slot in _identified(board.field):
@@ -3266,9 +3326,9 @@ class HertaAutonomousStrategy:
         if (board.level or board.capacity) >= 8 and _equipment_boss(state.stage, state.mode, state.mode_confirmed):
             if late_missing := _boss_missing(board):
                 trace.info.append(f"首领战复核 缺 {_items(late_missing)}")
-        missing = _boss_missing(board) if (plane, node) == (1, _opening_nodes(board)[1]) else ()
-        boss_unready = missing or (board.level or 0) < 6
-        if (plane, node) == (1, _opening_nodes(board)[1]) and boss_unready:
+        first_boss = _first_boss(board)
+        missing = _boss_missing(board) if first_boss else ()
+        if first_boss and (missing or (board.level or 0) < 6):
             targets, interest = _search_targets(board, formed, opening_done)
             minimum, budget = _refresh_budget(board, state.cached_shop.refresh_price if state.cached_shop else None,
                                               targets, interest)
@@ -3298,7 +3358,7 @@ class HertaAutonomousStrategy:
                     return trace.choose(RunEquipAction(before_battle=True), "终局配装", "常规备战结束，复核剩余散件")
             if not board.has_bench_space:
                 trace.info.append("备战席没有空位，未找到可安全出售的角色")
-            trace.info.append(f"出战前备战席 {_roster_text(s for s in board.slots if s.zone == 'bench')}")
+            trace.info.append(f"出战前备战席 {bench_text}")
             return trace.choose(AdvanceBoardAction(), f"推进出战（{state.advance_text}）", "本轮备战没有更高优先级操作")
         return trace.choose(AdvanceBoardAction(), "核对推进按钮", "本轮备战无可执行操作，等待界面确认下一步")
 
@@ -3342,7 +3402,7 @@ class HertaAutonomousStrategy:
         if exp_first:
             return trace.choose(CloseShopAction(), "关闭商店", f"先升至 {board.level + 1} 级")
         if buy:
-            if not board.has_bench_space and not _can_merge(board, buy):
+            if not board.has_bench_space and not _can_merge(buy, _owned(board, _name(buy.name))):
                 return trace.choose(CloseShopAction(), "关闭商店", f"备战满，返回棋盘为 {buy.name} 腾位")
             return trace.choose(BuyShopOfferAction(buy, merge_purchase(board, buy)), f"购买 {columns[buy.column]}",
                                 evaluated[buy.column][0])
@@ -3381,11 +3441,102 @@ class HertaAutonomousStrategy:
         self._reforge_charges = state.reforge_charges
         return self._plan_equipment(state, self._begin(state.stage, "背包配装"))
 
-    def _reward_stock(self, state: DialogSnapshot, selected) -> Counter:
+    def _reward_counts(self, state: DialogSnapshot, selected: tuple[str, ...],
+                       trace: _Decision) -> tuple[Counter, Counter]:
+        acquired = self._acquired_counts(state)
+        acquired.update(basic_equipment_counts(selected))
+        trace.info.append(_acquired_text(acquired))
         stock = _equipment_totals(state.inventory_items, ())
         stock[FINISHER] = max(0, stock[FINISHER] - self._pending_finishers)
         stock.update(map(base_equipment_name, selected))
-        return stock
+        return acquired, stock
+
+    def _decide_supply(self, state: DialogSnapshot, cards: tuple[DialogCard, ...], trace: _Decision) -> DialogAction:
+        board = state.board
+        excluded = SPECIAL | ({"缇宝"} if self._fillers_released else set())
+        eligible = [c for c in cards if not c.selected and _name(c.title) not in excluded
+                    and (c.supply_item or _name(c.title) in DIALOG_PREFERENCES)]
+        observed = [c for c in state.cards if c.selected or c.index in state.attempted_indices]
+        supplied_items = tuple(item for c in observed for item in c.supply_item.split("、") if item)
+        acquired, stock = self._reward_counts(state, supplied_items, trace)
+        third_plane = state.stage.startswith("3-")
+        owned_names = _names(board.slots) if board else set()
+        owned_names.update(_name(c.title) for c in observed)
+        loadouts = _reward_loadouts(state)
+        worn = _equipment_totals((), state.worn_gear)
+
+        def supply_priorities():
+            plan = _emblem_plan(stock, worn, self._reforge_charges, full=len(loadouts.get(CORE, ())) == 3)
+            if third_plane:
+                return _supply_gear_order(loadouts, stock, plan), _extra_rewards(loadouts, stock), (), None
+            recruits = ()
+            if state.stage.startswith("2-") and board:
+                recruits = tuple(n for n in FOUR_COST_RECRUITS if n not in owned_names and n not in excluded)
+            return (), set(), recruits, _early_equipment_order(loadouts, stock, acquired, plan, worn)
+
+        gear_order, extras, recruits, early = supply_priorities()
+        trace.debug.append(f"补给物资顺位={early or gear_order}，缺少四费={_items(recruits)}")
+        if (state.refresh_available and (state.stage not in RESTRICTED_STAGES or state.supply_refresh_free)
+                and not observed and not state.attempted_indices):
+            shown = {base_equipment_name(item) for c in eligible for item in c.supply_item.split("、")}
+            names = {_name(c.title) for c in eligible}
+            if third_plane:
+                wanted, visible = ("雪衣",), names
+            elif early.shortages:
+                wanted, visible = early.shortages[:1], shown
+            elif shown.intersection((RED_DIAMOND, BLUE_DIAMOND)):
+                wanted, visible = (), shown
+            elif early.output:
+                wanted, visible = ("折叠小刀",), shown
+            elif early.need_battery:
+                wanted, visible = ("光能电池",), shown
+            elif recruits:
+                wanted, visible = recruits, names
+            else:
+                wanted, visible = (FLOWER,), shown
+            if wanted and visible.isdisjoint(wanted):
+                return trace.choose(RefreshDialogAction(), "刷新补给", f"候选没有 {_items(wanted)}")
+
+        def supply_rank(card: DialogCard) -> tuple:
+            name = _name(card.title)
+            needed = name in STAR_TARGETS and (board is None or _needs_upgrade(board, name))
+            if name == "缇宝" and name in owned_names and (not board or not _chase_tribbie(board, True)):
+                needed = False
+            items = tuple(base_equipment_name(item) for item in card.supply_item.split("、"))
+            if third_plane:
+                rank = min((_index(gear_order, item), item not in extras) for item in items)
+            else:
+                rank = min(map(early.rank, items))
+                if name in recruits:
+                    rank = min(rank, (5, recruits.index(name)))
+            return (not (third_plane and name == "雪衣"), rank, not needed,
+                    _index(DIALOG_PREFERENCES, name), min(_index(SUPPLY_ITEMS, item) for item in items),
+                    not card.supply_front, card.index)
+
+        remaining = max(0, state.selection_count - len(observed))
+        scored = sorted(((supply_rank(card), card) for card in eligible), key=lambda pair: pair[0])
+        trace.debug.extend(f"{_dialog_card_text(card)}，补给排序键={key}" for key, card in scored)
+        ranked = [card for _, card in scored]
+        if remaining > 1:
+            # 首张直接采用已记录的排序，后续每张按上一次预选更新缺口。
+            ranked = ranked[:1]
+            while len(ranked) < min(remaining, len(scored)):
+                chosen = ranked[-1]
+                eligible.remove(chosen)
+                owned_names.add(_name(chosen.title))
+                if chosen.supply_item:
+                    items = chosen.supply_item.split("、")
+                    acquired.update(basic_equipment_counts(items))
+                    stock.update(map(base_equipment_name, items))
+                gear_order, extras, recruits, early = supply_priorities()
+                ranked.append(min(eligible, key=supply_rank))
+        others = [c for c in cards if c not in ranked and not c.selected and _name(c.title) not in excluded]
+        trace.debug.extend(f"{_dialog_card_text(c)}，兜底靠中距离={abs(c.index - 960)}" for c in others)
+        trace.debug.extend(f"{_dialog_card_text(c)}，排除：SPECIAL拦截" for c in cards if _name(c.title) in SPECIAL)
+        choices = [*ranked, *sorted(others, key=lambda c: (abs(c.index - 960), c.index))]
+        if not choices or not remaining:
+            return trace.pick((), "补给名额已满或没有剩余候选")
+        return trace.pick(tuple(choices[:remaining]), "按当前缺失的物资顺位与阵容角色顺位选择补给")
 
     def decide_dialog(self, state: DialogSnapshot) -> DialogAction:
         title, page = state.title, state.page
@@ -3413,10 +3564,6 @@ class HertaAutonomousStrategy:
         def preference(card: DialogCard) -> tuple[int, int]:
             return _index(order, _name(card.title)), card.index
 
-        def picks(chosen: tuple[DialogCard, ...], reason: str) -> DialogAction:
-            return trace.choose(SelectDialogIndicesAction(tuple(c.index for c in chosen)),
-                                _items(map(_dialog_card_text, chosen)) if chosen else "暂不点选", reason)
-
         def skip(reason: str) -> DialogAction:
             return trace.choose(SkipDialogAction(), "跳过" if state.can_skip else "停止点选", reason)
 
@@ -3427,7 +3574,7 @@ class HertaAutonomousStrategy:
                 trace.debug.append(f"{_dialog_card_text(card)}，"
                                    + (f"排序键={entry}" if entry is not None else f"排除：{excluded}"))
             if ranked:
-                return picks((min(ranked, key=lambda entry: entry[0])[1],), reason)
+                return trace.pick((min(ranked, key=lambda entry: entry[0])[1],), reason)
             return skip("没有读到符合选择规则的候选")
 
         def click(point: Point, description: str, reason: str) -> DialogAction:
@@ -3450,8 +3597,8 @@ class HertaAutonomousStrategy:
             choices = sorted((c for c in cards if not c.selected), key=dance_rank)
             trace.debug.extend(f"{_dialog_card_text(c)}，共舞排序键={dance_rank(c)}" for c in choices)
             trace.debug.append(f"共舞剩余选择数={remaining}")
-            return picks(tuple(choices[:remaining]), "按共舞角色顺位补足名额" if choices and remaining
-                         else "共舞名额已满或暂无剩余候选")
+            reason = "按共舞角色顺位补足名额" if choices and remaining else "共舞名额已满或暂无剩余候选"
+            return trace.pick(tuple(choices[:remaining]), reason)
         if page == Page.RANGER:
             return select(cards, preference, "按阵容角色顺位选择候选")
         if page == Page.DRAGON_BOND:
@@ -3476,91 +3623,7 @@ class HertaAutonomousStrategy:
                 return _event_risky(text), benefit, card.index
             return select(cards, rank, "先避开风险，再按正向效果优先级和栏位排序")
         if title == "补给阶段":
-            excluded = SPECIAL | ({"缇宝"} if self._fillers_released else set())
-            eligible = [c for c in cards if not c.selected and _name(c.title) not in excluded
-                        and (c.supply_item or _name(c.title) in order)]
-            observed = [c for c in state.cards if c.selected or c.index in state.attempted_indices]
-            supplied_items = tuple(item for c in observed for item in c.supply_item.split("、") if item)
-            acquired = self._acquired_counts(state)
-            acquired.update(basic_equipment_counts(supplied_items))
-            trace.info.append(_acquired_text(acquired))
-            third_plane = state.stage.startswith("3-")
-            owned_names = _names(dialog_board.slots) if dialog_board else set()
-            owned_names.update(_name(c.title) for c in observed)
-            loadouts = _reward_loadouts(state)
-            stock = self._reward_stock(state, supplied_items)
-            worn = _equipment_totals((), state.worn_gear)
-
-            def supply_priorities():
-                plan = _emblem_plan(stock, worn, self._reforge_charges, full=len(loadouts.get(CORE, ())) == 3)
-                if third_plane:
-                    return _supply_gear_order(loadouts, stock, plan), _extra_rewards(loadouts, stock), (), None
-                recruits = ()
-                if state.stage.startswith("2-") and dialog_board:
-                    recruits = tuple(n for n in FOUR_COST_RECRUITS if n not in owned_names and n not in excluded)
-                return (), set(), recruits, _early_equipment_order(loadouts, stock, acquired, plan, worn)
-
-            gear_order, extras, recruits, early = supply_priorities()
-            trace.debug.append(f"补给物资顺位={early or gear_order}，缺少四费={_items(recruits)}")
-            if (state.refresh_available and (not restricted or state.supply_refresh_free)
-                    and not observed and not state.attempted_indices):
-                shown = {base_equipment_name(item) for c in eligible for item in c.supply_item.split("、")}
-                names = {_name(c.title) for c in eligible}
-                if third_plane:
-                    wanted, visible = ("雪衣",), names
-                elif early.shortages:
-                    wanted, visible = early.shortages[:1], shown
-                elif shown.intersection((RED_DIAMOND, BLUE_DIAMOND)):
-                    wanted, visible = (), shown
-                elif early.output:
-                    wanted, visible = ("折叠小刀",), shown
-                elif early.need_battery:
-                    wanted, visible = ("光能电池",), shown
-                elif recruits:
-                    wanted, visible = recruits, names
-                else:
-                    wanted, visible = (FLOWER,), shown
-                if wanted and visible.isdisjoint(wanted):
-                    return trace.choose(RefreshDialogAction(), "刷新补给", f"候选没有 {_items(wanted)}")
-
-            def supply_rank(card: DialogCard) -> tuple:
-                name = _name(card.title)
-                needed = name in STAR_TARGETS and (dialog_board is None or _needs_upgrade(dialog_board, name))
-                if name == "缇宝" and name in owned_names and (not dialog_board or not _chase_tribbie(dialog_board, True)):
-                    needed = False
-                items = tuple(base_equipment_name(item) for item in card.supply_item.split("、"))
-                if third_plane:
-                    rank = min((_index(gear_order, item), item not in extras) for item in items)
-                else:
-                    rank = min(map(early.rank, items))
-                    if name in recruits:
-                        rank = min(rank, (5, recruits.index(name)))
-                return (not (third_plane and name == "雪衣"), rank, not needed,
-                        _index(order, name), min(_index(SUPPLY_ITEMS, item) for item in items),
-                        not card.supply_front, card.index)
-
-            remaining = max(0, state.selection_count - len(observed))
-            ranked = sorted(eligible, key=supply_rank)
-            trace.debug.extend(f"{_dialog_card_text(c)}，补给排序键={supply_rank(c)}" for c in ranked)
-            if remaining > 1:
-                ranked = []
-                while eligible and len(ranked) < remaining:
-                    chosen = min(eligible, key=supply_rank)
-                    ranked.append(chosen)
-                    eligible.remove(chosen)
-                    owned_names.add(_name(chosen.title))
-                    if chosen.supply_item:
-                        items = chosen.supply_item.split("、")
-                        acquired.update(basic_equipment_counts(items))
-                        stock.update(map(base_equipment_name, items))
-                    gear_order, extras, recruits, early = supply_priorities()
-            others = [c for c in cards if c not in ranked and not c.selected and _name(c.title) not in excluded]
-            trace.debug.extend(f"{_dialog_card_text(c)}，兜底靠中距离={abs(c.index - 960)}" for c in others)
-            trace.debug.extend(f"{_dialog_card_text(c)}，排除：SPECIAL拦截" for c in cards if _name(c.title) in SPECIAL)
-            choices = [*ranked, *sorted(others, key=lambda c: (abs(c.index - 960), c.index))]
-            if not choices or not remaining:
-                return picks((), "补给名额已满或没有剩余候选")
-            return picks(tuple(choices[:remaining]), "按当前缺失的物资顺位与阵容角色顺位选择补给")
+            return self._decide_supply(state, cards, trace)
         if title == "遭遇节点":
             matched = tuple(c for c in cards if _encounter_rank(c) < 11) or cards
             if matched:
@@ -3584,7 +3647,7 @@ class HertaAutonomousStrategy:
 
             eligible = tuple(c for c in cards if not (self._fillers_released and _name(c.title) == "缇宝"))
             return select(eligible, four_cost_rank, "四费按千冶·刃、寒鸦、缇宝先补首张再追二星")
-        if title in RECRUIT_CHOICES or "招募" in title or "聘用" in title:
+        if title == "专家邀请函" or "招募" in title or "聘用" in title:
             return select(cards, lambda c: (_name(c.title) in SPECIAL, _index(order, _name(c.title)),
                                             _name(c.title) not in SUSTAINS, c.index),
                           "优先普通角色，再按阵容顺位、生存位和栏位排序")
@@ -3613,15 +3676,12 @@ class HertaAutonomousStrategy:
 
             return select((c for c in cards if c.title), reward_rank,
                           f"优先选择 {_items(priorities)}，缺少时按武装箱顺位和可识别候选选择")
-        if title in ITEM_CHOICES or "武装箱" in title or "阿哈" in title:
-            acquired = self._acquired_counts(state)
+        if title == "选择装备" or "武装箱" in title or "阿哈" in title:
             selected = tuple(c.title for c in state.cards if c.selected or c.index in state.attempted_indices)
-            acquired.update(basic_equipment_counts(selected))
-            trace.info.append(_acquired_text(acquired))
+            acquired, stock = self._reward_counts(state, selected, trace)
             if not cards and state.fallback_point is not None:
                 return click(state.fallback_point, "详情上方的奖励", "未读到奖励标题，按详情按钮位置兜底")
             loadouts = _reward_loadouts(state)
-            stock = self._reward_stock(state, selected)
             if title in SIMPLE_ITEM_CHOICES:
                 worn = _equipment_totals((), state.worn_gear)
                 plan = _emblem_plan(stock, worn, self._reforge_charges, full=len(loadouts.get(CORE, ())) == 3)
@@ -3647,15 +3707,15 @@ class HertaAutonomousStrategy:
         ranked = []
         for card in cards:
             exclusions: list[str] = []
-            score = _investment_score(card.title + card.effect_text, state.board.hp if state.board else None,
-                                      exclusions=exclusions)
+            score = _event_score(card.title + card.effect_text, state.board.hp if state.board else None,
+                                 exclusions=exclusions)
             key = score, -card.index
             trace.debug.append(f"{_dialog_card_text(card)}，得分={_known(score)}，排序键={key}，"
                                f"排除理由={_items(exclusions)}")
             if score is not None and score > 0:
                 ranked.append((*key, card))
         if ranked:
-            return picks((max(ranked)[-1],), "正向效果得分最高")
+            return trace.pick((max(ranked)[-1],), "正向效果得分最高")
         if state.can_skip:
             return skip("没有读到正向的安全选项")
         return select(tuple(c for c in cards if not _event_risky(c.effect_text)) or cards, lambda c: c.index,
@@ -3665,24 +3725,23 @@ class HertaAutonomousStrategy:
         trace = self._begin(state.stage, "光环角色")
         board = replace(state.board, lineup=HERTA_LINEUP)
         trace.info.append(f"授予对象候选 {_items(_slot_text(s) for s in (*state.candidates, *state.fallback_unidentified))}")
-        options = tuple(s for s in state.candidates if s.unit and _halo_candidate(s) and s.point not in state.excluded)
-
-        def rank(s: Slot) -> tuple:
-            return (s.unit.name == board.core, _name(s.unit.name) == "千冶·刃",
-                    _halo_output(s), _slot_priority(board, s.unit, s.zone), s.zone == "front", -s.index)
-
+        ranked = []
+        rows = _preferred_rows(board)
         for slot in state.candidates:
-            if slot in options:
-                trace.debug.append(f"{_slot_text(slot)}，光环角色排序键={rank(slot)}")
-            else:
+            if not slot.unit or not _halo_candidate(slot) or slot.point in state.excluded:
                 trace.debug.append(f"{_slot_text(slot)}，排除：已授予、非可用在场卡位、特殊角色或处于排除清单")
+                continue
+            key = (slot.unit.name == board.core, _name(slot.unit.name) == "千冶·刃",
+                   _halo_output(slot), _slot_priority(board, slot.unit, slot.zone, rows), slot.zone == "front", -slot.index)
+            ranked.append((key, slot))
+            trace.debug.append(f"{_slot_text(slot)}，光环角色排序键={key}")
         fallbacks = tuple(s for s in state.fallback_unidentified if s.point not in state.excluded
                           and _halo_candidate(s))
         trace.debug.extend(f"{_slot_text(s)}，{'占位已核对，可兜底' if s in fallbacks else '排除：卡位不可用'}"
                            for s in state.fallback_unidentified)
-        if options:
-            best = max(options, key=rank)
-            core, blade, output, *_ = rank(best)
+        if ranked:
+            key, best = max(ranked, key=lambda pair: pair[0])
+            core, blade, output, *_ = key
             reason = ("优先核心" if core else "核心不可用，优先千冶·刃" if blade else
                       "按输出顺位授予" if output else "按可用角色顺位授予")
             return trace.choose(SelectHaloTargetAction(best), _slot_text(best), reason)
@@ -3696,6 +3755,7 @@ class HertaAutonomousStrategy:
         required = self._required_halo_on_core(state)
         provided = state.candidates or ((state.target,) if state.target else ())
         candidates = tuple(s for s in provided if _halo_candidate(s))
+        outputs = {s for s in candidates if s.unit and _halo_output(s)}
         roles = "任选" if required is None else "主 C" if required else "辅助"
 
         def title(card: HaloOptionCard) -> str:
@@ -3730,7 +3790,7 @@ class HertaAutonomousStrategy:
             can_pay = "炼金术" not in name or state.gold is not None and state.gold >= 20
             output_hazard = any(term in text for term in HALO_OUTPUT_HAZARDS)
             eligible = (s for s in candidates if s.unit and _name(s.unit.name) in allowed_names
-                        and not (output_hazard and _halo_output(s)))
+                        and not (output_hazard and s in outputs))
             target = min(eligible, key=lambda s: (
                 allowed_names.index(_name(s.unit.name)), -(s.unit.stars or 0), s.zone != "front", s.index,
             ), default=None)
@@ -3791,11 +3851,11 @@ class HertaAutonomousStrategy:
                     if required is not None or tier != 0:
                         continue
                 elif ((required is not None and (_name(target.unit.name) == CORE) != required)
-                      or output_hazard and _halo_output(target)):
+                      or output_hazard and target in outputs):
                     continue
                 key = (tier, len(risks), difficulty if difficulty is not None else 99, -score, -benefits, card.index,
                        target.unit is None, target.unit is not None and _name(target.unit.name) == CORE,
-                       target.unit is not None and _halo_output(target), target.index)
+                       target in outputs, target.index)
                 fallback.append((key, card, target))
             trace.debug.append(f"{title(card)} 兜底档={tier}，风险={_items(risks)}，敌人难度={_known(difficulty)}")
 
@@ -3837,11 +3897,9 @@ class HertaAutonomousStrategy:
             return trace.choose(OverflowBuyExpAction(exp.times, exp.probe), f"购买经验 {exp.times} 次",
                                 f"已到升 {board.level + 1} 级节点且满足升本条件")
         if sales:
-            sale = sales[0]
-            successor = _successor(_name(sale.unit.name), _names(board.slots))
-            return trace.choose(OverflowSellAction(sale, allow_equipped=bool(successor or sale.unit.equipment),
-                                                   inherit_to=successor),
-                                f"出售{_slot_text(sale)}", "为上位成员腾位，优先继承已核实装备" if successor else "卖出最低保留顺位候补")
+            action = _sale_action(board, sales[0], overflow=True)
+            reason = "为上位成员腾位，优先继承已核实装备" if action.inherit_to else "卖出最低保留顺位候补"
+            return trace.choose(action, f"出售{_slot_text(action.slot)}", reason)
         reason = "备战席已满，未确认可以安全出售的候补角色"
         return trace.choose(OverflowAbortAction(reason), "中止腾位", reason)
 

@@ -2830,7 +2830,7 @@ def test_global_basic_reward_order_and_generic_box_product_priority():
     )
     for order in (herta.SUPPLY_ITEMS, herta.REWARD_ITEMS):
         assert tuple(item for item in order if item in cw.BASIC) == herta.BASIC_EQUIPMENT_ORDER
-    for title in ("武装箱", "完整武装箱", "进阶武装箱", "特权武装箱", "选择装备"):
+    for title in ("武装箱", "重装武装箱", "火力武装箱", "完整武装箱", "进阶武装箱", "特权武装箱", "选择装备"):
         state = dialog(title, cw.DialogCard(0, "高周波电锯"), cw.DialogCard(1, "火力风暴潮"),
                        cw.DialogCard(2, "光能电池"))
         expected = 0 if title == "进阶武装箱" else 1
@@ -5495,6 +5495,8 @@ def test_investment_trace_includes_groups_scores_and_refresh_choice():
     (cw.Page.DANCE, "梦境交织共舞", ("大黑塔", "瓦尔特"), "共舞角色顺位"),
     (cw.Page.RANGER, "员工候选", ("大黑塔", "瓦尔特"), "阵容角色顺位"),
     (cw.Page.CHOICE, "员工招募书", ("大黑塔", "白露"), "阵容顺位"),
+    (cw.Page.CHOICE, "员工聘用书", ("大黑塔", "白露"), "阵容顺位"),
+    (cw.Page.CHOICE, "专家邀请函", ("大黑塔", "白露"), "阵容顺位"),
     (cw.Page.CHOICE, "星徽秘典", ("连击星徽", "群攻星徽"), "优先选择大黑塔输出星徽"),
     (cw.Page.CHOICE, "武装箱", ("高周波电锯", "火力风暴潮"), "装备优先级"),
     (cw.Page.CHOICE, "遭遇节点", ("遭遇其一", "遭遇其三"), "已识别遭遇"),
