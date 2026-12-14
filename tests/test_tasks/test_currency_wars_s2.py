@@ -9835,6 +9835,30 @@ def test_high_preparation_diagnoses_skipped_purchase_and_retained_bench(
         assert not shop_logs and not bench_logs
 
 
+def test_bench_return_uses_original_portrait_or_a_unique_scaled_match():
+    rng = np.random.default_rng(71)
+    portrait = rng.integers(0, 256, (61, 60, 3), dtype=np.uint8)
+    face = cv2.resize(portrait[2:50], None, fx=1.12, fy=1.12)
+    source = model.Slot("bench", 0, (440, 912), True, CORE)
+    target = model.Slot("front", 1, (888, 405), False)
+    other = model.Slot("front", 0, (745, 405), True, BAILU)
+    state = board(source, target, other)
+    image = CANVAS.copy()
+    image.paste(Image.fromarray(face), (855, 380))
+    landed = Frame(image.copy(), ())
+    assert not landed.slot_portrait_matches(target.point, portrait)
+    runner = task.StrategyRunner()
+    assert runner._return_matches(landed, source, target, portrait, state)
+    image.paste(Image.fromarray(face), (712, 380))
+    ambiguous = Frame(image, ())
+    assert not runner._return_matches(ambiguous, source, target, portrait, state)
+    original = replace(target, occupied=True, unit=CORE)
+    spare = replace(source, occupied=False, unit=None)
+    runner._hold_move(board(spare, original, other), (original, spare))
+    runner._held_face = landed.slot_mark(target.point)
+    assert runner._return_matches(ambiguous, source, target, portrait, state)
+
+
 def test_high_star_count_ignores_the_glow_joining_two_stars():
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)

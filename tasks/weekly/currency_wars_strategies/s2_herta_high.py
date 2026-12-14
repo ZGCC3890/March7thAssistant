@@ -11,7 +11,7 @@ from typing import NamedTuple, TypeVar
 
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment, resolve_investment, resolve_halo
 from tasks.weekly.currency_wars_strategies._workflow import (
-    AUTONOMOUS_DIALOGS, CurrencyWarsPageBlocked, SlotIdentity, StrategyRunner, log,
+    AUTONOMOUS_DIALOGS, MAX_AUTONOMOUS_STEPS, CurrencyWarsUnavailable, StrategyRunner, log,
 )
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, FLEET_EMBLEM, FOLLOW_UP_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP,
@@ -3193,7 +3193,8 @@ class HertaAutonomousStrategy:
         current_source, current_target = actual.get(source.point), actual.get(target.point)
         if (current_source and current_target and current_source.unit and source.unit
                 and current_source.unit.name == source.unit.name
-                and current_source.unit.stars == source.unit.stars
+                and current_source.unit.stars is not None
+                and source.unit.stars in (None, current_source.unit.stars)
                 and (source.point, target.point) not in state.failed_moves
                 and (_can_move(board, current_source, current_target, population_fill=True)
                      if current_source.zone == "bench" and board.used < board.capacity
@@ -3201,7 +3202,9 @@ class HertaAutonomousStrategy:
                      if in_transition else _can_move(board, current_source, current_target))):
             return trace.choose(MoveUnitAction(current_source, current_target),
                                 _plan_text(((current_source, current_target),)), "完成两步保底换阵的第二步")
-        # 驱动看到暂存调位的第二步不再合法时，会先恢复原位再重新规划。
+        trace.info.append(f"后续调位复核失败，计划{_slot_text(source)} {source.unit.stars}★ → {_seat(target)}，"
+                          f"实际来源{current_source and current_source.unit}，目标占用{current_target and current_target.occupied}，"
+                          f"目标锁定{current_target and current_target.blocked}")
         return trace.choose(AdvanceBoardAction(), "回退暂存调位", "第二步当前无法安全执行，先恢复原位")
 
     def decide_prep(self, state: PrepSnapshot) -> PrepAction:
@@ -4018,7 +4021,11 @@ class HertaRunner(StrategyRunner):
     include_large_reward_orbs = True
     expanded_inventory = True
     craft_confirmation_attempts = 1
-    strict_deployment_recovery = True
+
+    @staticmethod
+    def _valid_copy_count(name, count, stars):
+        # 已核实三星主卡后，仍须逐张处理剩余的大黑塔副本。
+        return count <= 9 or name == CORE and 3 in stars
 
     def _verify_merge(self, before, name, *, stars=None):
         if (self.autonomous_strategy is not None and _name(name) == CORE
@@ -4034,9 +4041,16 @@ class HertaRunner(StrategyRunner):
 
     def _buy_shop_offer(self, frame, board, offer, offers, refreshes, **kwargs):
         result = super()._buy_shop_offer(frame, board, offer, offers, refreshes, **kwargs)
-        if self.autonomous_strategy and result[2] and _core_offer(offer):
+        policy = self.autonomous_strategy
+        if not policy or not result[2]:
+            return result
+        if _core_offer(offer) and (policy.core_star_conflict or self.confirmed_copies.get(CORE, 0) >= 9):
+            # 商店已否定旧的三星结论，不能从错误的九张继续累加。
+            self._change_copies(CORE, None)
+        else:
+            self._change_copies(offer.name, 3 ** (offer.stars - 1), board)
+        if _core_offer(offer):
             # 购买回执后才允许本次合星产生新的三星判定。
-            policy = self.autonomous_strategy
             unavailable = kwargs.get("unavailable_columns") or ()
             remaining = any(o != offer and o.column not in unavailable and _core_offer(o) for o in offers)
             policy.core_offer_stage = board.stage if remaining else None
@@ -4048,44 +4062,38 @@ class HertaRunner(StrategyRunner):
         policy = self.autonomous_strategy
         if board is None or policy is None or front_only or bench_only:
             return frame, board
-        cores = _owned(board, CORE)
-        has_three = any(s.unit.stars == 3 for s in cores)
-        offered = policy.core_offer_stage == board.stage
-        if offered and has_three:
-            policy.core_three_confirmed = False
-            policy.core_star_conflict = True
-        if not cores or (not policy.core_star_conflict and has_three == policy.core_three_confirmed):
+        if frame.page != Page.BOARD:
             return frame, board
-        fresh = self._observe()
-        if fresh.page != frame.page or fresh.stage != board.stage or fresh.capacity != frame.capacity:
-            return fresh, None
-        verified = {s.point for s in cores if fresh.slot_occupied(s.point)
-                    and fresh.slot_portrait_matches(s.point, frame.slot_mark(s.point))
-                    and self._card_stars(fresh, s) == s.unit.stars}
-        if not offered and any(s.unit.stars == 3 and s.point in verified for s in cores):
+        initial = _owned(board, CORE)
+        has_three = any(s.unit.stars == 3 for s in initial)
+        offered = policy.core_offer_stage == board.stage
+        check = bool(initial and (policy.core_star_conflict or has_three != policy.core_three_confirmed
+                                  or offered and has_three))
+        frame, board = self._verify_board_stars(frame, board, require_pair=CORE if check else None)
+        self.last_board = board
+        if board is None:
+            return frame, None
+        cores = _owned(board, CORE)
+        three = {s.point for s in cores if s.unit.stars == 3}
+        if not check and not (three and not policy.core_three_confirmed):
+            return frame, board
+        if not offered and any(s.unit.stars == 3 and s.point in three for s in initial):
             policy.core_three_confirmed = True
             policy.core_star_conflict = False
-        elif offered and all(s.unit.stars in (1, 2) and s.point in verified for s in cores):
+        elif offered and cores and all(s.unit.stars in (1, 2) for s in cores):
+            policy.core_three_confirmed = False
             policy.core_star_conflict = False
         else:
             policy.core_three_confirmed = False
             policy.core_star_conflict = True
+            self._star_history.pop(CORE, None)
             log.warning(f"{board.stage} 大黑塔星级待核对，暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
-            slots = []
-            for slot in board.slots:
-                # 冲突的主卡不参与星级判断，另两张已复核的低星副本仍可在满席时直接合星。
-                if slot in cores and not (has_three and slot.point in verified and slot.unit.stars in (1, 2)):
-                    gear = self.autonomous_worn_gear.get((slot.point, CORE, slot.unit.stars))
-                    slot = replace(slot, unit=replace(slot.unit, stars=None))
-                    if gear is not None:
-                        self._remember_autonomous_worn(slot, gear)
-                        key = slot.zone, slot.index
-                        if isinstance(identity := self.slot_cache.get(key), SlotIdentity):
-                            self.slot_cache[key] = identity._replace(stars=None)
-                slots.append(slot)
-            board = replace(board, slots=tuple(slots))
-            self.last_board = board
-        return fresh, board
+            # 保留已核实的低星副本，满席时仍能买入合星。
+            low = {s.point for s in initial if has_three and s.unit.stars in (1, 2)}
+            slots = tuple(self._set_slot_stars(s, None) if s in cores and not (
+                s.point in low and s.unit.stars in (1, 2)) else s for s in board.slots)
+            self.last_board = board = replace(board, slots=slots)
+        return frame, board
 
     def _core_sale_ready(self, frame, slot):
         board = self.last_board
@@ -4132,13 +4140,21 @@ class HertaRunner(StrategyRunner):
             return self._close_shop(frame)
         return self._run_autonomous_prepare(frame)
 
+    def _failed_moves(self, board):
+        failed = super()._failed_moves(board)
+        if self._deployment_retries and board.front_count == 1 and len(board.empty_bench) == 1:
+            # 唯一前台撤下后若会回到刚才失败的空前台，先排除无法完成的第二步。
+            front = next(s for s in board.field if s.zone == "front")
+            parked = _after_move(board, front, board.empty_bench[0])
+            failed |= frozenset((a, b) for a, b in super()._failed_moves(parked) if b == front.point)
+        return failed
+
     def _advance_autonomous_board(self, frame):
         board = self.last_board
-        if (board is not None and board.stage == frame.stage and frame.board_advance
-                and frame.board_advance.text == "出战" and frame.capacity == (board.used, board.capacity)
-                and board.used < board.capacity and _can_fill_population(board)):
-            raise CurrencyWarsPageBlocked(frame, f"{board.stage} 阵容仍可补至 {_capacity(board)} 人，部署未完成，已保留现场")
         if board and board.stage == frame.stage and frame.board_advance and frame.board_advance.text == "出战":
+            if frame.capacity != (board.used, board.capacity):
+                raise CurrencyWarsUnavailable(f"{board.stage} 出战前人口与读盘不符，已保留现场")
+            shortage = board.used < board.capacity and _can_fill_population(board)
             board = replace(board, lineup=HERTA_LINEUP)
             transition = _opening_transition(board, self.autonomous_strategy._formed(board))
             rows = _deployment_rows(board, transition=transition)
@@ -4151,14 +4167,25 @@ class HertaRunner(StrategyRunner):
             wrong = (set(rows[0] + rows[1]) - {""}) - _names(board.field)
             core_displaced = CORE in _names(board.field) and not any(
                 s.index == 0 and _name(s.unit.name) == CORE for s in _identified(front))
-            if illegal or short or (missing or wrong) and deployment(
-                    board, formed=self.autonomous_strategy._formed(board)):
-                raise CurrencyWarsPageBlocked(frame, f"{board.stage} 出战前站位未达标，目标{rows}，"
+            formed = self.autonomous_strategy._formed(board)
+            if shortage or illegal or short or (missing or wrong) and deployment(board, formed=formed):
+                failed = self._failed_moves(board)
+                layout = self._deployment_layout(board)
+                if (not self.held_deployment and layout not in self._failed_layouts
+                        and self.autonomous_steps[board.stage] < MAX_AUTONOMOUS_STEPS
+                        and deployment(board, formed=formed, failed_moves=failed)):
+                    self._failed_layouts.add(layout)
+                    self.deployment_history.discard(layout)
+                    self.deferred_operations.discard((board.stage, "部署"))
+                    log.info(f"{board.stage} 出战前仍有合法调位，重新读盘部署一次")
+                    return frame
+                reason = f"仍可补至 {_capacity(board)} 人" if shortage else "出战前站位未达标"
+                raise CurrencyWarsUnavailable(f"{board.stage} {reason}，目标{rows}，"
                                               f"实际{_items(_slot_text(s) for s in _identified(board.field))}，"
-                                              f"备战空位{len(board.empty_bench)}，失败调位{self._autonomous_move_failures(board)}")
+                                              f"备战空位{len(board.empty_bench)}，失败调位{failed}，保留现场")
             if core_displaced or missing:
                 log.warning(f"{board.stage} 前台未按目标落位，目标{rows[0]}，实际{_items(_slot_text(s) for s in _identified(front))}，"
-                            f"备战空位{len(board.empty_bench)}，失败调位{self._autonomous_move_failures(board)}")
+                            f"备战空位{len(board.empty_bench)}，失败调位{self._failed_moves(board)}")
         return super()._advance_autonomous_board(frame)
 
     def _play_step(self, frame):

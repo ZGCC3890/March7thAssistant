@@ -1848,7 +1848,7 @@ def test_reward_1_8_rechecks_firefly_before_skipping_fifth_copy(world, monkeypat
                      slot("bench", 1), stage=stage, used=7, capacity=7, gold=49, level=6, lineup=war.lineup)
     war.last_board = lineup((2, 1), "1-7")
     before = page(Page.BOARD, stage="1-7")
-    war._verify_firefly_stars(before, war.last_board)
+    war._verify_board_stars(before, war.last_board)
     current = lineup(initial, "1-8")
     obs = page(Page.BOARD, stage="1-8", active_reward_node=True, capacity=(7, 7), slots=lambda: current.slots,
                slot_portrait_matches=lambda *_: True)
@@ -1857,12 +1857,93 @@ def test_reward_1_8_rechecks_firefly_before_skipping_fifth_copy(world, monkeypat
     monkeypatch.setattr(war, "_card_stars", lambda f, s: fresh[s.zone == "bench"])
     offer = policy.Offer("流萤", 2, (960, 440), 2)
     assert policy.shop_purchase(current, (offer,)) is None
-    _, checked = war._verify_firefly_stars(obs, current)
+    _, checked = war._verify_board_stars(obs, current)
     assert policy.firefly_copy_count(checked, "流萤") == 4
     assert policy.shop_purchase(checked, (offer,)) == offer
     assert 1 <= observe.call_count <= 2
     war._reset_match_state()
-    assert war.firefly_copies is None and war.last_board is None
+    assert not war.confirmed_copies and war.last_board is None
+
+
+def test_firefly_supports_recheck_copies_without_guessing_after_merge(world, monkeypatch):
+    war = world.war
+    supports = (slot("front", 0, replace(CORE, name="花火", stars=2)), slot("back", 0, BAILU),
+                slot("bench", 0, replace(CORE, name="花火", stars=1)),
+                slot("bench", 1, replace(FILLER, stars=4)))
+    initial = board(*supports, used=2, capacity=3, lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=initial.stage, capacity=(2, 3), slots=lambda: current.slots,
+                 slot_portrait_matches=lambda *_: True)
+    _, current = war._verify_board_stars(frame, initial)
+    assert war.confirmed_copies == {"花火": 4, "白露": 1}
+    assert current.slots[3].unit.stars == 4
+    changed = tuple(replace(s, unit=replace(s.unit, stars=None)) if s.unit.name != "瓦尔特" else s
+                    for s in supports)
+    current = replace(initial, slots=changed)
+    observe = Mock(return_value=frame)
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_card_stars", lambda *_: None)
+    _, checked = war._verify_board_stars(frame, current)
+    assert [s.unit.stars for s in checked.slots] == [2, 1, 1, 4] and observe.call_count == 2
+    war._change_copies("花火", 1)
+    war._change_copies("白露", -1)
+    _, checked = war._verify_board_stars(frame, current)
+    assert [s.unit.stars for s in checked.slots] == [None, None, None, 4]
+    assert war.confirmed_copies == {"花火": 5, "白露": 0}
+    current = replace(initial, slots=(supports[0], slot("back", 0), *supports[2:],
+                                      slot("bench", 2, supports[2].unit)), used=1)
+    frame.capacity = (1, 3)
+    _, checked = war._verify_board_stars(frame, current)
+    assert war.confirmed_copies["花火"] == 5 and "花火" not in war._changed_copies
+    assert checked == current
+
+
+def test_firefly_equal_total_does_not_transfer_stars_between_duplicates(world, monkeypatch):
+    war = world.war
+    high = slot("front", 0, replace(CORE, name="大丽花", stars=2))
+    low = slot("bench", 0, replace(high.unit, stars=1))
+    team = board(high, low, lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=team.stage, capacity=(team.used, team.capacity), slots=lambda: team.slots,
+                 slot_portrait_matches=lambda *_: True)
+    war._verify_board_stars(frame, team)
+    swapped = replace(team, slots=(replace(high, unit=low.unit), replace(low, unit=high.unit)))
+    observe = Mock(return_value=frame)
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_card_stars", lambda *_: None)
+    _, unknown = war._verify_board_stars(frame, swapped)
+    assert [s.unit.stars for s in unknown.slots] == [None, None]
+    assert observe.call_count == 2
+
+
+def test_firefly_late_move_checks_actual_landing_and_does_not_drag_again(world, monkeypatch):
+    war = world.war
+    source, dest = slot("bench", 0, BAILU), slot("back", 0)
+    team = board(source, dest, used=2, capacity=3, lineup=policy.LINEUP)
+    landed = replace(team, slots=(slot("bench", 0), slot("back", 0, BAILU)), used=3)
+    frame = page(Page.BOARD, stage=team.stage)
+    monkeypatch.setattr(war, "_stable_preparation", lambda *_: frame)
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, landed))
+    monkeypatch.setattr(war, "_move", lambda *_: pytest.fail("白露已落位，不能重拖"))
+    error = policy.FireflyMoveUnconfirmed("白露回执超时")
+    assert war._recover_move(frame, team, (source, dest), error) is frame
+    assert war._deployment_layout(team) in war.deployment_history
+    assert (team.stage, "部署") not in war.deferred_operations
+    assert not war._deployment_retries
+
+
+def test_firefly_missing_equipped_teammate_stops_after_two_reads(world, monkeypatch):
+    war = world.war
+    original = slot("front", 1, replace(CORE, name="花火", equipment=2))
+    spare = slot("bench", 0)
+    team = board(original, spare, used=2, capacity=3, lineup=policy.LINEUP)
+    missing = replace(team, slots=(slot("front", 1), spare), used=1)
+    war._hold_move(team, (original, spare))
+    frame = page(Page.BOARD, stage=team.stage)
+    reread = Mock(return_value=(frame, missing))
+    monkeypatch.setattr(war, "_observe", lambda: frame)
+    monkeypatch.setattr(war, "_read_board", reread)
+    with pytest.raises(task.CurrencyWarsUnavailable, match="花火调位后无法核实"):
+        war._recover_move(frame, missing)
+    assert reread.call_count == 2 and war.held_deployment
 
 
 def test_uncertain_firefly_cannot_reuse_a_changed_card_or_guess_stars_on_takeover(world, monkeypatch):
@@ -1873,16 +1954,16 @@ def test_uncertain_firefly_cannot_reuse_a_changed_card_or_guess_stars_on_takeove
              slot_portrait_matches=lambda *_: True)
     monkeypatch.setattr(war, "_observe", Mock(return_value=f))
     monkeypatch.setattr(war, "_card_stars", Mock(return_value=None))
-    _, checked = war._verify_firefly_stars(f, b)
+    _, checked = war._verify_board_stars(f, b)
     reasons = {}
     offer = policy.Offer("流萤", 2, (960, 440), 2)
     assert policy.shop_purchase(checked, (offer,), skipped=reasons) is None
     assert "星级未核实" in reasons[offer]
     f.slot_portrait_matches = lambda *_: False
-    assert war._verify_firefly_stars(f, b) == (f, None)
+    assert war._verify_board_stars(f, b) == (f, None)
     dance = page(Page.DANCE, stage=b.stage)
     monkeypatch.setattr(war, "_observe", Mock(return_value=dance))
-    assert war._verify_firefly_stars(f, b) == (dance, None)
+    assert war._verify_board_stars(f, b) == (dance, None)
 
 
 def test_firefly_reward_buys_missing_breaks_with_one_seat_and_keeps_all_rerolls(world, monkeypatch):
@@ -2671,9 +2752,10 @@ def test_interrupted_firefly_stash_replans_once_only_after_confirming_both_ends(
     monkeypatch.setattr(world.war, "_read_board", lambda f: (f, team))
     err = task.CurrencyWarsActionUnready("计划被打断")
     for deferred in (False, True):
-        world.war.held_deployment = (active, spare)
-        assert world.war._recover_deployment(team, err) is frame
-        assert ((team.stage, "部署") in world.war.deferred_operations) is deferred
+        world.war._hold_move(team, (active, spare))
+        assert world.war._recover_move(frame, team, error=err) is frame
+        assert ((active.point, spare.point) in world.war._failed_moves(team)) is deferred
+        assert (team.stage, "部署") not in world.war.deferred_operations
         assert world.war.held_deployment is None
 
 
@@ -3318,10 +3400,10 @@ def test_3_4_drag_interrupted_rechecks_sparkle_and_replans_from_actual_slots(wor
 
     def prepare(frame):
         if frame is old:
-            war.held_deployment = (fugue, slot("bench", 1))
+            war._hold_move(before, (fugue, slot("bench", 1)))
             war.deployment_moves = ((dancer, target),)
             war.deployment_history.add(war._deployment_layout(before))
-            return war._move(frame, before, dancer, target)
+            return war._deploy_move(frame, before, (dancer, target))
         assert frame is fresh
         assert war.held_deployment is None and not war.deployment_moves
         move = war._next_deployment(actual)
@@ -3334,6 +3416,7 @@ def test_3_4_drag_interrupted_rechecks_sparkle_and_replans_from_actual_slots(wor
         assert final.used == final.capacity
         return page(Page.HOME)
 
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, actual))
     monkeypatch.setattr(war, "_prepare", prepare)
     war._play(old)
     stable.assert_called_once()

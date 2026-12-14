@@ -3521,7 +3521,6 @@ class FireflyExecutor(SharedExecutor):
         self.deadline = None
         self.frame = None
         self.checking_firefly_assets = False
-        self.firefly_copies = None
         self.last_bag_input = None
         self.in_match = False
         self.unidentified_since = None
@@ -3574,7 +3573,6 @@ class FireflyExecutor(SharedExecutor):
         self.deployment_moves = ()
         self.deployment_history = set()
         self.held_deployment = None
-        self.deployment_replan_stage = None
         self.preparation_progress = 0
         self.experience_probes = set()
         self.experience_top_ups = set()
@@ -3589,7 +3587,6 @@ class FireflyExecutor(SharedExecutor):
         self.default_equipment_attempted = set()
         self.default_deployment_skips = set()
         self.default_sale_skips = set()
-        self.overflow_moves = set()
         self.reserve_sales = {}
         self.sold_transition = set()
         self.battle_auto_attempts = 0
@@ -3979,59 +3976,6 @@ class FireflyExecutor(SharedExecutor):
     def _halo_scan_slot(self, slot):
         return slot.zone == "front" or (slot.zone == "back" and self.lineup and self.lineup.core == "流萤")
 
-    def _verify_firefly_stars(self, frame, board):
-        """只在流萤读数缺失或与已确认的持牌量冲突时复核，不能用旧棋盘覆盖新卡位。"""
-        copies = _owned(board, "流萤")
-        expected = self.firefly_copies
-        count = firefly_copy_count(board, "流萤")
-        if not copies or any(s.blocked and s.unit and s.unit.name == "流萤" for s in board.slots):
-            return frame, board
-        if count is not None and count <= 9 and expected in (None, count):
-            self.firefly_copies = count
-            return frame, board
-
-        marks = {s.point: frame.slot_mark(s.point) for s in copies}
-        layout = [(s.zone, s.index, s.occupied) for s in board.slots]
-        previous = tuple(s.unit.stars for s in copies)
-        readings = [previous]
-
-        def with_stars(values):
-            checked = dict(zip(marks, values))
-            return replace(board, slots=tuple(
-                replace(s, unit=replace(s.unit, stars=checked[s.point])) if s.point in checked else s
-                for s in board.slots))
-
-        for _ in range(2):
-            fresh = self._observe()
-            if fresh.page != Page.BOARD or fresh.stage != board.stage:
-                return fresh, None
-            slots = fresh.slots()
-            if (fresh.capacity != (board.used, board.capacity)
-                    or [(s.zone, s.index, s.occupied) for s in slots] != layout
-                    or any(s.blocked for s in slots if s.point in marks)
-                    or not all(fresh.slot_portrait_matches(p, mark) for p, mark in marks.items())):
-                return fresh, None
-            frame = fresh
-            stars = tuple(self._card_stars(frame, s) for s in copies)
-            readings.append(stars)
-            if all(n in (1, 2, 3) for n in stars):
-                total = sum(3 ** (n - 1) for n in stars)
-                if total <= 9 and (total == expected or stars == previous or expected is None):
-                    self.firefly_copies = total
-                    log.info(f"{board.stage} 流萤星级复核为{stars}，折合{total}张")
-                    return frame, with_stars(stars)
-            previous = stars
-
-        # 连续遮挡时，仅允许同一批卡、同一位置、已核对过的星级补全缺失值。
-        old = _owned(self.last_board, "流萤") if self.last_board else ()
-        if (expected is not None and old and firefly_copy_count(self.last_board, "流萤") == expected
-                and [s.point for s in copies] == [s.point for s in old]
-                and all(n in (None, prior.unit.stars) for row in readings for prior, n in zip(old, row))):
-            log.info(f"{board.stage} 流萤星标被遮挡，同名同位与已核实的{expected}张一致")
-            return frame, with_stars(s.unit.stars for s in old)
-        log.warning(f"{board.stage} 流萤星级复核仍有冲突，原持有{expected}张，本次读到{previous}，暂停购买流萤")
-        return frame, with_stars(None for _ in copies)
-
     def _read_board(self, frame, *, front_only=False, bench_only=False):
         frame, slots = self._board_layout(frame, bench_only=bench_only)
         if not slots:
@@ -4125,7 +4069,7 @@ class FireflyExecutor(SharedExecutor):
         )
         if not front_only and not bench_only:
             if board.core == "流萤" and frame.page == Page.BOARD:
-                frame, board = self._verify_firefly_stars(frame, board)
+                frame, board = self._verify_board_stars(frame, board)
                 if board is None:
                     return frame, None
             self.last_board = board
@@ -4155,7 +4099,7 @@ class FireflyExecutor(SharedExecutor):
             if settled.page != frame.page and settled.page in PREP_OVERLAYS:
                 # 共舞等节点可能在落位动画结束时弹出。第一步尚未拖动，回棋盘后按实况重排。
                 if self.held_deployment == (source, destination):
-                    self.held_deployment = None
+                    self._release_move()
                     self.deployment_moves = ()
                 return settled
             frame = settled
@@ -4179,6 +4123,8 @@ class FireflyExecutor(SharedExecutor):
             raise CurrencyWarsActionUnready("角色移动前的卡位或部署人数已变化")
         wanted = board.used + int(source.zone == "bench") - int(destination.zone == "bench")
         portrait = frame.slot_mark(source.point)
+        if self.held_deployment == (source, destination):
+            self._held_face = portrait.copy()
         core = source.unit.name == board.core
         if sends_to_bench and (core or (board.lineup and upgrade is not None)) and not keep_same and not retiring_rappa:
             raise CurrencyWarsActionUnready("移出角色前未核对高星同名替换计划")
@@ -4247,7 +4193,7 @@ class FireflyExecutor(SharedExecutor):
                         and self._card_stars(f, destination) == source.unit.stars
                         and f.slot_portrait_score(destination.point, original_face) >= IDENTITY_PORTRAIT_SCORE)
             if not f.slot_occupied(source.point):
-                return not (restore or restores_halo) or f.slot_portrait_matches(destination.point, portrait)
+                return not (restore or restores_halo) or self._return_matches(f, source, destination, portrait, board)
             if source.zone != "bench" or cv2.absdiff(f.slot_mark(source.point), portrait).mean() <= 27:
                 return False
             # 原备战位可能马上被候补角色或占位图案填入。普通棋盘还要复核目标格的肖像。
@@ -4277,7 +4223,7 @@ class FireflyExecutor(SharedExecutor):
                 raise CurrencyWarsDuplicateUnit(f"{source.unit.name}已存在同名在阵角色")
         else:
             try:
-                updated = self._drag_to(frame, available, moved, message)
+                updated = self._drag_to(frame, available, moved, message, attempts=1)
             except CurrencyWarsReceiptTimeout as error:
                 raise FireflyMoveUnconfirmed(str(error)) from error
         if updated.page not in (Page.BOARD, frame.page):
@@ -4292,9 +4238,10 @@ class FireflyExecutor(SharedExecutor):
             if named and (not updated.slot_occupied(source.point) or np.abs(before - after).mean() < 32
                           or updated.slot_portrait_matches(destination.point, portrait)):
                 entry = SlotIdentity(after, source.unit.name, source.unit.output,
-                                     updated.slot_mark(destination.point).copy())
+                                     updated.slot_mark(destination.point).copy(), source.unit.stars)
                 self.slot_cache[key] = entry
                 self.moved_identities[key] = board.stage, entry
+                self._record_landing(source, destination)
         if overflow_deploy:
             self.preparation_progress += 1
         log.info(f"{source.unit.name}已移动到{destination.zone}第 {destination.index + 1} 格")
@@ -4357,13 +4304,18 @@ class FireflyExecutor(SharedExecutor):
             return frame
         if frame.shop_open:
             return self._close_shop(frame)
-        deployable = replace(board, slots=tuple(
-            replace(slot, blocked=True) if (board.stage, slot.point) in self.overflow_moves else slot
-            for slot in board.slots
-        )) if overflow and self.overflow_moves else board
-        moves = deployment(deployable, overflow=True)
+        moves = deployment(board, overflow=True)
         if moves:
-            return self._move(frame, board, *moves[0])
+            source, target = moves[0]
+            if (source.point, target.point) in self._failed_moves(board):
+                raise CurrencyWarsUnavailable(f"{stage} {source.unit.name}腾位调位未完成，保留棋盘")
+            try:
+                return self._move(frame, board, source, target)
+            except CurrencyWarsRecoverable as error:
+                if not overflow:
+                    return self._recover_move(frame, board, moves[0], error)
+                self._reject_move(self._deployment_layout(board), moves[0], str(error))
+                return self._stable_preparation(stage, "部署")
         price = frame.experience_cost
         if not optional and (board.stage, "经验") not in self.deferred_operations and self._can_buy_exp(board, price):
             return self._buy_exp(frame, board, price)
@@ -4700,8 +4652,7 @@ class FireflyExecutor(SharedExecutor):
                 if confirmed:
                     stars = f"{offer.stars} 星" if offer.stars > 1 else ""
                     log.info(f"已购买{stars}{offer.name}，金币 {before.gold} → {balance}")
-                    if offer.name == "流萤" and (count := firefly_copy_count(shop_board, "流萤")) is not None:
-                        self.firefly_copies = count + 3 ** (offer.stars - 1)
+                    self._change_copies(offer.name, 3 ** (offer.stars - 1), shop_board)
                     # 买走的一栏变空，其余商品不变。下次是否还要打开商店由剩余商品复算。
                     if arrival is None:
                         self._remember_catalog(before, board.stage, offers, refreshes, sold=offer)
@@ -5051,6 +5002,7 @@ class FireflyExecutor(SharedExecutor):
         if fresh.page == Page.BOARD and fresh.stage == board.stage:
             fresh = self._settle_board(fresh)
             if fresh.page == Page.BOARD and fresh.stage == board.stage:
+                self._star_history.pop(self._card_name(unit.name), None)
                 fresh, updated = self._read_board(fresh)
                 after = firefly_copy_count(updated, unit.name) if updated and updated.stage == board.stage else None
                 if before is not None and after == before + 1:
@@ -6524,7 +6476,7 @@ class FireflyExecutor(SharedExecutor):
         if self.deployment_stage != board.stage:
             self.deployment_stage = board.stage
             self.deployment_moves = ()
-            self.held_deployment = None
+            self._release_move()
         slots = {(slot.zone, slot.index): slot for slot in board.slots}
         while self.deployment_moves:
             original, target = self.deployment_moves[0]
@@ -6533,8 +6485,8 @@ class FireflyExecutor(SharedExecutor):
 
             def same_unit(slot):
                 return (slot.unit and slot.unit.name == original.unit.name
-                        and (not board.lineup and original.unit.name != board.core or original.unit.stars is None
-                             or slot.unit.stars == original.unit.stars))
+                        and (not board.lineup and original.unit.name != board.core
+                             or slot.unit.stars is not None and original.unit.stars in (None, slot.unit.stars)))
 
             if source and destination:
                 # 暂存核心前重新从当前棋盘确认两张卡；补位时核对原计划的星级。
@@ -6545,14 +6497,15 @@ class FireflyExecutor(SharedExecutor):
                     # 页面遮罩可能先到，回到棋盘后只根据实际落位消化这一条。
                     self.deployment_moves = self.deployment_moves[1:]
                     if not self.deployment_moves:
-                        self.held_deployment = None
+                        self._release_move()
                     continue
                 if (self.held_deployment == (original, target) and target.zone == "bench"
                         and same_unit(source) and not destination.occupied and not destination.blocked):
                     # 备战弹窗打断首步时，以原位角色和空候补格共同核实尚未暂存。
                     log.info(f"{board.stage} {original.unit.name}仍在原位，候补第 {target.index + 1} 格为空，重新布阵")
-                    self.held_deployment = None
-            log.debug("部署计划的角色或卡位已变化，按当前棋盘重新规划")
+                    self._release_move()
+            log.info(f"{board.stage} 调位计划变化，原角色{original.unit.name} {original.unit.stars}★，"
+                     f"实际来源{source and source.unit}，目标占用{destination and destination.occupied}")
             self.deployment_moves = ()
         if self.held_deployment is not None:
             return None
@@ -6561,61 +6514,12 @@ class FireflyExecutor(SharedExecutor):
             # 同节点已从这套阵容成功执行过部署。保留当前阵容，继续商店、经验和装备。
             log.debug(f"{board.stage}已回到本节点部署过的阵容，暂缓重复换位")
             return None
-        self.deployment_moves = deployment(board)
-        return self.deployment_moves[0] if self.deployment_moves else None
-
-    def _recover_deployment(self, board, error):
-        # 在重新识别前保存暂存角色。它可能已经移动，失败回执不能作为仍在原位的依据。
-        held = self.held_deployment
-        if held is not None:
-            # 暂存这一步最多挪动两端的卡，只作废这两格的姓名。其余卡位读盘时仍逐格核对肖像，不必整盘重认。
-            for slot in held:
-                self.slot_cache.pop((slot.zone, slot.index), None)
-        # 尚未输入时，只重读肖像发生变化的角色。其余缓存仍要逐格核对新画面。
-        frame = self._recover_preparation(
-            board.stage, "部署", error,
-            keep_slot_cache=held is not None or isinstance(error, CurrencyWarsActionUnready),
-        )
-        if frame.page != Page.BOARD or frame.stage != board.stage:
-            return frame
-        if held is None:
-            needs_front = not any(slot.zone == "front" and slot.occupied for slot in frame.slots())
-            can_replan = needs_front or isinstance(error, (CurrencyWarsReadTimeout, CurrencyWarsActionUnready))
-            if can_replan and self.deployment_replan_stage != board.stage:
-                self.deployment_replan_stage = board.stage
-                self.deferred_operations.discard((board.stage, "部署"))
-            return frame
-
-        original, temporary = held
-        frame, actual = self._read_board(frame)
-        if actual is None:
-            return frame
-        stored = next((s for s in actual.slots if s.point == temporary.point and s.unit
-                       and s.unit.name == original.unit.name and s.unit.stars == original.unit.stars), None)
-        if stored is None:
-            self.held_deployment = None
-            unchanged = next((s for s in actual.field if s.point == original.point and s.unit
-                              and s.unit.name == original.unit.name and s.unit.stars == original.unit.stars), None)
-            spare_free = any(s.point == temporary.point for s in actual.empty_bench)
-            if (actual.core == "流萤" and unchanged and spare_free
-                    and self.deployment_replan_stage != board.stage):
-                # 弹窗可能在拖动发出前出现。只在暂存两端都仍是原状态时再规划一次。
-                self.deployment_replan_stage = board.stage
-                self.deferred_operations.discard((board.stage, "部署"))
-                log.info(f"{board.stage} 暂存未落位，原角色与空候补位已核对，重新部署一次")
-            return frame
-        targets = [s for s in actual.slots if s.zone == original.zone and can_move(actual, stored, s)]
-        if not targets:
-            self.held_deployment = None
-            return frame
-        target = min(targets, key=lambda s: (s.index != original.index, s.index))
-        self.held_deployment = None
-        try:
-            frame = self._move(frame, actual, stored, target, restore=True)
-        except CurrencyWarsRecoverable as restore_error:
-            return self._recover_preparation(board.stage, "部署", restore_error)
-        log.info(f"{board.stage}已把暂存角色{stored.unit.name}放回{target.zone}第 {target.index + 1} 格")
-        return frame
+        moves = deployment(board)
+        failed = self._failed_moves(board)
+        if any((source.point, target.point) in failed for source, target in moves):
+            return None
+        self.deployment_moves = moves
+        return moves[0] if moves else None
 
     def _sell_reserve(self, frame, slot, *, identified=False, retire_carry=False):
         key = frame.stage, slot.point
@@ -6706,6 +6610,8 @@ class FireflyExecutor(SharedExecutor):
         frame = self._action(detail, sell, send, advanced, message, seconds=8 if identified else 4, attempts=1)
         if cleared(frame) and self.reserve_sales.get(key) is not previous:
             self.reserve_sales.pop(key)
+            sold = self._copy_count((slot.unit.stars,))
+            self._change_copies(slot.unit.name, -sold if sold is not None else None)
             # 腾出的备战位随后可能放进新卡，旧姓名不再适用。
             self.slot_cache.pop((slot.zone, slot.index), None)
             self.preparation_progress += 1
@@ -6804,6 +6710,22 @@ class FireflyExecutor(SharedExecutor):
             self.firefly_equipment_state = state
         return frame, False
 
+    def _deploy_move(self, frame, board, move):
+        stage = board.stage
+        source, destination = move
+        if destination.zone == "bench" and len(self.deployment_moves) > 1 and self.held_deployment is None:
+            self._hold_move(board, move)
+        try:
+            frame = self._move(frame, board, source, destination)
+        except CurrencyWarsRecoverable as error:
+            return self._recover_move(frame, board, move, error, self.deployment_moves[1:])
+        if frame.page == Page.BOARD and frame.stage == stage:
+            self.deployment_history.add(self._deployment_layout(board))
+            self.deployment_moves = self.deployment_moves[1:]
+            if not self.deployment_moves:
+                self._release_move()
+        return frame
+
     def _prepare(self, frame):
         stage = frame.stage
         if self.lineup and self.lineup.core == "流萤" and frame.synthesis_buttons:
@@ -6821,15 +6743,16 @@ class FireflyExecutor(SharedExecutor):
             return self._enter_halo(frame, board) if board is not None else frame
         firefly_opening = self.lineup and self.lineup.core == "流萤" and stage in ("1-1", "1-2")
         reward_node = self.lineup and self.lineup.core == "流萤" and frame.active_reward_node
-        if reward_node and self._visible_reward_pickups(frame):
+        if not self.held_deployment and reward_node and self._visible_reward_pickups(frame):
             frame, ready = self._collect_preparation_rewards(frame)
             if not ready or frame.page != Page.BOARD or frame.stage != stage:
                 return frame
-        if not reward_node:
+        if not self.held_deployment and not reward_node:
             frame, ready = self._collect_preparation_rewards(frame)
             if not ready or frame.page != Page.BOARD or frame.stage != stage:
                 return frame
-        if self.lineup and self.lineup.core == "流萤" and (stage, "开拓商店查看") not in self.deferred_operations:
+        if (not self.held_deployment and self.lineup and self.lineup.core == "流萤"
+                and (stage, "开拓商店查看") not in self.deferred_operations):
             if self._rail_entry(frame):
                 key = stage, "开拓商店查看"
                 return self._click_to(frame, lambda f: ui.point(self._rail_entry(f)) if f.stage == stage else None,
@@ -6867,7 +6790,7 @@ class FireflyExecutor(SharedExecutor):
                 if changed:
                     shop_needed = True
                     continue
-            if board.core == "流萤" and self.supply_for_sale:
+            if board.core == "流萤" and not self.held_deployment and self.supply_for_sale:
                 reserve_sustain = best_sustain(board)
                 if reserve_sustain:
                     self.supply_for_sale.discard(reserve_sustain.unit.name)
@@ -6890,8 +6813,6 @@ class FireflyExecutor(SharedExecutor):
             opening_reward = firefly_opening and frame.active_reward_node
             reward = board.core == "流萤" and (reward_node or frame.active_reward_node)
             reward_node = reward
-            if self.held_deployment is not None and not self.deployment_moves:
-                raise CurrencyWarsUnavailable(f"{stage} 暂存角色的部署计划缺少后续步骤，已停止备战")
             move = None
             preferred_healer = best_sustain(board)
             active_healers = {s.unit.name for s in board.field if s.unit and s.unit.name in board.sustain}
@@ -6904,17 +6825,9 @@ class FireflyExecutor(SharedExecutor):
                ) and (stage, "部署") not in self.deferred_operations:
                 move = self._next_deployment(board)
             if self.held_deployment is not None and not self.deployment_moves:
-                continue
+                return self._recover_move(frame, board)
             if move:
-                source, destination = move
-                if destination.zone == "bench" and len(self.deployment_moves) > 1 and self.held_deployment is None:
-                    self.held_deployment = move
-                frame = self._move(frame, board, source, destination)
-                if frame.page == Page.BOARD and frame.stage == stage:
-                    self.deployment_history.add(self._deployment_layout(board))
-                    self.deployment_moves = self.deployment_moves[1:]
-                    if not self.deployment_moves:
-                        self.held_deployment = None
+                frame = self._deploy_move(frame, board, move)
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 if not board.has_bench_space and move[0].zone == "bench":
@@ -7148,7 +7061,7 @@ class FireflyExecutor(SharedExecutor):
                     and (f.card_equipment(fly) == 3 or f.card_equipment(fly) == 2 and detached_item(f) is not None)
                     and (not fly.unit.has_halo or f.assigned_halo(fly.point)))
 
-        self.held_deployment = (fly, spare)
+        self._hold_move(board, (fly, spare))
         try:
             current = self._move(confirmed, board, fly, spare, refresh_blade=True)
             current, reread = self._read_board(current)
@@ -7158,19 +7071,20 @@ class FireflyExecutor(SharedExecutor):
                     or parked.unit.stars != fly.unit.stars or not origin or origin.occupied
                     or not (parked.unit.equipment == 3 or parked.unit.equipment == 2 and detached_item(current))):
                 raise CurrencyWarsActionUnready("流萤暂存后的原位、星级或装备未确认")
+            self._return_sent = True
             current = self._move(current, reread, parked, origin, restore=True, original_face=face)
         except CurrencyWarsRecoverable as error:
             # 候补肖像尺寸较小。实际已经回原位时，只核对原前台肖像，绝不重发拖动。
             current = self._wait(returned, 4)
             if current is None:
-                recovered = self._recover_deployment(board, error)
+                recovered = self._recover_move(frame, board, error=error)
                 if returned(recovered):
                     current = recovered
                 else:
                     current = self._wait(returned, 4)
                 if current is None:
                     raise CurrencyWarsUnavailable("流萤暂存后回原位尚未核实，保留现场") from error
-        self.held_deployment = None
+        self._release_move()
         if current.card_equipment(fly) == 2:
             item = detached_item(current)
             if not item or not returned(current):
@@ -7200,11 +7114,17 @@ class FireflyExecutor(SharedExecutor):
             updated, _ = self._collect_preparation_rewards(frame)
             return updated
         if self.lineup and self.lineup.core == "流萤" and fight.text == "出战":
+            if self.held_deployment:
+                raise CurrencyWarsUnavailable(f"{stage} 暂存角色尚未核实回场，停止出战")
             frame, checked = self._read_board(frame)
             if frame.page != Page.BOARD or frame.stage != stage:
                 return frame
             if checked is None:
                 raise CurrencyWarsReadTimeout("未读到开战前的生存位")
+            if checked.used < checked.capacity and (failed := self._failed_moves(checked)):
+                moves = deployment(checked)
+                if moves and (moves[0][0].point, moves[0][1].point) in failed:
+                    raise CurrencyWarsUnavailable(f"{stage} {moves[0][0].unit.name}补位仍未完成，停止出战并保留棋盘")
             while True:
                 front = tuple(s for s in checked.slots if s.zone == "front")
                 rear = tuple(s for s in checked.slots if s.zone == "back")
@@ -7212,7 +7132,13 @@ class FireflyExecutor(SharedExecutor):
                 if not moves:
                     break
                 count = checked.front_count
-                frame = self._move(frame, checked, *moves[0])
+                source, target = moves[0]
+                if (source.point, target.point) in self._failed_moves(checked):
+                    raise CurrencyWarsUnavailable(f"{stage} 出战前补前台仍未完成，保留棋盘")
+                try:
+                    frame = self._move(frame, checked, source, target)
+                except CurrencyWarsRecoverable as error:
+                    return self._recover_move(frame, checked, moves[0], error)
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 frame, checked = self._read_board(frame)
@@ -8688,8 +8614,8 @@ class FireflyExecutor(SharedExecutor):
                               "结算页未确认转场", seconds=16, attempts=2, retry_after=5)
 
     def _reset_match_state(self):
+        self._reset_board_tracking()
         self.slot_cache.clear()
-        self.firefly_copies = None
         self.firefly_worn_check = None
         self.supply_finishing_items = frozenset()
         self.moved_identities.clear()
@@ -8708,7 +8634,6 @@ class FireflyExecutor(SharedExecutor):
         self.deployment_moves = ()
         self.deployment_history.clear()
         self.held_deployment = None
-        self.deployment_replan_stage = None
         self.preparation_progress = 0
         self.experience_probes.clear()
         self.experience_top_ups.clear()
@@ -8724,7 +8649,6 @@ class FireflyExecutor(SharedExecutor):
         self.default_equipment_attempted.clear()
         self.default_deployment_skips.clear()
         self.default_sale_skips.clear()
-        self.overflow_moves.clear()
         self.reserve_sales.clear()
         self.sold_transition.clear()
         self.battle_auto_attempts = 0
@@ -8794,10 +8718,9 @@ class FireflyExecutor(SharedExecutor):
                 if before.page in BOARD_PAGES:
                     self._park_pointer(stage)
                     frame = self._stable_preparation(stage, "重新识别")
-                    # 拖错格可能与第三张卡互换。放弃原坐标和暂存计划，读盘时逐格按肖像重认。
+                    # 原移动坐标失效，保留暂存记录，回棋盘先核实角色是否归位。
                     self.moved_identities.clear()
                     self.deployment_moves = ()
-                    self.held_deployment = None
                     self.deployment_history.clear()
                     self.purchased_card = None
                     self.shop_catalog = None

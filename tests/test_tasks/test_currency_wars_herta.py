@@ -1760,16 +1760,22 @@ def test_herta_partner_does_not_hide_missing_front_or_population():
     npc = replace(slot("back", 6), occupied=True, blocked=True, fixed_partner=True)
     robin = slot("bench", 0, "知更鸟", front=True, back=False)
     task.last_board = task.board = replace(start, slots=(*start.slots[:-4], npc, robin, *start.empty_bench[1:]), used=7)
-    with pytest.raises(CurrencyWarsPageBlocked, match="仍可补至 7 人"):
-        task._advance_autonomous_board(task.screen(cw.Page.BOARD))
+    frame = task.screen(cw.Page.BOARD)
+    assert task._advance_autonomous_board(frame) is frame
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="仍可补至 7 人") as caught:
+        task._advance_autonomous_board(frame)
+    assert not isinstance(caught.value, CurrencyWarsPageBlocked)
     built, _ = deploy_to_stability(task.autonomous_strategy, task.board)
     assert built.used == built.capacity == 8 and npc in built.field
     assert rows(built) == ({"大黑塔", "花火", "星期日", "知更鸟"}, {"刻律德菈", "瓦尔特", "白露"})
     back = next(s for s in built.slots if s.zone == "back" and not s.occupied)
     sunday = herta._owned(built, "星期日")[0]
     task.last_board = task.board = herta._after_move(built, sunday, back)
-    with pytest.raises(CurrencyWarsPageBlocked, match="出战前站位未达标"):
-        task._advance_autonomous_board(task.screen(cw.Page.BOARD))
+    frame = task.screen(cw.Page.BOARD)
+    assert task._advance_autonomous_board(frame) is frame
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="出战前站位未达标") as caught:
+        task._advance_autonomous_board(frame)
+    assert not isinstance(caught.value, CurrencyWarsPageBlocked)
 
 
 def test_herta_shop_first_copies_share_tier_and_recheck_after_each_purchase():
@@ -2401,9 +2407,11 @@ def test_failed_drag_does_not_block_a_different_unit_in_the_same_slot(monkeypatc
     monkeypatch.setattr(task, "_move", blocked)
     monkeypatch.setattr(task, "_recover_preparation", lambda *args, **kwargs: frame)
     assert task._execute_autonomous_prep(frame, b, cw.MoveUnitAction(source, target)) is frame
-    assert task._autonomous_move_failures(b) == frozenset({(source.point, target.point)})
+    assert not task._failed_moves(b)
+    assert task._execute_autonomous_prep(frame, b, cw.MoveUnitAction(source, target)) is frame
+    assert task._failed_moves(b) == frozenset({(source.point, target.point)})
     replaced = replace(b, slots=(slot("bench", 0, "星期日", front=True, back=True), target))
-    assert task._autonomous_move_failures(replaced) == frozenset()
+    assert task._failed_moves(replaced) == frozenset()
 
 
 # 图鉴、投资评分与主角光环
@@ -4064,6 +4072,7 @@ def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_on
     victim = slot("bench", 0, "瓦尔特", front=False, back=True, equipment=1)
     target = slot("back", 0, "千冶·刃", front=False, back=True)
     task.board = board(victim, target, level=7, gold=24)
+    task.confirmed_copies["瓦尔特"] = 4
     task.loadouts = {"瓦尔特": ["追逐星辰"]}
     task._remember_autonomous_worn(victim, task.loadouts["瓦尔特"])
     task.inventory = []
@@ -4085,12 +4094,15 @@ def test_equipped_sale_with_a_delayed_gold_receipt_only_registers_inheritance_on
     task._autonomous_sale_blocks(stale, task.board, allow_equipped=True)
     assert not task.autonomous_strategy.inherited_gear
     assert task._sell_reserve(stale, victim, inherit_to="千冶·刃") == (stale, False)
-
+    assert task.confirmed_copies["瓦尔特"] == 4
+    # 新一轮读盘已先确认同名主卡，稍后才看到金币到账。
+    task.confirmed_copies["瓦尔特"] = 3
     fresh = task.screen(cw.Page.BOARD)
     for _ in range(2):
         task._autonomous_sale_blocks(fresh, task.board, allow_equipped=True)
         assert task.autonomous_strategy.inherited_gear == {"千冶·刃": ["追逐星辰"]}
     assert not task.reserve_sales and task.events.count(("sell", "瓦尔特")) == 1
+    assert task.confirmed_copies["瓦尔特"] == 3
     monkeypatch.setattr(task, "_action", original_action)
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
     task._run_autonomous_inventory_equip(fresh, task.board)
@@ -4677,6 +4689,7 @@ def test_herta_board_refreshes_cached_core_stars_from_the_current_frame(monkeypa
     frame = task.screen(cw.Page.BOARD)
     frame.card_role = lambda _: (True, False)
     frame.card_stars = lambda s, **_: observed if s == core else s.unit.stars
+    monkeypatch.setattr(task, "_observe", lambda: frame)
     for seat in (*b.field, *reserves):
         mark = frame.slot_mark(seat.point)
         stars = 3 if seat == core else seat.unit.stars
@@ -5241,6 +5254,93 @@ def test_formation_shop_defers_ambiguous_purchase_without_another_input(monkeypa
     assert (stage, "商店") in task.deferred_operations
 
 
+def test_herta_confirmed_shop_overrides_false_three_star_history(monkeypatch):
+    task = SimCurrencyWars("normal")
+    core = slot("front", 0, "大黑塔", front=True, back=False, stars=3)
+    team = board(core, slot("bench", 0))
+    card = offer("大黑塔", 2, front=True, back=False)
+    task.confirmed_copies["大黑塔"] = 9
+    task.autonomous_strategy.core_star_conflict = True
+    monkeypatch.setattr(runtime.StrategyRunner, "_buy_shop_offer", lambda *_: (task.frame, 0, True))
+    task._buy_shop_offer(task.frame, team, card, (card,), 0)
+    assert "大黑塔" not in task.confirmed_copies
+    assert not task.autonomous_strategy.core_star_conflict
+
+
+def test_herta_star_recheck_batches_all_rows_and_carries_only_verified_moves(monkeypatch):
+    task = SimCurrencyWars("normal")
+    cards = tuple(slot(zone, index, name, front=True, back=True, stars=None) for zone, index, name in (
+        ("front", 0, "花火"), ("front", 1, "景元"), ("back", 0, "星期日"),
+        ("bench", 0, "赛飞儿"), ("bench", 1, "瓦尔特")))
+    locked = replace(slot("bench", 2, "寒鸦", front=False, back=True, stars=None), blocked=True)
+    task.board = board(*cards, locked, slot("front", 2))
+    frame = task.screen(cw.Page.BOARD)
+    observations = []
+    monkeypatch.setattr(task, "_observe", lambda: observations.append(task.frame) or task.frame)
+    monkeypatch.setattr(task, "_card_stars", lambda f, s: 2 if len(observations) == 2 else None)
+    _, checked = task._verify_board_stars(frame, task.board)
+    assert len(observations) == 2
+    assert task.confirmed_copies == {s.unit.name: 3 for s in cards}
+    assert checked.slots[5].unit.stars is None
+    source, target = checked.slots[0], checked.slots[-1]
+    task._record_landing(source, target)
+    task.board = herta._after_move(task.board, cards[0], target)
+    monkeypatch.setattr(task, "_card_stars", lambda *_: None)
+    _, moved = task._verify_board_stars(frame, task.board)
+    assert moved.slots[-1].unit.stars == 2
+    assert len(observations) == 4
+    task._change_copies("花火", 1)
+    _, purchased = task._verify_board_stars(frame, task.board)
+    assert purchased.slots[-1].unit.stars is None
+    assert purchased.slots[1].unit.stars == 2
+    assert task.confirmed_copies["花火"] == 4
+    task._reset_match_state()
+    assert not task.confirmed_copies and not task._star_history
+
+
+def test_herta_late_jing_yuan_return_does_not_disable_new_deployments(monkeypatch):
+    task = SimCurrencyWars("normal")
+    jing = slot("front", 1, "景元", front=True, back=True, equipment=1)
+    sparkle = slot("front", 3, "花火", front=True, back=False)
+    spare = slot("bench", 0)
+    task.board = initial = board(jing, sparkle, spare, slot("back", 0), stage="1-9", capacity=6, level=6)
+    frame = task.screen(cw.Page.BOARD)
+    pending = ((sparkle, herta._empty(jing)),)
+    action = cw.MoveUnitAction(jing, spare, hold_step=True, remaining=pending)
+    frame = task._execute_autonomous_prep(frame, initial, action)
+    move = task._move
+
+    def delayed(*args, **kwargs):
+        assert kwargs["restore"]
+        move(*args, **kwargs)
+        raise runtime.CurrencyWarsReceiptTimeout("回场回执迟到")
+
+    monkeypatch.setattr(task, "_move", delayed)
+    monkeypatch.setattr(task, "_stable_preparation", lambda *_: task.frame)
+    assert task._recover_move(frame, task.board) is task.frame
+    assert task.events == ["move", "move"] and task.board == initial
+    assert not task.held_deployment and not task.deployment_moves
+    assert (initial.stage, "部署") not in task.deferred_operations
+    task._reject_move(task._deployment_layout(initial), (jing, spare), "原布局再次失败")
+    assert task._failed_moves(replace(initial, gold=2)) == {(jing.point, spare.point)}
+    bailu = slot("bench", 0, "白露", front=False, back=True)
+    changed = replace(initial, slots=(jing, sparkle, bailu, initial.slots[-1]))
+    assert not task._failed_moves(changed)
+    assert herta.deployment(changed, formed=False, failed_moves=task._failed_moves(changed))
+
+
+def test_herta_unresolved_deployment_keeps_match_without_escape_or_restart(monkeypatch):
+    task = SimCurrencyWars("normal")
+    task.board = task.last_board = board(slot("front", 0), stage="1-9")
+    frame = task.screen(cw.Page.BOARD)
+    monkeypatch.setattr(task, "_check_budget", lambda: None)
+    monkeypatch.setattr(task, "_play_step", task._advance_autonomous_board)
+    monkeypatch.setattr(task, "_escape_blocked_page", lambda *_: pytest.fail("不应主动退出"))
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="前台仍为空"):
+        task._play_with_restarts(frame)
+    assert not task.events
+
+
 def test_opening_reaches_combat_after_two_undispatched_drags(monkeypatch):
     task = SimCurrencyWars("normal")
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
@@ -5264,7 +5364,7 @@ def test_opening_reaches_combat_after_two_undispatched_drags(monkeypatch):
     monkeypatch.setattr(task, "_move", simulate_drag)
     monkeypatch.setattr(task, "_recover_preparation", lambda *args, **kwargs: task.frame)
     assert task._play_step(frame).page == cw.Page.BATTLE
-    assert attempted == ["那刻夏", "星期日", "托帕&账账"]
+    assert attempted == ["那刻夏", "那刻夏", "星期日", "星期日", "托帕&账账"]
     assert task.events == ["move", "advance"]
 
 
@@ -5275,7 +5375,7 @@ def test_hard_step_limit_and_dynamic_guide_restore(monkeypatch):
     task.autonomous_steps[stage] = limit - 1
     assert task._autonomous_step(task.frame) == stage
     assert task.autonomous_steps[stage] == limit
-    with pytest.raises(CurrencyWarsPageBlocked, match=rf"达到 {limit} 步操作上限"):
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match=rf"达到 {limit} 步操作上限"):
         task._autonomous_step(task.frame)
 
     fresh = cw.Lineup(("花火",), ("花火",), (), (), frozenset())
@@ -5408,11 +5508,11 @@ def test_autonomous_advance_still_gates_combat_and_rejects_unknown_labels(monkey
     frame = SimpleNamespace(stage="1-8", board_advance=fight)
     monkeypatch.setattr(task, "_advance_board", lambda before, label: label)
     monkeypatch.setattr(task, "_front_ready", lambda before, stage: False)
-    with pytest.raises(CurrencyWarsPageBlocked, match="前台仍为空"):
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="前台仍为空"):
         task._advance_autonomous_board(frame)
     monkeypatch.setattr(task, "_front_ready", lambda before, stage: True)
     monkeypatch.setattr(task, "_deployment_blocks_fight", lambda before: True)
-    with pytest.raises(CurrencyWarsPageBlocked, match="部署人数不符合"):
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="部署人数不符合"):
         task._advance_autonomous_board(frame)
     frame.board_advance = skip
     assert task._advance_autonomous_board(frame) == skip

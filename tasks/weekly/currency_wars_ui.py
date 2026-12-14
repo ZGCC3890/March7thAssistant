@@ -1279,7 +1279,9 @@ class Frame:
     def deployed_copy(self, source: Slot, deployed: tuple[Slot, ...]) -> Slot | None:
         """同一肖像在前后台比备战席略大，卡片上抬时也会偏移。"""
         x, y = source.point
-        face = self.crop((x - 30, y - 29, x + 30, y + 19))
+        return self.match_deployed_portrait(self.crop((x - 30, y - 29, x + 30, y + 19)), deployed)
+
+    def match_deployed_portrait(self, face: np.ndarray, deployed: tuple[Slot, ...]) -> Slot | None:
         if face.std(axis=(0, 1)).max() < 12:
             return None
         faces = [cv2.resize(face, None, fx=scale, fy=scale) for scale in (0.96, 1.04, 1.12, 1.20)]
