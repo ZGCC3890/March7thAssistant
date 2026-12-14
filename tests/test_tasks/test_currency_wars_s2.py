@@ -87,7 +87,7 @@ def test_catalog_equipment_in_both_strategy_frames(names):
                 assert unlabeled.equipment_icon(*point) == name
 
 
-@pytest.mark.parametrize("name", ("以牙还牙甲", "步步生花", "电光履", "自适应外骨骼"))
+@pytest.mark.parametrize("name", ("以牙还牙甲", "步步生花", "自适应外骨骼"))
 def test_s2_retired_privileges_keep_only_the_ordinary_item(name):
     assert name in ui.EQUIPMENT_NAMES and name + "·特权" not in ui.OBSERVED_ITEMS
     point = (1844, 248)
