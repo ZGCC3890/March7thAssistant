@@ -1357,8 +1357,9 @@ class Frame:
             for i, x in enumerate(centers):
                 point = (x, y)
                 occupied = self.slot_occupied(point)
-                blocked = point in self.front_markers or occupied and self.fixed_partner(point)
-                result.append(Slot(zone, i, point, occupied, blocked=blocked))
+                partner = occupied and zone == "back" and self.fixed_partner(point)
+                result.append(Slot(zone, i, point, occupied, blocked=partner or point in self.front_markers,
+                                   fixed_partner=partner))
         return tuple(result)
 
     def slots(self) -> tuple[Slot, ...]:

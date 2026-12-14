@@ -103,6 +103,7 @@ class Slot:
     occupied: bool
     unit: Unit | None = None
     blocked: bool = False
+    fixed_partner: bool = False
 
 
 Move = tuple[Slot, Slot]

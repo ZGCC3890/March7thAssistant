@@ -1501,8 +1501,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                     frame = self._close_detail(detail)
                     if frame.page != board_page:
                         return frame, None
-                    self.slot_cache[key] = SlotIdentity(portrait, Page.PARTNER_DETAIL if a820 else None, False, mark.copy())
-                    scanned.append(replace(slot, blocked=True) if a820 else slot)
+                    partner = autonomous is not None and slot.zone == "back"
+                    name = Page.PARTNER_DETAIL if a820 or partner else None
+                    self.slot_cache[key] = SlotIdentity(portrait, name, False, mark.copy())
+                    scanned.append(replace(slot, blocked=True, fixed_partner=partner) if name else slot)
                     continue
                 if detail.page != Page.DETAIL:
                     return detail, None
@@ -1533,7 +1535,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             else:
                 name = None
             if name == Page.PARTNER_DETAIL:
-                scanned.append(replace(slot, blocked=True))
+                scanned.append(replace(slot, blocked=True, fixed_partner=autonomous is not None and slot.zone == "back"))
                 continue
             if not name:
                 scanned.append(slot)
