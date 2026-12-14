@@ -240,6 +240,43 @@ def test_s2_crafted_products_are_recognized_in_scaled_inventory_and_detail_crops
     assert frame.equipped_names() == (name,)
 
 
+@pytest.mark.parametrize("full, local, expected", [
+    (None, "8", 8), ("8", None, 8), ("3", "8", None), (None, None, None), (None, "0", None),
+    (None, "7", 7), (None, "6", 6), (None, "5", 5), (None, "4", 4), (None, "3", 3),
+])
+def test_live_staff_projector_reads_the_independent_badge_without_furnace_digits(monkeypatch, full, local, expected):
+    image = Image.new("RGB", (1920, 1080))
+    image.paste(Image.fromarray(ui.template("screen/currency_wars/s2_live_staff_projector.png")), (1749, 141))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((1726, 121, 1750, 145), outline="gold", width=2)
+    draw.rectangle((1792, 181, 1801, 196), fill="white")
+    frame = ui.Frame(image, (ui.Label(full, (1797, 189)),) if full else ())
+    frame.__dict__["page"] = cw.Page.BOARD
+    monkeypatch.setattr(frame, "_toolbar_charges", lambda *_: pytest.fail("投影仪不能套用冶炼炉数字模板"))
+
+    def recognize(area, *, recognition_only):
+        assert recognition_only and area == (1789, 178, 1805, 200)
+        return local
+
+    monkeypatch.setattr(frame, "read_local", recognize)
+    assert frame.employee_projectors == (("员工投影仪", 3, (1769, 162), expected),)
+    assert frame.s2_consumables == (cw.Consumable("员工投影仪", (1769, 162), expected),)
+
+
+def test_legacy_projector_reads_two_digits_and_rejects_partial_counts(monkeypatch):
+    image = Image.new("RGB", (1920, 1080))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((1787, 181, 1791, 196), fill="white")
+    draw.rectangle((1794, 181, 1803, 196), fill="white")
+    for reading, expected in (("12", 12), ("2", None)):
+        frame = ui.Frame(image, ())
+        frame.__dict__.update(page=cw.Page.BOARD, employee_projectors=(),
+                              consumable_positions={"员工投影仪": (1768, 156)})
+        monkeypatch.setattr(frame, "_toolbar_charges", lambda *_: pytest.fail("不能回退到数字模板"))
+        monkeypatch.setattr(frame, "read_local", lambda *a, **kw: reading)
+        assert frame.s2_consumables == (cw.Consumable("员工投影仪", (1768, 156), expected),)
+
+
 def test_s2_toolbar_combines_projector_counts_token_art_and_exact_privilege_ocr(monkeypatch):
     frame = ui.Frame(Image.new("RGB", (1920, 1080)), (
         ui.Label(cw.PRIVILEGE_CARD, (1790, 150)),
@@ -249,7 +286,7 @@ def test_s2_toolbar_combines_projector_counts_token_art_and_exact_privilege_ocr(
     frame.__dict__.update(page=cw.Page.BOARD, employee_projectors=((intern, 1, (1560, 151), 1),
                                                                   (staff, 3, (1610, 151), 2)),
                           good_fortune_tokens=((1710, 151),), consumable_positions={perfect: (1660, 151)})
-    monkeypatch.setattr(frame, "_toolbar_charges", lambda point: 3 if point == (1660, 151) else None)
+    monkeypatch.setattr(frame, "_projector_charges", lambda point: 3 if point == (1660, 151) else None)
     assert {tool.name: tool.charges for tool in frame.s2_consumables} == {
         intern: 1, staff: 2, perfect: 3, cw.FORTUNE_TOKEN: 1, cw.PRIVILEGE_CARD: 1,
     }
@@ -3959,6 +3996,74 @@ def test_unconfirmed_tool_does_not_credit_and_is_deferred(monkeypatch):
     assert not task.autonomous_strategy.basic_acquired and not task.inventory
     assert (task.board.stage, cw.FORTUNE_TOKEN) in task.deferred_operations
     assert task.events.count(("use", cw.FORTUNE_TOKEN, "大黑塔")) == 1
+
+
+@pytest.mark.parametrize("fresh_count", [8, None])
+def test_unknown_projector_rechecks_twice_before_deciding(monkeypatch, decision_logs, fresh_count):
+    task = ConsumableSim("员工投影仪")
+    task.board = board(slot("front", 0, "大黑塔", front=True, back=False, stars=2),
+                       slot("bench", 0, "大黑塔", front=True, back=False), slot("bench", 1),
+                       stage="3-2", capacity=1)
+    task.pointer_parked_stage = task.board.stage
+    task.tools = (replace(task.tools[0], charges=None),)
+    frame = task.screen(cw.Page.BOARD)
+    observations = []
+    actions = []
+
+    def observe():
+        observations.append(task.frame)
+        assert len(observations) <= 2
+        if len(observations) == 2:
+            task.tools = (replace(task.tools[0], charges=fresh_count),)
+        return task.screen(cw.Page.BOARD)
+
+    def execute(current, team, action):
+        actions.append(action)
+        return task.screen(cw.Page.BATTLE)
+
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_execute_autonomous_prep", execute)
+    task._run_autonomous_prepare(frame)
+    assert len(observations) == 2 and len(actions) == 1
+    if fresh_count:
+        assert actions[0] == cw.UseConsumableAction("员工投影仪", task.board.field[0])
+        assert any("折合4张" in line and "还缺5张" in line for line in decision_logs.info)
+    else:
+        assert not isinstance(actions[0], cw.UseConsumableAction)
+        assert any("次数未确认" in line for line in decision_logs.info)
+
+
+def test_temporary_contract_uses_five_projectors_to_reach_three_stars(monkeypatch, decision_logs):
+    task = ConsumableSim("员工投影仪")
+    task.tools = (replace(task.tools[0], charges=8),)
+
+    def team(stars):
+        core = slot("front", 0, "大黑塔", front=True, back=False, stars=stars[0], equipment=3)
+        copies = [slot("bench", i, "大黑塔", front=True, back=False, stars=s) for i, s in enumerate(stars[1:])]
+        return board(core, *copies, *(slot("bench", i) for i in range(len(copies), 4)), stage="3-2")
+
+    task.board = team((2, 1))
+    frame = task.screen(cw.Page.BOARD)
+    after_use = iter(((2, 1, 1), (2, 2), (2, 2, 1), (2, 2, 1, 1), (3,)))
+
+    def drag(current, origin, target, **kwargs):
+        tool = task.tools[0]
+        assert origin == tool.point and target == task.board.field[0].point
+        task.board = team(next(after_use))
+        task.tools = (replace(tool, charges=tool.charges - 1),)
+        task.screen(cw.Page.BOARD)
+        return True
+
+    monkeypatch.setattr(task, "_drag", drag)
+    for count in range(8, 3, -1):
+        action = herta._consumable_plan(prep(task.board, consumables=task.tools), task.board)
+        assert action == cw.UseConsumableAction("员工投影仪", task.board.field[0])
+        frame = task._use_autonomous_consumable(frame, task.board, action)
+        assert frame.s2_consumables[0].charges == count - 1
+    assert task.confirmed_copies["大黑塔"] == 9
+    assert herta._consumable_plan(prep(task.board, consumables=task.tools), task.board) is None
+    assert any("剩余次数 4 → 3" in line and "等价张数 8 → 9" in line for line in decision_logs.info)
 
 
 @pytest.mark.parametrize("item, name", zip(cw.PROJECTORS, ("刻律德菈", "大黑塔", "大黑塔")))

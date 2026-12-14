@@ -7443,6 +7443,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if self.autonomous_strategy is None:
                 return self._prepare(frame)
 
+        projector_rechecks = 0
         while frame.page == Page.BOARD and frame.stage == stage:
             if self.autonomous_steps[stage] >= MAX_AUTONOMOUS_STEPS:
                 if self.held_deployment is not None:
@@ -7458,6 +7459,14 @@ class StrategyRunner(io.CurrencyWarsIO):
             if board is None:
                 self._autonomous_step(frame, stage)
                 raise CurrencyWarsReadTimeout("自主备战未确认棋盘卡位")
+            if not self.held_deployment and not self.deployment_moves and projector_rechecks < 2:
+                unknown = [tool.name for tool in frame.s2_consumables
+                           if tool.name in cw.PROJECTORS and tool.charges is None]
+                if unknown:
+                    projector_rechecks += 1
+                    log.info(f"{stage} {'、'.join(unknown)}次数未确认，重新取帧复核（{projector_rechecks}/2）")
+                    frame = self._observe()
+                    continue
             deferred = self._autonomous_deferred(stage)
             if self._deployment_layout(board) in self.deployment_history and not self.deployment_moves:
                 deferred |= {"部署"}
@@ -7682,7 +7691,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.slot_cache.clear()
             self.autonomous_equip_done.discard(stage)
             self._change_copies(name, 1, board)
-            log.info(f"{stage} {item}用于{name}，已确认新增一张角色卡")
+            log.info(f"{stage} {item}用于{name}，剩余次数 {charges} → {charges - 1}，"
+                     f"已确认新增一张角色卡，等价张数 {owned} → {owned + 1}")
             return updated
 
         source = _ConsumableReward(

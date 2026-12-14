@@ -1830,8 +1830,16 @@ class Frame:
     @cached_property
     def consumable_positions(self) -> dict[str, Point]:
         icons = (("员工投影仪", "projector"), ("完美投影仪", "projector2"), ("好运令牌", "token"))
-        return {name: point for name, icon in icons
-                if (point := self.match(f"share/aglaea/{icon}.png", (1470, 109, 1892, 710), 0.86))}
+        positions = {name: point for name, icon in icons
+                     if (point := self.match(f"share/aglaea/{icon}.png", (1470, 109, 1892, 710), 0.86))}
+        if "员工投影仪" not in positions and self._live_staff_projector:
+            positions["员工投影仪"] = self._live_staff_projector
+        return positions
+
+    @cached_property
+    def _live_staff_projector(self) -> Point | None:
+        # 只匹配图标内部，避开左上限时标记和右下次数。
+        return self._toolbar_tool("s2_live_staff_projector.png")
 
     def _toolbar_tool(self, asset: str) -> Point | None:
         left, top, *_ = S2_TOOLBAR
@@ -1878,7 +1886,7 @@ class Frame:
         if self.page != Page.BOARD:
             return ()
         matches = (("实习生投影仪", 1, self._toolbar_tool("s2_live_intern_projector.png")),
-                   ("员工投影仪", 3, self._toolbar_tool("s2_staff_projector.png")),
+                   ("员工投影仪", 3, self._live_staff_projector or self._toolbar_tool("s2_staff_projector.png")),
                    ("完美投影仪", None, self._toolbar_tool("s2_perfect_projector.png")))
         tools = []
         for name, ceiling, position in matches:
@@ -1886,7 +1894,7 @@ class Frame:
                                        and max(abs(a - b) for a, b in zip(position, other)) < 22
                                        for other_name, _, other in matches):
                 continue
-            tools.append((name, ceiling, position, self._toolbar_charges(position)))
+            tools.append((name, ceiling, position, self._projector_charges(position)))
         return tuple(tools)
 
     @cached_property
@@ -1895,7 +1903,7 @@ class Frame:
             return ()
         tools = [Consumable(name, point, charges) for name, _, point, charges in self.employee_projectors]
         recognized = {tool.name for tool in tools}
-        tools.extend(Consumable(name, point, self._toolbar_charges(point))
+        tools.extend(Consumable(name, point, self._projector_charges(point))
                      for name, point in self.consumable_positions.items()
                      if name in PROJECTORS and name not in recognized)
         tokens = self.good_fortune_tokens
@@ -1914,6 +1922,31 @@ class Frame:
         return (self.page == Page.BOARD
                 and not any(tool.name == PRIVILEGE_CARD for tool in self.s2_consumables)
                 and self.has(PRIVILEGE_CARD, area=(1465, 106, 1918, 710)))
+
+    def _projector_charges(self, tool: Point) -> int | None:
+        # 投影仪可能有 8 次，不能用只有 1～5 的冶炼炉数字模板。
+        x, y = tool
+        badge = (x + 9, y + 5, x + 46, y + 49)
+        readings = {label.text for label in self.texts(badge) if re.fullmatch(r"[1-9][0-9]?", label.text)}
+        # 图标自身也有白色高光，只截取右下角独立的数字轮廓。
+        mask = np.uint8(self.crop(badge).min(axis=2) > 175)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        boxes = [(int(u), int(v), int(u + w), int(v + h)) for u, v, w, h, _ in stats[1:]
+                 if u > 0 and v >= 6 and 3 <= w <= 16 and 12 <= h <= 24]
+        local = None
+        if 1 <= len(boxes) <= 2:
+            left, top, right, bottom = zip(*boxes)
+            if max(top) - min(top) <= 3 and max(right) - min(left) <= 27:
+                area = (badge[0] + min(left) - 3, badge[1] + min(top) - 3,
+                        badge[0] + max(right) + 3, badge[1] + max(bottom) + 3)
+                local = self.read_local(area, recognition_only=True)
+        log.debug(f"投影仪位置{tool}，全屏OCR={sorted(readings)}，局部OCR={local}")
+        if local and re.fullmatch(r"[1-9][0-9]?", local):
+            readings.add(local)
+        if len(readings) != 1:
+            return None
+        count = readings.pop()
+        return int(count) if not boxes or len(count) == len(boxes) else None
 
     def _toolbar_charges(self, tool: Point | None) -> int | None:
         if tool is None:

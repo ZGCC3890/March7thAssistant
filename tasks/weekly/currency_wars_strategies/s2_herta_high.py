@@ -1532,7 +1532,8 @@ def _consumable_reward_order(state: DialogSnapshot, item: str) -> tuple[str, ...
     return (*CORE_REWARD_ORDER, "星航履")
 
 
-def _consumable_plan(state: PrepSnapshot, board: Board, *, formed=False) -> UseConsumableAction | None:
+def _consumable_plan(state: PrepSnapshot, board: Board, *, formed=False,
+                     trace: _Decision | None = None) -> UseConsumableAction | None:
     charges = Counter()
     for tool in state.consumables:
         if tool.charges and tool.name not in state.deferred_ops:
@@ -1543,13 +1544,27 @@ def _consumable_plan(state: PrepSnapshot, board: Board, *, formed=False) -> UseC
     intern, staff, perfect = PROJECTORS
     if charges[intern] and leader and leader.unit.stars < 3:
         return UseConsumableAction(intern, leader)
-    if core and core.unit.stars < 3 and state.deferred_ops.isdisjoint((staff, perfect)):
+    if any(tool.name in (staff, perfect) for tool in state.consumables):
         owned = _owned(board, CORE)
-        if all(s.unit.stars in (1, 2, 3) for s in owned):
+        if not state.deferred_ops.isdisjoint((staff, perfect)):
+            reason = "前次使用未确认，本节点不再投影"
+        elif not owned:
+            reason = "未持有大黑塔"
+        elif not core or any(s.unit.stars not in (1, 2, 3) for s in owned):
+            reason = "大黑塔星级未核实，暂停投影"
+        elif core.unit.stars == 3:
+            reason = "大黑塔已达三星"
+        else:
             copies = sum(3 ** (s.unit.stars - 1) for s in owned)
-            threshold = 3 ** core.unit.stars
-            if copies < threshold <= copies + charges[staff] + charges[perfect]:
+            missing = 3 ** core.unit.stars - copies
+            available = charges[staff] + charges[perfect]
+            reason = f"大黑塔折合{copies}张，升{core.unit.stars + 1}★还缺{max(0, missing)}张，可用投影仪{available}次"
+            if 0 < missing <= available:
+                if trace:
+                    trace.info.append(reason)
                 return UseConsumableAction(staff if charges[staff] else perfect, core)
+        if trace:
+            trace.info.append(f"跳过投影仪，{reason}")
 
     if charges[PRIVILEGE_CARD] and core:
         return UseConsumableAction(PRIVILEGE_CARD, core)
@@ -3182,6 +3197,10 @@ class HertaAutonomousStrategy:
             f"背包={_items(state.inventory_items)}，光环={'待选' if state.halo_preview else '无预览'}，"
             f"推进={state.advance_text or '待核对'}"
         )
+        for tool in state.consumables:
+            if tool.name in PROJECTORS:
+                count = f"剩余{tool.charges}次" if tool.charges is not None else "次数未确认，不计入可用次数"
+                trace.info.append(f"{tool.name}位置{tool.point}，OCR 识别{count}")
         trace.info.append(_acquired_text(self._acquired_counts(state)))
         trace.debug.append(f"经验报价={_known(state.experience_cost)}，达到升本条件={_level_due(board)}，"
                            f"延后操作={_items(sorted(deferred))}，待完成调位={_plan_text(state.pending_moves) or '无'}")
@@ -3273,7 +3292,7 @@ class HertaAutonomousStrategy:
             return sell(sales[0], "1-8 奖励前清仓，解除过渡羁绊保护后逐张复核")
         if sales and (board.has_bench_space or fill or merge) and board.front_count:
             return sell(sales[0], "常规清仓，无有效保护")
-        consumable = _consumable_plan(state, board, formed=formed)
+        consumable = _consumable_plan(state, board, formed=formed, trace=trace)
         if isinstance(consumable, UseConsumableAction) and consumable.item in PROJECTORS:
             return trace.choose(consumable, f"对{consumable.slot.unit.name}使用{consumable.item}",
                                 "当前角色和投影仪次数已达到使用条件")
