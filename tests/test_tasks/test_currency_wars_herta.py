@@ -959,42 +959,77 @@ def test_formation_full_bench_makes_room_for_a_role_purchase_without_refresh_bud
 
 
 @pytest.mark.parametrize("gold, times", [(4, 1), (8, 2), (12, 3)])
-def test_opening_and_first_boss_level_before_shop(gold, times):
+def test_opening_checks_natural_shop_before_partial_exp_but_first_boss_levels_first(gold, times):
     policy = herta.HertaAutonomousStrategy()
     b = board(slot("bench", 0), stage="1-1", gold=gold, level=3, exp=(0, 12))
-    assert policy.decide_prep(prep(b)) == cw.BuyExpAction(times)
+    assert policy.decide_prep(prep(b)) == cw.OpenShopAction()
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b))) == cw.BuyExpAction(times)
     b = replace(b, stage="1-9", level=5)
     assert policy.decide_prep(prep(b)) == (cw.BuyExpAction(3) if gold == 12 else cw.OpenShopAction())
     assert shop(b, price=0, experience_cost=4) == cw.CloseShopAction()
     b = replace(b, stage="1-2", level=3)
-    assert policy.decide_prep(prep(b)) == cw.BuyExpAction(times)
-    assert policy.decide_prep(prep(replace(b, level=4))) == cw.BuyExpAction(times)
+    assert policy.decide_prep(prep(b)) == cw.OpenShopAction()
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b))) == cw.BuyExpAction(times)
+    assert policy.decide_prep(prep(replace(b, level=4), cached_shop=catalog(b))) == cw.BuyExpAction(times)
     assert policy.decide_prep(prep(replace(b, level=5))) == cw.OpenShopAction()
 
 
-def test_opening_catches_up_on_second_node_then_buys_natural_core():
+@pytest.mark.parametrize("mode", ("normal", "overclock"))
+def test_opening_spends_last_exp_gold_on_natural_card_and_catches_up_after_shopping(mode):
     policy = herta.HertaAutonomousStrategy()
-    b = board(slot("bench", 0), stage="1-1", gold=3, level=3)
-    core = offer("大黑塔", 2, front=True, back=False)
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.OpenShopAction()
-    assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
-    b = replace(b, stage="1-2", gold=6)
-    assert herta._level_due(b)
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.BuyExpAction()
+    b = board(slot("bench", 0), stage="1-1", gold=4, level=3, capacity=3)
+    lead = offer("刻律德菈", 1, front=False, back=True)
+    assert policy.decide_prep(prep(b, mode=mode, cached_shop=catalog(b, lead))) == cw.OpenShopAction()
+    assert shop(b, lead, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(lead)
+    b = replace(b, gold=3, slots=(slot("bench", 0, lead.name, front=False, back=True), slot("bench", 1)))
+    assert policy.decide_prep(prep(b, mode=mode, cached_shop=catalog(b))) == cw.AdvanceBoardAction()
+    b = replace(b, stage="1-2", gold=4)
+    assert policy.decide_prep(prep(b, mode=mode, cached_shop=catalog(b))) == cw.BuyExpAction()
     assert "1-2 按节点升至 4 级" in trace_text(policy)[0]
-    assert shop(b, core, policy=policy, experience_cost=4) == cw.CloseShopAction()
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b, core), deferred_ops=frozenset({"经验"}))) == (
-        cw.OpenShopAction()
-    )
-    assert shop(b, core, policy=policy, experience_cost=None) == cw.BuyShopOfferAction(core)
-    b = replace(b, level=4, gold=6)
-    assert herta._level_due(b)
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.BuyExpAction()
+
+
+def test_one_two_rechecks_same_offers_after_sale_and_never_levels_on_unread_shop():
+    policy = herta.HertaAutonomousStrategy()
+    front = slot("front", 0, "花火", front=True, back=False)
+    junk = slot("bench", 0, "虎克", front=True, back=True)
+    b = board(front, junk, slot("bench", 1), stage="1-2", level=4, capacity=4, gold=3)
+    card = offer("寒鸦", 4, front=False, back=True)
+    batch = catalog(b, card)
+    assert policy.decide_prep(prep(b, cached_shop=batch)) == cw.SellUnitAction(junk)
+    b = replace(b, gold=4, slots=(front, herta._empty(junk), slot("bench", 1)))
+    assert policy.decide_prep(prep(b, cached_shop=batch)) == cw.OpenShopAction()
+    assert shop(b, card, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(card)
+    assert policy.decide_prep(prep(b, cached_shop=replace(batch, stage="1-1", offers=()))) == cw.OpenShopAction()
+    assert policy.decide_prep(prep(b, deferred_ops=frozenset({"商店"}))) == cw.AdvanceBoardAction()
+
+
+def test_opening_full_bench_buys_direct_merge_before_selling_the_copy_or_leveling():
+    policy = herta.HertaAutonomousStrategy()
+    front = slot("front", 0, "花火", front=True, back=False)
+    copy = slot("bench", 0, "花火", front=True, back=False)
+    b = board(front, copy, stage="1-2", level=4, capacity=4, gold=6)
+    card = offer("花火", 2, front=True, back=False)
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b, card))) == cw.OpenShopAction()
+    assert shop(b, card, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(card, merges=True)
+    b = replace(b, slots=(front, replace(copy, blocked=True)))
+    assert isinstance(policy.decide_overflow(cw.OverflowSnapshot(b.stage, b, experience_cost=4)),
+                      cw.OverflowAbortAction)
+
+
+def test_opening_buys_same_batch_including_chase_copy_before_spending_remaining_gold_on_exp():
+    policy = herta.HertaAutonomousStrategy()
+    sparkle = slot("front", 0, "花火", front=True, back=False)
+    b = board(sparkle, *(slot("bench", i) for i in range(3)), stage="1-2", level=4, capacity=4, gold=8)
+    core = offer("大黑塔", 2, front=True, back=False)
+    copy = offer("花火", 2, 1, front=True, back=False)
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b, core, copy))) == cw.OpenShopAction()
+    assert shop(b, core, copy, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
+    b = replace(b, gold=6, slots=(sparkle, slot("bench", 0, "大黑塔", front=True, back=False), *b.slots[2:]))
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b, copy))) == cw.OpenShopAction()
+    assert shop(b, copy, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(copy)
+    b = replace(b, gold=4, slots=(*b.slots[:2], slot("bench", 1, "花火", front=True, back=False), b.slots[3]))
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b))) == cw.BuyExpAction()
     assert "1-2 按节点升至 5 级" in trace_text(policy)[0]
-    assert shop(b, core, policy=policy, experience_cost=4) == cw.CloseShopAction()
-    b = replace(b, gold=2)
-    assert policy.decide_prep(prep(b, cached_shop=catalog(b, core))) == cw.OpenShopAction()
-    assert shop(b, core, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(core)
     assert not herta._level_due(replace(b, level=5))
 
 
@@ -1723,7 +1758,7 @@ def test_opening_full_bench_keeps_highest_tag_and_only_sells_one_reserve(stage, 
     field = (slot("front", 0, "花火", front=True, back=False),
              slot("back", 0, "虎克", front=False, back=True))
     # 海瑟音同时属于奇兽花园和持续伤害。花火是追星副本，主卡在场。
-    names = ("花火", "海瑟音", "景元", "万敌", "云璃", "三月七", "素裳")
+    names = ("海瑟音", "景元", "万敌", "云璃", "三月七", "花火", "素裳")
     bench = tuple(slot("bench", i, name, front=True, back=True) for i, name in enumerate(names))
     policy = herta.HertaAutonomousStrategy()
     for end in range(len(bench), 0, -1):
@@ -1733,6 +1768,58 @@ def test_opening_full_bench_keeps_highest_tag_and_only_sells_one_reserve(stage, 
         assert policy.decide_prep(prep(b)) == cw.SellUnitAction(lowest)
         for optional in (False, True):
             assert policy.decide_overflow(cw.OverflowSnapshot(stage, b, optional=optional)) == cw.OverflowSellAction(lowest)
+
+
+def test_one_three_keeps_jiaoqiu_by_selling_bailu_copy_before_robin_copy():
+    front = tuple(slot("front", i, name, front=True, back=name in ("星期日", "海瑟音"))
+                  for i, name in enumerate(("星期日", "长夜月", "海瑟音", "那刻夏")))
+    back = (slot("back", 0, "瓦尔特", front=False, back=True), *(slot("back", i) for i in range(1, 6)))
+    names = ("缇宝", "花火", "知更鸟", "刻律德菈", "椒丘", "白露", "知更鸟", "桂乃芬", "白露")
+    bench = tuple(slot("bench", i, name, front=name not in ("缇宝", "刻律德菈", "白露"),
+                       back=name not in ("花火", "知更鸟")) for i, name in enumerate(names))
+    b = board(*front, *back, *bench, stage="1-3", level=5, capacity=5, gold=12)
+    policy = herta.HertaAutonomousStrategy()
+    assert policy.decide_prep(prep(b)) == cw.SellUnitAction(bench[8])
+    for optional in (False, True):
+        assert policy.decide_overflow(cw.OverflowSnapshot(b.stage, b, optional=optional)) == cw.OverflowSellAction(bench[8])
+    assert herta.disposable_bench(b, formed=False, blocked_points=frozenset({bench[8].point})) == (bench[6],)
+    deployed, _ = deploy_to_stability(policy, b)
+    assert herta._transition_value(herta._names(deployed.field), 5)[0] == 6
+    assert len(herta._owned(deployed, "知更鸟")) == 2
+    assert len(herta._owned(deployed, "白露")) == 1
+
+
+def test_opening_clears_all_unprotected_rewards_with_space_and_keeps_chase_copy():
+    front = slot("front", 0, "花火", front=True, back=False)
+    back = slot("back", 0, "白露", front=False, back=True)
+    copy = slot("bench", 0, "白露", front=False, back=True)
+    junk = tuple(slot("bench", i, name, front=True, back=True) for i, name in enumerate(("虎克", "素裳"), 1))
+    b = board(front, back, copy, *junk, slot("bench", 3), stage="1-3", level=5, capacity=2)
+    policy = herta.HertaAutonomousStrategy()
+    for _ in junk:
+        action = policy.decide_prep(prep(b, has_uncollected_rewards=True))
+        assert isinstance(action, cw.SellUnitAction) and action.slot in junk
+        b = replace(b, slots=tuple(herta._empty(s) if s == action.slot else s for s in b.slots))
+    assert copy in b.slots and len(b.empty_bench) == 3
+    assert policy.decide_prep(prep(b, has_uncollected_rewards=True)) == cw.CollectRewardsAction()
+
+
+def test_opening_full_bench_clears_junk_then_deploys_before_selling_protected_cards():
+    front = slot("front", 0, "大黑塔", front=True, back=False)
+    target = slot("back", 0)
+    core = slot("bench", 0, "大黑塔", front=True, back=False)
+    bond = slot("bench", 1, "三月七", front=True, back=True)
+    junk = slot("bench", 2, "虎克", front=True, back=True)
+    b = board(front, target, core, bond, junk, stage="1-3", level=5, capacity=2)
+    policy = herta.HertaAutonomousStrategy()
+    assert policy.decide_prep(prep(b)) == cw.SellUnitAction(junk)
+    assert policy.decide_overflow(cw.OverflowSnapshot(b.stage, b)) == cw.OverflowSellAction(junk)
+    b = replace(b, slots=b.slots[:-1])
+    assert policy.decide_prep(prep(b)) == cw.MoveUnitAction(bond, target)
+    assert policy.decide_overflow(cw.OverflowSnapshot(b.stage, b)) == cw.OverflowMoveAction(bond, target)
+    b = replace(b, capacity=1)
+    assert policy.decide_prep(prep(b)) == cw.SellUnitAction(bond)
+    assert not herta.disposable_bench(b, formed=False, blocked_points=frozenset({bond.point}))
 
 
 def test_opening_full_bench_after_last_purchase_rechecks_each_batch_without_selling_the_field():
@@ -1838,7 +1925,7 @@ def test_opening_sells_outsiders_immediately_but_protects_deployment_and_upgrade
     assert herta.disposable_bench(b, formed=False) == (junk,)
     assert policy.decide_prep(prep(b)) == cw.SellUnitAction(junk)
     assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}))) == cw.RunEquipAction(needed[4])
-    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}),
+    assert policy.decide_prep(prep(b, blocked_sales=frozenset({junk.point}), cached_shop=catalog(b),
                                    worn_gear=((needed[4].point, ("星航履",)),))) == cw.BuyExpAction()
 
 
@@ -1864,7 +1951,7 @@ def test_early_bench_cleanup_sells_outsider_even_if_it_could_fill_population(sta
 
 
 @pytest.mark.parametrize("stage", ("1-1", "1-2", "1-3"))
-def test_early_bench_cleanup_retains_covered_lineup_cards_until_stage_three(stage):
+def test_early_bench_cleanup_sells_excess_copies_but_keeps_the_first_robin(stage):
     front = slot("front", 0, "大黑塔", front=True, back=False, stars=3)
     support = slot("front", 1, "昔涟", front=True, back=True)
     sustain = slot("back", 0, "灵砂", front=True, back=True, stars=2)
@@ -1872,7 +1959,7 @@ def test_early_bench_cleanup_retains_covered_lineup_cards_until_stage_three(stag
                      for index, name in enumerate(("大黑塔", "知更鸟", "灵砂")))
     b = board(front, support, sustain, *reserves, slot("bench", 3), stage=stage, level=4, capacity=3)
     sold = herta.disposable_bench(b, formed=True)
-    assert set(sold) == ({reserves[0], reserves[2]} if stage == "1-3" else set())
+    assert set(sold) == {reserves[0], reserves[2]}
 
 
 @pytest.mark.parametrize("stage", ("1-1", "1-2", "1-3"))
@@ -1892,8 +1979,9 @@ def test_opening_sells_covered_sustain_only_if_the_better_reserve_can_deploy(bet
               reserve, better, slot("bench", 2), stage="1-3", level=4, capacity=2, gold=3)
     policy = herta.HertaAutonomousStrategy()
     assert reserve in herta.disposable_bench(b, formed=False)
-    assert policy.decide_prep(prep(b)) == cw.MoveUnitAction(better, back)
-    assert policy.decide_prep(prep(herta._after_move(b, better, back))) == cw.SellUnitAction(reserve)
+    assert policy.decide_prep(prep(b)) == cw.SellUnitAction(reserve)
+    cleared = replace(b, slots=tuple(herta._empty(s) if s == reserve else s for s in b.slots))
+    assert policy.decide_prep(prep(cleared)) == cw.MoveUnitAction(better, back)
     assert reserve not in herta.disposable_bench(
         b, formed=False, failed_moves=frozenset({(better.point, back.point)}))
 
@@ -4992,7 +5080,7 @@ def test_prep_trace_experience_reasons(stage, level, gold, reason):
     policy = herta.HertaAutonomousStrategy()
     b = (eight_targets(stage=stage, level=level, gold=gold) if stage == "3-7" else
          board(stage=stage, level=level, gold=gold))
-    assert policy.decide_prep(prep(b, deferred_ops=frozenset({"商店"}))) == cw.BuyExpAction()
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b))) == cw.BuyExpAction()
     assert reason in trace_text(policy)[0]
 
 
@@ -5461,7 +5549,10 @@ def test_overflow_trace_reports_move_exp_sale_and_protections():
     assert isinstance(policy.decide_overflow(
         replace(state, blocked_points=frozenset({barred.point, sale.point}))), cw.OverflowAbortAction)
     assert "中止腾位" in trace_text(policy)[0]
-    assert isinstance(policy.decide_overflow(replace(state, board=replace(b, capacity=2))), cw.OverflowMoveAction)
+    vacant = replace(state, board=replace(b, capacity=2))
+    assert policy.decide_overflow(vacant) == cw.OverflowSellAction(sale)
+    assert isinstance(policy.decide_overflow(replace(
+        vacant, blocked_points=frozenset({barred.point, sale.point}))), cw.OverflowMoveAction)
     assert "空位补阵" in trace_text(policy)[0]
     b = replace(b, stage="2-2", level=7, gold=54)
     state = replace(state, stage=b.stage, board=b, experience_cost=4)
@@ -5514,8 +5605,9 @@ def test_population_guard_protects_outsider_until_distinct_deployable_reserve_ar
     b = board(first, second, last, duplicate, replace(locked, blocked=True), stage=stage, level=4, capacity=2)
     policy = herta.HertaAutonomousStrategy()
     assert last not in herta.disposable_bench(b, formed=stage == "2-3", overflow=True)
-    decision = policy.decide_overflow(cw.OverflowSnapshot(stage, b))
-    assert decision == cw.OverflowMoveAction(last, second)
+    assert policy.decide_overflow(cw.OverflowSnapshot(stage, b)) == cw.OverflowSellAction(duplicate)
+    cleared = replace(b, slots=tuple(herta._empty(s) if s == duplicate else s for s in b.slots))
+    assert policy.decide_overflow(cw.OverflowSnapshot(stage, cleared)) == cw.OverflowMoveAction(last, second)
     filled, _ = deploy_to_stability(policy, b)
     assert filled.used == filled.capacity
     room = replace(b, slots=(*b.slots[:-1], locked))
