@@ -127,13 +127,14 @@ class CurrencyWarsIO:
         return Observation(image, auto.ocr_result, captured - started, recognized - captured)
 
     def _press_key(self, key, **receipt):
-        return self._dispatch_input(auto.press_key, key, **receipt)
+        return self._dispatch_input(auto.press_key, key, description=f"按键 {key}", **receipt)
 
     def _move_pointer(self, point):
         return self._dispatch_input(auto.park_mouse, point)
 
-    def _dispatch_input(self, send, *args, mark_sent=None, before_input=None, **kwargs):
+    def _dispatch_input(self, send, *args, mark_sent=None, before_input=None, description=None, **kwargs):
         self._check_budget()
+        journal = getattr(self, "_run_log", None)
         if getattr(getattr(auto, "input_handler", None), "reports_dispatch", False) is True:
             dispatched_at = None
 
@@ -147,6 +148,8 @@ class CurrencyWarsIO:
             finally:
                 if dispatched_at is not None:
                     # 状态变更和日志在后台输入锁外执行。
+                    if journal and description:
+                        journal.input(description, reported=True)
                     if mark_sent is not None:
                         mark_sent(dispatched_at)
                     if before_input is not None:
@@ -155,6 +158,8 @@ class CurrencyWarsIO:
             mark_sent()
         if before_input is not None:
             before_input()
+        if journal and description:
+            journal.input(description, reported=False)
         return send(*args, **kwargs)
 
     def click(self, point, *, hold=CLICK_HOLD, before_click=None, mark_sent=None):
@@ -164,7 +169,7 @@ class CurrencyWarsIO:
         if pos is None:
             raise CurrencyWarsActionUnready("未能映射游戏窗口点击坐标")
         return self._dispatch_input(auto.click_element_with_pos, pos, press_duration=hold,
-                                    mark_sent=mark_sent, before_input=before_click)
+                                    mark_sent=mark_sent, before_input=before_click, description=f"点击 {point}")
 
     def drag(self, start, end, *, duration=0.5, end_pause=0.10, park=None, before_drag=None, mark_sent=None):
         src = start[0] / 1920, start[1] / 1080
@@ -176,4 +181,5 @@ class CurrencyWarsIO:
                 auto.park_mouse((park[0] / 1920, park[1] / 1080))
             return delivered
 
-        return self._dispatch_input(drag, mark_sent=mark_sent, before_input=before_drag)
+        return self._dispatch_input(drag, mark_sent=mark_sent, before_input=before_drag,
+                                    description=f"拖动 {start} → {end}")

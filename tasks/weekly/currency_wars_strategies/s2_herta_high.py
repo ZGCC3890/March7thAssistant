@@ -256,7 +256,7 @@ def _preferred_rows(board: Board) -> tuple[tuple[str, ...], tuple[str, ...]]:
             return OPENING_FRONT, (aoe, "白露")
         return (*OPENING_FRONT[:3], "知更鸟"), (BACK_LEAD, aoe, "白露")
     if capacity == 8:
-        return (*OPENING_FRONT[:3], "知更鸟"), ("白露", "寒鸦", "千冶·刃", BACK_LEAD)
+        return (*OPENING_FRONT[:3], "知更鸟"), FINAL_BACK[:4]
     substitute = "雪衣" not in names and "缇宝" in names
     front = (CORE, "花火", "缇宝", "知更鸟") if substitute else FINAL_FRONT
     back = FINAL_BACK if capacity >= 10 else (*FINAL_BACK[:4], "星期日")
@@ -303,6 +303,8 @@ def _deployment_rows(board: Board, *, transition=False) -> tuple[tuple[str, ...]
                 continue
             rows = []
             for zone, members, indices, order in zip(("front", "back"), (front, team - front), seats, preferred):
+                if zone == "back" and BACK_LEAD in members and BACK_LEAD not in order:
+                    order = (BACK_LEAD, *order)
                 row = [""] * (max(indices, default=-1) + 1)
                 for i in indices:
                     if i < len(order) and order[i] in members:
@@ -755,7 +757,7 @@ def _transition_plan(board: Board, failed_moves: frozenset[tuple[Point, Point]] 
     return best_plan, best_names
 
 
-def _deployment_progress(board: Board, rows) -> tuple[int, int, int]:
+def _deployment_progress(board: Board, rows) -> tuple[int, int, int, int]:
     """仅比较到同一个目标阵容的距离，星级与装备不改变上阵名单。"""
     selected = set(rows[0] + rows[1]) - {""}
     correct = exact = 0
@@ -764,7 +766,9 @@ def _deployment_progress(board: Board, rows) -> tuple[int, int, int]:
         row = rows[slot.zone == "back"]
         correct += name in row
         exact += slot.index < len(row) and row[slot.index] == name
-    return len(_names(board.field) & selected), correct, exact
+    lead_placed = any(s.zone == "back" and s.index == 0 and _name(s.unit.name) == BACK_LEAD
+                      for s in _identified(board.field))
+    return len(_names(board.field) & selected), correct, int(BACK_LEAD in rows[1] and lead_placed), exact
 
 
 def _stronger_copy(board: Board, source: Slot, *, preserve_gear=True) -> Slot | None:
@@ -879,6 +883,14 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
     if not transition and (restore := _restore_sparkle(board, failed_moves)) is not None:
         return (restore,)
 
+    if not overflow and rows[1] and rows[1][0] == BACK_LEAD:
+        lead = next((s for s in (*field, *bench) if _name(s.unit.name) == BACK_LEAD), None)
+        target = next(s for s in board.slots if s.zone == "back" and s.index == 0)
+        if lead and lead.point != target.point and (not transition or lead.zone == "back"):
+            for result, moves, followup in _lead_plans(board, lead, target, tuple(filter(None, rows[0]))):
+                if not transition or all(not _transition_fixed(a) for a, _ in moves):
+                    consider(result, moves, followup)
+
     if transition:
         # 过渡羁绊决定出战名单，后续只调整在场角色的前后台。
         for source in field:
@@ -892,12 +904,6 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
             if _can_move(board, source, target):
                 consider(_after_move(board, source, target), ((source, target),))
     front_order = tuple(filter(None, rows[0]))
-    if not overflow:
-        lead = next((s for s in (*field, *bench) if _name(s.unit.name) == BACK_LEAD), None)
-        if lead and BACK_LEAD in rows[1]:
-            target = next(s for s in board.slots if s.zone == "back" and s.index == rows[1].index(BACK_LEAD))
-            for result, moves, followup in _lead_plans(board, lead, target, front_order):
-                consider(result, moves, followup)
     if not best and (fill := _population_plan(board, failed_moves, overflow=overflow)):
         return fill
     if overflow or not board.has_bench_space:
@@ -967,7 +973,7 @@ def _lead_plans(board: Board, lead: Slot, lead_target: Slot, front_order: tuple[
     ready = _front_ready(board)
     handing_off = (lead.zone == "front" and len(front_order) == len(front) and BACK_LEAD not in front_order
                    and len(missing) == 1 and len(_identified(front)) == len(front))
-    if not (ready or handing_off):
+    if not (lead.zone == "back" or ready or handing_off):
         return
     ready_boards = [(board, ())]
     if handing_off and board.used == board.capacity and board.empty_bench:
@@ -1866,6 +1872,12 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
     full = not core_pending and len(loadouts.get(CORE, ())) == 3
     plan = _emblem_plan(stock, _equipment_totals((), state.worn_gear), state.reforge_charges, full=full)
     emblem_reserve = _emblem_reserve(plan)
+    if core_slot or core_pending:
+        wear = "待核对" if core_pending else _items(loadouts.get(CORE, ()))
+        gaps = _items(item for item in CORE_EMBLEMS if not stock[item] and item not in loadouts.get(CORE, ()))
+        trace.info.append(f"核心装备 穿戴={wear}，背包星徽={_items(i for i in CORE_EMBLEMS if stock[i])}，"
+                          f"缺口={gaps}，预留={_items(emblem_reserve.elements())}，"
+                          f"暂停配方={_items(sorted(k[1] for k in state.unavailable_actions if k[0] == 'craft'))}")
     available_parts = stock.copy()
     for item, source in plan:
         if core_pending:
@@ -2963,6 +2975,8 @@ class HertaAutonomousStrategy:
         self._search_threshold: int | None = None
         self._last_trace: _Decision | None = None
         self._last_prep_view: tuple[str, str, bool] | None = None
+        self._last_options = None
+        self._last_protection = None
         self._last_shop_stage: str | None = None
         self._first_halo_on_core: bool | None = None
         self._reforge_charges = 0
@@ -3137,6 +3151,9 @@ class HertaAutonomousStrategy:
             return
         if (price and price > 0 and board.gold is not None and board.exp_per_purchase > 0
                 and board.purchases_to_level and board.gold < board.purchases_to_level * price):
+            if not self._stopping_at_nine and self._last_trace:
+                self._last_trace.info.append(f"终局停级 升10需{board.purchases_to_level * price}金，"
+                                             f"当前{board.gold}金，按9级收官")
             self._stopping_at_nine = True
         if self._stopping_at_nine and _capacity(board) == 9 and _owned(board, "雪衣"):
             self._fillers_released = True
@@ -3206,7 +3223,7 @@ class HertaAutonomousStrategy:
         deferred = state.deferred_ops
         deployment_status = ("两步调位待完成" if state.pending_moves else
                              "已延后" if "部署" in deferred and board.front_count else "可评估")
-        trace.info.append(
+        options = (
             f"备战选项 奖励={'可领' if state.has_uncollected_rewards else '无'}，"
             f"经验={f'可买 {exp.times} 次' if exp else '暂缓'}，"
             f"部署={deployment_status}，拆装={'工具可用' if state.disassembly_tool_ready else '无可用工具'}，"
@@ -3216,6 +3233,19 @@ class HertaAutonomousStrategy:
             f"背包={_items(state.inventory_items)}，光环={'待选' if state.halo_preview else '无预览'}，"
             f"推进={state.advance_text or '待核对'}"
         )
+        view = state.stage, options
+        if self._last_options != view:
+            self._last_options = view
+            trace.info.append(options)
+            if exp:
+                trace.info.append(f"升本预算 当前{board.level}级，经验{board.exp}，计划{exp.times}次，"
+                                  f"单价{state.experience_cost}金，余额{board.gold}金")
+            elif board.stage in RESTRICTED_STAGES:
+                trace.info.append("限消费节点，仅购买已展示商品，不刷新、不买经验")
+            elif board.level == 8 and _progress(board) >= LEVEL_STAGES[_final_node(board)][8]:
+                missing = LEVEL_NINE_REQUIRED - _names(board.slots)
+                if missing:
+                    trace.info.append(f"升9延后 缺少首张{_items(sorted(missing))}")
         for tool in state.consumables:
             if tool.name in PROJECTORS:
                 count = f"剩余{tool.charges}次" if tool.charges is not None else "次数未确认，不计入可用次数"
@@ -3289,6 +3319,15 @@ class HertaAutonomousStrategy:
                                  fillers_released=self._fillers_released, tribbie_released=tribbie_released,
                                  worn_gear=state.worn_gear)
         self._log_prep_options(state, board, trace, exp, sales)
+        if not board.has_bench_space:
+            protected = tuple(line.partition("，出售排序键=")[0] for line in trace.debug if line.startswith("出售评估 "))
+            demand = buy.name if buy else "待腾位"
+            if (state.stage, demand, protected) != self._last_protection:
+                self._last_protection = state.stage, demand, protected
+                trace.info.append(f"满席核对 目标={demand}，可直接合星={bool(can_merge)}，"
+                                  f"可让位={_items(map(_slot_text, sales))}，{_items(protected)}")
+        else:
+            self._last_protection = None
 
         if state.pending_moves:
             return self._pending_move(state, board, trace, in_transition)
@@ -3301,6 +3340,8 @@ class HertaAutonomousStrategy:
 
         def sell(sale: Slot, reason: str) -> SellUnitAction:
             action = _sale_action(board, sale)
+            trace.info.append(f"售前核对 {_slot_text(sale)} {sale.unit.stars}★，装备{sale.unit.equipment}件，"
+                              f"空位{len(board.empty_bench)}，最低售价{action.minimum_price}")
             if action.inherit_to:
                 reason += f"，交接装备给{action.inherit_to}"
             return trace.choose(action, f"出售{_slot_text(sale)}", reason)
@@ -3536,11 +3577,15 @@ class HertaAutonomousStrategy:
         minimum, budget = _refresh_budget(board, state.refresh_price, targets, interest)
         trace.debug.append(f"_search_targets={_items(sorted(targets))}，利息保留={interest}，"
                            f"预算阈值={minimum if minimum is not None else '不刷新'}（{budget}）")
+        trace.info.append(f"刷新预算 目标={_items(sorted(targets))}，保留{interest}金，"
+                          f"最低余额={minimum if minimum is not None else '不刷新'}，{budget}")
         for o in state.offers:
             skipped = "已停用该栏" if o.column in state.unavailable_columns else "金币未识别"
             reason, key = evaluated.get(o.column, (skipped, None))
             result = ("跳过" if key is None else "入选" if o == buy and not exp_first
                       else "经验优先，暂缓购买" if exp_first else "顺位落后")
+            if _name(o.name) in STAR_TARGETS and result != "入选":
+                trace.info.append(f"商店判断 第{o.column + 1}栏{o.name}，{result}，{reason}")
             trace.debug.append(f"第 {o.column + 1} 栏 {columns[o.column]}，{result}，{reason}"
                                + (f"，排序键={key}" if key is not None else ""))
         for column, name in state.special_columns:
@@ -4120,7 +4165,9 @@ class HertaRunner(StrategyRunner):
         cores = _owned(board, CORE)
         three = {s.point for s in cores if s.unit.stars == 3}
         if not check and not (three and not policy.core_three_confirmed):
+            self._run_log.board(board, self._run_log.board_sources)
             return frame, board
+        conflict = policy.core_star_conflict
         if not offered and any(s.unit.stars == 3 and s.point in three for s in initial):
             policy.core_three_confirmed = True
             policy.core_star_conflict = False
@@ -4134,12 +4181,22 @@ class HertaRunner(StrategyRunner):
             # 初读三星与复核低星冲突，不能将本次尚未确认的低星张数作为下次复核的依据。
             if prior_count is None:
                 self._expect_copies(CORE, None)
-            log.warning(f"{board.stage} 大黑塔星级待核对，暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
+            evidence = (board.stage, prior_count, tuple(s.unit.stars for s in initial),
+                        tuple(s.unit.stars for s in cores), offered)
+            self._run_log.count("核心复核未决")
+            if self._run_log.once("核心冲突", evidence) or not conflict:
+                log.warning(f"{board.stage} 大黑塔星级待核对，原持牌{prior_count}，初读{evidence[2]}，"
+                            f"复核{evidence[3]}，本节点商店出现={offered}，"
+                            "暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
             # 保留已核实的低星副本，满席时仍能买入合星。
             low = {s.point for s in initial if has_three and s.unit.stars in (1, 2)}
             slots = tuple(self._set_slot_stars(s, None) if s in cores and not (
                 s.point in low and s.unit.stars in (1, 2)) else s for s in board.slots)
             self.last_board = board = replace(board, slots=slots)
+        if conflict and not policy.core_star_conflict:
+            log.info(f"{board.stage} [限制解除] 大黑塔星级已复核，三星确认={policy.core_three_confirmed}，"
+                     f"本节点此前未决{self._run_log.node['核心复核未决']}次")
+        self._run_log.board(board, self._run_log.board_sources)
         return frame, board
 
     def _core_sale_ready(self, frame, slot):
@@ -4216,7 +4273,9 @@ class HertaRunner(StrategyRunner):
                 s.index == 0 and _name(s.unit.name) == CORE for s in _identified(front))
             formed = self.autonomous_strategy._formed(board)
             unknown = {s.unit.name for s in _identified(board.slots) if s.unit.stars is None}
-            if shortage or illegal or short or (missing or wrong) and (
+            lead_displaced = any(s.zone == "back" and s.index != 0 and _name(s.unit.name) == BACK_LEAD
+                                 for s in _identified(board.field))
+            if shortage or illegal or short or lead_displaced or (missing or wrong) and (
                     deployment(board, formed=formed) or (missing | wrong) & unknown):
                 failed = self._failed_moves(board)
                 layout = self._deployment_layout(board)
@@ -4228,13 +4287,16 @@ class HertaRunner(StrategyRunner):
                     self.deferred_operations.discard((board.stage, "部署"))
                     log.info(f"{board.stage} 出战前仍有合法调位，重新读盘部署一次")
                     return frame
-                reason = f"仍可补至 {_capacity(board)} 人" if shortage else "出战前站位未达标"
+                reason = ("刻律德菈未站后台1号位" if lead_displaced else
+                          f"仍可补至 {_capacity(board)} 人" if shortage else "出战前站位未达标")
                 raise CurrencyWarsUnavailable(f"{board.stage} {reason}，目标{rows}，"
                                               f"实际{_items(_slot_text(s) for s in _identified(board.field))}，"
                                               f"备战空位{len(board.empty_bench)}，失败调位{failed}，保留现场")
             if core_displaced or missing:
                 log.warning(f"{board.stage} 前台未按目标落位，目标{rows[0]}，实际{_items(_slot_text(s) for s in _identified(front))}，"
                             f"备战空位{len(board.empty_bench)}，失败调位{self._failed_moves(board)}")
+            log.info(f"{board.stage} [出战检查] 人口{board.used}/{board.capacity}，"
+                     f"前台{board.front_count}人，目标{rows}，备战空位{len(board.empty_bench)}")
         return super()._advance_autonomous_board(frame)
 
     def _play_step(self, frame):

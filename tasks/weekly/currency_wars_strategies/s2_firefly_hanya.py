@@ -16,6 +16,7 @@ from tasks.weekly.currency_wars_driver import (
     Zone, _copies_short, _merge_ready, _owned, _progress,
 )
 from tasks.weekly.currency_wars_strategies._formation import _empty, _guards_front
+from tasks.weekly.currency_wars_strategies._run_log import measured
 from tasks.weekly.currency_wars_strategies._equipment import DEFENSE, Equipment, EquipmentOption, OPENING, SPEED
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars_catalog import (
@@ -30,6 +31,7 @@ from module.config import cfg
 from utils.game_options import game_option_enabled
 from module.config.platform import get_ui_profile
 from module.logger import log
+from utils.pause import RunStopRequested
 from time import perf_counter
 from module.screen import screen
 from module.automation.automation import screenshot_retry_timeout
@@ -3604,9 +3606,8 @@ class FireflyExecutor(SharedExecutor):
         self.supply_stage = None
         self.supply_layout = None
 
-    @staticmethod
-    def _capture():
-        return SharedExecutor._capture_frame(Frame)
+    def _capture(self):
+        return self._capture_frame(Frame)
 
     def _observe(self, *, until=None):
         def check_time():
@@ -3653,8 +3654,12 @@ class FireflyExecutor(SharedExecutor):
                         elif now - self.unidentified_since >= MATCH_UNIDENTIFIED_SECONDS:
                             raise CurrencyWarsPageBlocked(frame, "货币战争对局画面持续无法识别，已保留当前现场")
                     else:
+                        if self.unidentified_since is not None:
+                            elapsed = time.monotonic() - self.unidentified_since
+                            log.info(f"[页面恢复] 已识别{page.value}，期间画面不明{elapsed:.1f}秒")
                         self.unidentified_since = None
                     self.frame = frame
+                    self._run_log.observe(page.value)
                     if self.in_match and page in ACTIVE_PAGES:
                         self._last_match_page = page
                         if (page not in (Page.BOARD, Page.CONFIRM_FIGHT)
@@ -3977,6 +3982,7 @@ class FireflyExecutor(SharedExecutor):
     def _halo_scan_slot(self, slot):
         return slot.zone == "front" or (slot.zone == "back" and self.lineup and self.lineup.core == "流萤")
 
+    @measured("读盘")
     def _read_board(self, frame, *, front_only=False, bench_only=False):
         frame, slots = self._board_layout(frame, bench_only=bench_only)
         if not slots:
@@ -3986,6 +3992,7 @@ class FireflyExecutor(SharedExecutor):
         occupied, capacity = frame.capacity
         board_page = frame.page
         scanned = []
+        sources = Counter()
         for slot in slots:
             if front_only and (not self._halo_scan_slot(slot) or frame.assigned_halo(slot.point)):
                 scanned.append(slot)
@@ -4002,13 +4009,17 @@ class FireflyExecutor(SharedExecutor):
             stars = self._card_stars(frame, slot)
             output = False
             if previous is not None:
+                moved = self.moved_identities.get(key)
+                sources["调位核实" if moved and moved[0] == frame.stage and moved[1] is previous else "沿用"] += 1
                 name, output = previous[1], previous[2]
             elif bought is not None and bought[0] == key and (front or back):
                 # 站位和认过的卡一样取卡面标记。
+                sources["商店"] += 1
                 name, output = bought[1], bought[2]
                 self.slot_cache[key] = SlotIdentity(portrait, name, output, mark.copy())
                 log.debug(f"{frame.stage}备战席第 {slot.index + 1} 格是刚买下的{name}，沿用商店里的姓名，不再打开详情")
             elif front or back:
+                sources["详情"] += 1
                 detail = self._open_detail(frame, slot)
                 if detail.page == Page.PARTNER_DETAIL:
                     frame = self._close_detail(detail)
@@ -4074,6 +4085,7 @@ class FireflyExecutor(SharedExecutor):
                 if board is None:
                     return frame, None
             self.last_board = board
+            self._run_log.board(board, sources)
         return frame, board
 
     def _move(self, frame, board, source, destination, *, restore=False, replacement=None, named=True, refresh_blade=False, original_face=None):
@@ -4245,7 +4257,9 @@ class FireflyExecutor(SharedExecutor):
                 self._record_landing(source, destination)
         if overflow_deploy:
             self.preparation_progress += 1
-        log.info(f"{source.unit.name}已移动到{destination.zone}第 {destination.index + 1} 格")
+        self._run_log.count("调位")
+        log.info(f"{source.unit.name}已移动到{destination.zone}第 {destination.index + 1} 格，"
+                 f"原位{source.zone}{source.index + 1}，{source.point} → {destination.point}")
         return updated
 
     def _open_box(self, frame, box):
@@ -4273,7 +4287,7 @@ class FireflyExecutor(SharedExecutor):
         area = (x - 46, ui.BENCH_BOX[1], x + 46, ui.BENCH_BOX[3])
         slot = min(frame.bench_slots(), key=lambda s: abs(s.point[0] - x))
         portrait = frame.slot_mark(slot.point)
-        return self._click_to(
+        updated = self._click_to(
             frame, lambda f: ui.point(f.find("开启", area=area))
             if cv2.absdiff(f.slot_mark(slot.point), portrait).mean() <= 16 else None,
             # 其它备战弹层可能先到。交回主流程，回棋盘后再按实际箱位决定是否开启。
@@ -4282,6 +4296,9 @@ class FireflyExecutor(SharedExecutor):
             and cv2.absdiff(f.slot_mark(slot.point), portrait).mean() > 16,
             "备战席开启后未确认奖励界面或物品变化", seconds=12, attempts=1, hold=BOX_HOLD,
         )
+        evidence = "原箱位已变化" if updated.page == Page.BOARD else f"出现{updated.page.value}，回场再核对箱位"
+        log.info(f"{frame.stage} [武装箱回执] 备战席第{slot.index + 1}格，{evidence}")
+        return updated
 
     def _free_reward_slot(self, frame, *, optional=False, minimum_free=1):
         stage = frame.stage
@@ -4369,6 +4386,7 @@ class FireflyExecutor(SharedExecutor):
         return ((stage, "武装箱") not in self.deferred_operations and self._box_button(frame)
                 or (stage, "晶矿") not in self.deferred_operations and self._reward_points(frame))
 
+    @measured("领取奖励")
     def _gather(self, frame):
         opening = self.default_strategy and frame.stage == "1-1" and frame.capacity and frame.capacity[0] == 0
         stage = frame.stage
@@ -4426,18 +4444,19 @@ class FireflyExecutor(SharedExecutor):
             def blocked(f):
                 return f.has("备战席已满", area=(440, 275, 1480, 327), contains=True)
 
-            def collected(f):
-                return blocked(f) or f.page in PREP_OVERLAYS or f.page == Page.BOARD and f.stage == stage and (
-                    len(reward_orbs(f)) < len(orbs)
-                    or gold is not None and f.gold is not None and f.gold > gold
-                    or len(f.inventory_items()) > items
-                    or sum(slot.occupied for slot in f.bench_slots()) > bench
-                    # 晶矿也会扫出武装箱：箱子落在备战席，金币、物品和角色都还没变。
-                    or self._box_count(f) > boxes
-                )
+            evidence = "变化待核对"
 
+            def collected(f):
+                nonlocal evidence
+                evidence = self._reward_change(f, stage, blocked, PREP_OVERLAYS, reward_orbs,
+                                               len(orbs), gold, items, bench, boxes)
+                return bool(evidence)
+
+            log.info(f"{stage} [奖励核对] 晶矿{len(orbs)}，武装箱{boxes}，备战席占用{bench}，"
+                     f"金币{gold}，可见物品{items}")
             frame = self._drag_to(frame, sweep, collected, "拖动后未确认收集节点奖励",
                                   seconds=4, attempts=1, track_control=False)
+            log.info(f"{stage} [晶矿回执] 目标{swept}，页面={frame.page.value}，{evidence}")
             if blocked(frame) and frame.page not in PREP_OVERLAYS:
                 if swept is not None and not near_blocked(swept):
                     blocked_orbs.append(swept)
@@ -4512,6 +4531,7 @@ class FireflyExecutor(SharedExecutor):
             if pressed:
                 self.stage_refreshes[stage] = refreshes + 1
         if confirmed:
+            self._run_log.count("免费刷新" if price == 0 else "付费刷新")
             log.info(f"商店已刷新，报价 {price} 金，金币 {before.gold} → {frame.gold}")
         return frame, pressed
 
@@ -4652,7 +4672,8 @@ class FireflyExecutor(SharedExecutor):
                 confirmed = balance is not None and balance >= minimum_gold
                 if confirmed:
                     stars = f"{offer.stars} 星" if offer.stars > 1 else ""
-                    log.info(f"已购买{stars}{offer.name}，金币 {before.gold} → {balance}")
+                    self._run_log.count(f"购买{offer.name}")
+                    log.info(f"已购买{stars}{offer.name}，金币 {before.gold} → {balance}，第{offer.column + 1}栏")
                     self._record_purchase(shop_board, offer)
                     # 买走的一栏变空，其余商品不变。下次是否还要打开商店由剩余商品复算。
                     if arrival is None:
@@ -4718,6 +4739,8 @@ class FireflyExecutor(SharedExecutor):
             raise CurrencyWarsActionUnready("未确认本批经验的预算")
         if board.core == "流萤" and not defer_at_node:
             purchases = 1
+        log.info(f"{board.stage} [经验计划] 等级{board.level}，经验{board.exp}，单价{price}，"
+                 f"计划{purchases}次，余额{board.gold}，人口{population}")
         sent = unread = 0
         notice_cleared = credit_seen = credited = batch_confirmed = False
         previous = None
@@ -4729,6 +4752,8 @@ class FireflyExecutor(SharedExecutor):
             nonlocal unread
             ready = (same_board(f) and f.capacity == population and f.gold == board.gold
                      and f.experience == board.exp and f.experience_cost == price)
+            if not ready:
+                self._input_block = f"未核对到同节点人口{population}、金币{board.gold}、经验{board.exp}、单价{price}"
             unread = unread + 1 if ready and probe else 0
             return () if ready and (not probe or unread >= 2) else None
 
@@ -4847,12 +4872,15 @@ class FireflyExecutor(SharedExecutor):
                 self.experience_paid_prices[board.stage, price] = price + 1
             self.preparation_progress += 1
             if batch_confirmed:
+                self._run_log.count("经验到账", sent)
+                if updated.gold is not None and updated.gold < board.gold:
+                    self._run_log.count("经验扣金", board.gold - updated.gold)
                 status = "经验批次已到账"
             elif top_up:
                 status = "部分按键未生效且没有扣费，本节点按现场经验补买一次"
             else:
                 status = "已确认部分经验到账，本节点暂缓再次购买"
-            log.info(f"{status}，按 F {sent} 次，金币 {board.gold} → {updated.gold}，"
+            log.info(f"{board.stage} [经验回执] 计划{purchases}次，{status}，按 F {sent} 次，金币 {board.gold} → {updated.gold}，"
                      f"经验 {board.exp} → {updated.experience}")
         if (credited and board.core == "流萤" and updated.page == Page.BOARD
                 and updated.stage == board.stage and updated.capacity == (board.used, board.capacity)):
@@ -6215,6 +6243,7 @@ class FireflyExecutor(SharedExecutor):
                 raise FireflyAssetChanged(frame)
         return frame
 
+    @measured("恢复装备页面")
     def _recover_equipment_menu(self, stage):
         def known(f):
             return f.page in PREP_OVERLAYS or (
@@ -6622,6 +6651,7 @@ class FireflyExecutor(SharedExecutor):
             self.preparation_progress += 1
             if self.lineup and self.lineup.core == "流萤":
                 self.sold_transition.add((frame.stage, name or slot.unit.name))
+            self._run_log.count(f"出售{name or slot.unit.name}")
             log.info(f"已出售多余角色{name or slot.unit.name}")
             if inventory_before is not None:
                 returned = len(frame.visible_inventory_equipment()) - inventory_before
@@ -6746,6 +6776,7 @@ class FireflyExecutor(SharedExecutor):
             # 从光环临时返回的预览棋盘会锁住商店，先恢复主角选择。正常准备页仍先运营。
             frame, board = self._read_board(frame, front_only=not (frame.stage or "").startswith("2-"))
             return self._enter_halo(frame, board) if board is not None else frame
+        self._run_log.restrictions_changed(stage, {str(k[1:]): "本节点暂缓" for k in self.deferred_operations if k[0] == stage})
         firefly_opening = self.lineup and self.lineup.core == "流萤" and stage in ("1-1", "1-2")
         reward_node = self.lineup and self.lineup.core == "流萤" and frame.active_reward_node
         if not self.held_deployment and reward_node and self._visible_reward_pickups(frame):
@@ -7007,6 +7038,7 @@ class FireflyExecutor(SharedExecutor):
 
     def _mark_battle_entry(self):
         self._battle_entry_stage = self.frame.stage or self.last_result_stage or ""
+        log.info(f"{self._battle_entry_stage} [出战输入] 已请求推进当前节点")
         if self.lineup and self.lineup.core == "流萤" and self.frame.page == Page.BOARD:
             self.supply_finishing_items = self._supply_finishers(self.frame)
             if self.frame.active_reward_node:
@@ -7592,7 +7624,7 @@ class FireflyExecutor(SharedExecutor):
         def send(f, candidate, *, mark_sent):
             if candidate is None:
                 return send_confirmation(f, confirm(f), mark_sent, count_attempt=True)
-            log.info(f"{dialog or page.value}：选择「{candidate.text}」")
+            log.info(f"{dialog or page.value}：选择「{candidate.text}」，位置{candidate.point}")
             result = self._tap(f, candidate.point, mark_sent=mark_sent, before_click=lambda: mark_choice(f, candidate))
             if confirm is None:
                 return result
@@ -7606,10 +7638,12 @@ class FireflyExecutor(SharedExecutor):
                     return send_confirmation(current, point, mark_sent)
             return result
 
-        return self._action(
+        updated = self._action(
             frame, locate, send, advanced, message, seconds=seconds, attempts=attempts,
             retry_after=retry_after, track_control=False, same_view=same_view,
         )
+        log.info(f"{stage} [选择回执] {dialog or page.value}，尝试{attempted}次，转到{updated.page.value}")
+        return updated
 
     def _refresh_opening_environment(self, frame):
         key = "1-1", "投资环境免费重选"
@@ -8723,6 +8757,7 @@ class FireflyExecutor(SharedExecutor):
                 if frame.page in BOARD_PAGES:
                     self.battle_auto_attempts = 0
                     self.battle_auto_retry_at = None
+                self._run_log.stage_changed(stage)
                 log.info(f"货币战争节点 {stage}")
             if frame.page == Page.BOARD and self.last_combat_health:
                 self._record_combat_health(frame)
@@ -8922,6 +8957,7 @@ class FireflyExecutor(SharedExecutor):
         self.equipment_focus = EQUIPMENT_FOCUS
         log.hr(f"准备货币战争·入画奇航 ({selected})", "0")
         started = time.monotonic()
+        self._begin_run_log(selected, mode, weekly, resume, loop)
         limit = task_limit_seconds(cfg.get_value("currencywars_time_limit"))
         self.deadline = None if limit is None else started + limit
         log.info("货币战争总时限：不限" if limit is None else f"货币战争总时限：{limit // 60} 分钟")
@@ -8947,12 +8983,15 @@ class FireflyExecutor(SharedExecutor):
                     if weekly:
                         if score is None and matches or score is not None and score[0] == score[1]:
                             break
+                    if matches:
+                        self._begin_run_log(selected, mode, weekly, resume, loop)
                     previous_result = self.result, self.screenshot
                     if matches:
                         self.result = self.screenshot = None
                         self.mode = mode
                         self.mode_confirmed = False
-                    if self._can_take_over(frame, resume=resume):
+                    took_over = self._can_take_over(frame, resume=resume)
+                    if took_over:
                         log.info(f"从「{frame.choice or frame.page.value}」接管当前货币战争对局")
                     elif self.result is None:
                         match_number = (self._loop_matches if loop else matches) + 1
@@ -8971,6 +9010,9 @@ class FireflyExecutor(SharedExecutor):
                     matches += 1
                     if loop:
                         self._loop_matches += 1
+                    source = "直接接管" if took_over else "新开局" if self._start_match_sent else "继续存档"
+                    self._run_log.entry = f"{source}，流萤，模式={self.mode}，重新读取场上状态"
+                    log.info(f"[对局初始化] {self._run_log.entry}")
                     self.in_match = True
                     try:
                         frame = self._play(frame)
@@ -8979,6 +9021,7 @@ class FireflyExecutor(SharedExecutor):
                         self.unidentified_since = None
                     if self.result is None:
                         log.warning("已离开对局，整局胜负仍待核对")
+                    self._run_log.finish({True: "胜利", False: "战败", None: "胜负待核对"}[self.result])
                     frame, latest_score, just_claimed = self._check_weekly_reward(frame)
                     claimed = claimed or just_claimed
                     if weekly and latest_score is not None and score == latest_score and latest_score[0] < latest_score[1]:
@@ -9002,13 +9045,20 @@ class FireflyExecutor(SharedExecutor):
                     )
                 return success
         except CurrencyWarsTerminalError as exc:
+            self._run_log.finish(f"{type(exc).__name__} {exc}")
             log.warning(f"货币战争本次运行结束：{exc}")
             raise
-        except FATAL_GAME_ERRORS:
+        except RunStopRequested:
+            self._run_log.finish("用户主动停止")
+            raise
+        except FATAL_GAME_ERRORS as exc:
+            self._run_log.finish(f"游戏异常 {type(exc).__name__} {exc}")
             raise
         except Exception as exc:
+            self._run_log.finish(f"{type(exc).__name__} {exc}")
             raise CurrencyWarsUnavailable(f"流萤策略运行失败：{exc}") from exc
         finally:
+            self._run_log.finish("运行中断或未进入对局" if not self._run_log.stage else "对局未完成")
             log.info(f"货币战争已尝试 {matches} 局，耗时 {time.monotonic() - started:.0f} 秒")
             self.deadline = None
             self.frame = None
@@ -9420,6 +9470,7 @@ class FireflyExecutor(SharedExecutor):
         log.warning(f"{slot.unit.name}装备回执暂未确认，保留当前装备与阵容")
         return confirmed if confirmed is not None else stable_board, False
 
+    @measured("战斗")
     def _watch_battle(self, frame):
         started = time.monotonic()
         auto_enabled = game_option_enabled(cfg, "auto_battle_detect_enable")
@@ -9428,6 +9479,7 @@ class FireflyExecutor(SharedExecutor):
 
         def mark_auto():
             self.battle_auto_attempts += 1
+            log.info(f"{self._run_log.stage} [自动战斗] 已请求开启 {self.battle_auto_attempts}/{MAX_AUTO_ATTEMPTS}")
             self.battle_auto_retry_at = time.monotonic() + AUTO_RETRY_SECONDS
 
         # 游戏开着自动且战斗 HUD 始终存活时，仍有整局和单场的有界超时。
@@ -9455,6 +9507,9 @@ class FireflyExecutor(SharedExecutor):
                     log.warning("游戏自动战斗已关闭，等待当前战斗结束")
             else:
                 next_context = None
+                if off_frames or self.battle_auto_attempts:
+                    if self._run_log.once("自动战斗", self.battle_auto_attempts):
+                        log.info(f"{self._run_log.stage} [自动战斗] 当前未见自动关闭提示")
                 off_frames = 0
             time.sleep(1)
             frame = self._observe()

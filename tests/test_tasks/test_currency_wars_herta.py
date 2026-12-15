@@ -83,7 +83,7 @@ def eight_targets(*, missing="", **kwargs):
 
 def finalized_board(*, snow=False, level=8, **kwargs):
     front = ("大黑塔", "花火", ("雪衣" if snow else "缇宝") if level >= 9 else "星期日", "知更鸟")
-    back = ("白露", "寒鸦", "千冶·刃", "刻律德菈") if level == 8 else (
+    back = ("刻律德菈", "白露", "寒鸦", "千冶·刃") if level == 8 else (
         "刻律德菈", "白露", "寒鸦", "千冶·刃", *(("缇宝",) if level == 10 else ()), "星期日")
     return board(
         *(slot("front", i, name, front=name not in {"缇宝", "刻律德菈"}, back=name in {"缇宝", "刻律德菈"},
@@ -1704,7 +1704,7 @@ def test_population_lineup_follows_capacity_at_fixed_level(capacity):
     built, _ = deploy_to_stability(policy, b)
     expected = {
         7: (("大黑塔", "花火", "星期日", "知更鸟"), ("刻律德菈", "千冶·刃", "白露")),
-        8: (("大黑塔", "花火", "星期日", "知更鸟"), ("白露", "寒鸦", "千冶·刃", "刻律德菈")),
+        8: (("大黑塔", "花火", "星期日", "知更鸟"), ("刻律德菈", "白露", "寒鸦", "千冶·刃")),
         9: (("大黑塔", "花火", "雪衣", "知更鸟"), ("刻律德菈", "白露", "寒鸦", "千冶·刃", "星期日")),
         10: (("大黑塔", "花火", "雪衣", "知更鸟"), ("刻律德菈", "白露", "寒鸦", "千冶·刃", "缇宝", "星期日")),
     }
@@ -1767,7 +1767,7 @@ def test_herta_partner_preserves_real_extra_population_and_sunday(extra):
     (7, "大黑塔 花火 星期日", "刻律德菈 赛飞儿 白露", "缇宝 雪衣",
      "大黑塔 花火 星期日 雪衣", "刻律德菈 赛飞儿 白露"),
     (8, "大黑塔 花火 刻律德菈 知更鸟", "白露 寒鸦 千冶·刃 星期日", "",
-     "大黑塔 花火 星期日 知更鸟", "白露 寒鸦 千冶·刃 刻律德菈"),
+     "大黑塔 花火 星期日 知更鸟", "刻律德菈 白露 寒鸦 千冶·刃"),
     (8, "大黑塔 花火 星期日 知更鸟", "白露 - - 刻律德菈", "赛飞儿 缇宝 雪衣 瓦尔特",
      "大黑塔 花火 雪衣 知更鸟", "白露 刻律德菈 星期日 缇宝"),
     (8, "大黑塔 花火 星期日 知更鸟", "白露 赛飞儿 - 刻律德菈", "缇宝 雪衣 瓦尔特",
@@ -1787,8 +1787,39 @@ def test_herta_deploys_by_duties_then_roster_then_front(capacity, front, back, r
     b = board(*slots, level=capacity, capacity=capacity, stage="3-1", gold=0)
     built, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), b)
     assert rows(built) == (set(expected_front.split()), set(expected_back.split()))
+    if "刻律德菈" in expected_back.split():
+        assert next(s for s in built.field if s.zone == "back" and s.index == 0).unit.name == "刻律德菈"
     assert built.used == capacity
     assert herta.deployment(built, formed=True) == ()
+
+
+def test_full_eight_reorders_rear_lead_without_changing_front():
+    b = finalized_board(stage="2-7")
+    back = [s for s in b.field if s.zone == "back"]
+    previous = {s.point: back[(i + 1) % 4].unit for i, s in enumerate(back)}
+    b = replace(b, slots=tuple(replace(s, unit=previous[s.point]) if s.point in previous else s for s in b.slots))
+    built, _ = deploy_to_stability(herta.HertaAutonomousStrategy(), b)
+    assert [s.unit.name for s in built.field if s.zone == "back"] == list(herta.FINAL_BACK[:4])
+    assert tuple(s for s in b.field if s.zone == "front") == tuple(s for s in built.field if s.zone == "front")
+
+
+def test_rear_lead_reordered_during_transition_and_rechecked_before_battle():
+    task = SimCurrencyWars("normal")
+    b = board(*(slot("front", i, name, front=True, back=False)
+                for i, name in enumerate(("大黑塔", "花火", "知更鸟", "雪衣"))),
+              slot("back", 0, "白露", front=False, back=True),
+              slot("back", 1, "刻律德菈", front=True, back=True),
+              slot("back", 2), slot("bench", 0), level=6, capacity=6, stage="1-5")
+    task.board = task.last_board = b
+    frame = task.screen(cw.Page.BOARD)
+    assert task._advance_autonomous_board(frame) is frame
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="刻律德菈未站后台1号位"):
+        task._advance_autonomous_board(frame)
+    assert not task.events
+    for source, target in herta.deployment(b, formed=False):
+        b = herta._after_move(b, source, target)
+    assert next(s.unit.name for s in b.field if s.zone == "back" and s.index == 0) == "刻律德菈"
+    assert not herta.deployment(b, formed=False)
 
 
 def test_herta_partner_does_not_hide_missing_front_or_population():
@@ -4714,6 +4745,218 @@ def test_driver_equips_a_uniquely_inferred_craft_product(monkeypatch, fault):
     else:
         assert task.events == [("craft", product)]
         assert len(clicks) == 1
+
+
+def test_craft_pair_priorities_and_offset():
+    parts = ("折叠小刀", "蓝钻")
+    grid = (((1844, 325), parts[0]), ((1844, 633), parts[1]), ((1766, 248), parts[0]),
+            ((1766, 402), parts[1]), ((1688, 325), parts[0]))
+    assert runtime._craft_points(grid, parts, False) == ((1844, 325), (1844, 633), 0)
+    assert runtime._craft_points(grid[1:], parts, False) == ((1766, 248), (1844, 633), 0)
+    assert runtime._craft_points(grid[2:], parts, False) == ((1766, 248), (1766, 402), -18)
+    assert runtime._craft_points(grid[2:], parts, True) == ((1766, 402), (1766, 248), -26)
+    assert runtime._craft_points(grid[3:], parts, False) == ((1688, 325), (1766, 402), 0)
+
+
+@pytest.mark.parametrize("refund", ["生命之花", "量产型装甲", "无关奖励"])
+def test_verified_craft_counts_only_new_product_after_confirmation(monkeypatch, refund):
+    task = SimCurrencyWars("normal")
+    product = "痛觉阻断芯片"
+    action = cw.CraftEquipmentAction(("生命之花", "量产型装甲"), product)
+    task.inventory = [*action.ingredients, product]
+    tap = task._tap
+
+    def confirm(frame, point, **kwargs):
+        tap(frame, point, **kwargs)
+        task.inventory.append(refund)
+        task.screen(cw.Page.BOARD)
+
+    monkeypatch.setattr(task, "_tap", confirm)
+    frame = task.screen(cw.Page.BOARD)
+    _, applied, _ = task._craft_autonomous(frame, task.board, action, frame.items)
+    assert applied and task.inventory.count(product) == 2
+    assert task.events == [("craft", product)]
+
+
+@pytest.mark.parametrize("change", [0, 1, 2])
+def test_craft_requires_two_post_confirmation_frames_at_exact_increment(monkeypatch, change):
+    task = SimCurrencyWars("normal")
+    product = "痛觉阻断芯片"
+    action = cw.CraftEquipmentAction(("生命之花", "量产型装甲"), product)
+    task.inventory = [*action.ingredients, product]
+
+    def confirm(frame, locate, receipt, message, **kwargs):
+        assert locate(frame)
+        task.inventory = [product, product]
+        assert not receipt(task.screen(cw.Page.BOARD))
+        kwargs["before_click"]()
+        task.inventory = [product] * (1 + change)
+        assert not receipt(task.screen(cw.Page.BOARD))
+        task.inventory.append("生命之花")
+        assert receipt(task.screen(cw.Page.BOARD)) == (change == 1)
+        if change != 1:
+            raise runtime.CurrencyWarsReceiptTimeout(message)
+        return task.frame
+
+    monkeypatch.setattr(task, "_click_to", confirm)
+    monkeypatch.setattr(task, "_save_failure", lambda reason: None)
+    monkeypatch.setattr(task, "_recover_equipment_menu", lambda stage: task.frame)
+    monkeypatch.setattr(task, "_wait", lambda check, seconds: task.frame if check(task.frame) else None)
+    frame = task.screen(cw.Page.BOARD)
+    _, applied, _ = task._craft_autonomous(frame, task.board, action, frame.items)
+    assert applied == (change == 1)
+    assert ((task.board.stage, product) in task.autonomous_strategy.pending_recipes) == (change != 1)
+
+
+def test_run_log_differentiates_input_receipts_and_unreported_backend(monkeypatch, decision_logs):
+    task = CurrencyWars()
+    journal = task._run_log
+    journal.stage_changed("2-7")
+    step = journal.enter("合成预览", action=True)
+    handler = SimpleNamespace(reports_dispatch=False)
+    monkeypatch.setattr(runtime.io, "auto", SimpleNamespace(input_handler=handler))
+    monkeypatch.setattr(task, "_check_budget", lambda: None)
+    task._dispatch_input(lambda: True, description="点击确认")
+    handler.reports_dispatch = True
+    monkeypatch.setattr(runtime.io, "observe_input_dispatch", lambda record, deadline: nullcontext())
+    task._dispatch_input(lambda: False, description="未派发动作")
+    assert step.inputs == 1
+    journal.leave(step, error=CurrencyWarsActionUnready("点击后未转场"))
+
+    def observe(record, deadline):
+        record(2.5)
+        return nullcontext()
+
+    step = journal.enter("调位", action=True)
+    monkeypatch.setattr(runtime.io, "observe_input_dispatch", observe)
+    stamps = []
+    task._dispatch_input(lambda: True, mark_sent=stamps.append, description="拖动")
+    journal.leave(step, SimpleNamespace(page=cw.Page.BOARD))
+    assert stamps == [2.5] and step.inputs == 1
+    lines = "\n".join(decision_logs.info)
+    assert "未派发动作" not in lines
+    assert "[操作#1] 第1次 调用输入接口 点击确认" in lines and "[操作#1] 输入后未确认" in lines
+    assert "[操作#2] 第1次 已派发 拖动" in lines and "[操作#2] 收到画面回执" in lines
+
+
+def test_run_log_progress_snapshots_restrictions_and_summary(monkeypatch, decision_logs):
+    from tasks.weekly.currency_wars_strategies import _run_log
+
+    now = 0
+    monkeypatch.setattr(_run_log, "perf_counter", lambda: now)
+    observed = SimpleNamespace(capture_seconds=0.1, ocr_seconds=0.5)
+    journal = runtime.RunLog()
+    journal.stage_changed("1-9")
+    journal.observe("备战")
+    journal.observe("备战")
+    journal.restrictions_changed("1-9", {"连击星徽": "等待材料变化"})
+    journal.restrictions_changed("1-9", {"连击星徽": "等待材料变化"})
+    step = journal.enter("读盘")
+    for now in (2, 15, 19, 31):
+        journal.capture(observed)
+    journal.leave(step)
+    journal.board(finalized_board(stage="1-9", hp=10), {"详情": 8})
+    journal.count("经验到账", 3)
+    combat = journal.enter("战斗")
+    for now in (55, 92):
+        journal.capture(observed)
+    journal.leave(combat)
+    journal.stage_changed("2-1")
+    journal.restrictions_changed("2-1", {})
+    journal.board(finalized_board(stage="2-1", hp=14), {"沿用": 8})
+    journal.finish("用户主动停止")
+    journal.finish("重复结束")
+    lines = "\n".join(decision_logs.info)
+    assert lines.count("[页面切换]") == lines.count("[操作暂停]") == lines.count("[限制解除]") == 1
+    assert lines.count("[处理中] 读盘") == 2 and lines.count("[处理中] 战斗") == 1
+    assert "截图4帧/0.4秒" in lines and "整屏OCR 2.0秒" in lines
+    assert lines.count("[节点汇总]") == 2 and lines.count("[对局汇总]") == 1
+    assert "10 → 14，净变化+4" in lines and "用户主动停止" in lines and "重复结束" not in lines
+    assert "经验到账×3" in lines and "战斗61.0秒" in lines
+
+
+def test_craft_retries_only_new_material_layout_and_caps_rounds(monkeypatch, decision_logs):
+    task = SimCurrencyWars("normal")
+    task.inventory = ["幸运星"] * 6 + ["折叠小刀", "蓝钻"]
+    action = cw.CraftEquipmentAction(("折叠小刀", "蓝钻"), cw.COMBO_EMBLEM)
+    stage = task.board.stage
+    drags = []
+
+    def snap(frame, source, destination, **kwargs):
+        drags.append((source, destination))
+        kwargs["before_drag"]()
+        task.recipe = cw.Equipment("追击星徽", ("蓝钻", "轮滑鞋"))
+        task.screen(cw.Page.INVENTORY_CRAFT)
+
+    monkeypatch.setattr(task, "_drag", snap)
+    frame = task.screen(cw.Page.BOARD)
+    frame, applied, _ = task._craft_autonomous(frame, task.board, action, frame.items)
+    assert not applied and not task.events
+    assert drags == [((1767, 248), (1749, 325)), ((1767, 325), (1741, 248))]
+    assert action.key in task._unavailable_equipment(stage, frame.items)
+    task.inventory[1] = "轮滑鞋"
+    assert action.key in task._unavailable_equipment(stage, task.screen(cw.Page.BOARD).items)
+    task.inventory.pop(0)
+    frame = task.screen(cw.Page.BOARD)
+    assert action.key not in task._unavailable_equipment(stage, frame.items)
+    task._craft_autonomous(frame, task.board, action, frame.items)
+    task.inventory.pop(0)
+    frame = task.screen(cw.Page.BOARD)
+    assert len(drags) == 4 and action.key in task._unavailable_equipment(stage, frame.items)
+    assert action.key not in task._unavailable_equipment("2-3", frame.items)
+    assert any("横向偏移-26" in line for line in decision_logs.info)
+    task._reset_match_state()
+    assert not task._recipe_attempts
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_interrupted_craft_separates_unsent_from_confirmed(monkeypatch, confirmed):
+    task = SimCurrencyWars("normal")
+    task.inventory = ["折叠小刀", "幸运星"]
+    action = cw.CraftEquipmentAction(tuple(task.inventory), "高周波电锯")
+    stage = task.board.stage
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    if confirmed:
+        def submit(frame, point, **kwargs):
+            kwargs["before_click"]()
+            task.screen(cw.Page.CHOICE)
+        monkeypatch.setattr(task, "_tap", submit)
+    else:
+        monkeypatch.setattr(task, "_drag_to", lambda *a, **k: task.screen(cw.Page.CHOICE))
+    task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)
+    assert ((stage, action.result) in task.autonomous_strategy.pending_recipes) == confirmed
+    assert action.key not in task.autonomous_equip_failed
+    if not confirmed:
+        assert action.key not in task._unavailable_equipment(stage, task.frame.items)
+        task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)
+        assert action.key in task._unavailable_equipment(stage, task.frame.items)
+
+
+def test_emblem_replanned_after_saw_moves_spare_knife_to_first_column(monkeypatch):
+    task = SimCurrencyWars("normal")
+    task.board = opening_team(stage="2-7")
+    task.inventory = ["光能电池", "轮滑鞋", "和平手枪", "幸运星", "幸运星", "以太钻头",
+                      "折叠小刀", "折叠小刀", "生命之花", "蓝钻"]
+    monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
+    drag = task._drag
+    attempts = []
+
+    def preview(frame, start, end, **kwargs):
+        if len(attempts) < 2:
+            attempts.append((start, end))
+            kwargs["before_drag"]()
+            task.recipe = cw.Equipment("追击星徽", ("蓝钻", "轮滑鞋"))
+            task.screen(cw.Page.INVENTORY_CRAFT)
+            return
+        if dict(frame.items).get(start) == "蓝钻":
+            attempts.append((start, end))
+        drag(frame, start, end, **kwargs)
+
+    monkeypatch.setattr(task, "_drag", preview)
+    task._run_autonomous_inventory_equip(task.screen(cw.Page.BOARD), task.board)
+    assert attempts == [((1767, 248), (1749, 479)), ((1767, 479), (1741, 248)), ((1767, 325), (1844, 633))]
+    assert [e for e in task.events if e[0] == "craft"][:2] == [("craft", "高周波电锯"), ("craft", cw.COMBO_EMBLEM)]
+    assert ("equip", "大黑塔", cw.COMBO_EMBLEM) in task.events
 
 
 def test_driver_reverses_cross_column_drag_only_after_cancelling_wrong_recipe(monkeypatch):
