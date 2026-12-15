@@ -1310,6 +1310,16 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.confirmed_copies = {}
         self._star_history = {}
         self._changed_copies = set()
+        # 上次核实的卡位只用于比较增减。不能用它补全操作后的星级。
+        self._copy_basis = {}
+        self._copy_stage = None
+        self._copy_events = set()
+        self._pending_recruits = Counter()
+        self._copy_effects = set()
+        self._promotion_costs = set()
+        self._promoted_purchases = set()
+        self._copy_halos = {}
+        self._opening_checked = False
         self._release_move()
         self._deployment_retries = Counter()
         self._failed_layouts = set()
@@ -1324,23 +1334,96 @@ class StrategyRunner(io.CurrencyWarsIO):
             return sum(3 ** (star - 1) for star in values)
         return None
 
+    def _record_recruits(self, source, names):
+        # 弹窗已转场，只能证明作出了选择。连续聘用时用于排序，不能作为已到账的持牌。
+        self._copy_events.add(source)
+        chosen = [self._card_name(n) for n in names if n and n not in cw.SPECIAL | cw.NON_CHARACTERS
+                  and n not in ("角色未辨认", "补给卡片", "奖励卡片")]
+        self._pending_recruits.update(chosen)
+        if chosen:
+            log.info(f"{source}已选{'、'.join(chosen)}，等待完整棋盘核实")
+
+    def _record_copy_effect(self, name):
+        self._copy_events.add("投资")
+        if name in ("大裁员", "全员晋升"):
+            self._copy_events.add(name)
+        if name in ("公司人才流动", "乱成一锅粥", "乱成一锅粥+"):
+            self._copy_effects.add(name)
+        if name == "四费晋升":
+            self._promotion_costs.add(4)
+        if name == "着眼当下":
+            self._promotion_costs.update(range(1, 6))
+
+    def _record_purchase(self, board, offer):
+        name = self._card_name(offer.name)
+        self._change_copies(name, 3 ** (offer.stars - 1), board)
+        if offer.cost in self._promotion_costs:
+            self._promotion_costs.remove(offer.cost)
+            if offer.stars == 1:
+                self._promoted_purchases.add(name)
+
+    def _record_copy_halo(self, title, unit):
+        if not title or not unit or not unit.name:
+            return
+        name = self._card_name(unit.name)
+        self._copy_halos[name] = title
+        self._copy_events.add(title)
+
+    def _settle_opening_cards(self, frame):
+        """开局提示结束后，首轮操作前等待初始角色落位。"""
+        if self._opening_checked or frame.stage != "1-1" or frame.page != Page.BOARD or not frame.capacity:
+            return frame
+        self._opening_checked = True
+        if frame.capacity[0] or frame.shop_open:
+            return frame
+
+        def occupied(f):
+            return tuple(s.point for s in f.bench_slots() if s.occupied and not s.blocked)
+
+        prior = occupied(frame)
+
+        def settled(f):
+            nonlocal prior
+            if f.page != Page.BOARD or f.stage != "1-1" or f.capacity != frame.capacity:
+                return True
+            current = occupied(f)
+            ready = current and current == prior
+            prior = current
+            return ready
+
+        fresh = self._wait(settled, 5)
+        if fresh is None:
+            log.warning("1-1 初始备战席尚未稳定，初始持牌量待核实")
+            self._copy_events.add("开局待核")
+            return self.frame or frame
+        return fresh
+
     def _change_copies(self, name, delta, board=None):
         """只在操作有回执时记账。合星可能换格，不能把旧星级补给新卡。"""
         name = self._card_name(name)
         count = self.confirmed_copies.get(name)
-        if count is None and board is not None:
-            count = self._copy_count(tuple(s.unit.stars for s in board.slots if s.unit and not s.blocked
-                                           and self._card_name(s.unit.name) == name))
+        if board is not None:
+            cards = {s.point: s.unit.stars for s in board.slots if s.unit and not s.blocked
+                     and not s.fixed_partner and self._card_name(s.unit.name) == name}
+            if count is None and "开局待核" not in self._copy_events and not any(
+                    s.occupied and not s.blocked and not s.unit for s in board.slots):
+                count = self._copy_count(tuple(cards.values()))
+            if count is not None and self._copy_count(tuple(cards.values())) == count:
+                self._copy_basis[name] = cards
         self._expect_copies(name, count + delta if count is not None and delta is not None else None)
 
     def _expect_copies(self, name, count):
         self._star_history.pop(name, None)
+        self._promoted_purchases.discard(name)
+        if count == 0:
+            self._copy_halos.pop(name, None)
         if count is not None and count >= 0:
             self.confirmed_copies[name] = count
             self._changed_copies.add(name)
         else:
             self.confirmed_copies.pop(name, None)
             self._changed_copies.discard(name)
+            self._copy_basis.pop(name, None)
 
     def _record_landing(self, source, target):
         name = self._card_name(source.unit.name)
@@ -1348,8 +1431,68 @@ class StrategyRunner(io.CurrencyWarsIO):
         if old is not None:
             if source.point in old and old[source.point] == source.unit.stars and target.point not in old:
                 old[target.point] = old.pop(source.point)
+                self._copy_basis[name] = old.copy()
             else:
                 self._star_history.pop(name)
+
+    def _copy_correction(self, board, name, current, occupants):
+        """返回允许核对的变化原因和需要重开详情的卡位。连续读数相同本身不是增减依据。"""
+        prior = self._copy_basis.get(name, {})
+        expected = self.confirmed_copies.get(name)
+        count = self._copy_count(tuple(current.values()))
+        before = self._copy_count(tuple(prior.values()))
+        changed_stage = self._copy_stage is not None and board.stage != self._copy_stage
+        events = self._copy_events
+        effects = self._copy_effects
+        if count is None or expected is None or before is None or count == expected:
+            return None
+        if count < expected:
+            # 不能用旧画面撤销刚刚确认的购买，也不能把漏读、遮挡或移动当成出售。
+            if name in self._changed_copies or not prior:
+                return None
+            missing = prior.keys() - current.keys()
+            if not missing or any(prior.get(p) != n for p, n in current.items()):
+                return None
+            if "大裁员" in events and not current:
+                return "全员出售", ()
+            if (changed_stage and self._copy_halos.get(name) == "替罪羊" and not current
+                    and len(prior) == 1 and not any(p in occupants for p in missing)):
+                return "替罪羊离场", ()
+            replaced = [occupants.get(p) for p in missing]
+            if not all(s and self._card_name(s.unit.name) != name for s in replaced):
+                return None
+
+            def affected(slot):
+                if "意志传承" in events and self._copy_halos.get(name) == "意志传承":
+                    return slot.unit.stars == prior[slot.point]
+                if slot.zone != "bench":
+                    return "全员晋升" in events
+                return changed_stage and (slot.index >= 6 and "公司人才流动" in effects
+                                          or slot.index < 6 and effects & {"乱成一锅粥", "乱成一锅粥+"})
+
+            if all(affected(s) for s in replaced):
+                return "角色替换", (*current, *missing)
+            return None
+
+        if name in self._changed_copies and expected < before:
+            return None
+        if self._pending_recruits[name] and count == expected + self._pending_recruits[name]:
+            return "选人到账", tuple(current)
+        if (len(current) > len(prior) and all(current.get(p) == n for p, n in prior.items())
+                and (len(current) - len(prior) == count - before
+                     or name not in self._changed_copies and (changed_stage or events))):
+            return "新增独立卡位", tuple(current)
+        if (len(current) < len(prior) and count == expected + 1
+                and (changed_stage or events or board.stage == "1-1")
+                and all(list(current.values()).count(n) < 3 for n in (1, 2))):
+            return "额外入手后合星", tuple(current)
+        if name in self._changed_copies and expected == before + 1:
+            if (count == expected + 1 and self._copy_halos.get(name) == "自我拷贝·过载"
+                    or count == expected + 2 and name in self._promoted_purchases):
+                return "购买后额外复制或晋升", tuple(current)
+        if changed_stage and self._copy_halos.get(name) == "闭关" and 3 in current.values():
+            return "闭关结束", tuple(current)
+        return None
 
     def _verify_board_stars(self, frame, board, *, require_pair=None):
         """一次读盘的异常卡共用两帧。只在完整棋盘核对，局部读盘不能推算持牌量。"""
@@ -1367,12 +1510,21 @@ class StrategyRunner(io.CurrencyWarsIO):
             groups.pop(name, None)
         history = self._star_history
         pending, samples, resolved = set(), {}, {}
+        occupants = {s.point: s for cards in groups.values() for s in cards}
+        complete = all(not s.occupied or s.blocked or s.fixed_partner or s.unit and s.unit.name
+                       for s in board.slots)
+        missing = self.confirmed_copies.keys() - groups.keys() - locked
+        # 没有读到的整组也要保留历史，只有明确的清仓或替换才允许销账。
+        if complete:
+            for name in missing:
+                if self.confirmed_copies[name] and self._copy_correction(board, name, {}, occupants):
+                    groups[name] = []
         for name, cards in groups.items():
             stars = tuple(s.unit.stars for s in cards)
             samples[name] = [stars]
             count = self._copy_count(stars)
             prior = history.get(name)
-            if (name == require_pair or None in stars
+            if (name == require_pair or None in stars or name in self._pending_recruits
                     or count is not None and (not self._valid_copy_count(name, count, stars)
                                               or self.confirmed_copies.get(name, count) != count)
                     or prior and prior != dict(zip((s.point for s in cards), stars))):
@@ -1386,13 +1538,19 @@ class StrategyRunner(io.CurrencyWarsIO):
 
             # 详情页可能额外确认锁定或伙伴，连续帧只比较画面能直接观察到的状态。
             initial = layout(frame.slots()) if any(s.blocked for s in board.slots) else layout(board.slots)
-            marks = {s.point: frame.slot_mark(s.point) for name in pending for s in groups[name]}
+            check_points = {s.point for name in pending for s in groups[name]}
+            for name in pending:
+                check_points.update(self._copy_basis.get(name, {}).keys() & occupants.keys())
+            marks = {p: frame.slot_mark(p) for p in check_points}
+
+            def unchanged(f):
+                return (f.page == Page.BOARD and f.stage == board.stage
+                        and f.capacity == (board.used, board.capacity) and layout(f.slots()) == initial
+                        and all(f.slot_portrait_matches(p, mark) for p, mark in marks.items()))
+
             for _ in range(2):
                 fresh = self._observe()
-                if (fresh.page != Page.BOARD or fresh.stage != board.stage
-                        or fresh.capacity != (board.used, board.capacity)
-                        or layout(fresh.slots()) != initial
-                        or not all(fresh.slot_portrait_matches(p, mark) for p, mark in marks.items())):
+                if not unchanged(fresh):
                     log.info(f"{board.stage} 星级复核期间页面、棋盘或肖像变化，作废原读盘")
                     return fresh, None
                 frame = fresh
@@ -1407,8 +1565,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                         continue
                     expected = self.confirmed_copies.get(name)
                     if count is not None and expected not in (None, count):
-                        if name in self._changed_copies or stars != previous:
-                            continue
+                        continue
+                    if name in self._pending_recruits and (len(samples[name]) < 3 or len(set(samples[name])) != 1):
+                        continue
                     prior = history.get(name, {})
                     if stars != previous and any(prior.get(s.point, n) != n for s, n in zip(groups[name], stars)):
                         continue
@@ -1417,6 +1576,49 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if not pending:
                     break
 
+            # 额外取帧到此为止。仅当三帧一致且有增减依据时，重新点开详情核对身份。
+            verified = set()
+            for name in sorted(pending):
+                reads = samples[name]
+                if not complete or len(reads) != 3 or len(set(reads)) != 1:
+                    continue
+                stars = reads[0]
+                count = self._copy_count(stars)
+                if count is None or not self._valid_copy_count(name, count, stars):
+                    continue
+                current = dict(zip((s.point for s in groups[name]), stars))
+                correction = self._copy_correction(board, name, current, occupants)
+                if not correction:
+                    continue
+                reason, points = correction
+                for point in points:
+                    if point in verified:
+                        continue
+                    slot = occupants[point]
+                    detail = self._open_detail(frame, slot, check_portrait=True)
+                    if detail.page != Page.DETAIL:
+                        if detail.page == Page.PARTNER_DETAIL:
+                            detail = self._close_detail(detail)
+                        return detail, None
+                    actual = detail.employee_name(local=True)
+                    locked_now = slot.zone == "bench" and detail.employee_deployment_locked()
+                    frame = self._close_detail(detail)
+                    if not unchanged(frame):
+                        return frame, None
+                    if locked_now or not actual or self._card_name(actual) != self._card_name(slot.unit.name):
+                        key = slot.zone, slot.index
+                        self.slot_cache.pop(key, None)
+                        self.moved_identities.pop(key, None)
+                        log.warning(f"{board.stage} {name}纠正持牌前详情不符，{slot.zone}{slot.index+1}读到{actual}")
+                        if locked_now or actual:
+                            return frame, None
+                        break
+                    verified.add(point)
+                else:
+                    resolved[name] = stars
+                    log.info(f"{board.stage} {name}持牌纠正 {self.confirmed_copies[name]} → {count} 张，"
+                             f"原因：{reason}，来源：{sorted(self._copy_events)}，星级{stars}")
+
         updates = {}
         for name, cards in groups.items():
             points = [s.point for s in cards]
@@ -1424,7 +1626,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             stars = resolved.get(name)
             if stars is None:
                 prior = history.get(name, {})
-                if (name != require_pair and set(points) == prior.keys()
+                if (name != require_pair and name not in self._pending_recruits and set(points) == prior.keys()
                         and self.confirmed_copies.get(name) is not None
                         and self._copy_count(tuple(prior.values())) == self.confirmed_copies[name]
                         and all(n in (None, prior[p]) for row in reads for p, n in zip(points, row))):
@@ -1433,25 +1635,45 @@ class StrategyRunner(io.CurrencyWarsIO):
                 else:
                     # 单卡缺失不抹去同名的其他已核实副本。总数冲突时整组待核实。
                     stable = tuple(col[0] if len(set(col)) == 1 else None for col in zip(*reads))
-                    stars = stable if None in stable and name not in self._changed_copies else (None,) * len(cards)
+                    stars = (stable if None in stable and name not in self._changed_copies
+                             and name not in self._pending_recruits else (None,) * len(cards))
                     log.warning(f"{board.stage} {name}星级复核未确认，读数{reads}，预期{self.confirmed_copies.get(name)}张")
             elif len(reads) > 1:
                 log.info(f"{board.stage} {name}星级复核 {reads[0]} → {stars}")
+            if not cards:
+                if name in resolved:
+                    self._expect_copies(name, None)
+                    self._copy_halos.pop(name, None)
+                continue
             if None not in stars:
                 history[name] = dict(zip(points, stars))
+                self._copy_basis[name] = history[name].copy()
                 count = self._copy_count(stars)
                 if count is None:
                     self.confirmed_copies.pop(name, None)
                 else:
                     self.confirmed_copies[name] = count
                 self._changed_copies.discard(name)
+                self._promoted_purchases.discard(name)
             else:
                 history.pop(name, None)
             for slot, star in zip(cards, stars):
                 if star != slot.unit.stars:
                     updates[slot.point] = self._set_slot_stars(slot, star)
-        for name in (history.keys() | self.confirmed_copies.keys()) - groups.keys():
-            self._expect_copies(name, None)
+        for name in missing:
+            history.pop(name, None)
+            if self.confirmed_copies.get(name) == 0:
+                self._expect_copies(name, None)
+        self._copy_stage = board.stage
+        if complete:
+            for name, amount in self._pending_recruits.items():
+                if not resolved.get(name):
+                    log.warning(f"{board.stage} {name}选取{amount}次，未核实到账，不计入持牌")
+            self._pending_recruits.clear()
+            opening_pending = "开局待核" in self._copy_events and board.stage == "1-1" and not occupants
+            self._copy_events.clear()
+            if opening_pending:
+                self._copy_events.add("开局待核")
         if updates:
             board = replace(board, slots=tuple(updates.get(s.point, s) for s in board.slots))
         return frame, board
@@ -2307,6 +2529,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if finished:
                     return frame
             elif swept is not None:
+                if self.autonomous_strategy is not None:
+                    self._copy_events.add("晶矿")
                 blocked_orbs[:] = [(x, y) for x, y in blocked_orbs if abs(swept[0] - x) > 40 or abs(swept[1] - y) > 40]
             if frame.page != Page.BOARD:
                 return frame
@@ -3933,6 +4157,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         # 等待等级、金币和中央入场提示稳定，再操作棋盘。
         stable = self._wait(ready, 16)
         if stable is not None:
+            if (self.autonomous_strategy is not None or self.lineup and self.lineup.core == "流萤"):
+                return self._settle_opening_cards(stable)
             return stable
         if page != Page.BOARD:
             raise CurrencyWarsReadTimeout("备战阶段入场或等级动画未结束")
@@ -8202,6 +8428,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return self._cancel_halo_replacement(updated)
             if confirm_sent and advanced(updated):
                 self.autonomous_strategy.record_halo_selection(stage, target)
+                self._record_copy_halo(title, target.unit)
         else:
             raise TypeError(f"未知自主光环动作 {action!r}")
         if advanced(updated):
@@ -8533,6 +8760,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             consumable_item=source.item if source else None, consumable_target=source.target if source else None,
             refreshable_groups=refreshable_groups, supply_refresh_free=supply_refresh_free,
             acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),
+            pending_recruits=tuple(self._pending_recruits.elements()),
         )
 
     def _finish_autonomous_consumable_reward(self, frame, item):
@@ -8712,9 +8940,18 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.supply_required = count[1]
 
             remember = getattr(policy, "remember_supply_items", None)
+            recruits = {c.index: c.title for c in state.cards}
+            selected = {c.index for c in state.cards if c.selected}
+
+            def record_selection(indices):
+                indices = tuple(indices)
+                selected.update(indices)
+                if record := getattr(policy, "record_supply_selection", None):
+                    record(indices)
 
             def choose_centers(f, attempted):
                 current = self._autonomous_dialog_snapshot(f, attempted=frozenset(attempted))
+                recruits.update((c.index, c.title) for c in current.cards if c.title)
                 if remember:
                     remember(current.cards)
                 result = decide(replace(current, refresh_available=False))
@@ -8723,8 +8960,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             if remember:
                 remember(state.cards)
             updated = self._choose_supply(frame, count, layout, select_centers=choose_centers,
-                                          on_selected=getattr(policy, "record_supply_selection", None))
+                                          on_selected=record_selection)
             if updated.page in ACTIVE_PAGES and updated.choice != title:
+                self._record_recruits(title, (recruits.get(i) for i in sorted(selected)))
                 if finish := getattr(policy, "finish_supply", None):
                     finish()
                 self._reset_supply()
@@ -8860,6 +9098,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             if preferred is not None and (point == preferred.point or consumable_reward):
                 selected_item = preferred.title
 
+        if title in ui.RECRUIT_CHOICES or re.fullmatch(r"[1-5]费聘用书", title):
+            return self._choose_recruit(frame, option, confirm, advanced)
         updated = self._choose_single(
             frame, option, confirm, advanced, f"「{title}」点选并确认后未转场",
             can_confirm=can_confirm, ready_confirm=confirm if page == Page.DRAGON_CLEANSE else None,
@@ -8870,6 +9110,39 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return self._finish_autonomous_consumable_reward(updated, selected_item)
             if record := getattr(self.autonomous_strategy, "record_equipment_reward", None):
                 record((selected_item,))
+        return updated
+
+    def _choose_recruit(self, frame, option, confirm, advanced):
+        """同类聘用书可以连续弹出。候选变动后不再向上一张发出确认或重复点选。"""
+        title = frame.choice
+        original = tuple(c.text for c in frame.recruitment_cards)
+        chosen = previous = None
+
+        def same_cards(f):
+            return tuple(c.text for c in f.recruitment_cards) == original
+
+        def remember(f, point):
+            nonlocal chosen
+            chosen = next((c.text for c in f.recruitment_cards if c.point == point), None)
+
+        def received(f):
+            nonlocal previous
+            if advanced(f):
+                return True
+            if not chosen or f.page != Page.CHOICE or f.choice != title:
+                previous = None
+                return False
+            names = tuple(c.text for c in f.recruitment_cards)
+            settled = len(names) == len(original) and names != original and names == previous
+            previous = names
+            return settled
+
+        updated = self._choose_single(
+            frame, lambda f, attempt: option(f, attempt) if same_cards(f) else None, confirm, received,
+            f"「{title}」选人后未确认转场", can_confirm=lambda f, _: same_cards(f), on_select=remember,
+        )
+        if chosen:
+            self._record_recruits(title, (chosen,))
         return updated
 
     def _refresh_autonomous_investment(self, frame, state, action, *, review=None):
@@ -9020,11 +9293,15 @@ class StrategyRunner(io.CurrencyWarsIO):
             previous_titles = None
             return False
 
-        return self._choose_single(
+        updated = self._choose_single(
             frame, option, lambda f: ui.point(enabled(f)), advanced, f"「{state.title}」确认后未转场",
             seconds=10, retry_after=4, ready_confirm=enabled, on_confirm=remember_confirmation,
             on_select=remember_selection,
         )
+        if submitted is not None:
+            for i in group:
+                self._record_copy_effect(original[i])
+        return updated
 
     def _play_step(self, frame):
         page = frame.page

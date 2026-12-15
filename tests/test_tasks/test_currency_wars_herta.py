@@ -5372,6 +5372,246 @@ def test_herta_confirmed_shop_overrides_false_three_star_history(monkeypatch):
     assert not task.autonomous_strategy.core_star_conflict
 
 
+@pytest.fixture
+def copy_board(monkeypatch):
+    task = SimCurrencyWars("normal")
+    monkeypatch.setattr(task, "_observe", lambda: task.screen(cw.Page.BOARD))
+
+    def read(*stars, stage="1-1", name="刻律德菈"):
+        task.board = board(*(slot("bench", i, name, front=False, back=True, stars=n)
+                             for i, n in enumerate(stars)), stage=stage)
+        frame = task.screen(cw.Page.BOARD)
+        _, result = task._verify_board_stars(frame, task.board)
+        if result is None:
+            return None
+        return tuple(s.unit.stars for s in result.slots)
+
+    return task, read
+
+
+def test_opening_shop_recovers_unseen_starter_and_keeps_both_copies(copy_board, decision_logs):
+    task, read = copy_board
+    task._change_copies("刻律德菈", 1, board(stage="1-1"))
+    assert read(1, 1) == (1, 1)
+    assert task.confirmed_copies == {"刻律德菈": 2}
+    assert not task._changed_copies
+    assert read(1, 1, stage="1-8") == (1, 1)
+    assert any("刻律德菈" in line and "纠正" in line for line in decision_logs.info)
+
+
+def test_extra_copy_requires_stable_identity_and_cannot_undo_a_sale(copy_board, monkeypatch):
+    task, read = copy_board
+    assert read(1) == (1,)
+    task._change_copies("刻律德菈", 1, task.board)
+    actual = task._open_detail
+
+    def wrong(*args, **kwargs):
+        detail = actual(*args, **kwargs)
+        detail.employee_name = lambda **_: "桂乃芬"
+        return detail
+
+    monkeypatch.setattr(task, "_open_detail", wrong)
+    assert read(1, 1, 1) is None
+    assert ("sale-detail", "刻律德菈") in task.events
+    assert task.confirmed_copies["刻律德菈"] == 2
+    monkeypatch.setattr(task, "_open_detail", actual)
+    assert read(1, 1) == (1, 1)
+    task._change_copies("刻律德菈", -1)
+    assert read(1, 1) == (None, None)
+    assert task.confirmed_copies["刻律德菈"] == 1
+    assert read(1) == (1,)
+
+
+def test_stable_missing_or_wrong_stars_cannot_lower_or_inflate_confirmed_total(copy_board):
+    task, read = copy_board
+    assert read(1, 1) == (1, 1)
+    assert read(1) == (None,)
+    assert read() == ()
+    assert task.confirmed_copies["刻律德菈"] == 2
+    assert read(1, 1) == (1, 1)
+    assert read(2, 1) == (None, None)
+    assert task.confirmed_copies["刻律德菈"] == 2
+
+
+def test_reward_merge_and_named_recruits_reconcile_once(copy_board):
+    task, read = copy_board
+    assert read(1, 1) == (1, 1)
+    task._copy_events.add("晶矿")
+    assert read(2) == (2,)
+    assert task.confirmed_copies == {"刻律德菈": 3}
+    task._record_recruits("补给阶段", ("刻律德菈",))
+    task._record_recruits("1费聘用书", ("刻律德菈",))
+    assert task.confirmed_copies == {"刻律德菈": 3}
+    assert read(2, 1, 1) == (2, 1, 1)
+    assert task.confirmed_copies == {"刻律德菈": 5}
+    assert not task._pending_recruits and not task._copy_events
+    task._record_recruits("员工聘用书", ("白露",))
+    task._reset_match_state()
+    assert not task._pending_recruits and not task._copy_events
+
+
+def test_four_cost_books_account_for_prior_selections_without_faking_board():
+    task = CurrencyWars()
+    task.autonomous_strategy = herta.HertaAutonomousStrategy()
+    task.last_board = board(slot("bench", 0))
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), (
+        ui.Label("4费聘用书", (1024, 61)), ui.Label("请选择1个", (1024, 99)),
+        ui.Label("千冶·刃", (530, 382)), ui.Label("寒鸦", (840, 382))))
+    task._record_recruits("4费聘用书", ("千冶·刃",))
+    state = task._autonomous_dialog_snapshot(frame)
+    assert task.autonomous_strategy.decide_dialog(state) == cw.SelectDialogIndicesAction((1,))
+    assert not task.confirmed_copies and not task.last_board.slots[0].occupied
+
+
+def test_reconciled_starter_completes_both_moves_at_1_8(copy_board):
+    task, read = copy_board
+    task._record_purchase(board(stage="1-1"), offer("刻律德菈", 1, front=False, back=True))
+    assert read(1, 1) == (1, 1)
+    task.board = board(*(slot("front", i, n, front=True, back=False)
+                         for i, n in enumerate(("大黑塔", "瓦尔特", "星期日", "桂乃芬"))),
+                       slot("back", 1, "白露", front=False, back=True),
+                       slot("bench", 0, "刻律德菈", front=False, back=True),
+                       slot("bench", 1, "刻律德菈", front=False, back=True, equipment=1),
+                       slot("bench", 2), stage="1-8", capacity=5, level=5)
+    for name in ("桂乃芬", "刻律德菈"):
+        frame, current = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+        action = task.autonomous_strategy.decide_prep(prep(current, pending_moves=task.deployment_moves))
+        assert isinstance(action, cw.MoveUnitAction)
+        assert action.source.unit.name == name and action.source.unit.stars == 1
+        task._execute_autonomous_prep(frame, current, action)
+    assert task.board.slots[3].unit.name == "刻律德菈"
+    assert task.board.used == 5 and task.confirmed_copies["刻律德菈"] == 2
+    assert not task.held_deployment and not task.deployment_moves
+
+
+def test_no_parking_when_followup_stars_are_unknown():
+    team = board(*(slot("front", i, n, front=True, back=False)
+                   for i, n in enumerate(("大黑塔", "瓦尔特", "星期日", "桂乃芬"))),
+                 slot("back", 1, "白露", front=False, back=True),
+                 slot("bench", 0, "刻律德菈", front=False, back=True, stars=None),
+                 slot("bench", 1), stage="1-8", capacity=5, level=5)
+    assert not herta.deployment(team, formed=False)
+    known = replace(team.slots[-2], unit=replace(team.slots[-2].unit, stars=1))
+    assert len(herta.deployment(replace(team, slots=(*team.slots[:-2], known, team.slots[-1])), formed=False)) == 2
+
+
+def test_opening_waits_for_two_stable_bench_layouts_and_only_once(monkeypatch):
+    task = SimCurrencyWars("normal")
+    task.board = board(stage="1-1")
+    initial = task.screen(cw.Page.BOARD)
+    observed = []
+
+    def observe():
+        size = min(len(observed), 2)
+        observed.append(size)
+        task.board = board(*(slot("bench", i, name, front=False, back=True)
+                             for i, name in enumerate(("白露", "刻律德菈")[:size])), stage="1-1")
+        return task.screen(cw.Page.BOARD)
+
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(runtime.time, "sleep", lambda _: None)
+    settled = runtime.StrategyRunner._settle_board(task, initial)
+    assert len(settled.bench_slots()) == 2
+    assert task._settle_opening_cards(settled) is settled
+    assert observed == [0, 1, 2, 2]
+
+
+def test_copy_correction_requires_three_identical_reads(copy_board, monkeypatch):
+    task, read = copy_board
+    assert read(1) == (1,)
+    samples = iter((1, None, 1, 1))
+    monkeypatch.setattr(task, "_card_stars", lambda *_: next(samples))
+    # 原卡始终清晰，只有新出现的副本不能确认。
+    assert read(1, 1) == (1, None)
+    assert task.confirmed_copies == {"刻律德菈": 1} and not task.events
+
+
+def test_confirmed_replacement_forgets_previous_owner_of_the_position(copy_board):
+    task, read = copy_board
+    assert read(1) == (1,)
+    task._record_copy_effect("乱成一锅粥")
+    assert read(1, stage="1-2", name="瓦尔特") == (1,)
+    assert task.confirmed_copies == {"瓦尔特": 1}
+    assert task.events == [("sale-detail", "瓦尔特")]
+
+
+def test_promotion_and_copy_halo_correct_shop_estimate_only_with_evidence(copy_board):
+    task, read = copy_board
+    assert read(1, name="大黑塔") == (1,)
+    task._change_copies("大黑塔", 1, task.board)
+    assert read(2, name="大黑塔") == (None,)
+    task._record_copy_halo("自我拷贝·过载", task.board.slots[0].unit)
+    assert read(2, name="大黑塔") == (2,)
+    assert task.confirmed_copies == {"大黑塔": 3}
+    assert not task.autonomous_strategy.core_three_confirmed
+
+
+@pytest.mark.parametrize("sold", (True, False))
+def test_new_copy_cannot_inherit_halo_after_holder_leaves(copy_board, sold):
+    task, read = copy_board
+    assert read(1) == (1,)
+    task._record_copy_halo("替罪羊", task.board.slots[0].unit)
+    if sold:
+        task._change_copies("刻律德菈", -1)
+    assert read(stage="1-2") == ()
+    assert not task.confirmed_copies and not task._copy_halos
+    assert read(1, stage="1-2") == (1,)
+    assert read(stage="1-3") == ()
+    assert task.confirmed_copies == {"刻律德菈": 1}
+
+
+def test_four_cost_promotion_only_affects_next_matching_purchase(copy_board):
+    task, read = copy_board
+    task._record_copy_effect("四费晋升")
+    for name, price, expected in (("白露", 1, None), ("寒鸦", 4, 2), ("缇宝", 4, None)):
+        task._record_purchase(board(), offer(name, price, front=False, back=True))
+        assert read(2, name=name, stage="3-2") == (expected,)
+
+
+def test_unconfirmed_herta_cannot_start_front_one_handoff():
+    team = board(slot("front", 0, "花火", front=True, back=False),
+                 slot("front", 1, "大黑塔", front=True, back=False, stars=None),
+                 slot("bench", 0), stage="3-2", capacity=2)
+    assert not herta.deployment(team, formed=True)
+
+
+def test_unreadable_or_incomplete_bench_does_not_authorize_copy_correction(copy_board):
+    task, read = copy_board
+    assert read(1) == (1,)
+    task.board = board(*task.board.slots, slot("bench", 1, "刻律德菈", front=False, back=True),
+                       replace(slot("bench", 2), occupied=True), stage="1-1")
+    _, current = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+    assert task.confirmed_copies["刻律德菈"] == 1
+    assert not task.events and current.slots[1].unit.stars is None
+
+
+def test_same_title_recruitment_waits_for_changed_cards_and_counts_one_choice(monkeypatch):
+    task = SimCurrencyWars("normal")
+    task.last_board = task.board
+
+    def book(names):
+        f = task.screen(cw.Page.CHOICE, choice="4费聘用书")
+        f.choice_confirm = lambda: None
+        f.priced_recruitment = f.choice
+        f.recruitment_cards = tuple(ui.Label(n, (500 + i * 250, 382)) for i, n in enumerate(names))
+        return f
+
+    first = book(("千冶·刃", "寒鸦", "缇宝"))
+    clicks = []
+
+    def pick(f, point, *, before_click, **_):
+        before_click()
+        clicks.append(point)
+        book(("千冶·刃", "寒鸦", "瓦尔特"))
+        return True
+
+    monkeypatch.setattr(task, "_tap", pick)
+    monkeypatch.setattr(task, "_observe", lambda: task.frame)
+    second = task._run_autonomous_dialog(first)
+    assert clicks == [(500, 382)] and task._pending_recruits == {"千冶·刃": 1}
+    assert task.autonomous_strategy.decide_dialog(task._autonomous_dialog_snapshot(second)).indices == (1,)
+
+
 def test_herta_star_recheck_batches_all_rows_and_carries_only_verified_moves(monkeypatch):
     task = SimCurrencyWars("normal")
     cards = tuple(slot(zone, index, name, front=True, back=True, stars=None) for zone, index, name in (

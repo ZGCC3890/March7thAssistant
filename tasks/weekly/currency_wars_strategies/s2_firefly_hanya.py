@@ -3599,6 +3599,7 @@ class FireflyExecutor(SharedExecutor):
 
     def _reset_supply(self):
         self.supply_required = None
+        self._supply_picks = set()
         self.supply_attempted.clear()
         self.supply_stage = None
         self.supply_layout = None
@@ -4449,6 +4450,8 @@ class FireflyExecutor(SharedExecutor):
                 if finished:
                     return frame
             elif swept is not None:
+                if self.lineup and self.lineup.core == "流萤":
+                    self._copy_events.add("晶矿")
                 from_upper = any(abs(x - swept[0]) < 40 and abs(y - swept[1]) < 40 for x, y in upper_orbs)
                 if from_upper and frame.page == Page.BOARD and not any(
                         abs(x - swept[0]) < 40 and abs(y - swept[1]) < 40 for x, y in frame.top_gold_orbs()):
@@ -4652,7 +4655,7 @@ class FireflyExecutor(SharedExecutor):
                 if confirmed:
                     stars = f"{offer.stars} 星" if offer.stars > 1 else ""
                     log.info(f"已购买{stars}{offer.name}，金币 {before.gold} → {balance}")
-                    self._change_copies(offer.name, 3 ** (offer.stars - 1), shop_board)
+                    self._record_purchase(shop_board, offer)
                     # 买走的一栏变空，其余商品不变。下次是否还要打开商店由剩余商品复算。
                     if arrival is None:
                         self._remember_catalog(before, board.stage, offers, refreshes, sold=offer)
@@ -5002,7 +5005,10 @@ class FireflyExecutor(SharedExecutor):
         if fresh.page == Page.BOARD and fresh.stage == board.stage:
             fresh = self._settle_board(fresh)
             if fresh.page == Page.BOARD and fresh.stage == board.stage:
-                self._star_history.pop(self._card_name(unit.name), None)
+                # 道具变化只能说明可能复制了一张。限定到目标角色，合星后仍须核实等价总数。
+                name = self._card_name(unit.name)
+                self._star_history.pop(name, None)
+                self._pending_recruits[name] += 1
                 fresh, updated = self._read_board(fresh)
                 after = firefly_copy_count(updated, unit.name) if updated and updated.stage == board.stage else None
                 if before is not None and after == before + 1:
@@ -6516,6 +6522,9 @@ class FireflyExecutor(SharedExecutor):
             return None
         moves = deployment(board)
         failed = self._failed_moves(board)
+        if board.core == "流萤" and any(s.unit.stars is None for s, _ in moves[1:]):
+            log.info(f"{board.stage} 后续调位角色星级未确认，暂缓本次换阵")
+            return None
         if any((source.point, target.point) in failed for source, target in moves):
             return None
         self.deployment_moves = moves
@@ -7546,7 +7555,7 @@ class FireflyExecutor(SharedExecutor):
         return frame
 
     def _choose_single(self, frame, option, confirm, advanced, message, *, seconds=8, retry_after=2.2,
-                       can_confirm=None, ready_confirm=None, on_confirm=None):
+                       can_confirm=None, ready_confirm=None, on_confirm=None, on_select=None):
         """点选并尝试确认，已有可提交的选项时直接确认，以游戏转场为准。"""
         page, stage, dialog = frame.action_context
         attempts = 3
@@ -7572,6 +7581,8 @@ class FireflyExecutor(SharedExecutor):
             if candidate is not None and dialog == "补给阶段":
                 self.supply_attempted[candidate.point[0]] = f.supply_selection()
                 self._remember_supply_sale(f, candidate.point[0])
+            if candidate is not None and on_select is not None:
+                on_select(f, candidate.point)
 
         def send_confirmation(f, point, mark_sent, *, count_attempt=False):
             def before_click():
@@ -7713,6 +7724,7 @@ class FireflyExecutor(SharedExecutor):
                     name = submitted_titles[index]
                     if name:
                         self.firefly_investments.add(name)
+                        self._record_copy_effect(name)
                         log.info(f"{title}已确认第 {index+1} 栏「{name}」，选择页面已推进")
             return result
 
@@ -7824,6 +7836,7 @@ class FireflyExecutor(SharedExecutor):
             if frame.page != Page.CHOICE or frame.choice != title:
                 return frame
         supply_preferred = None
+        offers = {}
         supply_centers = ()
         supply_layout = ()
         if title == "补给阶段":
@@ -7849,7 +7862,10 @@ class FireflyExecutor(SharedExecutor):
                 self.supply_required = count[1]
             if (self.supply_required is not None or self._supply_confirm(frame) is not None
                     or all(x in self.supply_attempted or frame.supply_card_selected(x) for x in supply_layout)):
-                return self._choose_supply(frame, count, supply_layout)
+                updated = self._choose_supply(frame, count, supply_layout)
+                if offers and updated.page in ACTIVE_PAGES and updated.choice != title:
+                    self._record_recruits(title, (offers[x][0] for x in self._supply_picks if x in offers))
+                return updated
             supply_preferred = self._choice_option(frame)
             preferred_x = supply_preferred.point[0] if supply_preferred else 960
             supply_centers = tuple(sorted(supply_layout, key=lambda x: abs(x - preferred_x)))
@@ -7922,10 +7938,24 @@ class FireflyExecutor(SharedExecutor):
             )
 
         auto_claim = not equipment_reward and (title in ITEM_CHOICES or frame.priced_recruitment is not None)
-        return self._choose_single(
+        if (self.lineup and self.lineup.core == "流萤"
+                and (title in ui.RECRUIT_CHOICES or frame.priced_recruitment is not None)):
+            return self._choose_recruit(frame, option, None if auto_claim else confirm, advanced)
+
+        selected_x = None
+
+        def remember_supply(f, point):
+            nonlocal selected_x
+            selected_x = point[0]
+
+        updated = self._choose_single(
             frame, option, None if auto_claim else confirm, advanced, f"「{title}」选择后未转场",
             ready_confirm=Frame.choice_confirm if equipment_reward else None,
+            on_select=remember_supply if offers else None,
         )
+        if offers and updated.page in ACTIVE_PAGES and updated.choice != title:
+            self._record_recruits(title, (offers[selected_x][0],) if selected_x in offers else ())
+        return updated
 
     def _choose_supply(self, frame, count, layout):
         required, stage = self.supply_required, self.supply_stage
@@ -8028,8 +8058,12 @@ class FireflyExecutor(SharedExecutor):
                                  seconds=5, attempts=1 if selection is not None else 2,
                                  retry_after=4, same_view=same_popup)
             if not same_popup(frame):
+                if sent and advanced(frame):
+                    self._supply_picks.add(x)
                 return frame
             current = frame.supply_selection()
+            if frame.supply_card_selected(x) or (sent and current and sent_count and current[0] > sent_count[0]):
+                self._supply_picks.add(x)
             if current is not None and current[1] != required:
                 return frame
             if sent and count is not None and current is not None and current[0] < count[0]:
@@ -8043,6 +8077,7 @@ class FireflyExecutor(SharedExecutor):
                     return frame
             count = frame.supply_selection()
 
+        self._supply_picks.update(x for x in layout if frame.supply_card_selected(x))
         return self._action(
             frame, confirm, self._tap, advanced, "补给选足后确认未转场", seconds=6, attempts=2, retry_after=4,
             same_view=same_popup,
@@ -8305,6 +8340,8 @@ class FireflyExecutor(SharedExecutor):
             frame, option, confirm, advanced, "主角光环点选并确认后未转场",
             can_confirm=correct_card, on_confirm=remember_choice,
         )
+        if firefly_team and target.unit and updated.page != Page.HALO_REPLACE and advanced(updated):
+            self._record_copy_halo(title.text, target.unit)
         return self._settle_halo_confirmation(updated)
 
     def _settle_halo_confirmation(self, frame):

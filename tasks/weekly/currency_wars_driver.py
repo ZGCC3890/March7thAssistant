@@ -523,6 +523,7 @@ class DialogSnapshot:
     refreshable_groups: tuple[tuple[int, ...], ...] = ()
     supply_refresh_free: bool = False
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
+    pending_recruits: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

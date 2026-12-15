@@ -1283,11 +1283,20 @@ def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
     state = drive(monkeypatch, world, before, on_click=lambda state, _: setattr(state, "frame", after))
     world.auto.drag_mouse.side_effect = lambda *_a, **_k: setattr(state, "frame", choose if token else after)
     monkeypatch.setattr(war, "_settle_board", lambda f: f)
-    monkeypatch.setattr(war, "_read_board", lambda f: (f, merged if receipt == "merge" else b))
+    if not token:
+        war._verify_board_stars(before, b)
+        actual = merged if receipt == "merge" else b
+        monkeypatch.setattr(after, "slots", lambda: actual.slots)
+        detail = page(Page.DETAIL, employee_name=lambda **_: "流萤")
+        monkeypatch.setattr(war, "_open_detail", lambda *args, **kwargs: detail)
+        monkeypatch.setattr(war, "_close_detail", lambda _: after)
+        monkeypatch.setattr(war, "_read_board", lambda f: war._verify_board_stars(f, actual))
     assert war._use_firefly_consumable(before, b) is after
     assert ((b.stage, kind) in war.consumable_attempted) == (receipt == "ambiguous")
     if token:
         assert (Page.CHOICE, (1464, 325)) in state.clicks
+    else:
+        assert war.confirmed_copies == {"流萤": 3 if receipt == "merge" else 2}
     if receipt == "ambiguous":
         assert war._use_firefly_consumable(before, b) is None
     world.auto.drag_mouse.assert_called_once()
@@ -1863,6 +1872,58 @@ def test_reward_1_8_rechecks_firefly_before_skipping_fifth_copy(world, monkeypat
     assert 1 <= observe.call_count <= 2
     war._reset_match_state()
     assert not war.confirmed_copies and war.last_board is None
+
+
+def test_firefly_single_supply_tracks_only_the_successful_pick(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    layout = ui.SUPPLY_FOUR_CENTERS
+    names = ("白露", "流萤", "寒鸦", "风堇")
+    supply = page(Page.CHOICE, *((n, x, 566) for x, n in zip(layout, names)),
+                  stage="1-5", choice="补给阶段", supply_layout=layout)
+    monkeypatch.setattr(war, "_run_supply_refresh", lambda f, *args, **kwargs: f)
+    war.supply_attempted[layout[0]] = None
+    receipt = page(Page.BOARD, stage="1-5")
+    clicks = drive(monkeypatch, world, supply, lambda state, _: setattr(state, "frame", receipt))
+    assert war._choose(supply) is receipt
+    chosen = clicks.clicks[0][1][0]
+    assert chosen != layout[0]
+    assert war._pending_recruits == {names[layout.index(chosen)]: 1}
+    assert not war.confirmed_copies
+
+
+def test_firefly_tracks_book_selection_only_after_receipt(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    book = page(Page.CHOICE, choice="员工招募书", stage="1-3",
+                recruitment_cards=(Label("白露", (600, 385)), Label("流萤", (960, 385))))
+    receipt = page(Page.BOARD, stage="1-3")
+    clicks = drive(monkeypatch, world, book, lambda state, _: setattr(state, "frame", receipt))
+    assert war._choose(book) is receipt
+    assert len(clicks.clicks) == 1 and sum(war._pending_recruits.values()) == 1
+    assert not war.confirmed_copies
+    war._reset_match_state()
+    assert not war._pending_recruits
+
+
+def test_firefly_extra_copy_after_purchase_needs_identity_check(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    before = board(slot("bench", 0), lineup=policy.LINEUP)
+    war._change_copies("白露", 1, before)
+    after = board(slot("bench", 0, BAILU), slot("bench", 1, BAILU), lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=after.stage, capacity=(2, 3), slots=lambda: after.slots,
+                 slot_portrait_matches=lambda *_: True)
+    observe = Mock(return_value=frame)
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_card_stars", lambda *_: 1)
+    detail = page(Page.DETAIL, employee_name=lambda **_: "白露", employee_deployment_locked=lambda: False)
+    opened = Mock(return_value=detail)
+    monkeypatch.setattr(war, "_open_detail", opened)
+    monkeypatch.setattr(war, "_close_detail", lambda *_: frame)
+    assert war._verify_board_stars(frame, after) == (frame, after)
+    assert opened.call_count == observe.call_count == 2
+    assert war.confirmed_copies == {"白露": 2}
 
 
 def test_firefly_supports_recheck_copies_without_guessing_after_merge(world, monkeypatch):

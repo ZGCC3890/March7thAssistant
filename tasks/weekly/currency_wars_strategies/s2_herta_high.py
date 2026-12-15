@@ -456,7 +456,7 @@ def _population_plan(board: Board, failed_moves: frozenset[tuple[Point, Point]],
                 continue
             current = _after_move(board, shifted, target)
             for source in reserves:
-                if legal(current, source, _empty(shifted)):
+                if source.unit.stars is not None and legal(current, source, _empty(shifted)):
                     return (shifted, target), (source, _empty(shifted))
     return ()
 
@@ -672,6 +672,8 @@ def _transition_neighbors(board: Board, failed_moves: frozenset[tuple[Point, Poi
             else:
                 # 唯一前台离场时，必须有可立即补前台的第二步，交给驱动成组确认及回退。
                 for incoming in _identified(result.slots):
+                    if incoming.unit.stars is None:
+                        continue
                     for seat in result.slots:
                         if seat.zone == "front" and not seat.occupied and legal(incoming, seat, result):
                             yield _after_move(result, incoming, seat), (*plan, (incoming, seat))
@@ -722,6 +724,9 @@ def _transition_plan(board: Board, failed_moves: frozenset[tuple[Point, Point]] 
                 continue
             for result, moves in _transition_neighbors(current, failed_moves, failure_points=failure_points,
                                                        overflow=overflow):
+                if (len(first) == 1 and first[0][1].zone == "bench" and len(moves) == 1
+                        and moves[0][0].unit.stars is None):
+                    continue
                 key = layout(result)
                 # 临时空前台只在已有同组补位时合法，优先走全程前台有人的路线。
                 next_cost = (cost[0] + int(current.front_count > 0 and len(moves) == 2), cost[1] + len(moves))
@@ -788,7 +793,8 @@ def _front_one_swap(board: Board, first: Slot, cores: tuple[Slot, ...], vacancie
             continue
         parked = _after_move(board, first, temporary)
         for core in cores:
-            if (core.point, first.point) in failed_moves or not _can_move(parked, core, destination):
+            if (core.unit.stars is None or (core.point, first.point) in failed_moves
+                    or not _can_move(parked, core, destination)):
                 continue
             result = _after_move(parked, core, destination)
             if _preserves_field(board, result, formed):
@@ -845,6 +851,8 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
     def consider(result: Board, plan: tuple[Move, ...], followup: tuple[Move, ...] = (), *, upgrade=False) -> None:
         nonlocal best, best_value
         evaluated = (*plan, *followup)
+        if any(s.unit.stars is None for s, _ in evaluated[1:]):
+            return
         if any((a.point, b.point) in failed_moves for a, b in evaluated):
             if debug is not None:
                 debug.append(f"部署 {_plan_text(evaluated)}，被 failed_moves 排除")
@@ -3591,6 +3599,7 @@ class HertaAutonomousStrategy:
         third_plane = state.stage.startswith("3-")
         owned_names = _names(board.slots) if board else set()
         owned_names.update(_name(c.title) for c in observed)
+        owned_names.update(state.pending_recruits)
         loadouts = _reward_loadouts(state)
         worn = _equipment_totals((), state.worn_gear)
 
@@ -3768,9 +3777,12 @@ class HertaAutonomousStrategy:
             def four_cost_rank(card: DialogCard) -> tuple:
                 name = _name(card.title)
                 if name in FOUR_COST_RECRUITS:
-                    if not dialog_board or not _owned(dialog_board, name):
+                    owned = _owned(dialog_board, name) if dialog_board else ()
+                    pending = state.pending_recruits.count(name)
+                    if not owned and not pending:
                         return (0, FOUR_COST_RECRUITS.index(name), card.index)
-                    if (name != "缇宝" or _capacity(dialog_board) >= 10) and _needs_upgrade(dialog_board, name):
+                    if ((name != "缇宝" or dialog_board and _capacity(dialog_board) >= 10)
+                            and all(s.unit.stars == 1 for s in owned) and len(owned) + pending < 3):
                         return (1, FOUR_COST_RECRUITS.index(name), card.index)
                 return (2, name in SPECIAL, name not in SUSTAINS, card.index)
 
@@ -4067,7 +4079,7 @@ class HertaRunner(StrategyRunner):
             # 商店已否定旧的三星结论，不能从错误的九张继续累加。
             self._change_copies(CORE, None)
         else:
-            self._change_copies(offer.name, 3 ** (offer.stars - 1), board)
+            self._record_purchase(board, offer)
         if _core_offer(offer):
             # 购买回执后才允许本次合星产生新的三星判定。
             unavailable = kwargs.get("unavailable_columns") or ()
@@ -4088,6 +4100,7 @@ class HertaRunner(StrategyRunner):
         offered = policy.core_offer_stage == board.stage
         check = bool(initial and (policy.core_star_conflict or has_three != policy.core_three_confirmed
                                   or offered and has_three))
+        prior_count = self.confirmed_copies.get(CORE)
         frame, board = self._verify_board_stars(frame, board, require_pair=CORE if check else None)
         self.last_board = board
         if board is None:
@@ -4106,6 +4119,9 @@ class HertaRunner(StrategyRunner):
             policy.core_three_confirmed = False
             policy.core_star_conflict = True
             self._star_history.pop(CORE, None)
+            # 初读三星与复核低星冲突，不能将本次尚未确认的低星张数作为下次复核的依据。
+            if prior_count is None:
+                self._expect_copies(CORE, None)
             log.warning(f"{board.stage} 大黑塔星级待核对，暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
             # 保留已核实的低星副本，满席时仍能买入合星。
             low = {s.point for s in initial if has_three and s.unit.stars in (1, 2)}
@@ -4187,7 +4203,9 @@ class HertaRunner(StrategyRunner):
             core_displaced = CORE in _names(board.field) and not any(
                 s.index == 0 and _name(s.unit.name) == CORE for s in _identified(front))
             formed = self.autonomous_strategy._formed(board)
-            if shortage or illegal or short or (missing or wrong) and deployment(board, formed=formed):
+            unknown = {s.unit.name for s in _identified(board.slots) if s.unit.stars is None}
+            if shortage or illegal or short or (missing or wrong) and (
+                    deployment(board, formed=formed) or (missing | wrong) & unknown):
                 failed = self._failed_moves(board)
                 layout = self._deployment_layout(board)
                 if (not self.held_deployment and layout not in self._failed_layouts
