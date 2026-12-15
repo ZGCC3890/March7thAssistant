@@ -4450,8 +4450,6 @@ class FireflyExecutor(SharedExecutor):
                 if finished:
                     return frame
             elif swept is not None:
-                if self.lineup and self.lineup.core == "流萤":
-                    self._copy_events.add("晶矿")
                 from_upper = any(abs(x - swept[0]) < 40 and abs(y - swept[1]) < 40 for x, y in upper_orbs)
                 if from_upper and frame.page == Page.BOARD and not any(
                         abs(x - swept[0]) < 40 and abs(y - swept[1]) < 40 for x, y in frame.top_gold_orbs()):
@@ -5005,10 +5003,8 @@ class FireflyExecutor(SharedExecutor):
         if fresh.page == Page.BOARD and fresh.stage == board.stage:
             fresh = self._settle_board(fresh)
             if fresh.page == Page.BOARD and fresh.stage == board.stage:
-                # 道具变化只能说明可能复制了一张。限定到目标角色，合星后仍须核实等价总数。
-                name = self._card_name(unit.name)
-                self._star_history.pop(name, None)
-                self._pending_recruits[name] += 1
+                # 道具变化不能代替复制到账。按完整棋盘核实副本或合星。
+                self._star_history.pop(self._card_name(unit.name), None)
                 fresh, updated = self._read_board(fresh)
                 after = firefly_copy_count(updated, unit.name) if updated and updated.stage == board.stage else None
                 if before is not None and after == before + 1:
@@ -7361,7 +7357,7 @@ class FireflyExecutor(SharedExecutor):
                 bool(best and label.text in sustain and label.text != best.unit.name
                      and sustain_priority(label.text) <= sustain_priority(best.unit.name)),
                 priorities.index(label.text) if label.text in priorities else len(priorities),
-                label.text not in sustain, label.point[0],
+                label.text not in sustain, self._pending_recruits[self._card_name(label.text)], label.point[0],
             ), default=None)
         if title in REWARD_CHOICES:
             if title == "星徽秘典":
@@ -7724,7 +7720,6 @@ class FireflyExecutor(SharedExecutor):
                     name = submitted_titles[index]
                     if name:
                         self.firefly_investments.add(name)
-                        self._record_copy_effect(name)
                         log.info(f"{title}已确认第 {index+1} 栏「{name}」，选择页面已推进")
             return result
 
@@ -8340,8 +8335,6 @@ class FireflyExecutor(SharedExecutor):
             frame, option, confirm, advanced, "主角光环点选并确认后未转场",
             can_confirm=correct_card, on_confirm=remember_choice,
         )
-        if firefly_team and target.unit and updated.page != Page.HALO_REPLACE and advanced(updated):
-            self._record_copy_halo(title.text, target.unit)
         return self._settle_halo_confirmation(updated)
 
     def _settle_halo_confirmation(self, frame):

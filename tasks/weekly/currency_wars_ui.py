@@ -1430,7 +1430,7 @@ class Frame:
         return (flame[73:145, :30].mean() >= .032 and flame[73:145, -30:].mean() >= .032
                 and flame[140:152, 25:143].mean() >= .02)
 
-    def card_stars(self, slot: Slot, *, separate_glow=False) -> int | None:
+    def _star_pixels(self, slot: Slot, separate_glow: bool):
         x, y = slot.point
         radius = 39 if separate_glow else 34
         # 选中或刚移动的前台卡会上抬，保留星标的两种高度。
@@ -1443,20 +1443,25 @@ class Frame:
         gold = (r > red_floor) & (g > green_floor) & (g - b > 17)
         blue = (b > 228) & (g > 202) & (b - r > 35)
 
-        def components(mask):
-            _, _, stats, centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
-            return [(cx, cy) for (_, _, w, h, area), (cx, cy) in zip(stats[1:], centers[1:])
-                    if 21 <= area <= 140 and 5 <= w <= 20 and 5 <= h <= 18]
+        return img, radius, gold, blue
 
+    @staticmethod
+    def _star_centers(mask):
+        _, _, stats, centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+        return [(cx, cy) for (_, _, w, h, area), (cx, cy) in zip(stats[1:], centers[1:])
+                if 21 <= area <= 140 and 5 <= w <= 20 and 5 <= h <= 18]
+
+    def card_stars(self, slot: Slot, *, separate_glow=False) -> int | None:
+        img, radius, gold, blue = self._star_pixels(slot, separate_glow)
         if not separate_glow:
-            count = len(components(gold | blue))
+            count = len(self._star_centers(gold | blue))
             return count if 1 <= count <= 3 else None
 
         if slot.zone == "front" and self.blade_empowered(slot):
             # 火焰会压暗星标的蓝色轮廓，白色星芯仍在相同的水平线和固定间距上。
             high = img.max(axis=2)
             low = img.min(axis=2)
-            cores = sorted((cx, cy) for cx, cy in components((low > 173) & (high - low < 65))
+            cores = sorted((cx, cy) for cx, cy in self._star_centers((low > 173) & (high - low < 65))
                            if 10 <= cy <= 26)
             if (1 <= len(cores) <= 4 and abs((cores[0][0] + cores[-1][0]) / 2 - radius) <= 5
                     and max(cy for _, cy in cores) - min(cy for _, cy in cores) <= 4
@@ -1466,13 +1471,13 @@ class Frame:
         # 星标一行只有一种颜色。主角镀金边及装备数字可能在附近形成异色亮点。
         groups = []
         for mask in (gold, blue):
-            stars = sorted(components(mask))
+            stars = sorted(self._star_centers(mask))
             if 1 <= len(stars) <= 4 and max(y for _, y in stars) - min(y for _, y in stars) <= 5:
                 if all(11 <= b[0] - a[0] <= 24 for a, b in zip(stars, stars[1:])):
                     groups.append(stars)
         if len(groups) == 1:
             stars = groups[0]
-            if slot.zone == "front" and len(stars) == 1 and stars == components(blue):
+            if slot.zone == "front" and len(stars) == 1 and stars == self._star_centers(blue):
                 cx, cy = stars[0]
                 if 5 <= abs(cx - radius) <= 14 and 13 <= cy <= 25:
                     # 紫色连线掩住一颗蓝星时，用固定间距复核另一侧仍可见的蓝边和白芯。
@@ -1496,6 +1501,20 @@ class Frame:
                     return len(stars)
         return None
 
+    def card_star_pattern_matches(self, slot: Slot, stars: int) -> bool:
+        """直接升星时复核原始星标。要求同色亮芯居中、等距、同排，不补猜受遮挡的星。"""
+        if stars not in (2, 3):
+            return False
+        _, radius, gold, blue = self._star_pixels(slot, separate_glow=True)
+        rows = [sorted(self._star_centers(mask)) for mask in (gold, blue)]
+        rows = [row for row in rows if len(row) >= 2]
+        if len(rows) != 1 or len(rows[0]) != stars:
+            return False
+        row = rows[0]
+        middle = (row[0][0] + row[-1][0]) / 2
+        return bool(abs(middle - radius) <= 5 and max(cy for _, cy in row) - min(cy for _, cy in row) <= 3
+                    and all(13 <= right[0] - left[0] <= 21 for left, right in zip(row, row[1:]))
+                    and (stars == 2 or abs(row[1][0] - middle) <= 2))
 
     def offer_border_cost(self, x: int) -> int | None:
         # 商店的底栏与角色费用档位使用同色。只在明确命中一个原色时补足漏识别的数字。

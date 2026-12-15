@@ -1906,6 +1906,17 @@ def test_firefly_tracks_book_selection_only_after_receipt(world, monkeypatch):
     assert not war._pending_recruits
 
 
+def test_firefly_book_only_uses_pending_picks_to_break_ties(world):
+    war = world.war
+    war.lineup = policy.LINEUP
+    book = page(Page.CHOICE, choice="员工招募书", stage="1-3",
+                recruitment_cards=(Label("桂乃芬", (600, 385)), Label("阿兰", (960, 385))))
+    assert war._choice_option(book).text == "桂乃芬"
+    war._record_recruits("员工招募书", ("桂乃芬",))
+    assert war._choice_option(book).text == "阿兰"
+    assert not war.confirmed_copies
+
+
 def test_firefly_extra_copy_after_purchase_needs_identity_check(world, monkeypatch):
     war = world.war
     war.lineup = policy.LINEUP

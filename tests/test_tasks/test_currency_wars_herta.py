@@ -3536,6 +3536,9 @@ class SimFrame:
     def card_stars(self, slot, *, separate_glow=False):
         return next(s.unit.stars for s in self.task.board.slots if s.point == slot.point and s.unit)
 
+    def card_star_pattern_matches(self, slot, stars):
+        return False  # 模拟读数本身没有提供可复核的星标图像。
+
     def slot_portrait_matches(self, point, portrait):
         return self.slot_occupied(point) and np.array_equal(self.slot_mark(point), portrait)
 
@@ -5433,21 +5436,23 @@ def test_stable_missing_or_wrong_stars_cannot_lower_or_inflate_confirmed_total(c
     assert task.confirmed_copies["刻律德菈"] == 2
 
 
-def test_reward_merge_and_named_recruits_reconcile_once(copy_board):
+def test_merge_and_new_cards_reconcile_without_source_or_double_counting(copy_board):
     task, read = copy_board
-    assert read(1, 1) == (1, 1)
-    task._copy_events.add("晶矿")
-    assert read(2) == (2,)
+    assert read(1, 1, stage="2-3") == (1, 1)
+    task.board = board(slot("bench", 0, "刻律德菈", front=False, back=True, stars=2),
+                       slot("bench", 1), stage="2-3")
+    _, merged = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+    assert merged.slots[0].unit.stars == 2
     assert task.confirmed_copies == {"刻律德菈": 3}
     task._record_recruits("补给阶段", ("刻律德菈",))
     task._record_recruits("1费聘用书", ("刻律德菈",))
     assert task.confirmed_copies == {"刻律德菈": 3}
     assert read(2, 1, 1) == (2, 1, 1)
     assert task.confirmed_copies == {"刻律德菈": 5}
-    assert not task._pending_recruits and not task._copy_events
+    assert not task._pending_recruits
     task._record_recruits("员工聘用书", ("白露",))
     task._reset_match_state()
-    assert not task._pending_recruits and not task._copy_events
+    assert not task._pending_recruits
 
 
 def test_four_cost_books_account_for_prior_selections_without_faking_board():
@@ -5526,46 +5531,133 @@ def test_copy_correction_requires_three_identical_reads(copy_board, monkeypatch)
     assert task.confirmed_copies == {"刻律德菈": 1} and not task.events
 
 
-def test_confirmed_replacement_forgets_previous_owner_of_the_position(copy_board):
+def test_same_node_replacement_checks_new_identity_without_effect_history(copy_board):
     task, read = copy_board
     assert read(1) == (1,)
-    task._record_copy_effect("乱成一锅粥")
-    assert read(1, stage="1-2", name="瓦尔特") == (1,)
+    assert read(1, name="瓦尔特") == (1,)
     assert task.confirmed_copies == {"瓦尔特": 1}
     assert task.events == [("sale-detail", "瓦尔特")]
 
 
-def test_promotion_and_copy_halo_correct_shop_estimate_only_with_evidence(copy_board):
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_empty_positions_must_persist_across_two_complete_boards(copy_board, remaining):
     task, read = copy_board
-    assert read(1, name="大黑塔") == (1,)
-    task._change_copies("大黑塔", 1, task.board)
-    assert read(2, name="大黑塔") == (None,)
-    task._record_copy_halo("自我拷贝·过载", task.board.slots[0].unit)
-    assert read(2, name="大黑塔") == (2,)
-    assert task.confirmed_copies == {"大黑塔": 3}
+    assert read(1, 1) == (1, 1)
+    task.board = board(*(s if i < remaining else herta._empty(s) for i, s in enumerate(task.board.slots)),
+                       stage="1-1")
+
+    def check():
+        return task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)[1]
+
+    assert all(s.unit.stars is None for s in check().slots if s.unit)
+    assert task.confirmed_copies == {"刻律德菈": 2}
+    assert all(s.unit.stars == 1 for s in check().slots if s.unit)
+    assert task.confirmed_copies == ({"刻律德菈": 1} if remaining else {})
+    assert not task._pending_departures
+
+
+def test_missing_card_cannot_be_written_off_during_move_or_after_purchase(copy_board):
+    task, read = copy_board
+    assert read(1) == (1,)
+    card = task.board.slots[0]
+    task.board = board(herta._empty(card), stage="1-1")
+    task._hold_move(task.board, (card, slot("bench", 1)))
+    for _ in range(2):
+        task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+    assert not task._pending_departures
+    task._release_move()
+    task._change_copies("刻律德菈", 1)
+    for _ in range(2):
+        task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+    assert task.confirmed_copies == {"刻律德菈": 2}
+
+
+def test_departure_requires_visible_unlocked_slot_and_uninterrupted_reads(copy_board):
+    task, read = copy_board
+    assert read(1) == (1,)
+    empty = slot("bench", 0)
+    for seat in (empty, replace(empty, blocked=True), empty, replace(empty, occupied=True), empty):
+        task.board = board(seat, stage="1-1")
+        task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+        assert task.confirmed_copies == {"刻律德菈": 1}
+    assert task._pending_departures
+    task._reset_match_state()
+    assert not task._pending_departures
+
+
+@pytest.mark.parametrize("purchase,initial,stars", [(False, 1, 2), (False, 2, 3), (True, 1, 2), (True, 0, 2)])
+def test_direct_upgrade_requires_strong_star_evidence_without_source(copy_board, monkeypatch, purchase, initial, stars):
+    task, read = copy_board
+    if initial:
+        assert read(initial) == (initial,)
+    if purchase:
+        task._record_purchase(task.board if initial else board(), offer("刻律德菈", 1, front=False, back=True))
+    expected = (3 ** (initial - 1) if initial else 0) + int(purchase)
+    assert read(stars) == (None,)
+    assert task.confirmed_copies == {"刻律德菈": expected}
+    monkeypatch.setattr(SimFrame, "card_star_pattern_matches", lambda f, s, n: n == stars)
+    assert read(stars) == (stars,)
+    assert task.confirmed_copies == {"刻律德菈": 3 ** (stars - 1)}
+    assert ("sale-detail", "刻律德菈") in task.events
+    assert read(1) == (None,)
+    assert task.confirmed_copies == {"刻律德菈": 3 ** (stars - 1)}
+
+
+def test_unverified_star_pattern_after_detail_cannot_confirm_upgrade(copy_board, monkeypatch):
+    task, read = copy_board
+    assert read(1) == (1,)
+    checks = iter((True, False))
+    monkeypatch.setattr(SimFrame, "card_star_pattern_matches", lambda *_: next(checks))
+    assert read(2) == (None,)
+    assert task.confirmed_copies == {"刻律德菈": 1}
+    assert task.events == [("sale-detail", "刻律德菈")]
+
+
+def test_new_high_star_card_keeps_requiring_evidence_until_verified(copy_board, monkeypatch):
+    task, read = copy_board
+    assert read(1) == (1,)
+    for _ in range(2):
+        assert read(2, name="白露") == (None,)
+        assert "白露" not in task.confirmed_copies
+    monkeypatch.setattr(SimFrame, "card_star_pattern_matches", lambda *_: True)
+    assert read(2, name="白露") == (2,)
+    assert task.confirmed_copies == {"白露": 3}
+
+
+def test_unattributed_eighth_to_ninth_copy_can_complete_a_chain_merge(copy_board):
+    task, read = copy_board
+    assert read(2, 2, 1, 1, name="大黑塔") == (2, 2, 1, 1)
+    task.board = board(slot("bench", 0, "大黑塔", front=True, back=False, stars=3),
+                       *(slot("bench", i) for i in range(1, 4)), stage="1-1")
+    _, merged = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board, require_pair="大黑塔")
+    assert merged.slots[0].unit.stars == 3 and task.confirmed_copies == {"大黑塔": 9}
     assert not task.autonomous_strategy.core_three_confirmed
 
 
-@pytest.mark.parametrize("sold", (True, False))
-def test_new_copy_cannot_inherit_halo_after_holder_leaves(copy_board, sold):
+def test_recruitment_choices_do_not_authorize_an_upgrade(copy_board):
     task, read = copy_board
     assert read(1) == (1,)
-    task._record_copy_halo("替罪羊", task.board.slots[0].unit)
-    if sold:
-        task._change_copies("刻律德菈", -1)
-    assert read(stage="1-2") == ()
-    assert not task.confirmed_copies and not task._copy_halos
-    assert read(1, stage="1-2") == (1,)
-    assert read(stage="1-3") == ()
+    task._record_recruits("员工聘用书", ("刻律德菈", "刻律德菈"))
+    assert read(2) == (None,)
     assert task.confirmed_copies == {"刻律德菈": 1}
+    assert not task._pending_recruits
 
 
-def test_four_cost_promotion_only_affects_next_matching_purchase(copy_board):
-    task, read = copy_board
-    task._record_copy_effect("四费晋升")
-    for name, price, expected in (("白露", 1, None), ("寒鸦", 4, 2), ("缇宝", 4, None)):
-        task._record_purchase(board(), offer(name, price, front=False, back=True))
-        assert read(2, name=name, stage="3-2") == (expected,)
+@pytest.mark.parametrize("centers,stars,valid", [
+    ((-9, 9), 2, True), ((-17, 0, 17), 3, True),
+    ((-9, 9), 3, False), ((-16, 0, 16), 2, False), ((-19, -3), 2, False),
+])
+def test_direct_upgrade_requires_centered_star_pattern(centers, stars, valid):
+    seat = slot("bench", 0)
+    x, y = seat.point
+    image = Image.new("RGB", (1920, 1080))
+    draw = ImageDraw.Draw(image)
+    for offset in centers:
+        cx, cy = x + offset, y + 40
+        draw.polygon(((cx, cy-6), (cx+2, cy-2), (cx+6, cy), (cx+2, cy+2),
+                      (cx, cy+6), (cx-2, cy+2), (cx-6, cy), (cx-2, cy-2)), fill=(255, 215, 110))
+    frame = ui.Frame(image, ())
+    assert frame.card_star_pattern_matches(seat, stars) == valid
 
 
 def test_unconfirmed_herta_cannot_start_front_one_handoff():
