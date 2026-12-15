@@ -2855,7 +2855,7 @@ def _dialog_card_text(card: DialogCard) -> str:
 
 def _decide_investment(state: DialogSnapshot, trace: _Decision) -> DialogAction:
     cards = {card.index: card for card in state.cards}
-    groups = state.groups or tuple((index,) for index in cards)
+    groups = state.groups or tuple((index,) for index in sorted(cards))
     trace.info.append("投资分组 " + _items(
         f"组{group[0]}［{_items(_dialog_card_text(cards[i]) if i in cards else f'{i}:未识别' for i in group)}］"
         for group in groups
@@ -2865,48 +2865,59 @@ def _decide_investment(state: DialogSnapshot, trace: _Decision) -> DialogAction:
     resolve = resolve_environment if is_environment else resolve_investment
     score_table = HERTA_ENVIRONMENT_SCORES if is_environment else HERTA_INVESTMENT_SCORES
     readable = {i: card for i, card in cards.items() if card.title.strip()}
-    catalog_scores = {i: score_table[entry.name] for i, card in readable.items()
-                      if (entry := resolve(card.title)) is not None and entry.name in score_table}
+    scores = {i: score_table[entry.name] for i, card in readable.items()
+              if (entry := resolve(card.title)) is not None and entry.name in score_table}
+    unmatched = readable.keys() - scores.keys()
+    if is_environment:
+        scores.update(dict.fromkeys(unmatched, -0.5))
 
     def score_text(index: int) -> str:
         if index not in readable:
             return f"{index}:未完整识别"
-        value = f"{catalog_scores[index]} 分" if index in catalog_scores else "图鉴未匹配，按 0 分"
+        if index in unmatched:
+            value = "图鉴未匹配，按 -0.5 分" if is_environment else "图鉴未匹配"
+        else:
+            value = f"{scores[index]} 分"
         return f"{_dialog_card_text(cards[index])}={value}"
 
     indices = cards.keys() | {index for group in groups for index in group}
     trace.info.append("单卡评分 " + _items(map(score_text, sorted(indices))))
-    if is_environment:
-        missing = tuple(index for index in range(3) if index not in readable)
-        if missing:
-            trace.debug.append(f"投资环境未识别栏位 {missing}")
-            return trace.choose(SkipDialogAction(), "等待重读投资环境", "三栏卡名尚未读齐")
     ranked = []
+    unsafe = set()
     for group in groups:
-        if not all(index in readable for index in group):
-            trace.debug.append(f"投资组 {group}，未读到组内完整卡名")
+        if not all(index in scores for index in group):
+            unsafe.add(group)
+            trace.debug.append(f"投资组 {group}，组内卡名未全部确认")
             if len(group) > 1:
                 trace.info.append(f"投资组 {group}，组评分=未完整识别")
             continue
-        scores = tuple(catalog_scores.get(index, 0) for index in group)
-        score = min(scores) if min(scores) < 0 else sum(scores)
+        values = tuple(scores[index] for index in group)
+        score = min(values) if min(values) < 0 else sum(values)
         if len(group) > 1:
             trace.info.append(f"投资组 {group}，组评分={score} 分")
-        trace.debug.append(f"投资组 {group} {_items(cards[i].title for i in group)}，单卡评分={scores}，组评分={score}")
+        trace.debug.append(f"投资组 {group} {_items(cards[i].title for i in group)}，单卡评分={values}，组评分={score}")
+        if score == -1:
+            unsafe.add(group)
+            continue
         ranked.append((score, -min(group), group))
 
     best = max(ranked, default=None)
-    if best is None:
-        return trace.choose(SkipDialogAction(), "停止投资点选", "没有读到任何完整投资组")
-    score, _, group = best
     if state.refresh_available:
-        if is_environment and score <= 1:
-            return trace.choose(RefreshDialogAction(), "免费重选投资环境", f"当前最高分为 {score} 分")
+        if is_environment and (best is None or best[0] <= 1):
+            reason = "没有安全环境" if best is None else f"当前最高分为 {best[0]} 分"
+            return trace.choose(RefreshDialogAction(), "免费重选投资环境", reason)
         if not is_environment:
-            refresh = tuple(g for g in (state.refreshable_groups or groups) if g != group)
+            available = (g for g in (state.refreshable_groups or groups) if best is None or g != best[2])
+            refresh = tuple(sorted(available, key=lambda g: g not in unsafe))
             if refresh:
-                return trace.choose(RefreshDialogAction(refresh), f"刷新投资组 {_items(refresh)}",
-                                    f"保留当前最高分组 {group}（{score} 分）")
+                reason = "没有安全投资组" if best is None else f"保留当前最高分组 {best[2]}（{best[0]} 分）"
+                return trace.choose(RefreshDialogAction(refresh), f"刷新投资组 {_items(refresh)}", reason)
+    if best is None:
+        if not groups:
+            return trace.choose(SkipDialogAction(), "停止投资点选", "未确认投资卡位")
+        left = min(groups, key=min)
+        return trace.choose(SelectDialogIndicesAction(left), f"选择最左组 {left}", "无安全候选且无法刷新，按最左项兜底")
+    score, _, group = best
     return trace.choose(SelectDialogIndicesAction(group),
                         f"投资组 {_items(_dialog_card_text(cards[i]) for i in group)}",
                         f"查表最高分 {score} 分，同分取最左组")
@@ -3590,9 +3601,8 @@ class HertaAutonomousStrategy:
 
     def _decide_supply(self, state: DialogSnapshot, cards: tuple[DialogCard, ...], trace: _Decision) -> DialogAction:
         board = state.board
-        excluded = SPECIAL | ({"缇宝"} if self._tribbie_released(board) else set())
-        eligible = [c for c in cards if not c.selected and _name(c.title) not in excluded
-                    and (c.supply_item or _name(c.title) in DIALOG_PREFERENCES)]
+        released = self._tribbie_released(board)
+        eligible = [c for c in cards if not c.selected and (c.supply_item or c.title)]
         observed = [c for c in state.cards if c.selected or c.index in state.attempted_indices]
         supplied_items = tuple(item for c in observed for item in c.supply_item.split("、") if item)
         acquired, stock = self._reward_counts(state, supplied_items, trace)
@@ -3609,7 +3619,7 @@ class HertaAutonomousStrategy:
                 return _supply_gear_order(loadouts, stock, plan), _extra_rewards(loadouts, stock), (), None
             recruits = ()
             if state.stage.startswith("2-") and board:
-                recruits = tuple(n for n in FOUR_COST_RECRUITS if n not in owned_names and n not in excluded)
+                recruits = tuple(n for n in FOUR_COST_RECRUITS if n not in owned_names and not (released and n == "缇宝"))
             return (), set(), recruits, _early_equipment_order(loadouts, stock, acquired, plan, worn)
 
         gear_order, extras, recruits, early = supply_priorities()
@@ -3647,7 +3657,7 @@ class HertaAutonomousStrategy:
                 rank = min(map(early.rank, items))
                 if name in recruits:
                     rank = min(rank, (5, recruits.index(name)))
-            return (not (third_plane and name == "雪衣"), rank, not needed,
+            return (not (third_plane and name == "雪衣"), rank, released and name == "缇宝", not needed,
                     _index(DIALOG_PREFERENCES, name), min(_index(SUPPLY_ITEMS, item) for item in items),
                     not card.supply_front, card.index)
 
@@ -3668,9 +3678,11 @@ class HertaAutonomousStrategy:
                     stock.update(map(base_equipment_name, items))
                 gear_order, extras, recruits, early = supply_priorities()
                 ranked.append(min(eligible, key=supply_rank))
-        others = [c for c in cards if c not in ranked and not c.selected and _name(c.title) not in excluded]
+        others = [c for c in cards if c not in ranked and not c.selected]
+        if others and remaining and not any(c.title or c.supply_item for c in state.cards):
+            left = sorted(others, key=lambda c: c.index)
+            return trace.pick(tuple(left[:remaining]), "剩余补给均未识别，按最左项兜底")
         trace.debug.extend(f"{_dialog_card_text(c)}，兜底靠中距离={abs(c.index - 960)}" for c in others)
-        trace.debug.extend(f"{_dialog_card_text(c)}，排除：SPECIAL拦截" for c in cards if _name(c.title) in SPECIAL)
         choices = [*ranked, *sorted(others, key=lambda c: (abs(c.index - 960), c.index))]
         if not choices or not remaining:
             return trace.pick((), "补给名额已满或没有剩余候选")

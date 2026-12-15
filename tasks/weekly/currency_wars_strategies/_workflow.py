@@ -120,11 +120,9 @@ MAX_PREPARATION_FALLBACKS = 3
 MAX_PAGE_FAILURES = 6
 MAX_MATCH_RESTARTS = 2
 MAX_AUTONOMOUS_STEPS = 128
-MAX_ENVIRONMENT_REREADS = 5
-MAX_SUPPLY_REREADS = 5
-SUPPLY_REFRESH_REVIEW_SECONDS = 60
-SUPPLY_REFRESH_RECEIPT_SECONDS = 60
-INVESTMENT_REFRESH_RECEIPT_SECONDS = 60
+# 投资环境、投资策略、补给共用首读复核上限。每次实际刷新后重新计时。
+MAX_DIALOG_REREADS = 5
+DIALOG_REVIEW_SECONDS = 60
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
 DEFAULT_HALO_REFRESHES = 2
@@ -8420,7 +8418,11 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _autonomous_supply_cards(frame, layout):
         return frame.supply_cards(layout, detailed=True)
 
-    def _run_supply_refresh(self, frame, stage, layout, *, read_cards, should_refresh):
+    def _dialog_review_deadline(self):
+        end = time.monotonic() + DIALOG_REVIEW_SECONDS
+        return min(end, self.deadline) if self.deadline is not None else end
+
+    def _run_supply_refresh(self, frame, stage, layout, *, read_cards, should_refresh, allow_partial=False):
         key = stage, "补给刷新"
         blocked = stage, "补给卡面待核对"
         if self.supply_attempted:
@@ -8450,6 +8452,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return cards, ()
             return cards, tuple((x, *identified[x]) for x in layout)
 
+        def visible_row(f, cards, row):
+            # 能确认布局时保留空栏的位置，缺字不等于没有卡。只比较同一帧内的读数。
+            if row or not allow_partial or not same_popup(f) or f.supply_layout != layout:
+                return row
+            shown = {label.point[0]: (label.text, item) for label, item, _ in cards}
+            return tuple((x, *shown.get(x, ("", ""))) for x in layout)
+
         def finish_unconfirmed(f, *, sent, stable, reason):
             status = "已发出，回执未确认" if sent else "未发出"
             if stable and same_popup(f):
@@ -8469,40 +8478,46 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return frame
             return finish_unconfirmed(latest, sent=False, stable=False, reason=reason)
 
-        review_end = time.monotonic() + SUPPLY_REFRESH_REVIEW_SECONDS
-        if self.deadline is not None:
-            review_end = min(review_end, self.deadline)
+        review_end = self._dialog_review_deadline()
         previous_frame, previous_row, previous_point, previous_remaining = None, (), None, None
         decision = None
         stable = False
         stage_verified = False
-        for rereads in range(MAX_SUPPLY_REREADS + 1):
+        for rereads in range(MAX_DIALOG_REREADS + 1):
             if advanced(frame):
                 return frame
             stage_verified = stage_verified or (same_popup(frame) and frame.stage is not None)
             cards, row = read_row(frame)
             count = frame.supply_selection() if same_popup(frame) else None
-            if same_popup(frame) and ((count and count[0]) or any(frame.supply_card_selected(x) for x in layout)):
+            if (same_popup(frame) and (not allow_partial or row or frame.supply_layout == layout)
+                    and ((count and count[0]) or any(frame.supply_card_selected(x) for x in layout))):
                 return frame
 
             remaining = frame.supply_refresh_remaining if same_popup(frame) else None
-            stable = bool(row) and row == previous_row
-            selectable = stable or (same_popup(frame) and frame.supply_layout == layout
-                                    and any(label.point[0] in layout and label.text not in cw.SPECIAL
-                                            and (label.text or item) for label, item, _ in cards))
-            reading = row, count, remaining
+            visible = visible_row(frame, cards, row)
+            stable = bool(visible) and visible == previous_row
+            selectable = stable or (same_popup(frame) and frame.supply_layout == layout and (
+                allow_partial or any(label.point[0] in layout and label.text not in cw.SPECIAL
+                                     and (label.text or item) for label, item, _ in cards)))
+            partial = bool(visible) and not row
+            ready = bool(row) or partial and rereads == MAX_DIALOG_REREADS
+            reading = visible, count, remaining, ready
             if reading != decision:
-                wants_refresh = bool(row) and remaining != 0 and should_refresh(frame, cards)
+                wants_refresh = ready and remaining != 0 and should_refresh(frame, cards)
                 if decision and row and decision[0] and row != decision[0]:
                     log.info(f"{stage} 补给候选已变化，按新牌面重新决策")
                 decision = reading
-            if (remaining == 0 and selectable) or (stable and not wants_refresh):
+            if partial and ready and not wants_refresh:
+                return finish_review("补给重读后仍有缺项，按当前可见信息无需刷新")
+            if not partial and ((remaining == 0 and selectable) or (stable and not wants_refresh)):
                 self.deferred_operations.add(key)
                 return frame
-            point = ui.point(frame.supply_refresh_button()) if wants_refresh else None
-            if (stage and stable and point and previous_point and remaining == previous_remaining
+            point = ui.point(frame.supply_refresh_button()) if wants_refresh or partial else None
+            if (wants_refresh and stage and stable and point and previous_point and remaining == previous_remaining
                     and frame.same_control(point, previous_frame, previous_point)
                     and time.monotonic() < review_end):
+                if partial:
+                    log.info(f"{stage} 补给重读后仍有缺项，已核对布局与刷新按钮，按可见候选刷新")
                 break
 
             if not same_popup(frame) or not stage:
@@ -8517,12 +8532,12 @@ class StrategyRunner(io.CurrencyWarsIO):
                 reason = "刷新按钮未核对"
             else:
                 reason = "候选、余次或刷新控件还未稳定"
-            if rereads == MAX_SUPPLY_REREADS or time.monotonic() >= review_end:
+            if rereads == MAX_DIALOG_REREADS or time.monotonic() >= review_end:
                 return finish_review(reason)
 
-            previous_frame, previous_row, previous_point, previous_remaining = frame, row, point, remaining
+            previous_frame, previous_row, previous_point, previous_remaining = frame, visible, point, remaining
             button_status = point or ("未识别" if wants_refresh else "未检查")
-            log.info(f"{stage} 补给整屏重读 {rereads + 1}/{MAX_SUPPLY_REREADS}：{reason}，"
+            log.info(f"{stage} 补给整屏重读 {rereads + 1}/{MAX_DIALOG_REREADS}：{reason}，"
                      f"余次={remaining if remaining is not None else '未识别'}，按钮={button_status}")
             try:
                 frame = self._observe(until=review_end)
@@ -8548,19 +8563,19 @@ class StrategyRunner(io.CurrencyWarsIO):
             return finish_unconfirmed(frame, sent=False, stable=stable, reason="输入未派发")
 
         before, previous_row = row, ()
+        previous_frame = None
+        layout_stable = False
         stable = False
         debited = previous_debit = False
 
-        receipt_end = time.monotonic() + SUPPLY_REFRESH_RECEIPT_SECONDS
-        if self.deadline is not None:
-            receipt_end = min(receipt_end, self.deadline)
+        receipt_end = self._dialog_review_deadline()
         reason = "已达到回执复核次数上限，未核对到扣次或稳定的新候选"
-        for attempt in range(1, MAX_SUPPLY_REREADS + 1):
+        for attempt in range(1, MAX_DIALOG_REREADS + 1):
             started = time.monotonic()
             if started >= receipt_end:
                 reason = "刷新后读盘超时"
                 break
-            prefix = f"{stage} 补给刷新回执 {attempt}/{MAX_SUPPLY_REREADS}"
+            prefix = f"{stage} 补给刷新回执 {attempt}/{MAX_DIALOG_REREADS}"
             try:
                 f = self._observe(until=receipt_end)
             except CurrencyWarsReadTimeout as error:
@@ -8580,8 +8595,14 @@ class StrategyRunner(io.CurrencyWarsIO):
             debit = remaining is not None and quota == remaining - 1
             debited = debited or debit and previous_debit
             previous_debit = debit
-            stable = bool(row) and row == previous_row
-            previous_row = row
+            visible = visible_row(f, cards, row)
+            stable = bool(visible) and visible == previous_row
+            # 文字可能交替漏读。到达复核上限时，仍可凭连续两帧的卡位和控件确认可点击的布局。
+            layout_stable = (allow_partial and previous_frame is not None and same_popup(f)
+                             and f.supply_layout == previous_frame.supply_layout == layout
+                             and all(f.same_control((x, 566), previous_frame, (x, 566)) for x in layout))
+            previous_frame = f if same_popup(f) else None
+            previous_row = visible
             candidates = "、".join(f"{label.point[0]}:{label.text or '未识别'}/{item or '未识别'}"
                                    for label, item, _ in cards)
             now = time.monotonic()
@@ -8592,17 +8613,21 @@ class StrategyRunner(io.CurrencyWarsIO):
                 reason = "刷新后识别候选超时"
                 stable = False
                 break
-            if stable and row != before:
+            # 刷新前没读全时，单凭缺失文字重新出现不能证明换了一批牌。
+            if stable and row and ((before and row != before) or (not before and debited)):
                 log.info(f"{stage} 补给已刷新一次，已核对当前候选")
                 return f
-            if attempt < MAX_SUPPLY_REREADS:
+            if attempt < MAX_DIALOG_REREADS:
                 time.sleep(min(0.35, receipt_end - now))
         latest = self.frame or frame
+        if advanced(latest):
+            return latest
         # 扣次可能先于翻牌显示。若牌面始终相同，等回执窗口结束再用已稳定的当前候选。
-        if debited and stable and same_popup(latest):
+        if debited and stable and latest is previous_frame:
             log.info(f"{stage} 补给刷新已核对扣次，当前候选已稳定")
             return latest
-        return finish_unconfirmed(latest, sent=True, stable=stable, reason=reason)
+        return finish_unconfirmed(latest, sent=True, stable=latest is previous_frame and (stable or layout_stable),
+                                  reason=reason)
 
     def _autonomous_dialog_snapshot(self, frame, *, attempted=frozenset(), supply_cards=None):
         page = frame.page
@@ -8694,9 +8719,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 remaining = frame.environment_refresh_remaining
                 refresh = (remaining is not None and remaining > 0
                            and (stage, "投资环境免费重选") not in self.deferred_operations)
-            elif (stage, "投资刷新") not in self.deferred_operations:
+            else:
                 refreshable_groups = tuple(group for group, point in zip(groups, frame.investment_refresh_points)
-                                           if (frame.investment_refresh_count(point) or 0) > 0)
+                                           if (stage, f"投资刷新{group}") not in self.deferred_operations
+                                           and (frame.investment_refresh_count(point) or 0) > 0)
                 refresh = bool(refreshable_groups)
         elif title == "遭遇节点":
             area = (215, 250, 1720, 1005)
@@ -8792,6 +8818,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         stage = frame.stage or self.last_result_stage or "1-1"
         refresh_skipped = (stage, "投资环境跳过刷新")
         columns = ("左", "中", "右")
+        review_end = self._dialog_review_deadline()
         rereads = 0
         selected = None
 
@@ -8831,24 +8858,31 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if remaining is None and refresh_skipped not in self.deferred_operations:
                     unread.append("剩余刷新次数")
                 missing = "、".join(unread)
-                if rereads >= MAX_ENVIRONMENT_REREADS:
-                    if all(titles):
-                        self.deferred_operations.add(refresh_skipped)
-                        log.info(f"{stage} 投资环境重读 {rereads} 次后仍未核对刷新余次，跳过本节点刷新，继续选卡")
-                        break
-                    raise CurrencyWarsUnavailable(
-                        f"{stage} 投资环境整屏重读 {rereads} 次后仍未识别{missing}，已保留当前现场"
-                    )
-                rereads += 1
-                attempt = f"{rereads}/{MAX_ENVIRONMENT_REREADS}"
-                log.info(f"{stage} 投资环境整屏重读 {attempt}：{missing}未识别")
-                try:
-                    frame = self._observe()
-                except CurrencyWarsPageBlocked as error:
-                    raise CurrencyWarsUnavailable(f"{stage} 投资环境整屏重读 {attempt} 失败：{error}") from error
-                titles, remaining = record(frame, f"重读 {attempt} 结果")
-                if not same_popup(frame) and frame.page in ACTIVE_PAGES:
+                if (rereads < MAX_DIALOG_REREADS and time.monotonic() < review_end
+                        and (stage, "投资环境免费重选") not in self.deferred_operations):
+                    rereads += 1
+                    attempt = f"{rereads}/{MAX_DIALOG_REREADS}"
+                    log.info(f"{stage} 投资环境整屏重读 {attempt}：{missing}未识别")
+                    try:
+                        frame = self._observe(until=review_end)
+                    except CurrencyWarsReadTimeout:
+                        log.warning(f"{stage} 投资环境复核超时，{missing}未识别")
+                    except CurrencyWarsPageBlocked as error:
+                        raise CurrencyWarsUnavailable(f"{stage} 投资环境整屏重读 {attempt} 失败：{error}") from error
+                    else:
+                        titles, remaining = record(frame, f"重读 {attempt} 结果")
+                        if not same_popup(frame) and frame.page in ACTIVE_PAGES:
+                            return frame
+                        continue
+                self._check_budget()
+                if not same_popup(frame):
                     return frame
+                if remaining is None:
+                    self.deferred_operations.add(refresh_skipped)
+                    log.info(f"{stage} 投资环境重读 {rereads} 次后仍未核对刷新余次，跳过本节点刷新，继续选卡")
+                if missing_columns:
+                    log.warning(f"{stage} 投资环境{missing_columns}栏未识别，按当前画面可确认的信息决策")
+                break
 
             state = self._autonomous_dialog_snapshot(frame)
             if refresh_skipped in self.deferred_operations:
@@ -8882,9 +8916,50 @@ class StrategyRunner(io.CurrencyWarsIO):
             except CurrencyWarsRecoverable as error:
                 raise CurrencyWarsUnavailable(f"{stage} 投资环境操作未完成，已保留当前现场：{error}") from error
 
+    def _review_investment_strategy(self, frame, stage):
+        """只按最后一张整屏的分组与余次决策，避免把不同帧的卡名拼成一组。"""
+        review_end = self._dialog_review_deadline()
+
+        def missing_fields(f):
+            if f.page in (Page.UNKNOWN, Page.CONFLICT) or f.page == Page.CHOICE and not f.choice:
+                return ["投资策略页面"]
+            if f.page != Page.CHOICE or f.choice not in ui.INVESTMENT_CHOICES or f.stage not in (None, stage):
+                return []
+            missing = [f"{column}栏卡名" for column, name in zip("左中右", f.investment_titles()) if not name]
+            for group, point in zip(f.investment_groups, f.investment_refresh_points):
+                if ((stage, f"投资刷新{group}") not in self.deferred_operations
+                        and f.investment_refresh_count(point) is None):
+                    columns = "".join("左中右"[i] for i in group)
+                    missing.append(f"{columns}栏刷新次数")
+            return missing
+
+        rereads = 0
+        while missing := missing_fields(frame):
+            reason = "、".join(missing) + "未识别"
+            if rereads >= MAX_DIALOG_REREADS or time.monotonic() >= review_end:
+                break
+            rereads += 1
+            log.info(f"{stage} 投资策略整屏重读 {rereads}/{MAX_DIALOG_REREADS}：{reason}")
+            try:
+                frame = self._observe(until=review_end)
+            except CurrencyWarsReadTimeout:
+                reason = f"复核超时，{reason}"
+                break
+        else:
+            return frame
+        self._check_budget()
+        log.warning(f"{stage} 投资策略复核结束，{reason}，仅使用当前画面可确认的信息")
+        return frame
+
     def _run_autonomous_dialog(self, frame):
         if frame.choice == "投资环境":
             return self._run_opening_environment(frame)
+        if frame.page == Page.CHOICE and frame.choice in ui.INVESTMENT_CHOICES:
+            stage = frame.stage or self.last_result_stage or "1-1"
+            frame = self._review_investment_strategy(frame, stage)
+            if (frame.page != Page.CHOICE or frame.choice not in ui.INVESTMENT_CHOICES
+                    or frame.stage not in (None, stage)):
+                return frame
         if frame.choice == "补给阶段" and frame.stage and self.supply_stage not in (None, frame.stage):
             self._reset_supply()
         state = self._autonomous_dialog_snapshot(frame)
@@ -8908,7 +8983,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
             if prepare := getattr(policy, "prepare_supply", None):
                 prepare(state.cards, self.supply_attempted)
-            frame = self._run_supply_refresh(frame, stage, self.supply_layout,
+            frame = self._run_supply_refresh(frame, stage, self.supply_layout, allow_partial=True,
                                              read_cards=self._autonomous_supply_cards, should_refresh=should_refresh)
             if frame.page != Page.CHOICE or frame.choice != title or frame.stage not in (None, stage):
                 return frame
@@ -9000,6 +9075,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         if isinstance(action, cw.SkipDialogAction):
             if consumable_reward:
                 raise CurrencyWarsPageBlocked(frame, f"「{title}」未稳定识别到任何可选装备，已保留选装界面")
+            if title in ui.INVESTMENT_CHOICES:
+                raise CurrencyWarsPageBlocked(frame, f"「{title}」无法确认可操作的卡位，已保留当前现场")
             if not state.can_skip:
                 raise CurrencyWarsActionUnready(f"「{title}」未读到可安全点选的选项")
             return self._click_to(
@@ -9127,7 +9204,6 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _refresh_autonomous_investment(self, frame, state, action, *, review=None):
         environment = state.title == "投资环境"
-        key = state.stage, "投资环境免费重选" if environment else "投资刷新"
 
         if environment:
             group = tuple(i for g in state.groups for i in g)
@@ -9145,15 +9221,19 @@ class StrategyRunner(io.CurrencyWarsIO):
                 controls = dict(zip(f.investment_groups, f.investment_refresh_points))
                 return f.investment_refresh_count(point) if controls.get(group) == point else None
 
+        key = state.stage, "投资环境免费重选" if environment else f"投资刷新{group}"
         if key in self.deferred_operations or not group or point is None:
             raise CurrencyWarsPageBlocked(frame, f"{state.stage} {state.title} 未核对到请求的可刷新选项")
         count = remaining(frame)
         titles = tuple(frame.investment_titles())
         if not count:
-            raise CurrencyWarsPageBlocked(frame, f"{state.stage} {state.title} 刷新次数未核对")
+            self.deferred_operations.add(key)
+            log.warning(f"{state.stage} {state.title}组 {group} 刷新次数未核对，停止刷新该组，重新决策")
+            return frame
 
         dispatched = False
         previous = None
+        stable_frame = None
         columns = ("左栏", "中栏", "右栏")
         target = "、".join(columns[i] for i in group)
         last_reason = "刷新前未确认原牌面与刷新控件"
@@ -9168,17 +9248,20 @@ class StrategyRunner(io.CurrencyWarsIO):
             return f.page == Page.CHOICE and f.choice == state.title and f.stage in (None, state.stage)
 
         def available(f):
-            if (same_popup(f) and not dispatched and tuple(f.investment_titles()) == titles
+            if (same_popup(f) and not dispatched and f.investment_groups == frame.investment_groups
+                    and tuple(f.investment_titles()) == titles
                     and remaining(f) == count and not f.investment_confirm(enabled_only=True)):
                 return point
 
         def mark_refresh():
             nonlocal dispatched, last_reason
             dispatched = True
+            # 未核实扣次前不向同一组重发。其他组的刷新机会独立保留。
+            self.deferred_operations.add(key)
             last_reason = "刷新已发出，尚未读取到回执"
 
         def changed(f):
-            nonlocal previous, last_reason
+            nonlocal previous, last_reason, stable_frame
             if not dispatched:
                 if review is not None:
                     review(f, "刷新前复核", (titles, count))
@@ -9186,22 +9269,33 @@ class StrategyRunner(io.CurrencyWarsIO):
             if review is not None:
                 review(f, "刷新回执复核")
             if not same_popup(f):
-                previous = None
-                advanced = f.page in PLAY_PAGES - {Page.CHOICE}
+                previous = stable_frame = None
+                advanced = f.page in PLAY_PAGES and (f.page != Page.CHOICE or bool(f.choice))
                 if not environment:
                     last_reason = f"当前页面为{f.choice or f.page.value}，节点={f.stage or '未识别'}"
                     log.info(f"{state.stage} 投资策略刷新复核：{last_reason}")
                 return advanced
             current = tuple(f.investment_titles())
             quota = remaining(f)
+            # 扣次和卡名都稳定才确认刷新。若只是交替漏字，另核实卡位，超时后仅用最新帧决策。
+            stable_frame = None
+            repeated = False
+            if previous is not None:
+                older, old_names, old_quota = previous
+                if older.investment_groups == f.investment_groups:
+                    repeated = old_names == current and old_quota == quota
+                    if all(a == b if a and b else f.same_control(
+                            f.investment_card_point(i), older, older.investment_card_point(i))
+                           for i, (a, b) in enumerate(zip(old_names, current))):
+                        stable_frame = f
+            previous = f, current, quota
             issues = [f"{columns[i]}卡名未识别" for i in group if not current[i]]
             issues.extend(f"未刷新{columns[i]}变化（{before} → {after or '未识别'}）"
                           for i, (before, after) in enumerate(zip(titles, current))
                           if i not in group and before and before != after)
             if quota != count - 1:
                 issues.append(f"{target}余次未核对，预期 {count - 1}")
-            stable = not issues and current == previous
-            previous = None if issues else current
+            stable = not issues and repeated and stable_frame is not None
             if not environment:
                 progress = 0 if issues else (2 if stable else 1)
                 last_reason = "、".join(issues) or ("已确认" if stable else "等待卡名连续两帧一致")
@@ -9212,14 +9306,21 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         try:
             updated = self._click_to(frame, available, changed, f"未确认{state.title}刷新扣次或卡名稳定",
-                                     seconds=10, attempts=1, before_click=mark_refresh, same_view=same_popup,
-                                     receipt_seconds=None if environment else INVESTMENT_REFRESH_RECEIPT_SECONDS)
+                                     seconds=DIALOG_REVIEW_SECONDS, attempts=1, before_click=mark_refresh,
+                                     same_view=same_popup, receipt_seconds=DIALOG_REVIEW_SECONDS)
         except CurrencyWarsRecoverable as error:
             self.deferred_operations.add(key)
             detail = "" if environment else f"（{target}，{last_reason}）"
-            raise CurrencyWarsPageBlocked(self.frame or frame, f"{state.stage} {state.title}刷新未确认{detail}：{error}") from error
-        if environment:
-            self.deferred_operations.add(key)
+            latest = self.frame or frame
+            if same_popup(latest) and (not dispatched or latest is stable_frame):
+                log.warning(f"{state.stage} {state.title}刷新未确认{detail}，暂停该组刷新，按当前牌面重新决策：{error}")
+                return latest
+            raise CurrencyWarsPageBlocked(latest, f"{state.stage} {state.title}刷新未确认且画面未稳定{detail}：{error}") from error
+        if not same_popup(updated):
+            log.info(f"{state.stage} {state.title}刷新时页面已切换，按新页面继续")
+            return updated
+        if not environment:
+            self.deferred_operations.discard(key)
         log.info(f"{state.stage} {state.title}免费刷新组 {group}，次数 {count} → {count - 1}")
         return updated
 
@@ -9232,7 +9333,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         submitted = previous_titles = None
 
         def option(f, _):
-            if submitted is None and f.investment_titles() == original and group in f.investment_groups:
+            if (submitted is None and f.investment_titles() == original
+                    and f.investment_groups == frame.investment_groups and group in f.investment_groups):
                 return f.investment_card_title(group[0]) or ui.Label("投资卡牌", f.investment_card_point(group[0]))
             return None
 

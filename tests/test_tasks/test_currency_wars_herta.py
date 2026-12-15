@@ -2543,7 +2543,9 @@ def test_investment_environment_snapshot_uses_same_verified_title_as_receipts():
     assert titles[0] and s2_catalog.resolve_environment(titles[0]).name == "连击概念股"
     assert titles[1:] == (None, None)
     assert state.refresh_available and not state.refreshable_groups
-    assert task.autonomous_strategy.decide_dialog(state) == cw.SkipDialogAction()
+    assert task.autonomous_strategy.decide_dialog(state) == cw.RefreshDialogAction()
+    chosen = task.autonomous_strategy.decide_dialog(replace(state, refresh_available=False))
+    assert chosen == cw.SelectDialogIndicesAction((0,))
 
 
 @pytest.mark.parametrize("title", ui.INVESTMENT_CHOICES)
@@ -2708,9 +2710,41 @@ def test_investment_freezes_leftmost_tie_and_does_not_score_incomplete_groups(mo
     monkeypatch.setitem(herta.HERTA_INVESTMENT_SCORES, "天降救兵", 2)
     monkeypatch.setitem(herta.HERTA_INVESTMENT_SCORES, "本金充裕+", 2)
     state = dialog("投资策略", *cards, groups=((2,), (0,), (1,)), refresh_available=True, catalog_first=True)
-    assert policy.decide_dialog(state) == cw.RefreshDialogAction(((2,), (1,)))
+    assert policy.decide_dialog(state) == cw.RefreshDialogAction(((1,), (2,)))
     assert policy.decide_dialog(replace(state, refresh_available=False)) == cw.SelectDialogIndicesAction((0,))
-    assert policy.decide_dialog(replace(state, cards=cards[:1], groups=((0,), (1, 2)))) == cw.SkipDialogAction()
+    incomplete = replace(state, cards=cards[:1], groups=((0,), (1, 2)))
+    assert policy.decide_dialog(incomplete) == cw.RefreshDialogAction(((0,), (1, 2)))
+    assert policy.decide_dialog(replace(incomplete, refresh_available=False)) == cw.SelectDialogIndicesAction((0,))
+
+
+@pytest.mark.parametrize(("names", "selected", "reroll"), (
+    (("战争边疆", "新环境", ""), 1, True),
+    (("新环境", "黄金时代", "战争边疆"), 1, True),
+    (("", "战争边疆", ""), 0, True),
+    (("经济过热", "战争边疆", "轮岗"), 0, True),
+    (("", "二手市场", ""), 1, False),
+))
+def test_environment_partial_scores_and_left_fallback(policy, names, selected, reroll):
+    cards = tuple(cw.DialogCard(i, name) for i, name in enumerate(names))
+    state = dialog("投资环境", *cards)
+    choice = cw.SelectDialogIndicesAction((selected,))
+    assert policy.decide_dialog(state) == choice
+    if "新环境" in names:
+        assert "图鉴未匹配，按 -0.5 分" in trace_text(policy)[0]
+    expected = cw.RefreshDialogAction() if reroll else choice
+    assert policy.decide_dialog(replace(state, refresh_available=True)) == expected
+
+
+def test_investment_refreshes_unusable_groups_first_and_never_splits_a_pair(policy):
+    state = dialog("投资策略", cw.DialogCard(0, "天降救兵"), cw.DialogCard(1, "本金充裕+"),
+                   cw.DialogCard(2, "未知策略"), groups=((0,), (1,), (2,)), refresh_available=True)
+    assert policy.decide_dialog(state) == cw.RefreshDialogAction(((2,), (0,)))
+    pair = replace(state, groups=((0,), (1, 2)))
+    assert policy.decide_dialog(pair) == cw.RefreshDialogAction(((1, 2),))
+    assert policy.decide_dialog(replace(pair, refresh_available=False)) == cw.SelectDialogIndicesAction((0,))
+    forbidden = replace(pair, cards=(cw.DialogCard(0, "全员晋升"), *pair.cards[1:]))
+    assert policy.decide_dialog(forbidden) == cw.RefreshDialogAction(((0,), (1, 2)))
+    assert policy.decide_dialog(replace(forbidden, refresh_available=False)) == cw.SelectDialogIndicesAction((0,))
 
 
 def test_halo_target_fallback_uses_both_rows():
@@ -3044,6 +3078,22 @@ def test_supply_keeps_equipment_priority_for_multiple_picks(policy):
     assert policy.decide_dialog(supply) == cw.SelectDialogIndicesAction((950, 450))
 
 
+def test_supply_uses_known_parts_and_keeps_middle_fillers_but_blind_picks_start_left(policy):
+    blank = tuple(cw.DialogCard(x) for x in ui.SUPPLY_CENTERS)
+    state = dialog("补给阶段", *blank, stage="1-4", selection_count=2)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((250, 605))
+    assert policy.decide_dialog(replace(state, refresh_available=True)) == cw.RefreshDialogAction()
+    for name in ("", "佩佩"):
+        cards = (*blank[:-1], cw.DialogCard(1670, name, supply_item="折叠小刀"))
+        assert policy.decide_dialog(replace(state, cards=cards, refresh_available=True)) == (
+            cw.SelectDialogIndicesAction((1670, 960)))
+    snow = (*blank[:-1], cw.DialogCard(1670, "雪衣"))
+    assert policy.decide_dialog(replace(state, stage="3-2", cards=snow, selection_count=1,
+                                        refresh_available=True)) == cw.SelectDialogIndicesAction((1670,))
+    assert policy.decide_dialog(replace(state, attempted_indices=frozenset({250}), refresh_available=True)) == (
+        cw.SelectDialogIndicesAction((605,)))
+
+
 @pytest.mark.parametrize("stage", ("1-8", "2-6", "3-6"))
 def test_restricted_stage_allows_only_confirmed_free_supply_and_events(stage):
     policy = herta.HertaAutonomousStrategy()
@@ -3263,7 +3313,8 @@ def test_third_plane_supply_picks_snow_then_equipment_that_is_still_needed(polic
                                       "selected", "selection-count", "attempted", "no-button",
                                       "target-no-button", "review-timeout", "partial-timeout", "unsafe-timeout",
                                       "review-expired", "advanced-timeout", "slow-receipt", "receipt-expired",
-                                      "partial-no-button", "exhausted", "unknown-layout", "unconfirmed-partial"))
+                                      "partial-no-button", "exhausted", "unknown-layout", "unconfirmed-partial",
+                                      "partial-refresh", "blank-refresh", "blank-receipt", "lost-layout"))
 def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monkeypatch, decision_logs, scenario):
     task = CurrencyWars()
     task.autonomous_strategy = herta.HertaAutonomousStrategy()
@@ -3330,6 +3381,10 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         post_click = [unknown_button]
     if scenario == "unconfirmed-partial":
         post_click = [partial_no_button]
+    if scenario == "blank-receipt":
+        post_click = [supply_frame((), refresh=False, remaining=0)]
+    if scenario == "lost-layout":
+        post_click = [supply_frame((), refresh=False, known_layout=False)]
     if scenario == "slow-receipt":
         post_click = [spent, partial_no_button, partial_no_button, new_frame, new_frame]
 
@@ -3374,6 +3429,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         return SimpleNamespace(page=cw.Page.BOARD, choice=None)
 
     initial = {"fifth-read": unknown_button, "no-button": unknown_button, "partial-no-button": partial_no_button,
+               "partial-refresh": incomplete, "blank-refresh": supply_frame((), remaining=1),
                "target-no-button": supply_frame(fresh, refresh=False), "review-timeout": unknown_button,
                "partial-timeout": unknown_button, "unsafe-timeout": unknown_button,
                "review-expired": unknown_button, "advanced-timeout": unknown_button,
@@ -3394,17 +3450,38 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
         assert not clicks and reads == [False] * 3
         return
-    if scenario in ("exhausted", "unknown-layout", "unsafe-timeout"):
+    if scenario in ("unknown-layout", "lost-layout"):
         for _ in range(2):
             with pytest.raises(CurrencyWarsPageBlocked):
                 task._run_autonomous_dialog(task.frame)
-        assert not clicks and reads == [False] * (3 if scenario == "unsafe-timeout" else 5)
+        if scenario == "lost-layout":
+            assert clicks == [button.point] and reads == [False] + [True] * 5
+        else:
+            assert not clicks and reads == [False] * 5
         return
-    if scenario in ("unconfirmed-partial", "receipt-expired"):
-        with pytest.raises(CurrencyWarsPageBlocked, match="回执未确认"):
-            task._run_autonomous_dialog(task.frame)
-        assert clicks == [button.point]
-        assert reads.count(True) == (5 if scenario == "unconfirmed-partial" else 2)
+    if scenario in ("exhausted", "unsafe-timeout"):
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert clicks == [(layout[0], 566)]
+        assert reads == [False] * (3 if scenario == "unsafe-timeout" else 5)
+        return
+    if scenario in ("partial-refresh", "blank-refresh"):
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert clicks == [button.point, (layout[1], 566)]
+        assert reads == [False] * 5 + [True] * (2 if scenario == "blank-refresh" else 5)
+        if scenario == "partial-refresh":
+            assert not any("补给已刷新一次" in line for line in decision_logs.info)
+        return
+    if scenario in ("unconfirmed-partial", "blank-receipt"):
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert clicks == [button.point, (layout[0 if scenario == "blank-receipt" else 1], 566)]
+        assert reads.count(True) == 5
+        return
+    if scenario == "receipt-expired":
+        assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
+        assert clicks == [button.point, (layout[1], 566)]
+        assert reads.count(True) == 2
+        assert any("刷新后识别候选超时" in line for line in decision_logs.warning)
+        assert not any("补给已刷新一次" in line for line in decision_logs.info)
         return
     if scenario == "slow-receipt":
         assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
@@ -3413,7 +3490,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         receipts = [line for line in decision_logs.info if "补给刷新回执" in line]
         assert len(receipts) == 5
         assert all(part in receipts[-1] for part in ("5/5", "10.00", "余次=0", "白露/折叠小刀", "稳定=是"))
-        assert "稳定=否" in receipts[2] and "未识别" in receipts[2]
+        assert "稳定=是" in receipts[2] and "未识别" in receipts[2]
         return
     if scenario == "late-node":
         current = task._run_autonomous_dialog(task.frame)
@@ -3455,6 +3532,48 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         task.frame = original_frame
         assert task._run_autonomous_dialog(task.frame).page == cw.Page.BOARD
         assert clicks == [refresh_point, (layout[1], 566), (layout[2], 566)]
+
+
+@pytest.mark.parametrize("layout", (ui.SUPPLY_FOUR_CENTERS, ui.SUPPLY_CENTERS))
+def test_unknown_supply_picks_leftmost_unselected_slots_and_confirms_once(monkeypatch, layout):
+    task = SimCurrencyWars("normal")
+    picked = []
+    clicks = []
+    reads = []
+
+    def screen():
+        frame = task.screen(cw.Page.CHOICE, choice="补给阶段")
+        frame.supply_layout = layout
+        frame.supply_cards = lambda *args, **kwargs: ()
+        frame.supply_selection = lambda: (len(picked), 2)
+        frame.supply_card_selected = picked.__contains__
+        frame.supply_refresh_remaining = 0
+        frame.supply_refresh_button = frame.choice_confirm = lambda: None
+        frame.find = lambda *args, **kwargs: None
+        return frame
+
+    def observe(*, until):
+        reads.append(until)
+        return screen()
+
+    def tap(frame, point, *, before_click, **kwargs):
+        assert task.frame is frame
+        before_click()
+        clicks.append(point)
+        if point == (1692, 984):
+            assert len(picked) == 2
+            task.screen(cw.Page.BOARD)
+        else:
+            assert point[0] not in picked
+            picked.append(point[0])
+            screen()
+
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_tap", tap)
+    assert task._play_step(screen()).page == cw.Page.BOARD
+    assert clicks == [(layout[0], 566), (layout[1], 566), (1692, 984)]
+    assert len(reads) == 5 and len(set(reads)) == 1
+    assert not task.supply_attempted and not task.autonomous_strategy.supply_items
 
 
 # 模拟棋盘与完整备战流程
@@ -6280,10 +6399,10 @@ def test_investment_trace_includes_groups_scores_and_refresh_choice():
     policy = herta.HertaAutonomousStrategy()
     state = dialog("投资环境", cw.DialogCard(0, "战争边疆"), cw.DialogCard(1, "连击概念股", uncollected=True),
                    groups=((0,), (1,), (2,)), catalog_first=True, refresh_available=True)
-    assert policy.decide_dialog(state) == cw.SkipDialogAction()
+    assert policy.decide_dialog(state) == cw.RefreshDialogAction()
     info, _ = trace_text(policy)
     assert "0:战争边疆=-1 分、1:连击概念股（未收录）=1 分、2:未完整识别" in info
-    assert "三栏卡名尚未读齐" in info
+    assert "当前最高分为 1 分" in info
 
     cards = (cw.DialogCard(0, "本金充裕＋"), cw.DialogCard(1, "全员晋升"), cw.DialogCard(2, "天降救兵"))
     for title in ui.INVESTMENT_CHOICES:
@@ -6599,6 +6718,8 @@ def test_other_badges_retry_non_sustain_with_free_gear_after_conflict(policy):
 
 def _investment_screen(task, title, titles, groups, counts, *, selected=False):
     frame = task.screen(cw.Page.CHOICE, choice=title)
+    frame.find = lambda *args, **kwargs: None  # 模拟没有离开或跳过按钮的投资弹层。
+    frame.same_control = lambda point, previous, old_point: point == old_point
     frame.investment_groups = groups
     frame.uncollected_investment_columns = frozenset()
     frame.investment_card_point = lambda i: (460 + i * 500, 490)
@@ -6618,14 +6739,12 @@ def _replay_opening_environment(monkeypatch, task, readings):
     events = []
     now = 0.0
 
-    def observe():
+    def observe(*, until=None):
         reading = next(screenshots)
         if reading is None:
             return task.screen(cw.Page.BOARD)
         titles, quota, selected = reading
-        frame = _investment_screen(task, "投资环境", titles, ((0,), (1,), (2,)), (quota,), selected=selected)
-        frame.same_control = lambda point, previous, old_point: point == old_point
-        return frame
+        return _investment_screen(task, "投资环境", titles, ((0,), (1,), (2,)), (quota,), selected=selected)
 
     def tap(frame, point, *, before_click=None, mark_sent=None, **kwargs):
         assert frame is task.frame
@@ -6687,25 +6806,23 @@ def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(mon
     missing = ("战争边疆", "蓝海", None)
     complete = ("战争边疆", "蓝海", "黄金时代")
     review = (complete, None, False) if missing_quota else (missing, 1, False)
+    refreshed = (("二手市场", "蓝海", "黄金时代"), 0, False)
     unread = "剩余刷新次数" if missing_quota else "右栏"
     frame, events = _replay_opening_environment(monkeypatch, task, (
         *(((missing, 1, False),) * 4),
         (complete, 1, False),
         review,
         review,
-        *(((complete, 1, False), (complete, None, True), None) if missing_quota else ()),
+        *(((complete, 1, False), (complete, None, True), None) if missing_quota else
+          (review, refreshed, refreshed, refreshed, (refreshed[0], 0, True), None)),
     ))
     if missing_quota:
         assert task._play_step(frame).page == cw.Page.BOARD
         assert events == [(960, 490), (960, 984)]
         assert any("跳过本节点刷新" in line for line in decision_logs.info)
     else:
-        with pytest.raises(runtime.CurrencyWarsUnavailable, match=f"重读 5 次后仍未识别{unread}，已保留当前现场") as exc:
-            task._play_step(frame)
-        assert not isinstance(exc.value, CurrencyWarsPageBlocked)
-        assert events == []
-        assert task.frame.investment_titles() == review[0]
-        assert task.frame.environment_refresh_remaining == review[1]
+        assert task._play_step(frame).page == cw.Page.BOARD
+        assert events == [ui.ENVIRONMENT_REFRESH, (460, 490), (960, 984)]
     info = "\n".join(decision_logs.info)
     assert "刷新前复核：左=战争边疆，中=蓝海" in info
     assert info.count("整屏重读 ") == 5
@@ -6859,11 +6976,101 @@ def test_driver_environment_rerolls_once_then_selects_even_when_more_charges_rem
     assert (frame.stage, "投资环境免费重选") in task.deferred_operations
 
 
+@pytest.mark.parametrize("title", ui.INVESTMENT_CHOICES)
+@pytest.mark.parametrize(("scenario", "expected_reads", "expected_groups"), (
+    ("complete", 0, [(1, 2)]),
+    ("fifth-read", 5, [(1, 2)]),
+    ("partial", 5, [(0,)]),
+    ("quota", 1, [(1, 2)]),
+    ("empty", 5, [(0,)]),
+    ("advanced", 1, []),
+    ("unknown", 2, [(1, 2)]),
+))
+def test_investment_strategy_reviews_whole_frames_before_scoring(
+    monkeypatch, decision_logs, title, scenario, expected_reads, expected_groups,
+):
+    task = SimCurrencyWars("normal")
+    names = ("本金充裕+", "全员晋升", "天降救兵")
+    groups = ((0,), (1, 2))
+    for name, score in zip(names, (3, 2, 2)):
+        monkeypatch.setitem(herta.HERTA_INVESTMENT_SCORES, name, score)
+    reads = []
+    selections = []
+
+    def screen(index):
+        current = names
+        if scenario == "advanced" and index:
+            return task.screen(cw.Page.BOARD)
+        if scenario == "unknown" and index == 1:
+            return task.screen(cw.Page.UNKNOWN)
+        if scenario == "empty":
+            current = (None, names[1], None)
+        elif scenario in ("partial", "advanced") or scenario == "fifth-read" and index < 5:
+            # 相邻帧分别缺中、右栏，不能拼出一组完整的高分卡。
+            current = (names[0], None, names[2]) if index % 2 else (*names[:2], None)
+        counts = (0, None) if scenario in ("quota", "unknown") and not index else (0, 0)
+        return _investment_screen(task, title, current, groups, counts)
+
+    def observe(*, until):
+        reads.append(until)
+        assert len(reads) <= 5
+        return screen(len(reads))
+
+    def submit(frame, state, action):
+        assert frame is task.frame
+        selections.append(action.indices)
+        return task.screen(cw.Page.BOARD)
+
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_submit_autonomous_investment", submit)
+    assert task._play_step(screen(0)).page == cw.Page.BOARD
+    assert len(reads) == expected_reads and len(set(reads)) <= 1
+    assert selections == expected_groups
+    assert sum("投资策略整屏重读 " in line for line in decision_logs.info) == expected_reads
+
+
+@pytest.mark.parametrize("title", ("投资环境", "投资策略"))
+@pytest.mark.parametrize("budget", (15, 90))
+def test_investment_initial_review_has_a_single_sixty_second_deadline(monkeypatch, title, budget):
+    task = SimCurrencyWars("normal")
+    now = [100.0]
+    task.deadline = now[0] + budget
+    frame = _investment_screen(task, title, (None, None, None), ((0,), (1,), (2,)), (0, 0, 0))
+    reads = []
+
+    def observe(*, until):
+        reads.append(until)
+        assert until == 100 + min(60, budget)
+        if now[0] + 25 >= until:
+            now[0] = until
+            task._check_budget()
+            raise runtime.CurrencyWarsReadTimeout("识别超时")
+        now[0] += 25
+        return frame
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(runtime.io, "time", runtime.time)
+    monkeypatch.setattr(task, "_observe", observe)
+    def submit(f, state, action, **kwargs):
+        assert action == cw.SelectDialogIndicesAction((0,))
+        return task.screen(cw.Page.BOARD)
+
+    monkeypatch.setattr(task, "_submit_autonomous_investment", submit)
+    if budget == 15:
+        with pytest.raises(runtime.io.CurrencyWarsBudgetExceeded):
+            task._play_step(frame)
+    else:
+        assert task._play_step(frame).page == cw.Page.BOARD
+    assert len(reads) == (1 if budget == 15 else 3)
+    assert now[0] == 100 + min(60, budget)
+
+
+@pytest.mark.parametrize("title", ("请选择投资策略", "投资环境"))
 @pytest.mark.parametrize("timeout", (False, True))
-def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, decision_logs, timeout):
+def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, decision_logs, timeout, title):
     task = SimCurrencyWars("normal")
     groups = ((0,), (1,), (2,))
-    title = "请选择投资策略"
+    environment = title == "投资环境"
     names = ("延迟收益", "星级压制", "星变")
     clicks = []
     now = 0.0
@@ -6883,9 +7090,12 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
                 raise runtime.CurrencyWarsReadTimeout("到达复核时限")
             sleep(12)
             elapsed = now - clicks[0][1]
-            right = "其他卡" if timeout or elapsed < 25 else "星变"
+            right = "星变"
+            if timeout or elapsed < 25:
+                right = None if environment else "其他卡"
+            quota = int(elapsed < 13)
             frame = _investment_screen(task, title, ("延迟收益", "人海战术", right), groups,
-                                       (1, int(elapsed < 13), 1))
+                                       (quota if environment else 1, quota, 1))
         frame.same_control = lambda point, previous, old_point: point == old_point
         return frame
 
@@ -6904,16 +7114,21 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
     state = cw.DialogSnapshot(frame.page, title, frame.stage, groups=groups, refreshable_groups=groups)
     action = cw.RefreshDialogAction(((1,), (2,)))
     if timeout:
-        with pytest.raises(CurrencyWarsPageBlocked, match="未刷新右栏变化"):
-            task._refresh_autonomous_investment(frame, state, action)
+        result = task._refresh_autonomous_investment(frame, state, action)
+        assert result is task.frame and result is not frame
         assert now == clicks[0][1] + 60
-        assert (frame.stage, "投资刷新") in task.deferred_operations
+        assert (frame.stage, "投资环境免费重选" if environment else "投资刷新(1,)") in task.deferred_operations
+        assert any("按当前牌面重新决策" in line for line in decision_logs.warning)
+        assert not any("免费刷新组" in line for line in decision_logs.info)
     else:
         result = task._refresh_autonomous_investment(frame, state, action)
         assert result.investment_titles() == ("延迟收益", "人海战术", "星变")
-        assert any("稳定 1/2" in line for line in decision_logs.info)
-        assert any("稳定 2/2" in line for line in decision_logs.info)
-    assert clicks == [(frame.investment_refresh_points[1], 4)]
+        if not environment:
+            assert any("稳定 1/2" in line for line in decision_logs.info)
+            assert any("稳定 2/2" in line for line in decision_logs.info)
+    assert clicks == [(ui.ENVIRONMENT_REFRESH if environment else frame.investment_refresh_points[1], 4)]
+    if environment:
+        return
     info = "\n".join(decision_logs.info)
     assert "中栏=星级压制" in info and "目标=中栏" in info
     assert "中栏余次未核对" in info and "未刷新右栏变化（星变 → 其他卡）" in info
@@ -6969,6 +7184,80 @@ def test_driver_investment_refresh_replans_after_each_stable_group_and_preserves
     assert task._play_step(frame).page == cw.Page.BOARD
     assert events == [frame.investment_refresh_points[1], frame.investment_refresh_points[0],
                       frame.investment_refresh_points[0], (960, 490), (960, 984)]
+
+
+def test_investment_uncertain_receipt_locks_only_its_group_and_uses_the_latest_cards(monkeypatch):
+    task = SimCurrencyWars("normal")
+    title = "投资策略"
+    groups = ((0,), (1,), (2,))
+    names = ("天降救兵", "全员晋升", "星变")
+    for name, score in zip(names, (3, -1, 1)):
+        monkeypatch.setitem(herta.HERTA_INVESTMENT_SCORES, name, score)
+    monkeypatch.setitem(herta.HERTA_INVESTMENT_SCORES, "本金充裕+", 5)
+    first = _investment_screen(task, title, names, groups, (0, 1, 1))
+    _, middle, right = first.investment_refresh_points
+    events = []
+
+    def tap(f, point, *, before_click, **kwargs):
+        assert f is task.frame
+        before_click()
+        events.append(point)
+        if point == middle:
+            _investment_screen(task, title, (names[0], None, names[2]), groups, (0, 1, 1))
+        elif point == right:
+            _investment_screen(task, title, (names[0], None, "本金充裕+"), groups, (0, 1, 0))
+        elif point == (1460, 490):
+            _investment_screen(task, title, f.investment_titles(), groups, (0, 1, 0), selected=True)
+        else:
+            assert point == (960, 984)
+            task.screen(cw.Page.BOARD)
+
+    def action(f, locate, send, after, message, **kwargs):
+        if events:
+            return SimCurrencyWars._action(task, f, locate, send, after, message, **kwargs)
+        send(f, *locate(f), mark_sent=lambda: None)
+        assert not after(task.frame)
+        _investment_screen(task, title, (names[0], None, None), groups, (0, 1, 1))
+        assert not after(task.frame)
+        raise runtime.CurrencyWarsReceiptTimeout(message)
+
+    monkeypatch.setattr(task, "_observe", lambda: task.frame)
+    monkeypatch.setattr(task, "_action", action)
+    monkeypatch.setattr(task, "_tap", tap)
+    assert task._play_step(first).page == cw.Page.BOARD
+    assert events == [middle, right, (1460, 490), (960, 984)]
+
+
+@pytest.mark.parametrize("title", ("投资环境", "投资策略"))
+def test_empty_investment_selects_the_left_card_after_five_reads(monkeypatch, title):
+    task = SimCurrencyWars("normal")
+    groups = ((0,), (1,), (2,))
+    events = []
+    reads = []
+
+    def screen(selected=False):
+        return _investment_screen(task, title, (None, None, None), groups, (0, 0, 0), selected=selected)
+
+    def observe(*, until=None):
+        if until is not None:
+            reads.append(until)
+            return screen()
+        return task.frame
+
+    def tap(f, point, *, before_click, **kwargs):
+        before_click()
+        events.append(point)
+        if point == (460, 490):
+            screen(True)
+        else:
+            assert point == (960, 984)
+            task.screen(cw.Page.BOARD)
+
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_tap", tap)
+    assert task._play_step(screen()).page == cw.Page.BOARD
+    assert events == [(460, 490), (960, 984)]
+    assert len(reads) == 5 and len(set(reads)) == 1
 
 
 def test_driver_blocks_unconfirmed_environment_refresh_without_clicking_an_option(monkeypatch):
