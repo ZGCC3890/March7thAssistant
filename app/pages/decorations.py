@@ -42,9 +42,7 @@ class _Badge(QObject):
         row.setSpacing(6)
         row.addWidget(title)
         self.pill = Pill(self.target, dot=True, height=18)
-        self.resetText = getattr(self.target, "resetActionText", tr("恢复默认"))
-        self.resetTip = getattr(self.target, "resetActionTip", "")
-        self.resetButton = LinkButton(self.resetText, self.target, size=12)
+        self.resetButton = LinkButton(tr("恢复默认"), self.target, size=12)
         self.docButton = LinkButton(tr("说明") + " ↗", self.target, size=12)
         for widget in (self.pill, self.resetButton, self.docButton):
             row.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -92,7 +90,7 @@ class _Badge(QObject):
         if self._override is not None:
             tip = tr("共享方案：{value}。悬停卡片可以恢复共享").format(value=self._override.shared_text)
         else:
-            tip = self._reason or self.resetTip or tr("和默认值不同，悬停卡片可以恢复默认")
+            tip = self._reason or tr("和默认值不同，悬停卡片可以恢复默认")
         self.pill.setToolTip(tip)
         self._updateReset()
 
@@ -100,8 +98,7 @@ class _Badge(QObject):
         evernight = is_evernight()
         own = self._override is not None
         self.pill.setPill(tr("本账号独有") if own else tr("已修改"), "info" if own else "accent", evernight=evernight)
-        self.resetButton.setText(tr("恢复共享") if own else self.resetText)
-        self.resetButton.setToolTip("" if own else self.resetTip)
+        self.resetButton.setText(tr("恢复共享") if own else tr("恢复默认"))
         self.resetButton.setEvernight(evernight)
         self.docButton.setEvernight(evernight)
 

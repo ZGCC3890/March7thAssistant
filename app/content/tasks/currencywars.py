@@ -21,8 +21,6 @@ class DangerousAffixesCard(SwitchSettingCardWithAction):
 
         super().__init__(tr("选择词条"), UiIcon.FILTER, tr("避开危险词条"),
                          tr("开局遇到危险词条自动重开"), "currencywars_avoid_dangerous_affixes", parent)
-        self.resetActionText = tr("清空")
-        self.resetActionTip = tr("清空当前方案中所有策略的危险词条，并关闭避开危险词条")
         self.actionClicked.connect(self.open_editor)
         self.hBoxLayout.setStretch(2, 1)
         self.hBoxLayout.setStretch(4, 0)

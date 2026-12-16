@@ -92,7 +92,7 @@ def test_dangerous_affixes_native_editor_opens_empty_for_every_strategy(open_cur
     assert config.get_value("currencywars_dangerous_affixes") == {}
 
 
-def test_dangerous_affixes_only_renames_this_cards_default_action(open_currency, qtbot):
+def test_dangerous_affixes_restore_default_resets_switch_and_all_profiles(open_currency, qtbot):
     config, page = open_currency("currencywars_strategy: s2_herta_high\n")
     card = page.host.currencywarsAvoidAffixesCard
     badge = page.decorations.badges["currencywars_avoid_dangerous_affixes"]
@@ -100,9 +100,7 @@ def test_dangerous_affixes_only_renames_this_cards_default_action(open_currency,
                        "currencywars_dangerous_affixes": {HIGH_HERTA: ["首领强化"], DEFAULT_STRATEGY: ["正当防卫"]}})
     qtbot.waitUntil(lambda: "首领强化" in card.contentLabel.text())
     badge.restyle()
-    assert badge.resetButton.text() == tr("清空")
-    assert "所有策略" in badge.resetButton.toolTip()
-    assert page.decorations.badges["currencywars_time_limit"].resetButton.text() == tr("恢复默认")
+    assert badge.resetButton.text() == tr("恢复默认")
     badge.resetButton.click()
     assert config.get_value("currencywars_dangerous_affixes") == {}
     assert config.get_value("currencywars_avoid_dangerous_affixes") is False
