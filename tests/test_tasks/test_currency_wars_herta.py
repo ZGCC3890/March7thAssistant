@@ -2673,15 +2673,18 @@ def test_herta_accepts_positive_catalog_halos_with_their_mapped_role(name, zone,
             assert policy.decide_halo_option(replace(state, gold=unconfirmed)) == action
 
 
-def test_herta_only_selects_extra_capacity_halo_when_enough_space_is_known():
+def test_herta_uses_catalog_capacity_instead_of_screen_text():
     core = slot("front", 0, "大黑塔", front=True, back=False)
     b = board(core, capacity=2)
-    card = replace(halo_option(0, "逐日"), effect_text="占用三个上阵位置", uses_extra_capacity=True)
+    card = replace(halo_option(0, "逐日"), effect_text="占用三个上阵位置")
     state = halo_snapshot(b, card)
     policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_halo_option(state) == cw.RefreshHaloAction(0)
-    assert policy.decide_halo_option(replace(state, board=replace(b, capacity=3))) == cw.SelectHaloOptionAction(0, core)
-    assert policy.decide_halo_option(replace(state, board=None, refresh_remaining=0)) == cw.SkipHaloAction()
+    assert policy.decide_halo_option(state) == cw.SelectHaloOptionAction(0, core)
+    giant = halo_option(0, "高傲巨人")
+    assert not herta._halo_capacity_available(giant, replace(b, capacity=1), giant.effect_text)
+    assert herta._halo_capacity_available(giant, b, giant.effect_text)
+    assert not herta._halo_capacity_available(giant, None, giant.effect_text)
+    assert policy.decide_halo_option(replace(state, options=(giant,))) == cw.RefreshHaloAction(0)
 
 
 def test_herta_hunter_obeys_role_order_across_rows_and_skips_unavailable_slots():
@@ -5808,7 +5811,7 @@ def test_driver_does_not_park_sparkle_if_the_step_limit_would_leave_her_on_bench
     assert task.held_deployment is None
 
 
-def test_driver_confirms_investment_and_raw_halo(monkeypatch, decision_logs):
+def test_driver_confirms_investment_and_catalog_halo(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
     monkeypatch.setattr("tasks.weekly.currency_wars.cfg", SimpleNamespace(get_value=lambda key, default: default))
     monkeypatch.setattr(task, "_observe", lambda: task.frame)
@@ -5850,10 +5853,10 @@ def test_driver_confirms_investment_and_raw_halo(monkeypatch, decision_logs):
     monkeypatch.setattr(task, "_wait", lambda predicate, seconds: None)
     frame.halo_gold = 8
     frame.halo_skip = lambda: None
-    frame.halo_title = lambda i: ("坏词条", "资源")[i]
+    frame.halo_title = lambda i: ("闭关", "战技精英")[i]
     frame.halo_title_label = lambda i: ui.Label(frame.halo_title(i), ui.HALO_OPTION_POINTS[i])
     frame.halo_refresh_status = lambda: (0, 0)
-    frame.halo_effect_texts = lambda: (("前台强度提升，优先施放", "普攻"), ("恢复能量并获得额外金币",))
+    frame.halo_effect_texts = lambda: pytest.fail("无需读取光环正文")
     frame.crop = lambda _: np.zeros((2, 2, 3), dtype=np.uint8)
     frame.halo_uses_extra_capacity = lambda i: False
     frame.halo_effect_selected = lambda i: ui.HALO_OPTION_POINTS[i] in clicks
@@ -5872,8 +5875,8 @@ def test_driver_confirms_investment_and_raw_halo(monkeypatch, decision_logs):
     assert task.halo_candidate is None
     assert any("投资策略]" in line and "投资分组" in line for line in decision_logs.info)
     assert any("投资策略]" in line and "组评分" in line for line in decision_logs.debug)
-    assert any("光环词条]" in line and "资源" in line for line in decision_logs.info)
-    assert any("光环词条]" in line and "风险正则" in line for line in decision_logs.debug)
+    assert any("光环词条]" in line and "战技精英" in line for line in decision_logs.info)
+    assert any("光环词条]" in line and "图鉴效果" in line for line in decision_logs.debug)
     assert task.autonomous_strategy.consume_decision_trace() is None
 
 
@@ -6037,6 +6040,49 @@ def copy_board(monkeypatch):
         return tuple(s.unit.stars for s in result.slots)
 
     return task, read
+
+
+@pytest.mark.parametrize("stars,total", [((1, 3), 10), ((2, 3), 12), ((1, 2, 3), 13)])
+def test_verified_three_star_and_extra_copies_are_reused(copy_board, monkeypatch, stars, total):
+    task, read = copy_board
+    name = "桂乃芬"
+    checks = []
+    monkeypatch.setattr(SimFrame, "card_star_pattern_matches",
+                        lambda f, s, n: checks.append((s.index, n)) or True)
+    assert read(*stars[:-1], name=name) == stars[:-1]
+    assert read(*stars, name=name, stage="1-6") == stars
+    assert task.confirmed_copies[name] == total
+    assert task.events.count(("sale-detail", name)) == len(stars)
+    assert checks == [(len(stars) - 1, 3)] * 2
+    monkeypatch.setattr(task, "_observe", lambda: pytest.fail("相同卡位和星级不重复取帧"))
+    for _ in range(49):
+        assert read(*stars, name=name, stage="1-7") == stars
+    assert task.events.count(("sale-detail", name)) == len(stars)
+
+
+@pytest.mark.parametrize("stars", [(2, 2, 2, 1), (3, 1, 1, 1), (3, 2, 2, 2)])
+def test_surplus_without_a_three_star_or_mid_merge_keeps_history(copy_board, stars):
+    task, read = copy_board
+    assert read(1) == (1,)
+    assert read(*stars) == (None,) * len(stars)
+    assert task.confirmed_copies == {"刻律德菈": 1}
+    assert not task.events
+
+
+@pytest.mark.parametrize("failure", ["before", "after", "unstable", "identity"])
+def test_surplus_requires_three_matching_frames_identity_and_clear_stars(copy_board, monkeypatch, failure):
+    task, read = copy_board
+    assert read(1) == (1,)
+    checks = iter([failure != "before", failure != "after"])
+    monkeypatch.setattr(SimFrame, "card_star_pattern_matches", lambda *_: next(checks))
+    if failure == "unstable":
+        readings = iter((1, 2, 1, 3))
+        monkeypatch.setattr(task, "_card_stars", lambda *_: next(readings))
+    if failure == "identity":
+        monkeypatch.setattr(SimFrame, "employee_name", lambda *a, **kw: "白露")
+    expected = {"identity": None, "unstable": (1, None)}.get(failure, (None, None))
+    assert read(1, 3) == expected
+    assert task.confirmed_copies == {"刻律德菈": 1}
 
 
 def test_opening_shop_recovers_unseen_starter_and_keeps_both_copies(copy_board, decision_logs):
@@ -6782,6 +6828,121 @@ def setup_halo_frame(task, cards, *, price=2, remaining=5, gold=24, can_skip=Fal
     return frame
 
 
+def halo_review_task(monkeypatch):
+    task = SimCurrencyWars("normal")
+    target = task.board.slots[0]
+    task.halo_candidate = runtime.HaloSelection(task.board.stage, ((target, None),), board=task.board)
+    clicks = []
+
+    def select(frame):
+        task.halo_candidate = replace(task.halo_candidate, selected_face=frame.crop(ui.HALO_TARGET_FACE))
+        return frame
+
+    def tap(f, point, *, before_click, **kwargs):
+        before_click()
+        clicks.append(point)
+        if point == (969, 954):
+            task.screen(cw.Page.BOARD)
+
+    def screen(left, right, refresh=(1, 7), gold=24):
+        f = setup_halo_frame(task, [cw.HaloOptionCard(i, title) for i, title in enumerate((left, right))], gold=gold)
+        f.halo_refresh_status = lambda: refresh
+        f.halo_effect_texts = lambda: pytest.fail("不能依赖效果描述")
+        f.halo_uses_extra_capacity = lambda _: pytest.fail("不能从画面正文推断额外人口")
+        f.crop = lambda _: np.zeros((2, 2, 3), dtype=np.uint8)
+        f.halo_effect_selected = lambda i: ui.HALO_OPTION_POINTS[i] in clicks
+        return f
+
+    monkeypatch.setattr(task, "_select_halo_target", select)
+    monkeypatch.setattr(task, "_tap", tap)
+    monkeypatch.setattr(task, "_wait", lambda *_: None)
+    return task, screen, clicks
+
+
+@pytest.mark.parametrize("unread", ["", "花团锦蔟"])
+def test_halo_partial_title_uses_only_last_screen_after_five_rereads(monkeypatch, unread):
+    task, screen, clicks = halo_review_task(monkeypatch)
+    reads = []
+
+    def observe(*, until=None):
+        if until is None:
+            return task.frame
+        reads.append(until)
+        return screen(unread, "战技精英")
+
+    monkeypatch.setattr(task, "_observe", observe)
+    assert task._run_autonomous_halo(screen("逐日", unread)).page == cw.Page.BOARD
+    assert len(reads) == 5 and len(set(reads)) == 1
+    assert clicks == [ui.HALO_OPTION_POINTS[1], (969, 954)]
+
+
+def test_halo_deadline_reentry_and_page_change(monkeypatch):
+    task, screen, clicks = halo_review_task(monkeypatch)
+    now = [1]
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    reads = []
+
+    def slow(*, until):
+        reads.append(until)
+        now[0] += 30
+        return screen("", "")
+
+    monkeypatch.setattr(task, "_observe", slow)
+    for _ in range(2):
+        with pytest.raises(runtime.CurrencyWarsUnavailable, match="保留选择界面"):
+            task._run_autonomous_halo(screen("", ""))
+    assert reads == [61, 61] and not clicks
+    task._reset_match_state()
+    stage = task.board.stage
+    monkeypatch.setattr(task, "_observe", lambda **_: task.screen(cw.Page.CHOICE))
+    assert task._review_halo(screen("", ""), stage, lambda _: True).page == cw.Page.CHOICE
+    assert not clicks
+
+
+@pytest.mark.parametrize("titles,status,gold,count", [
+    (("战技精英", "逐日"), None, None, 0),
+    (("闭关", "未来增援"), None, 24, 5),
+    (("闭关", "未来增援"), (1, None), 24, 5),
+    (("闭关", "未来增援"), (2, None), 24, 0),
+    (("闭关", "未来增援"), (1, 6), None, 5),
+    (("炼金术", "战技精英"), (1, 6), None, 5),
+])
+def test_halo_review_only_requires_relevant_prices_and_gold(monkeypatch, titles, status, gold, count):
+    task, screen, clicks = halo_review_task(monkeypatch)
+    reads, refreshes = [], []
+    frame = screen(*titles, refresh=status, gold=gold)
+
+    def observe(*, until=None):
+        if until is not None:
+            reads.append(until)
+        return task.frame
+
+    monkeypatch.setattr(task, "_observe", observe)
+    monkeypatch.setattr(task, "_refresh_halo", lambda f, quote, i: refreshes.append((quote, i)) or f)
+    task._run_autonomous_halo(frame)
+    assert len(reads) == count
+    assert refreshes == ([((2, None), 0)] if status == (2, None) else [])
+    if not refreshes:
+        assert clicks[-1] == (969, 954)
+
+
+def test_halo_unknown_title_refreshes_first_and_never_becomes_forced_choice(monkeypatch):
+    task, screen, clicks = halo_review_task(monkeypatch)
+    reads, refreshes = [], []
+    monkeypatch.setattr(task, "_observe", lambda **kw: reads.append(kw) or task.frame)
+
+    def uncertain(f, price, index):
+        refreshes.append(index)
+        raise runtime.CurrencyWarsReceiptTimeout("未确认扣费")
+
+    monkeypatch.setattr(task, "_refresh_halo", uncertain)
+    frame = screen("闭关", "花团锦蔟")
+    assert task._run_autonomous_halo(frame) is frame
+    with pytest.raises(runtime.CurrencyWarsUnavailable):
+        task._run_autonomous_halo(screen("坏词条", "未知卡"))
+    assert len(reads) == 5 and refreshes == [1] and not clicks
+
+
 @pytest.mark.parametrize("replacement_stage", (None, "drag", "confirm"))
 def test_halo_driver_reads_cards_then_drags_to_center_and_reevaluates_replacement(monkeypatch, replacement_stage):
     task = SimCurrencyWars("normal")
@@ -6798,10 +6959,10 @@ def test_halo_driver_reads_cards_then_drags_to_center_and_reevaluates_replacemen
     def open_halo(*_, **__):
         frame = setup_halo_frame(task, cards)
 
-        def read_effects():
+        def read_title(index):
             nonlocal reads
             reads += 1
-            return tuple((card.effect_text,) for card in cards)
+            return cards[index].title
 
         def scores(points, portrait):
             name = next(s.unit.name for s in task.board.field
@@ -6809,7 +6970,8 @@ def test_halo_driver_reads_cards_then_drags_to_center_and_reevaluates_replacemen
             return tuple(float((point == ui.HALO_TARGET and name == centered)
                                or point == source_points[name]) for point in points)
 
-        frame.halo_effect_texts = read_effects
+        frame.halo_title = read_title
+        frame.halo_effect_texts = lambda: pytest.fail("拖动前后都仅核对标题")
         frame.halo_target_present = lambda: centered is not None
         frame.halo_portrait_scores = scores
         frame.crop = lambda _: frame.slot_mark(next(s.point for s in task.board.field if s.unit.name == centered))
@@ -6906,7 +7068,7 @@ def test_halo_option_trace_explains_winning_card_refresh_skip_and_forced_choice(
     assert all(word in info for word in ("怪拳（占额外人口）", "命定主角（不占额外人口）", "刷新报价 2", "余次 1",
                                        "光环金币 3", "评分最高", "刻律德菈"))
     assert "优先施放普攻" not in info
-    assert risky.effect_text in debug and "策略评分=3" in debug
+    assert risky.effect_text not in debug and "未匹配图鉴" in debug and "策略评分=3" in debug
 
     safe = cw.HaloOptionCard(1, "增幅", "伤害增幅提高，额外伤害")
     snapshot = replace(snapshot, options=(risky, safe))
@@ -6916,11 +7078,12 @@ def test_halo_option_trace_explains_winning_card_refresh_skip_and_forced_choice(
     assert policy.decide_halo_option(snapshot) == cw.SkipHaloAction()
     assert "刷新余次为 0，没有可选词条" in trace_text(policy)[0]
 
-    forced = policy.decide_halo_option(replace(snapshot, can_skip=False))
+    assert policy.decide_halo_option(replace(snapshot, can_skip=False)) == cw.SkipHaloAction()
+    forced = policy.decide_halo_option(replace(snapshot, can_skip=False, options=(risky, halo_option(1, "未来增援"))))
     assert isinstance(forced, cw.SelectHaloOptionAction) and forced.index == 1
     info, debug = trace_text(policy)
     assert "按安全优先级兜底" in info
-    assert "风险正则" in debug and "敌人难度=8" in debug
+    assert "未匹配图鉴" in debug and "敌人难度=0" in debug
 
 
 def test_investment_trace_includes_groups_scores_and_refresh_choice():

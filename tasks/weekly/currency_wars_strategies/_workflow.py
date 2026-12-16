@@ -26,6 +26,7 @@ from tasks.weekly.currency_wars_strategies import _formation as formation
 from tasks.weekly.currency_wars_strategies._run_log import RunLog, measured
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
 from tasks.weekly.currency_wars_catalog import catalog, load_strategy
+from tasks.weekly.currency_wars_s2_card_catalog import normalize_catalog_name, resolve_halo
 from tasks.weekly.currency_wars_strategies._equipment import (
     A820_CORE_GEAR, A820_GUIDE_LOADOUT, BASIC, BLUE_DIAMOND, DREAM_EMBLEM, EquipmentOption, equipment_order,
 )
@@ -121,7 +122,7 @@ MAX_PREPARATION_FALLBACKS = 3
 MAX_PAGE_FAILURES = 6
 MAX_MATCH_RESTARTS = 2
 MAX_AUTONOMOUS_STEPS = 128
-# 投资环境、投资策略、补给共用首读复核上限。每次实际刷新后重新计时。
+# 投资环境、投资策略、补给和主角光环共用首读复核上限。刷新到账后重新计时。
 MAX_DIALOG_REREADS = 5
 DIALOG_REVIEW_SECONDS = 60
 DEFAULT_PREPARE_LIMIT = 30
@@ -376,6 +377,8 @@ class StrategyRunner(io.CurrencyWarsIO):
     include_large_reward_orbs = False
     expanded_inventory = False
     craft_confirmation_attempts = 2
+    independent_three_star = None
+    catalog_halos = False
 
     def _strategy_rules(self):
         lineup = vars(self).get("lineup")
@@ -1411,6 +1414,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame.page in ACTIVE_PAGES
 
     def _reset_board_tracking(self):
+        self._halo_review_stage = None
+        self._halo_review_end = 0
+        self._halo_rereads = 0
         self._move_dispatched = False
         self._move_face = None
         self._move_dialog_slots = ()
@@ -1607,6 +1613,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             count = self._copy_count(stars)
             prior = history.get(name)
             if (name == require_pair or None in stars
+                    or count is not None and count > 9 and name != self.independent_three_star and not prior
                     or count is not None and (not self._valid_copy_count(name, count, stars)
                                               or expected_counts.get(name, count) != count)
                     or prior and prior != dict(zip((s.point for s in cards), stars))):
@@ -1649,6 +1656,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                              f"复核{stars}，折合{count}，原持牌{expected_counts.get(name)}")
                     if None in stars or count is not None and not self._valid_copy_count(name, count, stars):
                         continue
+                    # 首次接管、购买回执和已有持牌相符时，也不能单凭星级读数确认超额副本。
+                    if count is not None and count > 9 and name != self.independent_three_star:
+                        continue
                     if name == require_pair and stars != previous:
                         continue
                     expected = expected_counts.get(name)
@@ -1674,12 +1684,18 @@ class StrategyRunner(io.CurrencyWarsIO):
                     continue
                 current = dict(zip((s.point for s in groups[name]), stars))
                 expected = expected_counts.get(name)
+                surplus = count > 9 and name != self.independent_three_star
                 if expected is None or expected == count:
-                    continue
-                correction = self._copy_correction(name, current, expected, slots)
+                    if not surplus or self.held_deployment or self.deployment_moves:
+                        continue
+                    correction = "三星与额外副本", tuple(current), ()
+                else:
+                    correction = self._copy_correction(name, current, expected, slots)
                 if not correction:
                     continue
                 reason, points, raised = correction
+                if surplus:
+                    raised = set(raised) | {p for p, star in current.items() if star == 3}
                 if any(not frame.card_star_pattern_matches(slots[p], current[p]) for p in raised):
                     continue
                 if any(not slots[p].occupied for p in points):
@@ -1740,7 +1756,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if name not in next_departures:
                         log.warning(f"{board.stage} {name}星级复核未确认，读数{reads}，预期{expected_counts.get(name)}张")
             elif name in corrections:
-                log.info(f"{board.stage} {name}持牌纠正 {expected_counts[name]} → {self._copy_count(stars)} 张，"
+                log.info(f"{board.stage} {name}持牌纠正 {expected_counts.get(name)} → {self._copy_count(stars)} 张，"
                          f"原因：{corrections[name]}，星级{stars}")
             elif len(reads) > 1:
                 log.info(f"{board.stage} {name}星级复核 {reads[0]} → {stars}")
@@ -1777,9 +1793,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             board = replace(board, slots=tuple(updates.get(s.point, s) for s in board.slots))
         return frame, board
 
-    @staticmethod
-    def _valid_copy_count(name, count, stars):
-        return count <= 9
+    def _valid_copy_count(self, name, count, stars):
+        # 九张是追星目标。三星实体卡可与额外副本共存，低星三合一尚未结束时先不入账。
+        return count <= 9 or 3 in stars and (
+            name == self.independent_three_star or all(stars.count(n) < 3 for n in (1, 2)))
 
     def _set_slot_stars(self, slot, stars):
         key = slot.zone, slot.index
@@ -6954,11 +6971,105 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.info(f"{stage} A820 奇兽花园已确认选择「{selected}」并返回对局")
         return result
 
+    @staticmethod
+    def _same_halo_page(frame, stage):
+        return frame.page == Page.HALO and frame.stage in (None, stage)
+
+    @staticmethod
+    def _halo_refresh_quote(frame):
+        # 后续每次 2 金币的常规刷新没有剩余次数，免费或优惠价必须同时读到余次。
+        quote = frame.halo_refresh_status()
+        if quote is None or quote[0] is None or quote[0] != 2 and quote[1] is None:
+            return None
+        return quote
+
+    def _review_halo(self, frame, stage, needs_refresh):
+        """同一批卡片共用重读预算，只用最后一张整屏，不拼接跨帧的标题或报价。"""
+        if self._halo_review_stage != stage:
+            self._halo_review_stage = stage
+            self._halo_review_end = self._dialog_review_deadline()
+            self._halo_rereads = 0
+        while self._same_halo_page(frame, stage):
+            entries = [resolve_halo(frame.halo_title(i) or "") for i in (0, 1)]
+            missing = [f"{side}栏标题" for side, entry in zip("左右", entries) if not entry]
+            if frame.halo_gold is None and any(e and e.name == "炼金术" for e in entries):
+                missing.append("炼金术金币")
+            if not missing and (stage, "光环刷新") not in self.deferred_operations:
+                status = self._halo_refresh_quote(frame)
+                if (status is None or frame.halo_gold is None and status[1] != 0) and needs_refresh(frame):
+                    missing.append("刷新报价或余次" if status is None else "光环金币")
+            if not missing:
+                break
+            reason = "、".join(missing)
+            if self._halo_rereads >= MAX_DIALOG_REREADS or time.monotonic() >= self._halo_review_end:
+                log.warning(f"{stage} 光环{reason}未核对，按当前画面可确认的信息决策")
+                break
+            self._halo_rereads += 1
+            log.info(f"{stage} 光环整屏重读 {self._halo_rereads}/{MAX_DIALOG_REREADS}，{reason}未核对")
+            try:
+                frame = self._observe(until=self._halo_review_end)
+            except CurrencyWarsReadTimeout:
+                self._check_budget()
+                self._halo_rereads = MAX_DIALOG_REREADS
+                log.warning(f"{stage} 光环复核超时，按当前画面可确认的信息决策")
+                break
+        return frame
+
+    def _choose_catalog_halo(self, frame, selection, index, title, advanced, *, on_confirm=None):
+        """按原栏完整标题与佩戴者定位，确认已发出后只等转场。"""
+        entry = resolve_halo(title)
+        if not entry:
+            raise CurrencyWarsUnavailable("光环标题未匹配图鉴，已停止授予")
+        sent = False
+
+        def option(f, _):
+            if sent:
+                self._input_block = "光环确认已派发，等待转场"
+                return None
+            if not self._same_halo_page(f, selection.stage) or not selection.same_face(f):
+                self._input_block = "光环页面、节点或授予角色肖像不符"
+                return None
+            label = f.halo_title_label(index)
+            if label is None or normalize_catalog_name(label.text) != normalize_catalog_name(entry.name):
+                self._input_block = "光环词条标题不符"
+                return None
+            return label
+
+        def confirm(f):
+            if option(f, 0) is not None and f.halo_effect_selected(index):
+                return ui.point(f.find("确认", area=ui.HALO_CONFIRM)) or (969, 954)
+            return None
+
+        def mark_confirm(f):
+            nonlocal sent
+            sent = True
+            if on_confirm:
+                on_confirm(f)
+
+        try:
+            updated = self._choose_single(
+                frame, option, confirm, advanced, "主角光环点选并确认后未转场",
+                ready_confirm=confirm, on_confirm=mark_confirm,
+            )
+        except CurrencyWarsRecoverable as error:
+            if not sent:
+                raise
+            updated = self._wait(advanced, 10)
+            if updated is None:
+                raise CurrencyWarsUnavailable(f"{selection.stage} 光环确认已发出，未核实转场，保留现场") from error
+        return updated, sent
+
     def _refresh_halo(self, frame, refresh, index=0):
         cost, remaining = refresh
         gold = frame.halo_gold
-        title = frame.halo_title(index)
-        if gold is None or gold < cost or remaining == 0 or title is None:
+        stage = self.halo_candidate.stage if self.catalog_halos and self.halo_candidate else frame.stage
+
+        def read_title(f):
+            raw = f.halo_title(index)
+            return normalize_catalog_name(raw) if self.catalog_halos and raw else raw
+
+        title = read_title(frame)
+        if gold is None or gold < cost or remaining == 0 or not title:
             raise CurrencyWarsActionUnready("主角光环刷新费用、额度或卡片尚未确认")
 
         def consumed(status):
@@ -6970,28 +7081,50 @@ class StrategyRunner(io.CurrencyWarsIO):
             return status is not None and (status == (cost, 0) or status[0] > cost)
 
         previous = None
+        checks = None
+
+        def dispatched():
+            nonlocal checks, previous
+            checks, previous = 0, None
 
         def refreshed(f):
-            nonlocal previous
+            nonlocal previous, checks
+            if self.catalog_halos:
+                if f.page in ACTIVE_PAGES and not self._same_halo_page(f, stage):
+                    raise CurrencyWarsActionUnready("光环刷新期间页面或节点已变化")
+                if checks is None:
+                    return False
+                checks += 1
             current = None
-            current_title = f.halo_title(index) if f.page == Page.HALO else None
-            if current_title not in (None, title) and f.halo_gold is not None and f.halo_gold >= gold - cost:
+            current_title = read_title(f) if f.page == Page.HALO else None
+            if current_title and current_title != title and f.halo_gold is not None and f.halo_gold >= gold - cost:
                 status = f.halo_refresh_status()
-                if consumed(status):
+                if consumed(status) and (not self.catalog_halos or remaining is not None or f.halo_gold == gold - cost):
                     current = current_title, status, f.halo_gold
             settled = current is not None and current == previous
             previous = current
+            if checks is not None and not settled and checks >= MAX_DIALOG_REREADS:
+                raise CurrencyWarsReceiptTimeout(f"光环刷新后复核{checks}次，卡片、金币或计价变化未确认")
             return settled
 
+        limits = dict(before_click=dispatched, receipt_seconds=DIALOG_REVIEW_SECONDS) if self.catalog_halos else {}
         updated = self._click_to(
             frame, lambda f: ui.point(f.find("刷新", area=ui.HALO_REFRESH_AREAS[index]))
             if f.halo_gold == gold and f.halo_refresh_status() == refresh
-            and f.halo_title(index) == title else None,
+            and read_title(f) == title else None,
             refreshed,
-            "刷新主角光环后未确认卡片、金币及计价变化", seconds=10, attempts=1,
+            "刷新主角光环后未确认卡片、金币及计价变化", seconds=10, attempts=1, **limits,
         )
+        if self.catalog_halos:
+            self._halo_review_stage = None
         log.info(f"主角光环「{title}」→「{updated.halo_title(index)}」，金币 {gold} → {updated.halo_gold}")
         return updated
+
+    def _stop_halo_refresh(self, stage, error):
+        self.deferred_operations.add((stage, "光环刷新"))
+        self._halo_rereads = MAX_DIALOG_REREADS
+        log.warning(f"{stage} 暂停光环刷新，按当前画面重新决策，{error}")
+        return self.frame
 
     def _close_halo_detail(self, frame):
         return self._click_to(frame, lambda f: (1863, 65), lambda f: f.page == Page.HALO,
@@ -8818,37 +8951,48 @@ class StrategyRunner(io.CurrencyWarsIO):
         selection = self.halo_candidate
         if selection is None:
             return self._return_halo_board(frame)
+        if not self._same_halo_page(frame, selection.stage):
+            self.halo_candidate = None
+            return frame
         stage = selection.stage
-        options = frame.halo_effect_texts()
-        if not any(options):
-            frame = self._wait(lambda f: f.page != Page.HALO or any(f.halo_effect_texts()), 3) or frame
-            if frame.page != Page.HALO:
-                return frame
-            options = frame.halo_effect_texts()
-
-        refresh = frame.halo_refresh_status()
-        price, remaining = refresh if refresh is not None else (None, None)
-        if (stage, "光环刷新") in self.deferred_operations:
-            remaining = 0
         candidates = tuple(s for s, _ in selection.cards)
-        state = cw.HaloSnapshot(
-            stage, selection.board, frame.halo_gold, refresh_price=price, refresh_remaining=remaining,
-            options=tuple(cw.HaloOptionCard(i, frame.halo_title(i) or "", "".join(lines),
-                                           frame.halo_uses_extra_capacity(i), ui.HALO_OPTION_POINTS[i])
-                          for i, lines in enumerate(options)),
-            can_skip=bool(frame.halo_skip()), attempt_round=self.autonomous_halo_refreshes[stage],
-            candidates=candidates,
-        )
+
+        def snapshot(f):
+            price, remaining = self._halo_refresh_quote(f) or (None, None)
+            if (stage, "光环刷新") in self.deferred_operations:
+                remaining = 0
+            options = []
+            for i in (0, 1):
+                title = f.halo_title(i) or ""
+                entry = resolve_halo(title)
+                options.append(cw.HaloOptionCard(i, entry.name if entry else title,
+                                                 uses_extra_capacity=bool(entry and entry.name == "高傲巨人"),
+                                                 point=ui.HALO_OPTION_POINTS[i]))
+            return cw.HaloSnapshot(
+                stage, selection.board, f.halo_gold, refresh_price=price, refresh_remaining=remaining,
+                options=tuple(options), can_skip=bool(f.halo_skip()),
+                attempt_round=self.autonomous_halo_refreshes[stage], candidates=candidates,
+            )
+
+        def needs_refresh(f):
+            # 只探测是否已有合格词条，不能将无跳过按钮时的强制兜底误当成首选。
+            probe = replace(snapshot(f), can_skip=True)
+            return (probe.attempt_round < probe.refresh_limit
+                    and not isinstance(self.autonomous_strategy.decide_halo_option(probe), cw.SelectHaloOptionAction))
+
+        frame = self._review_halo(frame, stage, needs_refresh)
+        if not self._same_halo_page(frame, stage):
+            return frame
+        state = snapshot(frame)
         self._autonomous_step(frame, stage)
         action = self.autonomous_strategy.decide_halo_option(state)
         self._emit_autonomous_trace()
         if isinstance(action, cw.RefreshHaloAction):
             self.autonomous_halo_refreshes[stage] += 1
             try:
-                return self._refresh_halo(frame, refresh, action.index)
+                return self._refresh_halo(frame, (state.refresh_price, state.refresh_remaining), action.index)
             except CurrencyWarsRecoverable as error:
-                self.deferred_operations.add((stage, "光环刷新"))
-                return self._recover_play_step(frame, error)
+                return self._stop_halo_refresh(stage, error)
 
         def advanced(f):
             return (f.page in PLAY_PAGES - {Page.HALO, Page.HALO_DETAIL, Page.HALO_REPLACE}
@@ -8856,7 +9000,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         if isinstance(action, cw.SkipHaloAction):
             if not state.can_skip:
-                raise CurrencyWarsPageBlocked(frame, "没有核对到可安全选择的主角光环，且当前无法跳过")
+                raise CurrencyWarsUnavailable(f"{stage} 没有可安全授予的光环且无法跳过，已保留选择界面")
             updated = self._click_to(frame, lambda f: ui.point(f.halo_skip()), advanced,
                                      "跳过主角光环后未确认转场", seconds=8, attempts=1)
         elif isinstance(action, cw.SelectHaloOptionAction):
@@ -8887,32 +9031,8 @@ class StrategyRunner(io.CurrencyWarsIO):
 
             selection = self.halo_candidate
             title = state.options[action.index].title
-            effect = options[action.index]
-            confirm_sent = False
-
-            def option(f, _):
-                if not selection.same_face(f):
-                    self._input_block = "光环授予角色肖像不符"
-                elif f.halo_title(action.index) != (title or None):
-                    self._input_block = "光环词条标题不符"
-                elif f.halo_effect_texts()[action.index] != effect:
-                    self._input_block = "光环词条效果不符"
-                else:
-                    return f.halo_title_label(action.index) or ui.Label(title, ui.HALO_OPTION_POINTS[action.index])
-                return None
-
-            def confirm(f):
-                if option(f, 0) is not None and f.halo_effect_selected(action.index):
-                    return ui.point(f.find("确认", area=ui.HALO_CONFIRM)) or (969, 954)
-                return None
-
-            def mark_confirm(_):
-                nonlocal confirm_sent
-                confirm_sent = True
-
-            updated = self._choose_single(
-                frame, option, confirm, lambda f: f.page == Page.HALO_REPLACE or advanced(f),
-                "主角光环点选并确认后未转场", ready_confirm=confirm, on_confirm=mark_confirm,
+            updated, confirm_sent = self._choose_catalog_halo(
+                frame, selection, action.index, title, lambda f: f.page == Page.HALO_REPLACE or advanced(f),
             )
             updated = self._settle_halo_confirmation(updated)
             if updated.page == Page.HALO_REPLACE:

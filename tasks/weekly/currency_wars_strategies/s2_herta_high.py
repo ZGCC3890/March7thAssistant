@@ -2943,18 +2943,6 @@ def _encounter_rank(card: DialogCard) -> int:
     return 10 if card.title in {"普通遭遇", "普通挑战", "稳妥迎战"} else 11
 
 
-def _halo_difficulty(text: str) -> int | None:
-    difficulty = 0
-    for clause in re.split(r"[，。；,;]", text):
-        if "敌人难度" not in clause or re.search(r"降低敌人难度|敌人难度(?:降低|[-－−])", clause):
-            continue
-        match = re.search(r"敌人难度(?:提高|提升|增加|[+＋])(\d+)", clause)
-        if match is None:
-            return None
-        difficulty = max(difficulty, int(match[1]))
-    return difficulty
-
-
 class HertaAutonomousStrategy:
     strategy_id = HIGH_HERTA
     display_name = "连击大黑塔"
@@ -3974,8 +3962,13 @@ class HertaAutonomousStrategy:
         forced_cards = []
         for card in state.options:
             entry = resolve_halo(card.title)
-            name = entry.name if entry else card.title
-            score = HERTA_HALO_SCORES[name] if entry else 0
+            if entry is None:
+                trace.debug.append(f"{title(card)}，未匹配图鉴，禁止授予")
+                if card.title.strip():
+                    refreshable.append(((), card))
+                continue
+            name = entry.name
+            score = HERTA_HALO_SCORES[name]
             if score < 0:
                 trace.debug.append(f"{title(card)}，排除理由=策略禁用（{score} 分）")
                 refreshable.append(((False,), card))
@@ -3983,7 +3976,7 @@ class HertaAutonomousStrategy:
 
             allowed_names = HERTA_HALO_ROLES.get(name, ())
             plane_ok = not allowed_names or required is None or (allowed_names == (CORE,)) == required
-            effect = re.sub(r"\s|[*＊]", "", f"{card.effect_text}。{entry.effect if entry else ''}")
+            effect = re.sub(r"\s|[*＊]", "", entry.effect)
             text = f"{name}。{effect}"
             has_space = _halo_capacity_available(card, state.board, effect)
             can_pay = "炼金术" not in name or state.gold is not None and state.gold >= 20
@@ -4000,14 +3993,13 @@ class HertaAutonomousStrategy:
                 (not has_space, "额外人口不足"),
                 (not can_pay, "炼金术至少需要 20 金币"),
             ) if excluded]
-            trace.debug.append(f"{title(card)} 效果={card.effect_text or '未读到'}，策略评分={score}，"
+            trace.debug.append(f"{title(card)} 图鉴效果={effect}，策略评分={score}，"
                                f"对象={_slot_text(target) if target else '无'}，排除理由={_items(exclusions)}")
             if not exclusions:
                 ranked.append((score, card, target))
-            if card.title:
-                refreshable.append(((True, plane_ok, has_space and can_pay, target is not None, score), card))
-                if has_space and can_pay and (entry or card.effect_text.strip()):
-                    forced_cards.append((card, entry, score, text, output_hazard))
+            refreshable.append(((True, plane_ok, has_space and can_pay, target is not None, score), card))
+            if has_space and can_pay:
+                forced_cards.append((card, entry, score, text, output_hazard))
 
         if ranked:
             score, card, target = max(ranked, key=lambda item: (item[0], -item[1].index))
@@ -4038,12 +4030,10 @@ class HertaAutonomousStrategy:
         for card, entry, score, text, output_hazard in forced_cards:
             risks = _risk_matches(text, HALO_RISKS, HALO_RISK_PATTERN)
             transfer_risks = any(word in text for word in ("不可脱下", "不可修改", "重选主角光环"))
-            difficulty = _halo_difficulty(re.sub(r"\s|[*＊]", "", card.effect_text))
-            if entry:
-                difficulty = max(difficulty or 0, entry.difficulty_delta)
+            difficulty = entry.difficulty_delta
             benefits = sum(word in text for word in (*HALO_DAMAGE, *HALO_SUPPORT))
-            safe = not risks and difficulty is not None and difficulty <= 5 and (entry or benefits)
-            tier = (0 if entry and score == 0 and safe else
+            safe = not risks and difficulty <= 5
+            tier = (0 if score == 0 and safe else
                     1 if score > 0 and safe and difficulty == 0 and not transfer_risks else 2)
             for target in candidates:
                 if target.unit is None:
@@ -4052,7 +4042,7 @@ class HertaAutonomousStrategy:
                 elif ((required is not None and (_name(target.unit.name) == CORE) != required)
                       or output_hazard and target in outputs):
                     continue
-                key = (tier, len(risks), difficulty if difficulty is not None else 99, -score, -benefits, card.index,
+                key = (tier, len(risks), difficulty, -score, -benefits, card.index,
                        target.unit is None, target.unit is not None and _name(target.unit.name) == CORE,
                        target in outputs, target.index)
                 fallback.append((key, card, target))
@@ -4110,10 +4100,8 @@ class HertaRunner(StrategyRunner):
     expanded_inventory = True
     craft_confirmation_attempts = 1
 
-    @staticmethod
-    def _valid_copy_count(name, count, stars):
-        # 已核实三星主卡后，仍须逐张处理剩余的大黑塔副本。
-        return count <= 9 or name == CORE and 3 in stars
+    independent_three_star = CORE
+    catalog_halos = True
 
     def _verify_merge(self, before, name, *, stars=None):
         if (self.autonomous_strategy is not None and _name(name) == CORE

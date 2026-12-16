@@ -518,8 +518,8 @@ def test_firefly_secures_own_boots_and_propeller_slot_before_hanya():
     full_boots = replace(choices[0], worn=("反重力皮靴", "反重力皮靴"))
     assert not equipment_order(state, (full_boots, choices[1]))
     assert equipment_order(replace(state, firefly_core_gear_ready=True), (full_boots, choices[1])) == (choices[1],)
-    frame = Frame(CANVAS, labels(("增幅", 420, 430), ("前台强度提高", 420, 520),
-                                 ("破阵", 1500, 430), ("击破效率提高", 1500, 520)))
+    frame = Frame(CANVAS, labels(("前台专家", 420, 430), ("击破效率提高", 420, 520),
+                                  ("伤痕击破者", 1500, 430), ("前台强度提高", 1500, 520)))
     assert policy.choose_halo_effect(frame)[1] == 0 and policy.choose_halo_effect(frame, break_dps=True)[1] == 1
 
 
@@ -810,6 +810,100 @@ def test_firefly_compares_a_known_opening_with_a_random_environment(world):
                  ("蓝海", 960, 393), ("随机投资环境，额外获得6金币", 960, 483),
                  ("群攻概念股", 1460, 393), ("获得群攻角色和初始简易装备", 1460, 483), choice="投资环境")
     assert world.war._choice_option(frame).text == "群攻概念股"
+
+
+@pytest.mark.parametrize("selected,other", [(False, None), (True, "花团锦蔟")])
+def test_firefly_halo_partial_title_and_confirmation_without_body(world, monkeypatch, selected, other):
+    war = world.war
+    war.lineup = policy.LINEUP
+    holder = slot("front", 0, replace(CORE, name="流萤", stars=2))
+    before = page(Page.HALO, ("从师", 420, 430), ("确认", 969, 954), ("免费刷新还剩2次", 958, 134),
+                  *(((other, 1500, 430), ("刷新", 1460, 770)) if other else ()), stage="1-9", halo_gold=35,
+                  halo_effect_selected=lambda i: i == 0 and selected,
+                  halo_effect_texts=lambda: pytest.fail("不得读取光环正文"),
+                  halo_options=lambda *_: pytest.fail("不得从正文评分"))
+    after = page(Page.BOARD, stage="1-9", halo_preview=lambda: False)
+    war.halo_candidate = policy.HaloSelection("1-9", ((holder, None),), before.crop(ui.HALO_TARGET_FACE))
+    monkeypatch.setattr(war, "_select_halo_target", lambda f: f)
+    already_selected = selected
+
+    def clicked(state, p):
+        nonlocal selected
+        if p == (420, 430):
+            selected = True
+        else:
+            assert selected and p == (969, 954)
+            state.frame = after
+
+    state = drive(monkeypatch, world, before, on_click=clicked)
+    assert war._halo(before) is after
+    assert war._halo_rereads == 5
+    assert state.clicks == ([] if already_selected else [(Page.HALO, (420, 430))]) + [(Page.HALO, (969, 954))]
+    assert war.firefly_halo == "从师"
+
+
+def test_firefly_empty_titles_do_not_switch_holders_or_click_blindly(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    holder = slot("front", 0, replace(CORE, name="流萤", stars=2))
+    other = slot("back", 0, BAILU)
+    f = page(Page.HALO, stage="1-9", halo_gold=35)
+    war.halo_candidate = policy.HaloSelection("1-9", ((holder, None), (other, None)))
+    monkeypatch.setattr(war, "_select_halo_target", lambda f: f)
+    state = drive(monkeypatch, world, f)
+    with pytest.raises(task.CurrencyWarsUnavailable, match="光环标题均未核对"):
+        war._halo(f)
+    assert war._halo_rereads == 5 and not state.clicks and not war.halo_excluded
+
+
+@pytest.mark.parametrize("change", ["title", "side", "face", "blank", "node", "pending"])
+def test_catalog_halo_confirmation_checks_same_holder_title_column_and_receipt(world, monkeypatch, change):
+    war = world.war
+    title = "刷新视界·进阶"
+    label = ("刷新视界" if change == "title" else "刷新视界 · 进阶", 1500 if change == "side" else 420, 430)
+    before = page(Page.HALO, *(() if change == "blank" else (label,)), ("确认", 969, 954),
+                  stage="2-6" if change == "node" else "2-7", halo_gold=35, halo_effect_selected=lambda _: True)
+    face = before.crop(ui.HALO_TARGET_FACE).copy()
+    if change == "face":
+        face[:] = 255
+    selection = policy.HaloSelection("2-7", (), face)
+    state = drive(monkeypatch, world, before)
+    error = task.CurrencyWarsUnavailable if change == "pending" else task.CurrencyWarsActionUnready
+    with pytest.raises(error):
+        war._choose_catalog_halo(before, selection, 0, title, lambda f: f.page == Page.BOARD)
+    assert state.clicks == ([(Page.HALO, (969, 954))] if change == "pending" else [])
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_catalog_halo_refresh_bounded_receipt_and_new_review_budget(world, monkeypatch, confirmed):
+    war = world.war
+    before = page(Page.HALO, ("闭关", 420, 430), ("刷新", 468, 770), ("1刷新还剩6次", 958, 134),
+                  stage="1-9", halo_gold=38)
+    after = page(Page.HALO, ("前台专家", 420, 430), ("1刷新还剩5次", 958, 134), stage="1-9", halo_gold=37)
+    reads = []
+
+    def capture(state):
+        if state.clicks:
+            reads.append(world.now[0])
+            if confirmed:
+                state.frame = after
+
+    state = drive(monkeypatch, world, before, after_capture=capture)
+    war._review_halo(before, "1-9", lambda _: True)
+    assert war._halo_rereads == 5
+    if confirmed:
+        assert war._refresh_halo(before, (1, 6)) is after
+        assert len(reads) == 2
+        war._review_halo(after, "1-9", lambda _: True)
+        assert len(reads) == 7
+    else:
+        with pytest.raises(task.CurrencyWarsReceiptTimeout) as exc:
+            war._refresh_halo(before, (1, 6))
+        assert war._stop_halo_refresh("1-9", exc.value) is before
+        assert ("1-9", "光环刷新") in war.deferred_operations
+        war._review_halo(before, "1-9", lambda _: True)
+        assert len(reads) == 5
+    assert state.clicks == [(Page.HALO, (468, 770))]
 
 
 def test_one_cost_promotion_uses_the_holder_of_the_observed_halo():
@@ -1937,6 +2031,32 @@ def test_firefly_extra_copy_after_purchase_needs_identity_check(world, monkeypat
     assert war.confirmed_copies == {"白露": 2}
 
 
+@pytest.mark.parametrize("previous", [None, 1, 10])
+def test_firefly_checks_three_star_surplus_on_takeover_or_change(world, monkeypatch, previous):
+    war = world.war
+    unit = replace(CORE, name="桂乃芬", stars=1)
+    first = slot("front", 0, unit)
+    extra = slot("bench", 0, replace(unit, stars=3))
+    team = board(first, extra, used=1, capacity=3, lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=team.stage, capacity=(1, 3), slots=lambda: team.slots,
+                 slot_portrait_matches=lambda *_: True, card_star_pattern_matches=lambda s, n: s == extra and n == 3)
+    if previous == 1:
+        war._verify_board_stars(frame, replace(team, slots=(first,)))
+    elif previous:
+        war._expect_copies(unit.name, previous)
+    observe = Mock(return_value=frame)
+    detail = page(Page.DETAIL, employee_name=lambda **kw: unit.name, employee_deployment_locked=lambda: False)
+    opened = Mock(return_value=detail)
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_card_stars", lambda f, s: s.unit.stars)
+    monkeypatch.setattr(war, "_open_detail", opened)
+    monkeypatch.setattr(war, "_close_detail", lambda _: frame)
+    for _ in range(2):
+        assert war._verify_board_stars(frame, team)[1] == team
+        assert war.confirmed_copies[unit.name] == 10
+        assert observe.call_count == opened.call_count == 2
+
+
 def test_firefly_supports_recheck_copies_without_guessing_after_merge(world, monkeypatch):
     war = world.war
     supports = (slot("front", 0, replace(CORE, name="花火", stars=2)), slot("back", 0, BAILU),
@@ -2669,7 +2789,12 @@ def test_firefly_halo_counts_actual_star_fee_gear_and_one_cost_teammates():
     frame = Frame(CANVAS,labels(("三项冠军",420,430),("每满足一项获得伤害增幅和幸运一击伤害",420,520),
                                 ("从师",1500,430),("受益于师父的非独立羁绊效果",1500,520)))
     assert policy.choose_halo_effect(frame, firefly_holder=fly,break_dps=True)[2].text=="从师"
-    assert policy.choose_halo_effect(frame, firefly_holder=replace(fly,equipment=3,stars=3),break_dps=True)[2].text=="三项冠军"
+    equipped = replace(fly, equipment=3, stars=3)
+    assert policy.choose_halo_effect(frame, firefly_holder=equipped, break_dps=True)[2].text == "从师"
+    # 3 点难度扣 9 分，满足两项的三项冠军得 35 分，仍低于从师的 36 分。
+    choices = dict(firefly_holder=equipped, break_dps=True, max_difficulty=3)
+    assert policy.choose_halo_effect(frame, **choices)[2].text == "从师"
+    assert policy.choose_halo_effect(frame, allowed=(0,), **choices)[:2] == (35, 0)
     ants=Frame(CANVAS,labels(("蚁群效应",420,430),("每位1费提高前/后台强度",420,520)))
     assert policy.choose_halo_effect(ants, firefly_holder=fly,one_cost_stacks=0) is None
     assert policy.choose_halo_effect(ants, firefly_holder=fly,one_cost_stacks=2)[2].text=="蚁群效应"
@@ -2904,14 +3029,15 @@ def test_firefly_preserves_matching_two_cost_halo_only_when_extra_difficulty_is_
     assert policy.choose_halo_effect(f, **circumstances)[2].text == "五冕之王"
 
 
-def test_firefly_soul_striker_is_best_without_the_five_rank_penalty():
+def test_firefly_soul_striker_uses_catalog_difficulty_even_if_body_is_missing():
     fly = replace(CORE, name="流萤", cost=2, stars=2)
     cards = (("普攻精英", 420, 430), ("该角色获得30%伤害增幅和50%普攻伤害增幅", 420, 520),
              ("灵魂打击者", 1500, 430), ("额外造成1次等同于原伤害50%的真实伤害", 1500, 520))
     options = dict(break_dps=True, firefly_holder=fly, safe_break_field=True, allow_support=True)
     normal = page(Page.HALO, *cards)
     penalized = page(Page.HALO, *cards, ("敌人难度+5", 1500, 640))
-    assert policy.choose_halo_effect(normal, **options)[2].text == "灵魂打击者"
+    assert policy.choose_halo_effect(normal, **options)[2].text == "普攻精英"
+    assert policy.choose_halo_effect(normal, max_difficulty=5, **options)[2].text == "灵魂打击者"
     assert policy.choose_halo_effect(penalized, **options)[2].text == "普攻精英"
     assert policy.choose_halo_effect(penalized, allowed=(1,), **options) is None
 

@@ -24,6 +24,7 @@ from tasks.weekly.currency_wars_catalog import (
     resolve_strategy,
 )
 from tasks.weekly.currency_wars_driver import EQUIPMENT_SPREAD_HP
+from tasks.weekly.currency_wars_s2_card_catalog import resolve_halo
 from logging import DEBUG
 from tasks.base.task_steps import FATAL_GAME_ERRORS
 from module.notification.notification import NotificationLevel
@@ -3348,23 +3349,30 @@ def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=
                 break_dps=False, firefly_holder=None, one_cost_stacks=None, two_cost_stars=0, safe_break_field=False,
                 halo_board=None):
     ranked = []
-    for index, title, text in frame.halo_options(allowed):
+    for index in allowed:
+        label = frame.halo_title_label(index)
+        entry = resolve_halo(label.text) if label else None
+        if not entry:
+            continue
+        title = replace(label, text=entry.name)
+        text = re.sub(r"\s|[*＊]", "", f"{entry.name}。{entry.effect}")
         if any(risk in text for risk in HALO_RISKS):
+            continue
+        if title.text == "高傲巨人" and (not halo_board or halo_board.used >= halo_board.capacity):
+            continue
+        if title.text == "炼金术" and (frame.halo_gold is None or frame.halo_gold < 20):
             continue
         if break_dps and title.text in ("共生战衣", "乱披风拳法"):
             continue
         if firefly_holder and title.text == "强化激素" and firefly_holder.name == "波提欧":
             # 需要佩戴者主动拉条。队友施放拉条技能不能触发佩戴者的光环。
             continue
-        difficulty = 0
-        if "敌人难度" in text and (title.text != "遇强则强" or "敌人难度+" in text):
-            increase = re.search(r"敌人难度\+([1-9]\d?)", text)
-            limit = max_difficulty
-            if break_dps and safe_break_field and title.text == "双数成阵":
-                limit = max(limit, 3)
-            if not increase or int(increase[1]) > limit:
-                continue
-            difficulty = int(increase[1])
+        difficulty = entry.difficulty_delta
+        limit = max_difficulty
+        if break_dps and safe_break_field and title.text == "双数成阵":
+            limit = max(limit, 3)
+        if difficulty > limit:
+            continue
         if break_dps and firefly_holder and firefly_holder.name == "流萤":
             points = firefly_halo_score(title.text, firefly_holder, halo_board,
                                         two_cost_stars=two_cost_stars, one_cost_stacks=one_cost_stacks)
@@ -3515,6 +3523,7 @@ class HaloSelection:
 
 
 class FireflyExecutor(SharedExecutor):
+    catalog_halos = True
     # 「藏一手」由 investment_cost_text 单独识别免死效果，仍要核对同栏是否有出售等额外代价。
     investment_whitelist = SharedExecutor.investment_whitelist - {"藏一手"}
 
@@ -8194,6 +8203,9 @@ class FireflyExecutor(SharedExecutor):
     def _halo(self, frame):
         if self.halo_candidate is None:
             return self._return_halo_board(frame)
+        if not self._same_halo_page(frame, self.halo_candidate.stage):
+            self.halo_candidate = None
+            return frame
         frame = self._select_halo_target(frame)
         if frame.page != Page.HALO:
             if frame.page not in (Page.HALO_DETAIL, Page.HALO_REPLACE):
@@ -8226,34 +8238,45 @@ class FireflyExecutor(SharedExecutor):
                     kwargs["one_cost_stacks"] = sum(1 + (slot.unit.stars == 3) for slot in self.last_board.field
                                                      if slot.unit and (slot.unit.cost or SUPPLY_COST.get(slot.unit.name)) == 1)
             return choose_halo_effect(frame, preferred=halos, **kwargs)
-        if not self.default_strategy and not any(frame.halo_effect_texts()):
-            frame = self._wait(lambda f: f.page == Page.HALO and any(f.halo_effect_texts()), 3) or frame
-        stage = self.last_result_stage
+
+        stage = selection.stage
+
+        def initial_choice(f):
+            choice = choose_halo(f)
+            if not choice and self.lineup:
+                choice = choose_halo(f, allow_support=True)
+            return choice
+
+        def review(f):
+            return self._review_halo(f, stage, lambda current: initial_choice(current) is None)
+
+        frame = review(frame)
+        if not self._same_halo_page(frame, stage):
+            return frame
         full = (self.last_board is not None and self.last_board.stage == stage
                 and self.last_board.used >= self.last_board.capacity)
         allowed = (0, 1)
         if self.default_strategy and full:
-            allowed = tuple(index for index in allowed if not frame.halo_uses_extra_capacity(index))
+            allowed = tuple(i for i in allowed if frame.halo_title(i) != "高傲巨人")
         retry_refresh = (not self.default_strategy or not allowed) and (stage, "光环刷新") not in self.deferred_operations
         max_difficulty = 5 if (self.lineup is None and cfg.currencywars_rank_difficulty == "lowest"
                                and target.unit is not None and (target.unit.stars or 0) >= 2) else 0
-        effect = choose_halo(frame, allowed=allowed)
-        if self.lineup:
-            effect = effect or choose_halo(frame, allow_support=True)
+        effect = initial_choice(frame)
         refresh_limit = DEFAULT_HALO_REFRESHES if self.default_strategy else (10 if self.lineup else 6)
         for attempt in range(refresh_limit):
             if firefly_team and target.unit:
-                for column, lines in enumerate(frame.halo_effect_texts()):
+                for column in (0, 1):
                     candidate = choose_halo(frame, allowed=(column,), allow_support=True)
                     rating = f"常规初选 {candidate[0]} 分" if candidate else "常规初选排除"
                     log.info(f"{selection.stage} {target.unit.name}光环第 {column + 1} 栏："
-                             f"{' / '.join(lines) or '词条未识别'}（{rating}）")
+                             f"{frame.halo_title(column) or '词条未识别'}（{rating}）")
             index = attempt % 2
             if not retry_refresh:
                 break
-            refresh = frame.halo_refresh_status()
+            refresh = self._halo_refresh_quote(frame)
             if effect:
-                if not firefly_team or refresh is None or effect[0] >= 80 or attempt >= 2:
+                if (not firefly_team or refresh is None or effect[0] >= 80 or attempt >= 2
+                        or not resolve_halo(frame.halo_title(1 - effect[1]) or "")):
                     break
                 cost, remaining = refresh
                 gold = frame.halo_gold
@@ -8264,6 +8287,13 @@ class FireflyExecutor(SharedExecutor):
                     if (self.last_board and should_buy_exp(self.last_board, 4)):
                         break
                 index = 1 - effect[1]
+            else:
+                titles = [frame.halo_title(i) for i in (0, 1)]
+                unknown = [i for i, title in enumerate(titles) if title and not resolve_halo(title)]
+                if len(unknown) == 1:
+                    index = unknown[0]
+                elif not titles[index]:
+                    index = 1 - index
             if refresh is None or not frame.halo_title(index):
                 break
             cost, remaining = refresh
@@ -8285,22 +8315,17 @@ class FireflyExecutor(SharedExecutor):
                 if firefly_team:
                     self.halo_refresh_spending[selection.stage] = free + (cost == 0), paid + (cost > 0)
             except CurrencyWarsRecoverable as error:
-                if isinstance(error, CurrencyWarsReceiptTimeout):
-                    self.deferred_operations.add((stage, "光环刷新"))
-                frame = self._expect(
-                    lambda f: f.page in PLAY_PAGES - {Page.HALO_DETAIL},
-                    7, "光环刷新后未确认当前页面",
-                )
-                log.warning(f"暂停光环刷新，读取实际卡片和现有前台：{error}")
-                if frame.page != Page.HALO:
-                    self.halo_candidate = None
+                frame = self._stop_halo_refresh(stage, error)
+                if not self._same_halo_page(frame, stage):
                     return frame
+                effect = initial_choice(frame)
                 break
-            effect = choose_halo(frame)
-            if self.lineup:
-                effect = effect or choose_halo(frame, allow_support=True)
+            frame = review(frame)
+            if not self._same_halo_page(frame, stage):
+                return frame
+            effect = initial_choice(frame)
             if self.default_strategy and full:
-                allowed = tuple(i for i in (0, 1) if not frame.halo_uses_extra_capacity(i))
+                allowed = tuple(i for i in (0, 1) if frame.halo_title(i) != "高傲巨人")
                 effect = choose_halo(frame, allowed=allowed)
                 if allowed:
                     break
@@ -8310,8 +8335,11 @@ class FireflyExecutor(SharedExecutor):
             # 强制选择且预算已耗尽时，可以接受有明确增益的难度词条。自伤和手动条件仍排除。
             effect = choose_halo(frame, max_difficulty=5, allow_support=True)
 
+        identified = any(resolve_halo(frame.halo_title(i) or "") for i in allowed)
+        if not identified and not frame.halo_skip():
+            raise CurrencyWarsUnavailable(f"{stage} 光环标题均未核对且无法跳过，已保留选择界面")
         previous = None
-        checking_replacement = (firefly_target and selection.stage.startswith("2-")
+        checking_replacement = (identified and firefly_target and selection.stage.startswith("2-")
                                 and (target.unit.has_halo or self.firefly_halo))
         if checking_replacement:
             previous = self.firefly_halo
@@ -8327,7 +8355,7 @@ class FireflyExecutor(SharedExecutor):
                 return self._return_halo_board(frame)
 
         def advanced(f):
-            return f.page in PLAY_PAGES - {Page.HALO} and (f.page != Page.BOARD or not f.halo_preview())
+            return f.page in PLAY_PAGES - {Page.HALO, Page.HALO_DETAIL} and (f.page != Page.BOARD or not f.halo_preview())
 
         if effect is None and frame.halo_skip():
             frame = self._click_to(frame, lambda f: ui.point(f.halo_skip()), advanced,
@@ -8351,32 +8379,18 @@ class FireflyExecutor(SharedExecutor):
             raise CurrencyWarsUnavailable(f"{stage} 未识别到可选择的光环，已保留选择界面")
         _, index, title = effect
 
-        def option(f, _):
-            if selection.same_face(f) and f.halo_title(index) == title.text:
-                return f.halo_title_label(index)
-            return None
-
-        def confirm(f):
-            return ui.point(f.find("确认", area=ui.HALO_CONFIRM))
-
         if firefly_team and target.unit:
             options = "、".join(frame.halo_title(i) or "未识别" for i in (0, 1))
             log.info(f"主角光环备选：{options}；佩戴者 {target.unit.name}，剩余 {frame.halo_gold} 金")
-        def correct_card(f, _):
-            if not selection.same_face(f):
-                return False
-            return (not checking_replacement or effect and f.halo_title(effect[1]) == effect[2].text
-                    and f.halo_effect_selected(effect[1]))
 
-        def remember_choice(f):
-            if firefly_target and effect and f.halo_title(effect[1]) == effect[2].text:
-                self.halo_candidate = replace(selection, chosen_title=effect[2].text, replaces=previous)
+        def remember_choice(_):
+            if firefly_target:
+                self.halo_candidate = replace(selection, chosen_title=title.text, replaces=previous)
 
-        updated = self._choose_single(
-            frame, option, confirm, advanced, "主角光环点选并确认后未转场",
-            can_confirm=correct_card, on_confirm=remember_choice,
+        updated, confirmed = self._choose_catalog_halo(
+            frame, selection, index, title.text, advanced, on_confirm=remember_choice,
         )
-        return self._settle_halo_confirmation(updated)
+        return self._settle_halo_confirmation(updated) if confirmed else updated
 
     def _settle_halo_confirmation(self, frame):
         if frame.page != Page.HALO_REPLACE:
