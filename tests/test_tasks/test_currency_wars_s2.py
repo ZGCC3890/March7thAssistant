@@ -4976,6 +4976,9 @@ def test_dangerous_affixes_use_current_profile_and_restart_only_on_verified_boar
     assert war.enemy_affixes.complete == (not partial)
     assert not state.keys
     assert state.clicks == [(Page.REVEAL, (1398, 984))]
+    # 投资环境在预览与首次稳定备战之间生效，不能覆盖预览时已确定的命中结果。
+    war._record_affix_change("敌后破坏")
+    assert war.enemy_affixes.active is None
     monkeypatch.setattr(war, "_settle_board", lambda f: f)
     monkeypatch.setattr(war, "_park_pointer", lambda stage: None)
     monkeypatch.setattr(war, "_restartable_board", lambda f: f is board)
@@ -4985,6 +4988,65 @@ def test_dangerous_affixes_use_current_profile_and_restart_only_on_verified_boar
     war._check_opening_affixes(board)  # 同一个 1-1 不再触发。
 
 
+@pytest.mark.parametrize("world", [HIGH_HERTA], indirect=True)
+def test_dangerous_affixes_all_selected_survive_enemy_sabotage_receipt(world, monkeypatch):
+    # 20261217-001455-5522：预览四项全命中，随后投资环境选中「敌后破坏」。
+    war = configure_dangerous_opening(world, profiles={HIGH_HERTA: list(s2_catalog.S2_AFFIXES)})
+    names = ("第一位面强化", "时间刺客", "过热保护", "忽快忽慢")
+    messages = []
+    monkeypatch.setattr(task.log, "info", messages.append)
+    war._review_intro_affixes(intro_frame(*names))
+    assert any("开局预览" in m and "命中" in m and "、".join(names) in m for m in messages)
+    frame = page(Page.CHOICE, choice="投资环境", stage="1-1", investment_groups=((0,), (1,), (2,)))
+    frame.investment_titles = lambda: ("战争边疆", "敌后破坏", "能量邀请")
+    board = page(Page.BOARD, stage="1-1")
+
+    def choose(f, *args, **kwargs):
+        kwargs["on_confirm"](f)
+        return board
+
+    monkeypatch.setattr(war, "_choose_single", choose)
+    state = SimpleNamespace(stage=frame.stage, title=frame.choice)
+    assert war._submit_autonomous_investment(frame, state, model.SelectDialogIndicesAction((1,))) is board
+    assert war.enemy_affixes.active is None
+    assert not world.auto.press_key.called
+    monkeypatch.setattr(war, "_restartable_board", lambda f: f is board)
+    with pytest.raises(task.DangerousOpening, match="、".join(names)):
+        war._check_opening_affixes(board)
+
+
+@pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
+@pytest.mark.parametrize("source", ("退化", "苍龙濯世"))
+def test_dangerous_affixes_removing_only_hit_does_not_cancel_restart(world, monkeypatch, source):
+    key = world.cfg.currencywars_strategy
+    hit = OPENING_AFFIXES[-1]
+    war = configure_dangerous_opening(world, profiles={key: [hit]})
+    war._review_intro_affixes(intro_frame(*OPENING_AFFIXES))
+    war._record_affix_change(source, hit if source == "苍龙濯世" else None)
+    assert war.enemy_affixes.active == OPENING_AFFIXES[:-1]
+    monkeypatch.setattr(war, "_restartable_board", lambda f: True)
+    with pytest.raises(task.DangerousOpening, match=hit):
+        war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
+
+
+@pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
+def test_dangerous_affixes_no_late_decision_or_previous_match_reuse(world, monkeypatch):
+    key = world.cfg.currencywars_strategy
+    war = configure_dangerous_opening(world, profiles={key: ["首领强化"]})
+    board = page(Page.BOARD, stage="1-1")
+    monkeypatch.setattr(war, "_restartable_board", Mock(side_effect=AssertionError("不应尝试退局")))
+    war._review_intro_affixes(intro_frame(*OPENING_AFFIXES))
+    war._start_match_callback(page(Page.RANK, rank_affixes=4))()
+    war._reset_match_state()
+    war._check_opening_affixes(board)  # 新局没有预览，不继承上一局的命中。
+    war._start_match_callback(page(Page.RANK, rank_affixes=4))()
+    war._reset_match_state()
+    war._review_intro_affixes(intro_frame("首领强化", "吸星魔王", *OPENING_AFFIXES[2:]))
+    # 即使后续的生效清单含有危险词条，也不能把开局未命中改成重开。
+    war.enemy_affixes = task.EnemyAffixes(4, war.enemy_affixes.opening, ("首领强化",))
+    war._check_opening_affixes(board)
+
+
 @pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
 @pytest.mark.parametrize("names, active", (
     ((None, None, None, "吸星魔王"), ("吸星魔王",)),
@@ -4992,7 +5054,7 @@ def test_dangerous_affixes_use_current_profile_and_restart_only_on_verified_boar
     ((None, "吸星魔王", "正当防卫", "首领强化"), ("吸星魔王", "正当防卫", "首领强化")),
 ))
 def test_enemy_affixes_absorber_requires_only_the_verified_suffix(monkeypatch, world, names, active):
-    war = configure_dangerous_opening(world)
+    war = configure_dangerous_opening(world, profiles={world.cfg.currencywars_strategy: [active[-1]]})
     frame = intro_frame(*names)
     assert frame.intro_affix_slots(4) == (None,) * (4 - len(active)) + active
     observe = Mock(return_value=frame)
@@ -5002,7 +5064,6 @@ def test_enemy_affixes_absorber_requires_only_the_verified_suffix(monkeypatch, w
     assert observe.call_count == 1
     assert war.enemy_affixes.active == active
     assert not war.enemy_affixes.complete
-    war._dangerous_affixes = (active[-1],)
     with pytest.raises(task.DangerousOpening, match=active[-1]):
         war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
 
@@ -5075,28 +5136,33 @@ def test_enemy_affixes_absorber_does_not_restart_on_ambiguous_or_missing_right(m
 
 @pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
 @pytest.mark.parametrize("scenario", ("off", "disabled", "missing", "later", "resume", "unknown"))
-def test_dangerous_affixes_never_abandon_an_unverified_or_inactive_match(world, scenario):
+def test_dangerous_affixes_never_abandon_an_unverified_or_inactive_match(world, scenario, monkeypatch):
     war = configure_dangerous_opening(world, enabled=scenario != "off")
     names = (PROFILE_DANGERS[world.cfg.currencywars_strategy], *OPENING_AFFIXES[1:])
-    if scenario == "resume":
+    if scenario == "unknown":
+        war.enemy_affixes = task.EnemyAffixes()
+    if scenario == "disabled":
+        names = (*names[:3], "吸星魔王")
+    preview = intro_frame(*(names[:3] if scenario == "missing" else names))
+    monkeypatch.setattr(war, "_observe", Mock(return_value=preview))
+    war._review_intro_affixes(preview)
+    if scenario == "disabled":
+        assert war.enemy_affixes.active == ("吸星魔王",)
+    elif scenario == "resume":
         war._start_match_sent = False
         war._reset_match_state()
-    if scenario == "missing":
-        war.enemy_affixes = task.EnemyAffixes(4, names[:3])
-    elif scenario == "unknown":
-        war.enemy_affixes = task.EnemyAffixes(4, names)
-    elif scenario == "disabled":
-        war._review_intro_affixes(intro_frame(*names[:3], "吸星魔王"))
-        assert war.enemy_affixes.active == ("吸星魔王",)
-    else:
+    elif scenario in ("missing", "unknown"):
+        assert war.enemy_affixes.active is None
+        # 未核实的预览不能在后续词条更新时补判重开。
         war.enemy_affixes = task.EnemyAffixes(4, names, names)
     war._check_opening_affixes(page(Page.BOARD, stage="1-2" if scenario == "later" else "1-1"))
+    war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
     assert not world.auto.press_key.called
     assert not world.auto.click_element_with_pos.called
 
 
 @pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
-def test_dangerous_affixes_reopen_through_owned_prompt_and_stop_at_limit(monkeypatch, world):
+def test_dangerous_affixes_reopen_twenty_times_through_owned_prompt_then_play(monkeypatch, world):
     war = configure_dangerous_opening(world)
     initial = page(Page.BOARD, stage="1-1")
     prompt = active_match_exit_dialog()
@@ -5118,15 +5184,65 @@ def test_dangerous_affixes_reopen_through_owned_prompt_and_stop_at_limit(monkeyp
 
     def play(frame):
         assert frame is initial
-        raise task.DangerousOpening(frame, "命中危险词条")
+        if state.keys:
+            war._reset_match_state()
+        assert len(state.keys) <= 20
+        name = PROFILE_DANGERS[world.cfg.currencywars_strategy] if len(state.keys) < 20 else "复仇心切"
+        war._review_intro_affixes(intro_frame(name, *OPENING_AFFIXES[1:]))
+        war._check_opening_affixes(frame)
+        assert len(state.keys) == 20
+        return frame
 
     world.auto.press_key.side_effect = press
     monkeypatch.setattr(war, "_enter_with_recovery", reopen)
     monkeypatch.setattr(war, "_play", play)
-    with pytest.raises(task.CurrencyWarsUnavailable, match="已达重开上限"):
-        war._play_with_restarts(initial)
-    assert state.keys == ["esc", "esc"]
-    assert state.clicks == [(Page.END_MATCH_CONFIRM, (770, 743))] * 2
+    assert war._play_with_restarts(initial) is initial
+    assert state.keys == ["esc"] * 20
+    assert state.clicks == [(Page.END_MATCH_CONFIRM, (770, 743))] * 20
+    assert "危险词条重开20次，异常重开0/2" in war._run_log.entry
+    assert war._loop_matches == 0 and war.result is None
+
+
+def test_dangerous_affixes_do_not_spend_or_reset_abnormal_restarts(monkeypatch, world):
+    war = configure_dangerous_opening(world)
+    board = page(Page.BOARD, stage="1-1")
+    danger = task.DangerousOpening(board, "命中危险词条")
+    blocked = task.CurrencyWarsOpeningBlocked(board, "前台为空")
+    stalled = task.CurrencyWarsRestartRequested(board, "无法推进")
+    play = Mock(side_effect=[danger, stalled, danger, blocked, danger, danger, stalled])
+    restart = Mock(return_value=(board, True))
+    monkeypatch.setattr(war, "_play", play)
+    monkeypatch.setattr(war, "_restart_match", restart)
+    with pytest.raises(task.CurrencyWarsUnavailable, match="已达对局重开上限"):
+        war._play_with_restarts(board)
+    assert [call.kwargs["start_new"] for call in restart.call_args_list] == [True] * 6 + [False]
+    assert "危险词条重开4次，异常重开2/2" in war._run_log.entry
+    # 下一轮重新计数。退出前恢复的棋盘不占用异常次数。
+    play.side_effect = [stalled, blocked, board]
+    restart.side_effect = [(board, False), (board, True)]
+    assert war._play_with_restarts(board) is board
+    assert "危险词条重开0次，异常重开1/2" in war._run_log.entry
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_dangerous_affixes_keep_original_deadline_and_manual_stop(monkeypatch, world, stop):
+    war = configure_dangerous_opening(world)
+    board = page(Page.BOARD, stage="1-1")
+    war.deadline = 3
+
+    def reopen(*args, **kwargs):
+        world.now[0] += 1
+        if stop:
+            task.pause_ctl.checkpoint.side_effect = RunStopRequested()
+        return board, True
+
+    play = Mock(side_effect=[task.DangerousOpening(board, "命中危险词条") for _ in range(4)])
+    monkeypatch.setattr(war, "_play", play)
+    monkeypatch.setattr(war, "_restart_match", reopen)
+    with pytest.raises(RunStopRequested if stop else task.CurrencyWarsBudgetExceeded):
+        war._play_with_restarts(board)
+    assert world.now[0] == (1 if stop else 3)
+    assert war.deadline == 3 and not war.in_match
 
 
 @pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)

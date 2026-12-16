@@ -108,7 +108,7 @@ class CurrencyWarsOpeningBlocked(CurrencyWarsRestartRequested):
 
 
 class DangerousOpening(CurrencyWarsRestartRequested):
-    """新局预览已读全，首次备战时仍有用户勾选的词条生效。"""
+    """已在新局预览中确认命中危险词条，首次稳定备战时执行重开。"""
 
 
 POINTER_REST = (12, 12)
@@ -125,7 +125,7 @@ MAX_AUTO_ATTEMPTS = 2
 AUTO_RETRY_SECONDS = 12
 MAX_PREPARATION_FALLBACKS = 3
 MAX_PAGE_FAILURES = 6
-MAX_MATCH_RESTARTS = 2
+MAX_MATCH_RESTARTS = 2  # 仅限制异常重开，危险词条重开不占用次数。
 MAX_AUTONOMOUS_STEPS = 128
 # 开局词缀、投资环境、投资策略、补给和主角光环共用首读复核上限。刷新到账后重新计时。
 MAX_DIALOG_REREADS = 5
@@ -506,6 +506,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._pending_affix_count = None
         self.enemy_affixes = EnemyAffixes()
         self._dangerous_affixes = ()
+        self._opening_danger_hits: tuple[str, ...] | None = None  # None 表示未收到预览结果，空元组表示不重开。
         self._check_dangerous_opening = False
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
@@ -521,6 +522,7 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _begin_run_log(self, selected, mode, weekly, resume, loop):
         self._run_log = RunLog()
         self._check_dangerous_opening = False
+        self._opening_danger_hits = None
         self._pending_affix_count = None
         self._dangerous_affixes = ()
         if cfg.get_value("currencywars_avoid_dangerous_affixes", False) is True:
@@ -1353,24 +1355,37 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _reset_enemy_affixes(self):
         self.enemy_affixes = EnemyAffixes(self._pending_affix_count if self._start_match_sent else None)
         self._check_dangerous_opening = bool(self._dangerous_affixes and self.enemy_affixes.expected)
+        self._opening_danger_hits = None
         self._pending_affix_count = None
 
+    def _decide_opening_restart(self, active):
+        # 仅用开局预览中核实的生效词条。后续投资和洗词条只更新 enemy_affixes.active。
+        if not self._check_dangerous_opening or self._opening_danger_hits is not None:
+            return
+        self._opening_danger_hits = tuple(name for name in (active or ()) if name in self._dangerous_affixes)
+        if active is None:
+            log.warning("[危险词条] 开局预览未核全，保留当前对局，不自动重开")
+        elif self._opening_danger_hits:
+            log.info(f"[危险词条] 开局预览命中「{'、'.join(self._opening_danger_hits)}」，待 1-1 备战稳定后重开")
+        else:
+            log.info("[危险词条] 开局预览未命中，继续本局")
+
     def _check_opening_affixes(self, frame):
-        # 预览和投资页不发 ESC。只在新局第一次稳定备战、执行运营动作之前核对一次。
+        # 预览和投资页不发 ESC。只在新局第一次稳定备战时执行一次预览决定。
         if not self._check_dangerous_opening:
             return
         self._check_dangerous_opening = False
         if not self._start_match_sent or frame.stage != "1-1" or frame.page != Page.BOARD:
             return
-        if self.enemy_affixes.active is None:
-            log.warning("[危险词条] 生效清单未核全，保留当前对局，不自动重开")
+        hits = self._opening_danger_hits
+        if not hits:
+            if hits is None:
+                log.warning("[危险词条] 未读取开局预览，保留当前对局，不自动重开")
             return
-        hits = [name for name in self.enemy_affixes.active if name in self._dangerous_affixes]
-        if hits:
-            if not self._restartable_board(frame):
-                raise CurrencyWarsUnavailable(f"1-1 命中危险词条「{'、'.join(hits)}」，无法核实备战棋盘，已保留现场")
-            raise DangerousOpening(frame, f"命中危险词条「{'、'.join(hits)}」")
-        log.info("[危险词条] 未命中，继续本局")
+        reason = f"命中危险词条「{'、'.join(hits)}」"
+        if not self._restartable_board(frame):
+            raise CurrencyWarsUnavailable(f"1-1 {reason}，无法核实备战棋盘，已保留现场")
+        raise DangerousOpening(frame, reason)
 
     def _launch(self, frame, resume):
         if frame.page == Page.END_MATCH_CONFIRM:
@@ -7625,7 +7640,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return updated
 
     def _play_with_restarts(self, frame):
-        restarts = 0
+        dangerous_restarts = abnormal_restarts = 0
         # 自主策略接管局内页面或从模式菜单续局时，沿用已确认的单局状态。
         resume_current = self.autonomous_strategy is not None and not self._start_match_sent
         self.in_match = True
@@ -7641,14 +7656,14 @@ class StrategyRunner(io.CurrencyWarsIO):
                     owns_exit_prompt = error.owns_exit_prompt
                 stage = frame.stage
                 location = stage or frame.page.value
-                retry = restarts < MAX_MATCH_RESTARTS
-                if dangerous and not retry:
-                    raise CurrencyWarsUnavailable(f"{location} {reason}，已达重开上限（{MAX_MATCH_RESTARTS} 次），保留当前对局")
-                if retry:
-                    action = "准备自动重开" if dangerous else "尝试重开"
-                    log.warning(f"{location} {reason}，{action}（{restarts + 1}/{MAX_MATCH_RESTARTS}）")
+                self._check_budget()
+                retry = dangerous or abnormal_restarts < MAX_MATCH_RESTARTS
+                if dangerous:
+                    log.info(f"[危险词条] {location} {reason}，准备第 {dangerous_restarts + 1} 次自动重开，次数不限")
+                elif retry:
+                    log.warning(f"[异常重开] {location} {reason}，尝试重开（{abnormal_restarts + 1}/{MAX_MATCH_RESTARTS}）")
                 else:
-                    log.warning(f"{location} {reason}，已达重开上限，尝试结束当前对局")
+                    log.warning(f"[异常重开] {location} {reason}，已达重开上限，尝试结束当前对局")
 
                 def can_exit(f):
                     if dangerous:
@@ -7690,19 +7705,24 @@ class StrategyRunner(io.CurrencyWarsIO):
                     raise CurrencyWarsUnavailable(
                         f"{location} 已达{limit}上限（{MAX_MATCH_RESTARTS} 次），{reason}，已结束最后一局"
                     )
-                restarts += int(ended)
                 resume_current = not ended
                 if ended:
+                    # 只有旧局已结算且新局已入场才计数。节点恢复后继续原局不计次。
+                    if dangerous:
+                        dangerous_restarts += 1
+                    else:
+                        abnormal_restarts += 1
+                    counts = f"危险词条重开{dangerous_restarts}次，异常重开{abnormal_restarts}/{MAX_MATCH_RESTARTS}"
                     self._run_log.finish(f"内部重开，{reason}")
                     self._run_log = RunLog()
-                    self._run_log.entry = f"内部重开第{restarts}次，策略={self.configured_strategy}，模式={self.mode}"
+                    self._run_log.entry = f"{counts}，策略={self.configured_strategy}，模式={self.mode}"
                     # 旧局已放弃并开了新局：_inmatch_guide_pending 在首局 1-1 已消耗。
                     # 先恢复配置阵容作为干净基线（否则新局读攻略失败会沿用上一局阵容），
                     # 再重新挂起本局读取。
                     if self.configured_strategy is not None:
                         self._set_strategy_for_mode(self.mode)
                     self._inmatch_guide_pending = self._inmatch_guide_enabled()
-                    log.info("内部重开新局，已恢复配置阵容并重新挂起推荐攻略读取")
+                    log.info(f"内部重开成功，{counts}，已恢复配置阵容并重新挂起推荐攻略读取")
         finally:
             self.in_match = False
             self.unidentified_since = None
@@ -10236,6 +10256,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.info(summary + (f"，当前生效={'、'.join(active)}" if best_slots else ""))
         else:
             log.warning(f"{summary}，{reason}，生效清单未核全，仅保留已识别名称")
+        self._decide_opening_restart(active)
         return frame
 
     def _advance_reveal(self, frame):
