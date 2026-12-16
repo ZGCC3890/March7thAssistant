@@ -26,6 +26,7 @@ from tasks.weekly.currency_wars_strategies import _formation as formation
 from tasks.weekly.currency_wars_strategies._run_log import RunLog, measured
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
 from tasks.weekly.currency_wars_catalog import catalog, load_strategy
+from tasks.weekly.currency_wars_affixes import selected_affixes
 from tasks.weekly.currency_wars_s2_card_catalog import normalize_catalog_name, resolve_halo
 from tasks.weekly.currency_wars_strategies._equipment import (
     A820_CORE_GEAR, A820_GUIDE_LOADOUT, BASIC, BLUE_DIAMOND, DREAM_EMBLEM, EquipmentOption, equipment_order,
@@ -106,6 +107,10 @@ class CurrencyWarsOpeningBlocked(CurrencyWarsRestartRequested):
     """开局已确认缺少可用前台。"""
 
 
+class DangerousOpening(CurrencyWarsRestartRequested):
+    """新局预览已读全，首次备战时仍有用户勾选的词条生效。"""
+
+
 POINTER_REST = (12, 12)
 TASK_SECONDS = 4 * 60 * 60
 MAX_WEEKLY_MATCHES = 3
@@ -122,9 +127,12 @@ MAX_PREPARATION_FALLBACKS = 3
 MAX_PAGE_FAILURES = 6
 MAX_MATCH_RESTARTS = 2
 MAX_AUTONOMOUS_STEPS = 128
-# 投资环境、投资策略、补给和主角光环共用首读复核上限。刷新到账后重新计时。
+# 开局词缀、投资环境、投资策略、补给和主角光环共用首读复核上限。刷新到账后重新计时。
 MAX_DIALOG_REREADS = 5
 DIALOG_REVIEW_SECONDS = 60
+# 下一步先出现，词缀约两秒内从左向右陆续入场。
+INTRO_AFFIX_SETTLE_SECONDS = 2
+INTRO_AFFIX_INTERVAL = 0.5
 DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
 DEFAULT_HALO_REFRESHES = 2
@@ -287,6 +295,19 @@ class PurchasedCard:
 
 
 @dataclass(frozen=True)
+class EnemyAffixes:
+    """opening 仅记本帧匹配的名称。active 为已核实的生效清单，无法核实时为 None。"""
+    expected: int | None = None
+    opening: tuple[str, ...] | None = None
+    active: tuple[str, ...] | None = None
+
+    @property
+    def complete(self):
+        """仅表示原始名称读全。吸星魔王左侧漏读时仍可能核实生效清单。"""
+        return self.opening is not None and len(self.opening) == self.expected
+
+
+@dataclass(frozen=True)
 class HaloSelection:
     stage: str
     cards: tuple[tuple[cw.Slot, np.ndarray], ...]
@@ -379,6 +400,7 @@ class StrategyRunner(io.CurrencyWarsIO):
     craft_confirmation_attempts = 2
     independent_three_star = None
     catalog_halos = False
+    track_enemy_affixes = False
 
     def _strategy_rules(self):
         lineup = vars(self).get("lineup")
@@ -481,6 +503,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.deferred_operations = set()
         self.weekly_score = None
         self._start_match_sent = False
+        self._pending_affix_count = None
+        self.enemy_affixes = EnemyAffixes()
+        self._dangerous_affixes = ()
+        self._check_dangerous_opening = False
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
 
@@ -494,6 +520,12 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _begin_run_log(self, selected, mode, weekly, resume, loop):
         self._run_log = RunLog()
+        self._check_dangerous_opening = False
+        self._pending_affix_count = None
+        self._dangerous_affixes = ()
+        if cfg.get_value("currencywars_avoid_dangerous_affixes", False) is True:
+            self._dangerous_affixes = selected_affixes(cfg, selected)
+            log.info(f"[危险词条] 策略={selected}，{'、'.join(self._dangerous_affixes) or '无可用清单，不自动重开'}")
         kind = "周常" if weekly else "循环" if loop else "接管" if resume else "单次"
         log.info(f"[运行配置] {kind}，策略={selected}，模式={mode}，难度={cfg.currencywars_rank_difficulty}，"
                  f"版本={getattr(cfg, 'version', '未知')}，快速模式={getattr(cfg, 'currencywars_fast_mode', '未知')}，"
@@ -1307,6 +1339,39 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise CurrencyWarsUnavailable("多次尝试后仍无法取消局内退局弹窗，已保留当前现场") from error
 
 
+    def _start_match_callback(self, frame):
+        # 先读最终职级，只有「开始对局」实际派发后才交给新局。续局不取上局的数量。
+        expected = frame.rank_affixes if self.track_enemy_affixes or self._dangerous_affixes else None
+
+        def start_match():
+            self._start_match_sent = True
+            self.mode_confirmed = True
+            self._pending_affix_count = expected
+
+        return start_match
+
+    def _reset_enemy_affixes(self):
+        self.enemy_affixes = EnemyAffixes(self._pending_affix_count if self._start_match_sent else None)
+        self._check_dangerous_opening = bool(self._dangerous_affixes and self.enemy_affixes.expected)
+        self._pending_affix_count = None
+
+    def _check_opening_affixes(self, frame):
+        # 预览和投资页不发 ESC。只在新局第一次稳定备战、执行运营动作之前核对一次。
+        if not self._check_dangerous_opening:
+            return
+        self._check_dangerous_opening = False
+        if not self._start_match_sent or frame.stage != "1-1" or frame.page != Page.BOARD:
+            return
+        if self.enemy_affixes.active is None:
+            log.warning("[危险词条] 生效清单未核全，保留当前对局，不自动重开")
+            return
+        hits = [name for name in self.enemy_affixes.active if name in self._dangerous_affixes]
+        if hits:
+            if not self._restartable_board(frame):
+                raise CurrencyWarsUnavailable(f"1-1 命中危险词条「{'、'.join(hits)}」，无法核实备战棋盘，已保留现场")
+            raise DangerousOpening(frame, f"命中危险词条「{'、'.join(hits)}」")
+        log.info("[危险词条] 未命中，继续本局")
+
     def _launch(self, frame, resume):
         if frame.page == Page.END_MATCH_CONFIRM:
             if self._native_exit_prompt(frame) and not resume:
@@ -1350,10 +1415,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                     return button.point
             return None
 
-        def start_match():
-            self._start_match_sent = True
-            self.mode_confirmed = True
-
         def entered(f):
             if self._start_match_sent and f.page == Page.MATCH_RESULT:
                 return self._accept_recovered_match(f)
@@ -1361,7 +1422,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         return self._click_to(
             frame, start_button, entered, "未确认开局。请检查是否存在未完成对局",
-            seconds=24, attempts=3, retry_after=5, before_click=start_match,
+            seconds=24, attempts=3, retry_after=5, before_click=self._start_match_callback(frame),
         )
 
     @staticmethod
@@ -4975,6 +5036,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         frame = self._settle_board(frame)
         if frame.page != Page.BOARD or frame.stage != stage:
             return frame
+        self._check_opening_affixes(frame)
         # 对局内读推荐攻略（开新局 1-1、买第一张卡之前）：_settle_board 已用项目自己的
         # 稳定判据等掉「本局奇遇/入场动画」，这里棋盘才真正可操作，书本图标不会被弹窗挡住。
         if self._inmatch_guide_pending and stage == "1-1":
@@ -5769,19 +5831,25 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def remember_selection(f, point):
             nonlocal selected_layout, selected_group
-            if a820:
+            if a820 or self._check_dangerous_opening:
                 column = min(range(len(ui.INVESTMENT_CENTERS)),
                              key=lambda index: abs(f.investment_card_point(index)[0] - point[0]))
                 selected_layout = f.investment_titles()
-                selected_group = next(group for group in f.investment_groups if column in group)
+                selected_group = next((group for group in f.investment_groups if column in group), ())
 
         def remember_confirmation(f):
             nonlocal submitted_frame, submitted_titles, submitted_group
             submitted_frame = f
             submitted_titles = f.investment_titles()
             submitted_group = selected_group if selected_layout == submitted_titles else ()
+            if self._check_dangerous_opening and (column := f.investment_selected_column()) is not None:
+                submitted_group = next((group for group in f.investment_groups if column in group), ())
 
         def accepted(updated):
+            if self._check_dangerous_opening and submitted_frame is not None:
+                for index in submitted_group:
+                    if index < len(submitted_titles):
+                        self._record_affix_change(submitted_titles[index])
             if a820 and title == "投资环境" and submitted_group:
                 confirmed = [submitted_titles[index] for index in submitted_group if submitted_titles[index]]
                 log.info(f"A820 投资环境已确认：{'、'.join(confirmed) if confirmed else '名称未读'}")
@@ -6831,6 +6899,46 @@ class StrategyRunner(io.CurrencyWarsIO):
         except (CurrencyWarsRecoverable, CurrencyWarsPageBlocked) as error:
             raise CurrencyWarsUnavailable(f"{error}，已保留当前现场") from error
 
+    def _record_affix_change(self, source, removed=None):
+        """只在选项已提交且收到转场回执后更新。无法确定被禁用的名称时保留开局清单。"""
+        active = self.enemy_affixes.active
+        if not active or source not in ("退化", "敌后破坏", "苍龙濯世"):
+            return
+        if source == "退化":
+            removed = active[-1]
+        # 敌后破坏不指明目标。吸星魔王被移除后也无法从预览确定左侧是否恢复。
+        if removed in active and removed != "吸星魔王":
+            active = tuple(name for name in active if name != removed)
+        else:
+            active = None
+        self.enemy_affixes = replace(self.enemy_affixes, active=active)
+        remaining = "未知" if active is None else "、".join(active) or "无"
+        log.info(f"[敌人词缀] {source}，当前生效={remaining}")
+
+    def _submit_dragon_cleanse(self, frame, option, confirm, advanced, message, *, can_confirm=None):
+        if not self.enemy_affixes.active:
+            return self._choose_single(
+                frame, option, confirm, advanced, message, can_confirm=can_confirm, ready_confirm=confirm,
+            )
+        selected = None
+        submitted = False
+
+        def remember(f, point):
+            nonlocal selected
+            selected = next((card.text for card in f.dragon_affixes if card.point == point), None)
+
+        def confirmed(_frame):
+            nonlocal submitted
+            submitted = True
+
+        updated = self._choose_single(
+            frame, option, confirm, advanced, message, can_confirm=can_confirm, ready_confirm=confirm,
+            on_select=remember, on_confirm=confirmed,
+        )
+        if submitted:
+            self._record_affix_change("苍龙濯世", selected)
+        return updated
+
     def _choose_dragon_cleanse(self, frame):
         stage = frame.stage
 
@@ -6846,7 +6954,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         message = "苍龙濯世选择敌人词缀后未确认继续对局"
         try:
-            return self._choose_single(frame, option, confirm, advanced, message, ready_confirm=confirm)
+            return self._submit_dragon_cleanse(frame, option, confirm, advanced, message)
         except (CurrencyWarsActionUnready, CurrencyWarsReceiptTimeout) as error:
             current = self.frame
             if (current is not None and current.page == Page.DRAGON_CLEANSE
@@ -7527,18 +7635,24 @@ class StrategyRunner(io.CurrencyWarsIO):
                     return self._play(frame, resume_current=True) if resume_current else self._play(frame)
                 except CurrencyWarsRestartRequested as error:
                     frame, reason = error.frame, str(error)
+                    dangerous = isinstance(error, DangerousOpening)
                     opening = isinstance(error, CurrencyWarsOpeningBlocked)
                     conflict = error.board_key if isinstance(error, CurrencyWarsLayoutStalled) else None
                     owns_exit_prompt = error.owns_exit_prompt
                 stage = frame.stage
                 location = stage or frame.page.value
                 retry = restarts < MAX_MATCH_RESTARTS
+                if dangerous and not retry:
+                    raise CurrencyWarsUnavailable(f"{location} {reason}，已达重开上限（{MAX_MATCH_RESTARTS} 次），保留当前对局")
                 if retry:
-                    log.warning(f"{location} {reason}，尝试重开（{restarts + 1}/{MAX_MATCH_RESTARTS}）")
+                    action = "准备自动重开" if dangerous else "尝试重开"
+                    log.warning(f"{location} {reason}，{action}（{restarts + 1}/{MAX_MATCH_RESTARTS}）")
                 else:
                     log.warning(f"{location} {reason}，已达重开上限，尝试结束当前对局")
 
                 def can_exit(f):
+                    if dangerous:
+                        return f.stage == "1-1" and self._restartable_board(f)
                     if conflict is not None:
                         return self._conflicted_board_key(f, conflict) == conflict
                     if opening:
@@ -7567,8 +7681,10 @@ class StrategyRunner(io.CurrencyWarsIO):
 
                 frame, ended = self._restart_match(
                     frame, can_exit=can_exit, recovered=recovered, start_new=retry, owns_exit_prompt=owns_exit_prompt,
-                    require_same_origin=conflict is not None,
+                    require_same_origin=dangerous or conflict is not None,
                 )
+                if dangerous and not ended:
+                    raise CurrencyWarsUnavailable(f"{location} {reason}，未确认安全退局，已停止重开并保留现场")
                 if ended and not retry:
                     limit = "开局重开" if opening else "对局重开"
                     raise CurrencyWarsUnavailable(
@@ -7592,6 +7708,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.unidentified_since = None
 
     def _reset_match_state(self):
+        self._reset_enemy_affixes()
         entry = catalog().get(self.configured_strategy)
         if entry is not None and "AUTONOMOUS_STRATEGY" in entry.attributes:
             self._set_strategy_for_mode(self.mode)
@@ -8237,6 +8354,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         frame = self._settle_board(frame)
         if frame.page != Page.BOARD or frame.stage != stage:
             return frame
+        self._check_opening_affixes(frame)
         if self._inmatch_guide_pending and stage == "1-1":
             self._inmatch_guide_pending = False
             frame = self._apply_inmatch_guide(frame)
@@ -9796,10 +9914,13 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         if title in ui.RECRUIT_CHOICES or re.fullmatch(r"[1-5]费聘用书", title):
             return self._choose_recruit(frame, option, confirm, advanced)
+        if page == Page.DRAGON_CLEANSE:
+            return self._submit_dragon_cleanse(
+                frame, option, confirm, advanced, f"「{title}」点选并确认后未转场", can_confirm=can_confirm,
+            )
         updated = self._choose_single(
             frame, option, confirm, advanced, f"「{title}」点选并确认后未转场",
-            can_confirm=can_confirm, ready_confirm=confirm if page == Page.DRAGON_CLEANSE else None,
-            on_select=remember_reward_selection if reward else None,
+            can_confirm=can_confirm, on_select=remember_reward_selection if reward else None,
         )
         if selected_item:
             if consumable_reward:
@@ -10022,9 +10143,113 @@ class StrategyRunner(io.CurrencyWarsIO):
         names = "、".join(original[i] if i < len(original) and original[i] else "未识别" for i in group)
         if submitted is not None:
             self._run_log.selections.append(f"{state.stage} {state.title} {names}")
+            for index in group:
+                if index < len(original):
+                    self._record_affix_change(original[index])
         log.info(f"{state.stage} [投资回执] {names}，可读{sum(bool(t) for t in original)}/{len(original)}，"
                  f"选中={selected}，提交确认={submitted is not None}，当前页面={updated.page.value}")
         return updated
+
+    @staticmethod
+    def _intro_affix_status(slots):
+        position = slots.index("吸星魔王")
+        missing = [i + 1 for i, name in enumerate(slots) if i > position and name is None]
+        total = len(slots) - position
+        detail = (f"吸星魔王位于第{position + 1}位，忽略左侧{position}条词缀，"
+                  f"生效词缀识别{total - len(missing)}/{total}")
+        if missing:
+            detail += "，" + "、".join(f"第{i}位" for i in missing) + "未识别"
+        return detail
+
+    def _review_intro_affixes(self, frame):
+        """只保留单帧结果。左侧漏读时须连续两帧核实吸星魔王的位置和完整的生效清单。"""
+        expected = self.enemy_affixes.expected
+        end = self._dialog_review_deadline()
+        settle_at = time.monotonic() + INTRO_AFFIX_SETTLE_SECONDS
+        best = ()
+        best_slots = None
+        active = previous_active = None
+        previous = None
+        reason = "达到重读上限"
+        for attempt in range(MAX_DIALOG_REREADS + 1):
+            progress = ""
+            if frame.page == Page.REVEAL and frame.reveal_kind == "开局预览":
+                names = frame.intro_affixes if expected != 0 else ()
+                slots = candidate = None
+                if expected and "吸星魔王" in names:
+                    slots = frame.intro_affix_slots(expected)
+                    if slots is None:
+                        progress = "吸星魔王位置未核实"
+                    else:
+                        progress = self._intro_affix_status(slots)
+                        suffix = slots[slots.index("吸星魔王"):]
+                        if None not in suffix:
+                            # 预期总数固定，后缀长度相同即表示吸星魔王所在格一致。
+                            candidate = suffix
+                            if len(names) == expected or candidate == previous_active:
+                                best, best_slots, active = names, slots, candidate
+                                break
+                            progress += "，等待下一帧确认"
+                elif len(names) == expected:
+                    best, best_slots, active = names, None, names
+                    break
+                previous_active = candidate
+                if len(names) >= len(best):
+                    best, best_slots = names, slots
+                if expected is None and names and names == previous == best and time.monotonic() >= settle_at:
+                    reason = "数量未知，连续两帧一致"
+                    break
+                previous = names
+            elif frame.page in (Page.UNKNOWN, Page.CONFLICT):
+                previous = previous_active = None
+            else:
+                reason = "已离开开局预览"
+                break
+            if attempt == MAX_DIALOG_REREADS:
+                break
+            remaining = end - time.monotonic()
+            if remaining <= INTRO_AFFIX_INTERVAL:
+                reason = "复核超时"
+                break
+            progress = progress or f"已读{len(best)}条"
+            log.info(f"[开局词缀] {progress}，整屏重读 {attempt + 1}/{MAX_DIALOG_REREADS}")
+            time.sleep(INTRO_AFFIX_INTERVAL)
+            try:
+                frame = self._observe(until=end)
+            except CurrencyWarsReadTimeout:
+                self._check_budget()
+                reason = "复核超时"
+                break
+
+        self.enemy_affixes = EnemyAffixes(expected, best, active)
+        count = expected if expected is not None else "未知"
+        summary = f"[开局词缀] 名称识别={len(best)}/{count}"
+        if best_slots:
+            titles = " ".join(f"第{i}位={name or '未知'}" for i, name in enumerate(best_slots, 1))
+            summary += f"，{titles}，{self._intro_affix_status(best_slots)}"
+        else:
+            titles = "、".join(best) or ("无" if expected == 0 else "未识别")
+            summary += f"，从左到右={titles}"
+        if active is not None:
+            if not self.enemy_affixes.complete:
+                summary += "，连续两帧一致"
+            log.info(summary + (f"，当前生效={'、'.join(active)}" if best_slots else ""))
+        else:
+            log.warning(f"{summary}，{reason}，生效清单未核全，仅保留已识别名称")
+        return frame
+
+    def _advance_reveal(self, frame):
+        previous = frame.reveal_kind
+        if (previous == "开局预览" and self.enemy_affixes.opening is None
+                and (self.track_enemy_affixes or self._dangerous_affixes)):
+            frame = self._review_intro_affixes(frame)
+            if frame.page != Page.REVEAL or frame.reveal_kind != previous:
+                return frame
+        return self._click_to(
+            frame, lambda f: ui.point(f.reveal_button()),
+            lambda f: f.page in PLAY_PAGES and (f.page != Page.REVEAL or f.reveal_kind != previous),
+            f"{previous}未确认转场", seconds=16,
+        )
 
     def _play_step(self, frame):
         page = frame.page
@@ -10139,12 +10364,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 "出战确认后未进入战斗", seconds=22, before_click=self._mark_battle_entry,
             )
         if page == Page.REVEAL:
-            previous = frame.reveal_kind
-            return self._click_to(
-                frame, lambda f: ui.point(f.reveal_button()),
-                lambda f: f.page in PLAY_PAGES and (f.page != Page.REVEAL or f.reveal_kind != previous),
-                f"{previous}未确认转场", seconds=16,
-            )
+            return self._advance_reveal(frame)
         recoverable = PLAY_PAGES | {Page.HOME, Page.CONFIRM_FIGHT, Page.DETAIL, Page.PARTNER_DETAIL, Page.EQUIPMENT}
         return self._expect(lambda f: f.page in recoverable, 20, f"货币战争页面未确认（{page.value}）")
 

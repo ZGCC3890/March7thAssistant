@@ -168,6 +168,8 @@ SETTINGS = (
         ('currencywars_investment_priority',)),
     _plan('currencywarsUnfinishedMatchCard', '未完成对局', 'currencywars', 'strategy', ('currencywars_unfinished_match',)),
     _plan('currencywarsFastModeCard', '启用速通模式', 'currencywars', 'advanced', ('currencywars_fast_mode',)),
+    _plan('currencywarsAvoidAffixesCard', '避开危险词条', 'currencywars', 'advanced',
+        ('currencywars_avoid_dangerous_affixes', 'currencywars_dangerous_affixes'), keywords=('词缀', '重开')),
     _plan('currencywarsTimeLimitCard', '总时限', 'currencywars', 'advanced', ('currencywars_time_limit',)),
 
     # 差分宇宙

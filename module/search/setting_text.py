@@ -85,6 +85,7 @@ DESCRIPTIONS = {
     'currencywars_bonus_enable': '在领取积分奖励后自动执行位面饰品快速提取消耗深度沉浸器',
     'currencywars_enable': '是否启用「货币战争」积分奖励',
     'currencywars_fast_mode': '仅在首领节点处理装备',
+    'currencywars_avoid_dangerous_affixes': '开局遇到危险词条自动重开',
     'currencywars_inmatch_guide': '启用局内自动推荐攻略阵容，失败时回退到所选货币战争策略阵容',
     'currencywars_investment_priority': '投资环境和投资策略的选择优先级',
     'currencywars_time_limit': '单次运行的分钟数，0 表示不限时',

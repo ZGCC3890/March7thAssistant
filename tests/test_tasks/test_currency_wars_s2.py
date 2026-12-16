@@ -22,6 +22,7 @@ from tasks.weekly import currency_wars_driver as model
 from tasks.weekly.currency_wars_strategies import _formation as formation
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
 from tasks.weekly import currency_wars_ui as ui
+from tasks.weekly import currency_wars_s2_card_catalog as s2_catalog
 from tasks.weekly.currency_wars_ui import Frame, Label, Page
 from utils.pause import RunStopRequested
 
@@ -4693,6 +4694,452 @@ def test_cross_week_reset_does_not_save_completion(monkeypatch, world):
     frame, score, claimed = world.war.get_reward(lobby)
     assert frame is lobby and score == (18000, 18000) and claimed is False
     world.cfg.save_timestamp.assert_not_called()
+
+
+OPENING_AFFIXES = ("首领强化", "战个痛快", "正当防卫", "紧急止血")
+
+
+def intro_frame(*names, frame_type=Frame):
+    row = [(name, x, 983) for name, x in zip(names, (382, 551, 721, 892)) if name is not None]
+    return frame_type(CANVAS, labels(
+        ("本场对局首领", 585, 201), ("本局奇遇", 1200, 627), ("下一步", 1398, 984),
+        ("敌人难度89", 194, 982), *reversed(row),
+    ))
+
+
+def test_enemy_affix_catalog_and_intro_region_require_exact_titles_in_screen_order():
+    assert len(s2_catalog.S2_AFFIXES) == 53
+    for name, entry in s2_catalog.S2_AFFIXES.items():
+        assert s2_catalog.resolve_affix(name) is entry and entry.effect.strip()
+        assert intro_frame(name).intro_affixes == (name,)
+    assert s2_catalog.resolve_affix("首领强化效果") is None
+    for cls in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
+        frame = intro_frame("首领强化", "入战时紧急止血", "首领强化", "侵蚀 • 随从强化", frame_type=cls)
+        noise = labels(("正当防卫", 121, 982), ("战个痛快", 434, 790), ("紧急止血", 1400, 983))
+        assert cls(CANVAS, frame.labels + noise).intro_affixes == ("首领强化", "侵蚀·随从强化")
+        assert cls(CANVAS, frame.labels[1:]).intro_affixes == ()
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+def test_enemy_affixes_follow_final_rank_wait_for_animation_and_reset(monkeypatch, world):
+    war = world.war
+    firefly = registry.load_strategy(registry.HIGH_FIREFLY)
+    monkeypatch.setattr(firefly, "cfg", world.cfg)
+    cls = firefly.Frame if isinstance(war, firefly.RUNNER) else Frame
+    rank = cls(CANVAS, labels(("入画奇航", 151, 80), ("标准博弈", 155, 884), ("A8财富造物主", 168, 321),
+                              ("89", 544, 964), ("[4]", 674, 965), ("开始对局", 1692, 966)))
+    original = page(Page.RANK, rank_mode="normal", rank_affixes=1)
+    monkeypatch.setattr(war, "_select_rank", lambda _: rank)
+    first = intro_frame(frame_type=cls)
+    complete = intro_frame(*OPENING_AFFIXES, frame_type=cls)
+    frames = iter((first, intro_frame(*OPENING_AFFIXES[:3], frame_type=cls), complete))
+    planes = cls(CANVAS, labels(("位面", 444, 345), ("点击空白处继续", 959, 960)))
+
+    def click(state, point):
+        if state.frame is rank:
+            state.frame = first
+        else:
+            assert state.frame is complete
+            assert war.enemy_affixes.opening == OPENING_AFFIXES
+            state.frame = planes
+
+    def advance(state):
+        if state.frame not in (rank, planes):
+            state.frame = next(frames, complete)
+
+    state = drive(monkeypatch, world, rank, click, advance)
+    assert war._launch(original, False) is first
+    war._reset_match_state()
+    assert war.enemy_affixes.expected == 4 and war.enemy_affixes.opening is None
+    assert war._play_step(first) is planes
+    assert state.clicks == [(Page.RANK, (1692, 966)), (Page.REVEAL, (1398, 984))]
+    assert war.enemy_affixes.complete and war.enemy_affixes.active == OPENING_AFFIXES
+    war._reset_match_state()
+    assert war.enemy_affixes == task.EnemyAffixes()
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+@pytest.mark.parametrize("expected", (0, 4))
+def test_enemy_affixes_no_reread_on_zero_or_complete_preview(monkeypatch, world, expected):
+    war = world.war
+    war.enemy_affixes = task.EnemyAffixes(expected)
+    names = OPENING_AFFIXES[:expected]
+    frame = intro_frame(*names)
+    observe = Mock(side_effect=AssertionError("不应重读"))
+    monkeypatch.setattr(war, "_observe", observe)
+    assert war._review_intro_affixes(frame) is frame
+    assert war.enemy_affixes == task.EnemyAffixes(expected, names, names)
+    assert war.enemy_affixes.complete
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+def test_enemy_affixes_incomplete_keep_best_single_frame_and_only_one_retry_budget(monkeypatch, world):
+    war = world.war
+    war.enemy_affixes = task.EnemyAffixes(4)
+    first = intro_frame(*OPENING_AFFIXES[:2])
+    best = intro_frame(*OPENING_AFFIXES[1:])
+    last = intro_frame("首领强化")
+    observe = Mock(side_effect=[best, last, last, last, last])
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_click_to", lambda frame, *args, **kwargs: frame)
+    assert war._play_step(first) is last
+    assert war._play_step(last) is last
+    assert observe.call_count == 5 and all(c.kwargs["until"] == 60 for c in observe.call_args_list)
+    assert war.enemy_affixes.opening == OPENING_AFFIXES[1:]
+    assert not war.enemy_affixes.complete and war.enemy_affixes.active is None
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+def test_enemy_affixes_unknown_count_waits_for_stability_but_does_not_claim_completeness(monkeypatch, world):
+    first = intro_frame("战个痛快")
+    full = intro_frame(*OPENING_AFFIXES)
+    observe = Mock(side_effect=[first, first, full, full, full])
+    monkeypatch.setattr(world.war, "_observe", observe)
+    assert world.war._review_intro_affixes(first) is full
+    assert 2 <= world.now[0] <= 60 and observe.call_count <= 5
+    assert world.war.enemy_affixes == task.EnemyAffixes(None, OPENING_AFFIXES)
+    assert not world.war.enemy_affixes.complete
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+def test_enemy_affix_review_stops_at_deadline_and_does_not_click_after_page_change(monkeypatch, world):
+    war = world.war
+    first = intro_frame("正当防卫")
+    war.enemy_affixes = task.EnemyAffixes(3)
+    war.deadline = 120
+
+    def timeout(*, until):
+        assert until == 60
+        world.now[0] = until
+        raise task.CurrencyWarsReadTimeout("超时")
+
+    monkeypatch.setattr(war, "_observe", timeout)
+    assert war._review_intro_affixes(first) is first
+    assert war.enemy_affixes == task.EnemyAffixes(3, ("正当防卫",))
+    war._reset_match_state()
+    planes = Frame(CANVAS, labels(("位面", 444, 345), ("点击空白处继续", 959, 960)))
+    monkeypatch.setattr(war, "_observe", Mock(side_effect=[page(Page.UNKNOWN), planes]))
+    assert war._play_step(first) is planes
+    assert not world.auto.click_element_with_pos.called
+    assert war.enemy_affixes == task.EnemyAffixes(None, ("正当防卫",))
+
+
+def test_enemy_affixes_do_not_wait_for_other_strategies_or_other_reveals(monkeypatch, world):
+    preview = intro_frame(*OPENING_AFFIXES)
+    planes = Frame(CANVAS, labels(("位面", 444, 345), ("点击空白处继续", 959, 960)))
+    monkeypatch.setattr(world.war, "_click_to", lambda frame, *a, **kw: frame)
+    monkeypatch.setattr(world.war, "_observe", Mock(side_effect=AssertionError("不应复核")))
+    assert not world.war.track_enemy_affixes
+    assert world.war._play_step(preview) is preview
+    world.war.track_enemy_affixes = True
+    assert world.war._play_step(planes) is planes
+    assert world.war.enemy_affixes == task.EnemyAffixes()
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA,), indirect=True)
+def test_enemy_affixes_survive_same_match_resume_and_clear_on_new_match(world):
+    war = world.war
+    war.configured_strategy = HIGH_HERTA
+    war._set_strategy_for_mode("normal")
+    war.enemy_affixes = task.EnemyAffixes(4, OPENING_AFFIXES, OPENING_AFFIXES)
+    home_frame = page(Page.HOME)
+    assert war._play_with_restarts(home_frame) is home_frame
+    assert war.enemy_affixes.opening == OPENING_AFFIXES
+    war._start_match_callback(page(Page.RANK, rank_affixes=2))()
+    assert war._play_with_restarts(home_frame) is home_frame
+    assert war.enemy_affixes == task.EnemyAffixes(2)
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+def test_enemy_affixes_obey_task_deadline_and_propagate_terminal_errors(monkeypatch, world):
+    war = world.war
+    war.deadline = 3
+
+    def timeout(*, until):
+        assert until == 3
+        world.now[0] = until
+        raise task.CurrencyWarsReadTimeout("超时")
+
+    monkeypatch.setattr(war, "_observe", timeout)
+    with pytest.raises(task.CurrencyWarsBudgetExceeded):
+        war._play_step(intro_frame())
+    assert not world.auto.click_element_with_pos.called
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+def test_enemy_affixes_preserve_opening_and_only_update_after_investment_receipt(monkeypatch, world):
+    war = world.war
+    names = ("正当防卫", "吸星魔王", "首领强化", "战个痛快")
+    war.enemy_affixes = task.EnemyAffixes(4)
+    war._review_intro_affixes(intro_frame(*names))
+    assert war.enemy_affixes.active == names[1:]
+    frame = page(Page.CHOICE, choice="请选择投资策略", stage="2-1", investment_groups=((0,), (1,), (2,)))
+    frame.investment_titles = lambda: ("退化", "其他投资", "敌后破坏")
+    frame.investment_selected_column = lambda: 0
+    board = page(Page.BOARD)
+
+    def choose(f, *args, **kwargs):
+        assert war.enemy_affixes.active == names[1:]
+        kwargs["on_confirm"](f)
+        assert war.enemy_affixes.active == names[1:]
+        return board
+
+    monkeypatch.setattr(war, "_choose_single", choose)
+    if world.cfg.currencywars_strategy == HIGH_HERTA:
+        state = SimpleNamespace(stage=frame.stage, title=frame.choice)
+        assert war._submit_autonomous_investment(frame, state, model.SelectDialogIndicesAction((0,))) is board
+    else:
+        war.lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
+        monkeypatch.setattr(war, "_refresh_unusable_investments", lambda f: f)
+        assert war._choose_investment(frame) is board
+    assert war.enemy_affixes == task.EnemyAffixes(4, names, names[1:3])
+    war._record_affix_change("敌后破坏")
+    assert war.enemy_affixes.opening == names and war.enemy_affixes.active is None
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+@pytest.mark.parametrize("preselected", (False, True))
+def test_enemy_affixes_cleanse_uses_clicked_name_only_after_transition(monkeypatch, world, preselected):
+    war = world.war
+    war.configured_strategy = world.cfg.currencywars_strategy
+    war._set_strategy_for_mode("normal")
+    names = ("榜样激励", "永久创伤")
+    war.enemy_affixes = task.EnemyAffixes(2, names, names)
+    selected = dragon_cleanse_dialog((888, 1204), selected=True)
+    initial = selected if preselected else dragon_cleanse_dialog((888, 1204))
+    board = page(Page.BOARD, stage="1-9")
+
+    def click(state, point):
+        assert war.enemy_affixes.active == names
+        state.frame = board if state.frame is selected else selected
+
+    state = drive(monkeypatch, world, initial, click)
+    assert war._play_step(initial) is board
+    assert len(state.clicks) == (1 if preselected else 2)
+    assert war.enemy_affixes.opening == names
+    assert war.enemy_affixes.active == (None if preselected else names[1:])
+
+
+PROFILE_DANGERS = {
+    registry.DEFAULT_STRATEGY: "首领强化", registry.HIGH_FIREFLY: "随从强化", HIGH_HERTA: "开局不利",
+    registry.HIGH_ANAXA: "一鼓作气", registry.A820_ANAXA: "融资危机", registry.HIGH_SERVAL: "成长的烦恼",
+}
+AFFIX_PROFILES = tuple(PROFILE_DANGERS)
+
+
+def configure_dangerous_opening(world, *, enabled=True, profiles=None):
+    war, config = world.war, world.cfg
+    key = config.currencywars_strategy
+    config.currencywars_avoid_dangerous_affixes = enabled
+    if profiles is None:
+        profiles = {k: [name] for k, name in PROFILE_DANGERS.items()}
+    config.currencywars_dangerous_affixes = profiles
+    war.configured_strategy = key
+    war._set_strategy_for_mode("normal")
+    war._begin_run_log(key, "normal", False, False, False)
+    war._start_match_callback(page(Page.RANK, rank_affixes=4))()
+    war._reset_match_state()
+    return war
+
+
+@pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
+@pytest.mark.parametrize("scenario", ("initial", "other_strategy", "cleared"))
+def test_dangerous_affixes_empty_profile_never_restarts_even_with_switch_on(world, scenario):
+    key = world.cfg.currencywars_strategy
+    other = next(strategy for strategy in AFFIX_PROFILES if strategy != key)
+    profiles = {} if scenario == "initial" else {other: [OPENING_AFFIXES[0]]}
+    if scenario == "cleared":
+        profiles[key] = []
+    war = configure_dangerous_opening(world, profiles=profiles)
+    assert war._dangerous_affixes == ()
+    assert not war._check_dangerous_opening
+    war.enemy_affixes = task.EnemyAffixes(4, OPENING_AFFIXES, OPENING_AFFIXES)
+    war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
+    assert not world.auto.press_key.called
+    assert not world.auto.click_element_with_pos.called
+
+
+@pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
+@pytest.mark.parametrize("partial", (False, True))
+def test_dangerous_affixes_use_current_profile_and_restart_only_on_verified_board(world, monkeypatch, partial):
+    key = world.cfg.currencywars_strategy
+    name = "吸星魔王" if partial else PROFILE_DANGERS[key]
+    war = configure_dangerous_opening(world, profiles={key: [name]} if partial else None)
+    assert war._dangerous_affixes == (name,)
+    names = ("随强化", "榜激励", "笑面可惩", name) if partial else (name, *OPENING_AFFIXES[1:])
+    cls = registry.load_strategy(key).Frame if key == registry.HIGH_FIREFLY else Frame
+    preview = intro_frame(*names, frame_type=cls)
+    board = page(Page.BOARD, stage="1-1")
+    state = drive(monkeypatch, world, preview, lambda s, p: setattr(s, "frame", board))
+    assert war._play_step(preview) is board
+    assert war.enemy_affixes.active == ((name,) if partial else names)
+    assert war.enemy_affixes.complete == (not partial)
+    assert not state.keys
+    assert state.clicks == [(Page.REVEAL, (1398, 984))]
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_park_pointer", lambda stage: None)
+    monkeypatch.setattr(war, "_restartable_board", lambda f: f is board)
+    with pytest.raises(task.DangerousOpening) as exc:
+        war._play_step(board)
+    assert str(exc.value) == f"命中危险词条「{name}」"
+    war._check_opening_affixes(board)  # 同一个 1-1 不再触发。
+
+
+@pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
+@pytest.mark.parametrize("names, active", (
+    ((None, None, None, "吸星魔王"), ("吸星魔王",)),
+    (("随强化", "榜激励", "吸星魔王", "首领强化"), ("吸星魔王", "首领强化")),
+    ((None, "吸星魔王", "正当防卫", "首领强化"), ("吸星魔王", "正当防卫", "首领强化")),
+))
+def test_enemy_affixes_absorber_requires_only_the_verified_suffix(monkeypatch, world, names, active):
+    war = configure_dangerous_opening(world)
+    frame = intro_frame(*names)
+    assert frame.intro_affix_slots(4) == (None,) * (4 - len(active)) + active
+    observe = Mock(return_value=frame)
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_restartable_board", lambda f: True)
+    war._review_intro_affixes(frame)
+    assert observe.call_count == 1
+    assert war.enemy_affixes.active == active
+    assert not war.enemy_affixes.complete
+    war._dangerous_affixes = (active[-1],)
+    with pytest.raises(task.DangerousOpening, match=active[-1]):
+        war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
+
+
+def test_enemy_affixes_absorber_ignores_left_ocr_changes_and_excludes_left_dangers(monkeypatch, world):
+    key = world.cfg.currencywars_strategy
+    war = configure_dangerous_opening(world, profiles={key: ["笑面可惩", "随从强化"]})
+    first = intro_frame("随强化", "榜激励", "笑面可惩", "吸星魔王")
+    second = intro_frame(None, None, "笑面可惩", "吸星魔王")
+    assert [label.text for label, name in first.intro_affix_labels if name is None] == ["随强化", "榜激励"]
+    observe = Mock(side_effect=[second])
+    messages = []
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(task.log, "info", messages.append)
+    war._review_intro_affixes(first)
+    assert war.enemy_affixes == task.EnemyAffixes(4, ("笑面可惩", "吸星魔王"), ("吸星魔王",))
+    war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
+    assert any("第4位" in m and "忽略左侧3条" in m and "连续两帧一致" in m for m in messages)
+    assert any("未命中" in m for m in messages)
+
+
+@pytest.mark.parametrize("gap", ("位置变化", "右侧变化", "未读全", "页面未知", "页面冲突"))
+def test_enemy_affixes_absorber_needs_two_consecutive_matching_frames(monkeypatch, world, gap):
+    war = configure_dangerous_opening(world)
+    first = intro_frame(None, None, "吸星魔王", "首领强化")
+    other = {
+        "位置变化": intro_frame(None, None, None, "吸星魔王"),
+        "右侧变化": intro_frame(None, None, "吸星魔王", "战个痛快"),
+        "未读全": intro_frame(None, None, "吸星魔王", None),
+        "页面未知": page(Page.UNKNOWN),
+        "页面冲突": page(Page.CONFLICT),
+    }[gap]
+    observe = Mock(side_effect=[other, first, first])
+    monkeypatch.setattr(war, "_observe", observe)
+    war._review_intro_affixes(first)
+    assert observe.call_count == 3
+    assert war.enemy_affixes.active == ("吸星魔王", "首领强化")
+
+
+@pytest.mark.parametrize("case", (
+    "中间缺字", "末尾漏读", "错位", "重复", "同格冲突", "同格多个标题", "未知数量", "最后一帧才读全右侧",
+))
+def test_enemy_affixes_absorber_does_not_restart_on_ambiguous_or_missing_right(monkeypatch, world, case):
+    war = configure_dangerous_opening(world, profiles={world.cfg.currencywars_strategy: ["吸星魔王"]})
+    frame = intro_frame(None, "吸星魔王", "随强化", "战个痛快")
+    if case == "末尾漏读":
+        frame = intro_frame("吸星魔王", "随从强化", "战个痛快", None)
+    elif case == "错位":
+        frame = Frame(CANVAS, intro_frame().labels + labels(("吸星魔王", 810, 982)))
+    elif case == "重复":
+        frame = intro_frame(None, None, "吸星魔王", "吸星魔王")
+    elif case == "同格冲突":
+        frame = Frame(CANVAS, intro_frame(None, None, None, "吸星魔王").labels + labels(("随强化", 910, 980)))
+    elif case == "同格多个标题":
+        frame = intro_frame("首领强化", "吸星魔王", "正当防卫", None)
+        frame = Frame(CANVAS, frame.labels + labels(("紧急止血", 727, 980)))
+    elif case == "未知数量":
+        war.enemy_affixes = task.EnemyAffixes()
+        frame = intro_frame(None, None, None, "吸星魔王")
+    last = intro_frame(None, None, None, "吸星魔王") if case == "最后一帧才读全右侧" else frame
+    observe = Mock(side_effect=[frame] * 4 + [last])
+    monkeypatch.setattr(war, "_observe", observe)
+    war._review_intro_affixes(frame)
+    assert observe.call_count == (4 if case == "未知数量" else 5)
+    assert all(c.kwargs["until"] == 60 for c in observe.call_args_list)
+    assert war.enemy_affixes.active is None
+    war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
+    assert not world.auto.press_key.called and not world.auto.click_element_with_pos.called
+
+
+@pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
+@pytest.mark.parametrize("scenario", ("off", "disabled", "missing", "later", "resume", "unknown"))
+def test_dangerous_affixes_never_abandon_an_unverified_or_inactive_match(world, scenario):
+    war = configure_dangerous_opening(world, enabled=scenario != "off")
+    names = (PROFILE_DANGERS[world.cfg.currencywars_strategy], *OPENING_AFFIXES[1:])
+    if scenario == "resume":
+        war._start_match_sent = False
+        war._reset_match_state()
+    if scenario == "missing":
+        war.enemy_affixes = task.EnemyAffixes(4, names[:3])
+    elif scenario == "unknown":
+        war.enemy_affixes = task.EnemyAffixes(4, names)
+    elif scenario == "disabled":
+        war._review_intro_affixes(intro_frame(*names[:3], "吸星魔王"))
+        assert war.enemy_affixes.active == ("吸星魔王",)
+    else:
+        war.enemy_affixes = task.EnemyAffixes(4, names, names)
+    war._check_opening_affixes(page(Page.BOARD, stage="1-2" if scenario == "later" else "1-1"))
+    assert not world.auto.press_key.called
+    assert not world.auto.click_element_with_pos.called
+
+
+@pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
+def test_dangerous_affixes_reopen_through_owned_prompt_and_stop_at_limit(monkeypatch, world):
+    war = configure_dangerous_opening(world)
+    initial = page(Page.BOARD, stage="1-1")
+    prompt = active_match_exit_dialog()
+    menu = mode(("进入标准博弈", 1692, 961))
+    state = drive(monkeypatch, world, initial, lambda s, point: setattr(s, "frame", menu))
+    monkeypatch.setattr(war, "_restartable_board", lambda f: f is initial)
+
+    def press(key):
+        assert state.frame is initial and key == "esc"
+        state.keys.append(key)
+        state.frame = prompt
+        return True
+
+    def reopen(frame, *, resume):
+        assert not resume and frame is menu
+        state.frame = initial
+        war._start_match_callback(page(Page.RANK, rank_affixes=4))()
+        return initial
+
+    def play(frame):
+        assert frame is initial
+        raise task.DangerousOpening(frame, "命中危险词条")
+
+    world.auto.press_key.side_effect = press
+    monkeypatch.setattr(war, "_enter_with_recovery", reopen)
+    monkeypatch.setattr(war, "_play", play)
+    with pytest.raises(task.CurrencyWarsUnavailable, match="已达重开上限"):
+        war._play_with_restarts(initial)
+    assert state.keys == ["esc", "esc"]
+    assert state.clicks == [(Page.END_MATCH_CONFIRM, (770, 743))] * 2
+
+
+@pytest.mark.parametrize("world", AFFIX_PROFILES, indirect=True)
+def test_dangerous_affixes_cancel_restart_on_changed_origin(monkeypatch, world):
+    war = configure_dangerous_opening(world)
+    board = page(Page.BOARD, stage="1-1")
+    changed = page(Page.BOARD, stage="1-2")
+    state = drive(monkeypatch, world, changed)
+    monkeypatch.setattr(war, "_restartable_board", lambda f: True)
+    monkeypatch.setattr(war, "_play", Mock(side_effect=task.DangerousOpening(board, "命中危险词条")))
+    with pytest.raises(task.CurrencyWarsUnavailable, match="未确认安全退局"):
+        war._play_with_restarts(board)
+    assert not state.keys and not state.clicks
 
 
 def test_s2_opening_boss_and_partner_reveal_needs_both_anchors():

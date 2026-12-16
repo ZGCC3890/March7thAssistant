@@ -46,7 +46,7 @@ from tasks.weekly.currency_wars_strategies._workflow import (
     CurrencyWarsBenchBlocked, CurrencyWarsDuplicateUnit, CurrencyWarsEquipmentReplan,
     CurrencyWarsError, CurrencyWarsPageBlocked,
     CurrencyWarsReadTimeout, CurrencyWarsReceiptTimeout, CurrencyWarsRecoverable,
-    CurrencyWarsTerminalError, CurrencyWarsUnavailable,
+    CurrencyWarsTerminalError, CurrencyWarsUnavailable, DangerousOpening,
     DANCE_CARD_SECONDS, DANCE_CONFIRM_SECONDS, DANCE_SECONDS, DEFAULT_HALO_REFRESHES,
     DEFAULT_OPENING_RECRUITMENT, EMBLEM_PREFERENCES, EVENT_RISKS, EXPERIENCE_LATE_SECONDS, EXPERIENCE_PER_PURCHASE, HALO_EXIT_PAGES,
     HALO_FOLLOWUP_SECONDS, IDENTITY_PORTRAIT_SCORE, IDENTITY_SETTLE_SECONDS, IDENTITY_STABLE_DIFF,
@@ -3524,6 +3524,7 @@ class HaloSelection:
 
 class FireflyExecutor(SharedExecutor):
     catalog_halos = True
+    track_enemy_affixes = True
     # 「藏一手」由 investment_cost_text 单独识别免死效果，仍要核对同栏是否有出售等额外代价。
     investment_whitelist = SharedExecutor.investment_whitelist - {"藏一手"}
 
@@ -3928,10 +3929,6 @@ class FireflyExecutor(SharedExecutor):
                     return button.point
             return None
 
-        def start_match():
-            self._start_match_sent = True
-            self.mode_confirmed = True
-
         def entered(f):
             if self._start_match_sent and f.page == Page.MATCH_RESULT:
                 return self._accept_recovered_match(f)
@@ -3939,7 +3936,7 @@ class FireflyExecutor(SharedExecutor):
 
         frame = self._click_to(
             frame, start_button, entered, "未确认开局。请检查是否存在未完成对局",
-            seconds=24, attempts=3, retry_after=5, before_click=start_match,
+            seconds=24, attempts=3, retry_after=5, before_click=self._start_match_callback(frame),
         )
 
         log.info("货币战争新局已进入")
@@ -6773,6 +6770,7 @@ class FireflyExecutor(SharedExecutor):
         frame = self._settle_board(frame)
         if frame.page != Page.BOARD or frame.stage != stage:
             return frame
+        self._check_opening_affixes(frame)
         if frame.halo_preview():
             # 从光环临时返回的预览棋盘会锁住商店，先恢复主角选择。正常准备页仍先运营。
             frame, board = self._read_board(frame, front_only=not (frame.stage or "").startswith("2-"))
@@ -7770,6 +7768,7 @@ class FireflyExecutor(SharedExecutor):
                     name = submitted_titles[index]
                     if name:
                         self.firefly_investments.add(name)
+                        self._record_affix_change(name)
                         log.info(f"{title}已确认第 {index+1} 栏「{name}」，选择页面已推进")
             return result
 
@@ -8699,6 +8698,7 @@ class FireflyExecutor(SharedExecutor):
                               "结算页未确认转场", seconds=16, attempts=2, retry_after=5)
 
     def _reset_match_state(self):
+        self._reset_enemy_affixes()
         self._reset_board_tracking()
         self.slot_cache.clear()
         self.firefly_worn_check = None
@@ -8790,7 +8790,7 @@ class FireflyExecutor(SharedExecutor):
                 raise CurrencyWarsUnavailable(f"{stage or '开局'} 备战连续 16 次未确认进展，已停止并保留棋盘")
             try:
                 frame = self._play_step(frame)
-            except CurrencyWarsTerminalError:
+            except (CurrencyWarsTerminalError, DangerousOpening):
                 raise
             except (FireflyMoveUnconfirmed, CurrencyWarsActionUnready, CurrencyWarsReadTimeout) as error:
                 # 未发出输入、暂时读不到画面、或移动落错格时，交回同一策略按新画面决策。
@@ -8949,12 +8949,7 @@ class FireflyExecutor(SharedExecutor):
                 "出战确认后未进入战斗", seconds=22, before_click=self._mark_battle_entry,
             )
         if page == Page.REVEAL:
-            previous = frame.reveal_kind
-            return self._click_to(
-                frame, lambda f: ui.point(f.reveal_button()),
-                lambda f: f.page in PLAY_PAGES and (f.page != Page.REVEAL or f.reveal_kind != previous),
-                f"{previous}未确认转场", seconds=16,
-            )
+            return self._advance_reveal(frame)
         recoverable = PLAY_PAGES | {Page.HOME, Page.CONFIRM_FIGHT, Page.DETAIL, Page.PARTNER_DETAIL, Page.EQUIPMENT}
         return self._expect(lambda f: f.page in recoverable, 20, f"货币战争页面未确认（{page.value}）")
 
@@ -8979,6 +8974,7 @@ class FireflyExecutor(SharedExecutor):
                 log.warning(f"货币战争旧策略 {configured} 保存失败，本次使用「{label}」（{selected}）。{error}")
             else:
                 log.info(f"货币战争旧策略 {configured} 已自动迁移为「{label}」（{selected}）")
+        self.configured_strategy = selected
         self.default_strategy = selected == DEFAULT_STRATEGY
         self.lineup = LINEUP
         self.equipment_focus = EQUIPMENT_FOCUS
@@ -9040,12 +9036,7 @@ class FireflyExecutor(SharedExecutor):
                     source = "直接接管" if took_over else "新开局" if self._start_match_sent else "继续存档"
                     self._run_log.entry = f"{source}，流萤，模式={self.mode}，重新读取场上状态"
                     log.info(f"[对局初始化] {self._run_log.entry}")
-                    self.in_match = True
-                    try:
-                        frame = self._play(frame)
-                    finally:
-                        self.in_match = False
-                        self.unidentified_since = None
+                    frame = self._play_with_restarts(frame)
                     if self.result is None:
                         log.warning("已离开对局，整局胜负仍待核对")
                     self._run_log.finish({True: "胜利", False: "战败", None: "胜负待核对"}[self.result])
@@ -9617,7 +9608,7 @@ class FireflyExecutor(SharedExecutor):
 
         message = "苍龙濯世选择敌人词缀后未确认继续对局"
         try:
-            return self._choose_single(frame, option, confirm, advanced, message, ready_confirm=confirm)
+            return self._submit_dragon_cleanse(frame, option, confirm, advanced, message)
         except (CurrencyWarsActionUnready, CurrencyWarsReceiptTimeout) as error:
             current = self.frame
             if (current is not None and current.page == Page.DRAGON_CLEANSE

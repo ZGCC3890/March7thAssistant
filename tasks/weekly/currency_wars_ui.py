@@ -11,7 +11,7 @@ from PIL import Image
 from utils import paths
 from module.logger import log
 from tasks.weekly.currency_wars_io import CurrencyWarsIO
-from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment
+from tasks.weekly.currency_wars_s2_card_catalog import resolve_affix, resolve_environment
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import (
     FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
@@ -43,6 +43,9 @@ RANK_NAMES = ("黑铁", "青铜", "翠钢", "钴银", "冰钛", "紫金", "投�
 RANK_ENEMY = (498, 925, 590, 990)
 RANK_TIER = (75, 297, 335, 344)
 RANK_AFFIXES = (629, 922, 720, 989)
+INTRO_AFFIXES = (300, 950, 1220, 1015)  # 敌人难度右侧、下一步按钮左侧
+# 1920×1080 预览底栏实测的词条中心。只在已核实的格位内允许推断漏读位置。
+INTRO_AFFIX_CENTERS = (382, 551, 722, 892)
 RANK_EFFECTS = (710, 342, 1770, 491)
 RANK_DOWN = (900, 809, 1021, 885)
 RANK_STEP_UP = (960, 148)
@@ -2882,6 +2885,37 @@ class Frame:
                 and self.has("本局奇遇", area=(1100, 566, 1450, 760))):
             return self.find("下一步", area=(1150, 922, 1670, 1030))
         return None
+
+    @cached_property
+    def intro_affix_labels(self) -> tuple[tuple[Label, str | None], ...]:
+        """保留未匹配图鉴的整屏 OCR 文字及坐标，避免漏字使右侧词条前移。"""
+        if self.reveal_kind != "开局预览":
+            return ()
+        labels = sorted(self.texts(INTRO_AFFIXES), key=lambda label: label.point[0])
+        return tuple((label, entry.name if (entry := resolve_affix(label.text)) else None) for label in labels)
+
+    @cached_property
+    def intro_affixes(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(name for _, name in self.intro_affix_labels if name))
+
+    def intro_affix_slots(self, expected: int) -> tuple[str | None, ...] | None:
+        """按底栏固定位置留空缺。偏离已知布局、同格冲突或重复标题时不推断序号。"""
+        # 名称全读到时按原顺序判断，兼容长标题。重叠的文字框不能算作两个格位。
+        if len(self.intro_affixes) == expected:
+            xs = [label.point[0] for label, name in self.intro_affix_labels if name]
+            if len(xs) != expected or any(right - left < 85 for left, right in zip(xs, xs[1:])):
+                return None
+            return self.intro_affixes
+        if not 1 <= expected <= len(INTRO_AFFIX_CENTERS):
+            return None
+        slots = {}
+        for label, name in self.intro_affix_labels:
+            x, y = label.point
+            index = next((i for i, cx in enumerate(INTRO_AFFIX_CENTERS[:expected]) if abs(x - cx) <= 32), None)
+            if index is None or abs(y - 982) > 18 or index in slots or (name and name in slots.values()):
+                return None
+            slots[index] = name
+        return tuple(slots.get(i) for i in range(expected))
 
     def reveal_button(self):
         return self.intro_button() or self.find(

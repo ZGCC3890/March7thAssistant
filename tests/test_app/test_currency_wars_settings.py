@@ -53,6 +53,153 @@ def test_currency_wars_time_limit_is_at_the_bottom_and_saves_minutes(open_curren
     assert config.yaml.load(Path(config.config_path).read_text(encoding="utf-8"))["currencywars_time_limit"] == 0
 
 
+def test_dangerous_affixes_native_editor_opens_empty_for_every_strategy(open_currency, monkeypatch, qtbot):
+    from qfluentwidgets import BodyLabel, PushButton
+    from app.content.tasks.currencywars import AffixSelectionDialog
+    from tasks.weekly.currency_wars_catalog import catalog
+    from tasks.weekly.currency_wars_s2_card_catalog import S2_AFFIXES
+
+    config, page = open_currency("currencywars_strategy: s2_herta_high\n")
+    card = page.host.currencywarsAvoidAffixesCard
+    page.views["advanced"].setExpanded(True)
+    qtbot.waitUntil(card.isVisible)
+    assert [button.text() for button in card.findChildren(PushButton)] == [tr("选择词条")]
+    assert not card.switchButton.isChecked()
+    assert "未选择" in card.contentLabel.text()
+    opened = []
+
+    def inspect(dialog):
+        opened.append(dialog.strategyBox.currentData())
+        assert dialog.yesButton.text() == tr("保存")
+        assert tuple(dialog.boxes) == tuple(S2_AFFIXES)
+        assert len(dialog.boxes) == 53
+        for name, box in dialog.boxes.items():
+            assert box.text() == name
+            assert box.parentWidget().findChild(BodyLabel).text() == S2_AFFIXES[name].effect
+        assert dialog.strategyBox.count() == len(catalog())
+        for index, key in enumerate(catalog()):
+            dialog.strategyBox.setCurrentIndex(index)
+            assert dialog.strategyBox.currentData() == key
+            assert not any(box.isChecked() for box in dialog.boxes.values())
+        dialog.boxes["首领强化"].click()
+        dialog.cancelButton.click()
+        return 0
+
+    monkeypatch.setattr(AffixSelectionDialog, "exec", inspect)
+    card.actionButton.click()
+    assert opened == [HIGH_HERTA]
+    assert config.get_value("currencywars_strategy") == HIGH_HERTA
+    assert config.get_value("currencywars_dangerous_affixes") == {}
+
+
+def test_dangerous_affixes_only_renames_this_cards_default_action(open_currency, qtbot):
+    config, page = open_currency("currencywars_strategy: s2_herta_high\n")
+    card = page.host.currencywarsAvoidAffixesCard
+    badge = page.decorations.badges["currencywars_avoid_dangerous_affixes"]
+    config.set_values({"currencywars_avoid_dangerous_affixes": True,
+                       "currencywars_dangerous_affixes": {HIGH_HERTA: ["首领强化"], DEFAULT_STRATEGY: ["正当防卫"]}})
+    qtbot.waitUntil(lambda: "首领强化" in card.contentLabel.text())
+    badge.restyle()
+    assert badge.resetButton.text() == tr("清空")
+    assert "所有策略" in badge.resetButton.toolTip()
+    assert page.decorations.badges["currencywars_time_limit"].resetButton.text() == tr("恢复默认")
+    badge.resetButton.click()
+    assert config.get_value("currencywars_dangerous_affixes") == {}
+    assert config.get_value("currencywars_avoid_dangerous_affixes") is False
+    assert config.get_value("currencywars_strategy") == HIGH_HERTA
+    qtbot.waitUntil(lambda: "未选择" in card.contentLabel.text())
+
+
+def test_dangerous_affixes_save_and_reload_separate_lists_for_all_strategies(open_currency, qtbot):
+    from app.content.tasks.currencywars import AffixSelectionDialog
+    from tasks.weekly.currency_wars_affixes import selected_affixes
+    from tasks.weekly.currency_wars_catalog import catalog
+    from tasks.weekly.currency_wars_s2_card_catalog import S2_AFFIXES
+
+    config, page = open_currency("currencywars_strategy: default\n")
+    card = page.host.currencywarsAvoidAffixesCard
+    expected = {}
+    for index, key in enumerate(catalog()):
+        dialog = AffixSelectionDialog(card.window())
+        qtbot.addWidget(dialog)
+        dialog.strategyBox.setCurrentIndex(index)
+        assert not any(box.isChecked() for box in dialog.boxes.values())
+        name = tuple(S2_AFFIXES)[index]
+        dialog.boxes[name].click()
+        dialog.yesButton.click()
+        expected[key] = [name]
+        assert config.get_value("currencywars_dangerous_affixes") == expected
+        assert config.get_value("currencywars_strategy") == DEFAULT_STRATEGY
+        assert not card.switchButton.isChecked()
+
+    card.switchButton.setChecked(True)
+    saved = config.yaml.load(Path(config.config_path).read_text(encoding="utf-8"))
+    assert saved["currencywars_avoid_dangerous_affixes"] is True
+    assert saved["currencywars_dangerous_affixes"] == expected
+    config.config["currencywars_dangerous_affixes"] = {}
+    config._load_config(save=False)
+    dialog = AffixSelectionDialog(card.window())
+    qtbot.addWidget(dialog)
+    for index, (key, names) in enumerate(expected.items()):
+        dialog.strategyBox.setCurrentIndex(index)
+        assert [n for n, box in dialog.boxes.items() if box.isChecked()] == names
+        assert selected_affixes(config, key) == tuple(names)
+        config.set_value("currencywars_strategy", key)
+        qtbot.waitUntil(lambda: names[0] in card.contentLabel.text())
+        assert tr(catalog()[key].title) in card.contentLabel.text()
+    dialog.boxes[expected[key][0]].click()
+    dialog.yesButton.click()
+    expected[key] = []
+    assert config.get_value("currencywars_dangerous_affixes") == expected
+    assert "未选择" in card.contentLabel.text()
+
+
+def test_dangerous_affixes_filters_unsaved_switch_and_write_failure(open_currency, qtbot, monkeypatch):
+    from app.card import currency_wars_affixes as editor
+
+    config, page = open_currency("currencywars_strategy: default\n")
+    dialog = editor.AffixSelectionDialog(page.window())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    boss, minion = dialog.boxes["首领强化"], dialog.boxes["随从强化"]
+    boss.click()
+    dialog.search.setText("普通敌人和精英敌人")
+    assert boss.parentWidget().isHidden() and not minion.parentWidget().isHidden()
+    dialog.onlySelected.click()
+    assert not dialog.emptyLabel.isHidden()
+    dialog.search.clear()
+    assert not boss.parentWidget().isHidden() and minion.parentWidget().isHidden()
+    monkeypatch.setattr(editor.MessageBox, "exec", lambda self: 0)
+    dialog.strategyBox.setCurrentIndex(dialog.strategyBox.findData(HIGH_FIREFLY))
+    assert dialog.strategyBox.currentData() == DEFAULT_STRATEGY and boss.isChecked()
+    monkeypatch.setattr(editor.MessageBox, "exec", lambda self: 1)
+    dialog.strategyBox.setCurrentIndex(dialog.strategyBox.findData(HIGH_FIREFLY))
+    assert dialog.strategyBox.currentData() == HIGH_FIREFLY and not boss.isChecked()
+    assert not dialog.onlySelected.isChecked()
+    errors = []
+    monkeypatch.setattr(editor.InfoBar, "error", lambda title, *a, **kw: errors.append(title))
+    monkeypatch.setattr(config, "set_value", lambda *args: None)
+    minion.click()
+    dialog.yesButton.click()
+    assert errors and dialog.isVisible() and minion.isChecked()
+    assert config.get_value("currencywars_dangerous_affixes") == {}
+
+
+def test_dangerous_affixes_description_fits_long_list_and_shrinks(open_currency, qtbot):
+    from tasks.weekly.currency_wars_s2_card_catalog import S2_AFFIXES
+
+    config, page = open_currency("currencywars_strategy: s2_herta_high\n")
+    card = page.host.currencywarsAvoidAffixesCard
+    page.views["advanced"].setExpanded(True)
+    qtbot.waitUntil(card.isVisible)
+    config.set_value("currencywars_dangerous_affixes", {HIGH_HERTA: list(S2_AFFIXES)})
+    qtbot.waitUntil(lambda: "供不应求" in card.contentLabel.text())
+    qtbot.waitUntil(lambda: card.contentLabel.height() >= card.contentLabel.heightForWidth(card.contentLabel.width()))
+    full_height = card.height()
+    config.set_value("currencywars_dangerous_affixes", {HIGH_HERTA: []})
+    qtbot.waitUntil(lambda: card.height() < full_height)
+
+
 @pytest.mark.parametrize("legacy", ("aglaea", "seele", "s2_anaxa"))
 def test_currency_wars_old_config_requires_explicit_migration(open_currency, legacy):
     config, page = open_currency(f"currencywars_strategy: {legacy}\n")

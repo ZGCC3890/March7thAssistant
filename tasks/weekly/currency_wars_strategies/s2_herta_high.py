@@ -4102,6 +4102,7 @@ class HertaRunner(StrategyRunner):
 
     independent_three_star = CORE
     catalog_halos = True
+    track_enemy_affixes = True
 
     def _verify_merge(self, before, name, *, stars=None):
         if (self.autonomous_strategy is not None and _name(name) == CORE

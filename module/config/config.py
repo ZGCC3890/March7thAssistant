@@ -216,7 +216,8 @@ class Config(metaclass=SingletonMeta):
         """递归更新配置信息"""
         for key, value in new_config.items():
             if key in config:
-                if isinstance(config[key], dict) and isinstance(value, dict):
+                # 危险词条的子键来自已安装的策略文件，不能用固定模板过滤。
+                if key != "currencywars_dangerous_affixes" and isinstance(config[key], dict) and isinstance(value, dict):
                     self._update_config(config[key], value)
                 else:
                     config[key] = value

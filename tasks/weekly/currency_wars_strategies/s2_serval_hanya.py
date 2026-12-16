@@ -1292,12 +1292,7 @@ class HanyaServal(StrategyRunner):
                 "出战确认后未进入战斗", seconds=22, before_click=self._mark_battle_entry,
             )
         if page == Page.REVEAL:
-            previous = frame.reveal_kind
-            return self._click_to(
-                frame, lambda f: ui.point(f.reveal_button()),
-                lambda f: f.page in PLAY_PAGES and (f.page != Page.REVEAL or f.reveal_kind != previous),
-                f"{previous}未确认转场", seconds=16,
-            )
+            return self._advance_reveal(frame)
         recoverable = PLAY_PAGES | {Page.HOME, Page.CONFIRM_FIGHT, Page.DETAIL, Page.PARTNER_DETAIL, Page.EQUIPMENT}
         return self._expect(lambda f: f.page in recoverable, 20, f"货币战争页面未确认（{page.value}）")
 
@@ -1308,6 +1303,7 @@ class HanyaServal(StrategyRunner):
         frame = self._settle_board(frame)
         if frame.page != Page.BOARD or frame.stage != stage:
             return frame
+        self._check_opening_affixes(frame)
         # 对局内读推荐攻略（开新局 1-1、买第一张卡之前）：_settle_board 已用项目自己的
         # 稳定判据等掉「本局奇遇/入场动画」，这里棋盘才真正可操作，书本图标不会被弹窗挡住。
         if self._inmatch_guide_pending and stage == "1-1":
