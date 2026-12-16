@@ -4,9 +4,10 @@ from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CheckBox, ComboBox, InfoBar, MessageBox, MessageBoxBase,
-    ScrollArea, SearchLineEdit, SimpleCardWidget, SubtitleLabel,
+    SearchLineEdit, SimpleCardWidget, SubtitleLabel,
 )
 
+from app.common.scroll_area import PageScrollArea
 from module.config import cfg
 from module.localization import tr
 from tasks.weekly.currency_wars_affixes import selected_affixes
@@ -44,7 +45,7 @@ class AffixSelectionDialog(MessageBoxBase):
         filters.addWidget(self.countLabel)
         self.viewLayout.addLayout(filters)
 
-        self.scroll = ScrollArea(self.widget)
+        self.scroll = PageScrollArea(self.widget)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setFixedHeight(min(470, max(120, parent.height() - 260)))
