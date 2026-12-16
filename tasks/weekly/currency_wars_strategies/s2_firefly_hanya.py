@@ -3445,7 +3445,7 @@ class Frame(ui.Frame):
         sx, sy = 1920 / image.width, 1080 / image.height
         return cls(image, tuple(
             Label(normalized(value), (round(sum(p[0] for p in box) * sx / len(box)),
-                                      round(sum(p[1] for p in box) * sy / len(box))), confidence)
+                                      round(sum(p[1] for p in box) * sy / len(box))), confidence, value)
             for box, (value, confidence) in results if box is not None and len(box) and confidence >= 0.52
         ))
 

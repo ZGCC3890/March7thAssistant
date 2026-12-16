@@ -51,6 +51,7 @@ PREDECESSORS = {name: AOE_CHAIN[:i] for i, name in enumerate(AOE_CHAIN) if i}
 BOSS_SLOTS = ((CORE,), ("花火",), (BACK_LEAD,), ("星期日",), AOE_CHAIN, ("白露",))
 OPENING_RESERVE = 4
 LOSS_SEARCH_RESERVE = 10
+CORE_REVIEW_LIMIT = 3
 RESTRICTED_STAGES = frozenset(("1-8", "2-6", "3-6"))
 # 仅确认超频时应用压缩节点。键为购买整级经验后的目标等级。
 LEVEL_STAGES = {
@@ -3000,6 +3001,7 @@ class HertaAutonomousStrategy:
         self.core_three_confirmed = False
         self.core_star_conflict = False
         self.core_offer_stage = None
+        self.reset_core_review()
         self.pending_core_merge = False
         self.basic_acquired: Counter[str] = Counter()
         self.basic_spent: Counter[str] = Counter()
@@ -3157,6 +3159,11 @@ class HertaAutonomousStrategy:
             for zone in ("front", "back")
         )
 
+    def reset_core_review(self, key=None) -> None:
+        self.core_review_key = key
+        self.core_review_rounds = 0
+        self.core_low_streak = 0
+
     def mark_reward_node(self, stage: str | None) -> None:
         if not stage or stage in self._reward_stages or stage == self._battle_stage:
             return
@@ -3173,17 +3180,26 @@ class HertaAutonomousStrategy:
             self._battle_stage = stage
             self._battle_lost = None
 
-    def record_node_result(self, stage: str | None, heading: str | None) -> None:
-        # 节点结算通常不显示节点号，用本局实际出战节点关联。缺少出战记录或标题冲突时不推断。
+    def record_node_result(self, stage: str | None, heading: str | None, *, labels=()) -> None:
+        # 标题下的小字有时含节点号和关卡类型。缺少编号时用本局实际出战记录，编号矛盾时不推断。
+        text = tuple(label.text for label in labels)
+        stages = {n for value in text for n in re.findall(r"(?<!\d)[1-3]-[1-9]\d?(?!\d)", value)}
+        if stage:
+            stages.add(stage)
+        kind = next((k for k in ("奖励", "补给", "首领", "遭遇", "战斗") if any(k in t for t in text)), None)
+        if kind in ("奖励", "补给"):
+            return
         if self._reward_battle or stage in self._reward_stages or not self._battle_stage:
             return
-        lost = heading == "挑战失败" and stage in (None, self._battle_stage)
+        lost = heading == "挑战结束" and (not stages or stages == {self._battle_stage})
         # 同一结算反复出现时，有任何矛盾都撤销战败判定。
         if self._battle_lost is False or self._battle_lost == lost:
             return
         self._battle_lost = lost
-        log.info(f"{self._battle_stage} [连击大黑塔·节点结算] 标题={heading or '未确认胜负'}，"
-                 f"结算节点={stage or '未显示'}，确认战败={lost}")
+        raw = tuple(label.raw_text or label.text for label in labels)
+        log.info(f"{self._battle_stage} [连击大黑塔·节点结算] 类型={kind or '未显示'}，标题区域OCR={raw}，"
+                 f"标题={heading or '未确认胜负'}，结算节点={','.join(sorted(stages)) or '未显示'}，"
+                 f"确认战败={lost}，战败许可={'生效' if lost else '无'}")
 
     def _previous_battle_lost(self, board: Board) -> bool:
         if not self._battle_lost:
@@ -3388,9 +3404,13 @@ class HertaAutonomousStrategy:
                                  worn_gear=state.worn_gear)
         # 买卖回执后重新按当前棋盘和余额判断。满席且无安全腾位办法时，允许升本增加人口。
         blocked_buy = buy is not None and not (board.has_bench_space or can_merge or fill or sales)
-        ready = shop_allowed and same_batch and (state.refreshes_used > 0 or not buy or blocked_buy)
+        ready = shop_allowed and same_batch and (
+            not buy or blocked_buy or state.refreshes_used > 0 and not cached.unknown_columns)
         self._level_ready_at = (board.stage, board.level) if ready else None
         previous_loss = self._previous_battle_lost(board)
+        if previous_loss:
+            trace.info.append(f"战败许可 来源={self._battle_stage}，提前升级免留{INTEREST_CAP}金，"
+                              f"非终局8级补首张刷新后至少留{LOSS_SEARCH_RESERVE}金，限消费节点仍禁升禁刷")
         exp = None
         if ready and not self._stopping_at_nine:
             exp = _exp_action(board, state.experience_cost, deferred, previous_loss=previous_loss)
@@ -3576,7 +3596,10 @@ class HertaAutonomousStrategy:
                 return trace.choose(OpenShopAction(), "打开商店", reason)
             if buy and board.has_bench_space:
                 return trace.choose(OpenShopAction(), "打开商店", f"缓存中有可买商品 {buy.name}")
-            if not full_opening and not buy and _can_refresh(
+            blind = cached.unknown_columns and not cached.offers
+            if blind:
+                trace.info.append("本批非空商品均未识别，暂停主动刷新，升级仍按余额判断")
+            if not blind and not full_opening and not buy and _can_refresh(
                     board, cached.refresh_price, formed, opening_done, previous_loss=previous_loss):
                 return trace.choose(OpenShopAction(), "打开商店", "当前搜牌目标和金币仍允许刷新")
             if buy:
@@ -3659,7 +3682,11 @@ class HertaAutonomousStrategy:
                              fillers_released=self._fillers_released,
                              tribbie_released=self._skip_tribbie_purchase(board, state.experience_cost))
         # 首次进店和接管时先买完自然商品。主动刷新后仍可在集齐关键角色时立即升本。
-        ready = board.gold is not None and not unknown and (state.refreshes_used > 0 or not buy)
+        partial = bool(unknown and state.allow_partial)
+        ready = board.gold is not None and (not unknown or partial) and (
+            not buy or state.refreshes_used > 0 and not unknown)
+        if partial:
+            trace.info.append(f"本批忽略未识别栏位 {tuple(i + 1 for i in sorted(unknown))}，只购买已核实商品")
         self._level_ready_at = (board.stage, board.level) if ready else None
         if ready:
             self._finish_leveling(board, state.experience_cost)
@@ -3694,8 +3721,10 @@ class HertaAutonomousStrategy:
                 trace.info.append(f"自然商店优先购买 {buy.name}，回执后按余额复核同批商品和升本条件")
             return trace.choose(BuyShopOfferAction(buy, merge_purchase(board, buy)), f"购买 {columns[buy.column]}",
                                 evaluated[buy.column][0])
-        if unknown:
+        if unknown and not partial:
             return trace.choose(CloseShopAction(), "关闭商店", "商品栏未读全，返回棋盘重试，暂不升本或刷新")
+        if partial and not state.offers:
+            return trace.choose(CloseShopAction(), "关闭商店", "本批非空商品均未识别，暂停主动刷新")
         if not board.has_bench_space and _opening_transition(board, formed):
             return trace.choose(CloseShopAction(), "关闭商店", "过渡期满席，先返回棋盘腾一格")
         if not (formed or opening_done) and (threshold := _opening_threshold(board)):
@@ -4210,6 +4239,7 @@ class HertaAutonomousStrategy:
 
 
 class HertaRunner(StrategyRunner):
+    allow_partial_shop = True
     include_large_reward_orbs = True
     expanded_inventory = True
     craft_confirmation_attempts = 1
@@ -4253,14 +4283,16 @@ class HertaRunner(StrategyRunner):
             remaining = any(o != offer and o.column not in unavailable and _core_offer(o) for o in offers)
             policy.core_offer_stage = board.stage if remaining else None
             policy.core_star_conflict = False
+            policy.reset_core_review()
         return result
 
     def _read_board(self, frame, *, front_only=False, bench_only=False):
         frame, board = super()._read_board(frame, front_only=front_only, bench_only=bench_only)
         policy = self.autonomous_strategy
-        if board is None or policy is None or front_only or bench_only:
+        if policy is None or front_only or bench_only:
             return frame, board
-        if frame.page != Page.BOARD:
+        if board is None or frame.page != Page.BOARD:
+            policy.core_low_streak = 0
             return frame, board
         initial = _owned(board, CORE)
         has_three = any(s.unit.stars == 3 for s in initial)
@@ -4268,9 +4300,19 @@ class HertaRunner(StrategyRunner):
         check = bool(initial and (policy.core_star_conflict or has_three != policy.core_three_confirmed
                                   or offered and has_three))
         prior_count = self.confirmed_copies.get(CORE)
-        frame, board = self._verify_board_stars(frame, board, require_pair=CORE if check else None)
+        layout = tuple((s.point, s.unit.stars) for s in initial)
+        key = (board.stage, prior_count, layout, offered)
+        if key != policy.core_review_key:
+            policy.reset_core_review(key)
+        # 只暂停同一结构的大黑塔额外取帧。普通角色继续核对，常规读盘仍能发现新的三星证据。
+        paused = check and policy.core_review_rounds >= CORE_REVIEW_LIMIT
+        if check and not paused:
+            policy.core_review_rounds += 1
+        frame, board = self._verify_board_stars(
+            frame, board, require_pair=CORE if check and not paused else None, skip_name=CORE if paused else None)
         self.last_board = board
         if board is None:
+            policy.core_low_streak = 0
             return frame, None
         cores = _owned(board, CORE)
         three = {s.point for s in cores if s.unit.stars == 3}
@@ -4278,10 +4320,21 @@ class HertaRunner(StrategyRunner):
             self._run_log.board(board, self._run_log.board_sources)
             return frame, board
         conflict = policy.core_star_conflict
-        if not offered and any(s.unit.stars == 3 and s.point in three for s in initial):
+        stars = tuple(s.unit.stars for s in cores)
+        # 不能把一次读盘的两张截图算成两次恢复。初读、独立复核、旧账和实际卡位须同时吻合。
+        stable_low = (not paused and not offered and conflict and prior_count is not None
+                      and all(n in (1, 2) for n in stars) and self._copy_count(stars) == prior_count
+                      and tuple((s.point, s.unit.stars) for s in cores) == layout
+                      and self._star_history.get(CORE) == dict(layout))
+        policy.core_low_streak = policy.core_low_streak + 1 if stable_low else 0
+        if stable_low:
+            log.info(f"{board.stage} [大黑塔星级恢复] 初读与复核一致{stars}，折合及历史持牌{prior_count}张，"
+                     f"稳定{policy.core_low_streak}/2")
+        if not paused and not offered and any(s.unit.stars == 3 and s.point in three for s in initial):
             policy.core_three_confirmed = True
             policy.core_star_conflict = False
-        elif offered and cores and all(s.unit.stars in (1, 2) for s in cores):
+        elif policy.core_low_streak >= 2 or (
+                not paused and offered and cores and all(s.unit.stars in (1, 2) for s in cores)):
             policy.core_three_confirmed = False
             policy.core_star_conflict = False
         else:
@@ -4289,20 +4342,26 @@ class HertaRunner(StrategyRunner):
             policy.core_star_conflict = True
             self._star_history.pop(CORE, None)
             # 初读三星与复核低星冲突，不能将本次尚未确认的低星张数作为下次复核的依据。
-            if prior_count is None:
+            if not paused and prior_count is None:
                 self._expect_copies(CORE, None)
             evidence = (board.stage, prior_count, tuple(s.unit.stars for s in initial),
                         tuple(s.unit.stars for s in cores), offered)
-            self._run_log.count("核心复核未决")
-            if self._run_log.once("核心冲突", evidence) or not conflict:
+            if not paused:
+                self._run_log.count("核心复核未决")
+                if policy.core_review_rounds == CORE_REVIEW_LIMIT:
+                    log.warning(f"{board.stage} 大黑塔同一持牌结构复核已达{CORE_REVIEW_LIMIT}轮，"
+                                "保留历史持牌和保护，等节点、卡位、商店或星标变化后再核对")
+            if not paused and (self._run_log.once("核心冲突", evidence) or not conflict):
                 log.warning(f"{board.stage} 大黑塔星级待核对，原持牌{prior_count}，初读{evidence[2]}，"
                             f"复核{evidence[3]}，本节点商店出现={offered}，"
                             "暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
             # 保留已核实的低星副本，满席时仍能买入合星。
-            low = {s.point for s in initial if has_three and s.unit.stars in (1, 2)}
+            low = {s.point for s in initial if not paused and has_three and s.unit.stars in (1, 2)}
             slots = tuple(self._set_slot_stars(s, None) if s in cores and not (
                 s.point in low and s.unit.stars in (1, 2)) else s for s in board.slots)
             self.last_board = board = replace(board, slots=slots)
+        if not policy.core_star_conflict:
+            policy.reset_core_review()
         if conflict and not policy.core_star_conflict:
             log.info(f"{board.stage} [限制解除] 大黑塔星级已复核，三星确认={policy.core_three_confirmed}，"
                      f"本节点此前未决{self._run_log.node['核心复核未决']}次")
@@ -4417,7 +4476,8 @@ class HertaRunner(StrategyRunner):
         if self.autonomous_strategy is not None:
             page = frame.page
             if page == Page.NODE_RESULT:
-                self.autonomous_strategy.record_node_result(frame.stage, frame.result_heading)
+                self.autonomous_strategy.record_node_result(
+                    frame.stage, frame.node_result_heading, labels=frame.node_result_labels)
             if page in AUTONOMOUS_DIALOGS or page in (Page.BOARD, Page.BENCH_FULL, Page.HALO):
                 self.tea_menu_fallback = None
             if page == Page.BOARD:

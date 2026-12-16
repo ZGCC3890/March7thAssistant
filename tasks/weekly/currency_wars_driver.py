@@ -401,6 +401,7 @@ class ShopCatalog:
     offers: tuple[Offer, ...]
     refresh_price: int | None
     refreshes: int
+    unknown_columns: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -454,6 +455,7 @@ class ShopSnapshot:
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
     failed_moves: frozenset[tuple[Point, Point]] = frozenset()
+    allow_partial: bool = False
 
     @property
     def stage(self) -> str:

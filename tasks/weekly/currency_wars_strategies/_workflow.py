@@ -168,6 +168,7 @@ BOX_SETTLE_SECONDS = 4
 LANDING_SETTLE_SECONDS = 3
 # 奇遇「菇菇兔」在第三位面首领节点前的奖励节点触发一次：每 4 秒强制刷新商店、共 7 次，约 28 秒刷完。
 SHOP_FORCED_REFRESH_SECONDS = 36
+SHOP_CATALOG_RETRIES = 2
 RANK_CLICK_BATCH = 80
 LOWEST_RANK_CLICK_BATCH = 6
 RANK_CLICK_HOLD = 0.03
@@ -398,6 +399,7 @@ class StrategyRunner(io.CurrencyWarsIO):
     include_large_reward_orbs = False
     expanded_inventory = False
     craft_confirmation_attempts = 2
+    allow_partial_shop = False
     independent_three_star = None
     catalog_halos = False
     track_enemy_affixes = False
@@ -1649,7 +1651,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return None
 
     @measured("星级复核")
-    def _verify_board_stars(self, frame, board, *, require_pair=None):
+    def _verify_board_stars(self, frame, board, *, require_pair=None, skip_name=None):
         """一次读盘的异常卡共用两帧。只在完整棋盘核对，局部读盘不能推算持牌量。"""
         departures, self._pending_departures = self._pending_departures, {}
         next_departures = {}
@@ -1659,7 +1661,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if not s.occupied or not s.unit or not s.unit.name or s.unit.name in cw.SPECIAL | cw.NON_CHARACTERS:
                 continue
             name = self._card_name(s.unit.name)
-            if s.blocked or s.fixed_partner:
+            if s.blocked or s.fixed_partner or name == skip_name:
                 locked.add(name)
             else:
                 groups.setdefault(name, []).append(s)
@@ -2933,25 +2935,58 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.info(f"商店已刷新，报价 {price} 金，金币 {before.gold} → {frame.gold}")
         return frame, pressed
 
+    @staticmethod
+    def _shop_columns(frame, offers):
+        offered = {offer.column for offer in offers}
+        empty, special, unknown = set(), [], set()
+        for column in range(5):
+            if column in offered:
+                continue
+            if frame.shop_slot_empty(column):
+                empty.add(column)
+            elif ui.player_trailblazer(name := frame.shop_column_name(column)):
+                special.append((column, name))
+            else:
+                unknown.add(column)
+        return frozenset(empty), tuple(special), frozenset(unknown)
+
+    def _allow_incomplete_catalog(self, stage, refreshes):
+        return (self.allow_partial_shop and self.autonomous_strategy is not None
+                and self.autonomous_catalog_misses[stage, refreshes] > SHOP_CATALOG_RETRIES)
+
+    def _read_shop_batch(self, frame, stage, refreshes):
+        """每批只计实际读到的缺栏，不因购买回执再次缓存同一帧而重复计数。"""
+        key = stage, refreshes
+        track = self.allow_partial_shop and self.autonomous_strategy is not None
+        exhausted = self._allow_incomplete_catalog(stage, refreshes)
+        attempt = self.autonomous_catalog_misses[key] + 1
+        if track:
+            visit = "同批复访" if exhausted else f"第{attempt}次识别"
+            frame.shop_read_context = f"刷新批次={refreshes}，{visit}，"
+        offers = tuple(frame.offers)
+        empty, special, unknown = self._shop_columns(frame, offers)
+        if unknown and track and not exhausted:
+            self.autonomous_catalog_misses[key] = attempt
+            columns = "、".join(str(i + 1) for i in sorted(unknown))
+            if attempt <= SHOP_CATALOG_RETRIES:
+                log.info(f"{stage} 第 {columns} 栏未识别，将安排第 {attempt}/{SHOP_CATALOG_RETRIES} 次重试，"
+                         f"刷新批次={refreshes}")
+            else:
+                action = "按已识别商品继续" if offers else "暂停本批主动刷新，仍可升级"
+                log.warning(f"{stage} 第 {columns} 栏仍未识别，已重试 {SHOP_CATALOG_RETRIES} 次，"
+                            f"刷新批次={refreshes}，{action}")
+        return offers, empty, special, unknown
+
     def _remember_catalog(self, shop_frame, stage, offers, refreshes, *, sold=None):
-        """记住本节点完整读到的商品。有任一栏没认出商品又不是空栏时不记录，下次照常打开商店核对。"""
+        """部分缓存明确保留未知栏。仅授权的策略可在重试耗尽后使用。"""
         if self.default_strategy:
             return
-        columns = {offer.column for offer in offers}
-        unknown = [column + 1 for column in range(5)
-                   if column not in columns and not shop_frame.shop_slot_empty(column)
-                   and not self._player_trailblazer(shop_frame.shop_column_name(column))]
-        if unknown:
-            log.debug(f"{stage}商店第 {'、'.join(map(str, unknown))} 栏未认出商品，下次照常打开商店核对")
+        _, _, unknown = self._shop_columns(shop_frame, offers)
+        if unknown and not self._allow_incomplete_catalog(stage, refreshes):
             return
         unavailable = self.autonomous_shop_unavailable.get(stage, ())
         remaining = tuple(offer for offer in offers if offer != sold and offer.column not in unavailable)
-        self.shop_catalog = ShopCatalog(stage, remaining, shop_frame.shop_refresh_price, refreshes)
-
-    @staticmethod
-    def _player_trailblazer(name):
-        """开拓者显示玩家自定的名字，单字时不符合角色名格式，商店读不出也不会购买。单字角色「刃」照常按角色识别。"""
-        return bool(re.fullmatch(r"[\u3400-\u9fff]", name)) and name not in ui.SINGLE_CHARACTER_NAMES
+        self.shop_catalog = ShopCatalog(stage, remaining, shop_frame.shop_refresh_price, refreshes, unknown)
 
     def _shop_needs_visit(self, board, refreshes, experience_price):
         """本节点读过完整商品后，用当前棋盘复算商店决策。不会购买也不会刷新时不再打开商店。"""
@@ -2984,7 +3019,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         except CurrencyWarsReadTimeout:
             return self.frame or frame
         if frame.page == Page.SHOP and frame.stage == stage:
-            self._remember_catalog(frame, stage, frame.offers, self.stage_refreshes.get(stage, 0))
+            refreshes = self.stage_refreshes.get(stage, 0)
+            offers = self._read_shop_batch(frame, stage, refreshes)[0] if self.allow_partial_shop else frame.offers
+            self._remember_catalog(frame, stage, offers, refreshes)
         return frame
 
     def _shop(self, frame, board, refreshes, *, experience_price=None):
@@ -8528,7 +8565,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if updated.page == Page.BOARD and updated.stage == stage and updated.capacity and (
                         updated.capacity[1] > board.capacity or updated.level != board.level):
                     self.deferred_operations.discard((stage, "部署"))
-                    self.shop_catalog = None
+                    # 本批未知栏已耗尽重试。升级不会刷新商品，不再为漏读反复开店。
+                    if not (self.shop_catalog and self.shop_catalog.unknown_columns):
+                        self.shop_catalog = None
                 return updated
             if isinstance(action, cw.OpenShopAction):
                 operation = "商店"
@@ -8657,19 +8696,6 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _run_autonomous_shop(self, frame, board):
         stage = board.stage
-
-        def retry_incomplete_catalog(unknown):
-            if self.shop_catalog is None:
-                self.autonomous_catalog_misses[stage] += 1
-                attempt = self.autonomous_catalog_misses[stage]
-                columns = "、".join(str(i + 1) for i in unknown)
-                if attempt <= 2 and unknown:
-                    log.info(f"{stage} 第 {columns} 栏未识别，将安排第 {attempt}/2 次重试")
-                elif attempt > 2:
-                    if unknown:
-                        log.warning(f"{stage} 第 {columns} 栏仍未识别，已重试 2 次，本节点暂停访问商店")
-                    self.deferred_operations.add((stage, "商店"))
-
         deferred = self._autonomous_deferred(stage)
         experience_price = frame.experience_cost
         if "经验" in deferred or board.exp is None and "经验探买" in deferred:
@@ -8685,22 +8711,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.deferred_operations.add((stage, "商店"))
                 return self._close_shop(frame)
             refreshes = self.stage_refreshes.get(stage, 0)
-            offers = tuple(frame.offers)
-            offered = {offer.column for offer in offers}
-            empty, special, unknown = set(), [], []
-            for column in range(5):
-                if column in offered:
-                    continue
-                if frame.shop_slot_empty(column):
-                    empty.add(column)
-                elif self._player_trailblazer(name := frame.shop_column_name(column)):
-                    special.append((column, name))
-                else:
-                    unknown.append(column)
+            offers, empty, special, unknown = self._read_shop_batch(frame, stage, refreshes)
             state = cw.ShopSnapshot(replace(board, gold=frame.gold), frame.shop_refresh_price, offers,
                                     refreshes, experience_price, unavailable_columns=frozenset(unavailable_columns),
-                                    empty_columns=frozenset(empty),
-                                    special_columns=tuple(special),
+                                    empty_columns=empty, special_columns=special,
+                                    allow_partial=bool(unknown) and self._allow_incomplete_catalog(stage, refreshes),
                                     inventory_items=tuple(self.autonomous_equip_inventory.elements())
                                     if self.autonomous_equip_inventory is not None else (),
                                     worn_gear=self._autonomous_loadouts(board, include_bench=True,
@@ -8719,8 +8734,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                     continue
                 if not confirmed:
                     self.deferred_operations.add((stage, "商店"))
-                elif updated.page == Page.BOARD:
-                    retry_incomplete_catalog(unknown)
                 return updated
             if isinstance(action, cw.RefreshShopAction):
                 frame, pressed = self._refresh_shop(frame, state.refresh_price, refreshes, stage)
@@ -8731,7 +8744,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 continue
             if isinstance(action, cw.CloseShopAction):
                 self._remember_catalog(frame, stage, offers, refreshes)
-                retry_incomplete_catalog(unknown)
                 return self._close_shop(frame)
             raise TypeError(f"未知自主商店动作 {action!r}")
         return frame

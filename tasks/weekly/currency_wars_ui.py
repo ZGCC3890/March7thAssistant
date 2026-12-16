@@ -1,7 +1,7 @@
 """S2 PC 棋盘识别。区域和点使用 1920×1080 设计坐标。"""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 
 import cv2
@@ -239,6 +239,7 @@ class Label:
     text: str
     point: Point
     confidence: float = 1.0
+    raw_text: str | None = field(default=None, compare=False, repr=False)
 
 
 def reward_equipment_label(label: Label, title: str) -> Label:
@@ -249,6 +250,11 @@ def reward_equipment_label(label: Label, title: str) -> Label:
 
 def _employee_name(text: str) -> str:
     return S2_EMPLOYEE_ALIASES.get(text, text)
+
+
+def player_trailblazer(name: str) -> bool:
+    """单字的玩家自定义开拓者名不算漏识别。单字角色「刃」照常识别。"""
+    return bool(re.fullmatch(r"[\u3400-\u9fff]", name)) and name not in SINGLE_CHARACTER_NAMES
 
 
 @lru_cache(maxsize=16)
@@ -503,6 +509,7 @@ def scaled_equipment_name(tile, names, sizes, threshold, margin):
 
 class Frame:
     a820 = False
+    shop_read_context = ""
     synthesis_preview_on_board = False
     encounter_icons_only = False
     equipment_option_recipes = None
@@ -516,7 +523,7 @@ class Frame:
         sx, sy = 1920 / image.width, 1080 / image.height
         return cls(image, tuple(
             Label(normalized(value), (round(sum(p[0] for p in box) * sx / len(box)),
-                                      round(sum(p[1] for p in box) * sy / len(box))), confidence)
+                                      round(sum(p[1] for p in box) * sy / len(box))), confidence, value)
             for box, (value, confidence) in results if box is not None and len(box) and confidence >= 0.52
         ))
 
@@ -912,7 +919,7 @@ class Frame:
         if self.find("积分奖励", area=WEEKLY_TITLE):
             return Page.WEEKLY
 
-        node_title = self.find("挑战成功", "挑战失败", "挑战结束", area=RESULT_TITLE)
+        node_title = self.node_result_heading
         match_title = self.has(*MATCH_WIN_TITLES, *MATCH_LOSS_TITLES, area=RESULT_TITLE)
         if self.promoted_rank is not None or self.has("返回货币战争", area=(500, 735, 1900, 1055)) or (
                 node_title and self.find("对局评价", area=RESULT_TITLE)) or match_title or (
@@ -1095,19 +1102,37 @@ class Frame:
     @cached_property
     def offers(self) -> tuple[Offer, ...]:
         offers = []
+
+        def failed(reason):
+            # 只记录本帧实际走过的分支。空栏、玩家自定义名和未调用的局部 OCR 均不补读。
+            if self.shop_slot_empty(index) or player_trailblazer(self.shop_column_name(index)):
+                return
+            raw = [label.raw_text or label.text for label in names]
+            match = "未核对" if not name else "匹配" if name in S2_SUPPLY_COSTS else "未匹配"
+            log.info(f"{self.stage or '节点未显示'} [商店识别失败] 第{index + 1}栏，{self.shop_read_context}"
+                     f"整屏OCR={raw}，拼接={original!r}，清洗={joined!r}，局部名称={local_name!r}，"
+                     f"局部价格={local_price!r}，星级={stars}★，底栏费用={border}，"
+                     f"解析名称={name!r}，报价={cost}，图鉴={match}，原因={reason}")
+
         # OCR 可能把价格和名字合在一个框中，也可能拆成两个框。
         for index in range(5):
             x = 367 + 269 * index
-            names = self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3]))
-            joined = "".join(label.text for label in sorted(names, key=lambda label: label.point[0]))
+            names = sorted(self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3])), key=lambda label: label.point[0])
+            original = "".join(label.text for label in names)
+            local_name = local_price = border = "未执行"
+            name = cost = None
             # 报价前的金币图标常被识别成问号，例如「飞霄?3」。
-            joined = re.sub(r"[?？](?=[1-9]\d?$)", "", joined)
+            joined = re.sub(r"[?？](?=[1-9]\d?$)", "", original)
             # 二星商店卡的底栏仍显示原费阶颜色。只根据可见金币报价成交。
             stars = 2 if self.match("screen/currency_wars/s2_shop_two_star.png",
                                     (x + 61, 61, x + 181, 125), 0.72) else 1
             price_area = (x + 208, 282, x + 245, 333)
-            raw_price = (self.read_local(price_area, recognition_only=True) or "").lstrip("?？") if stars == 2 else None
+            raw_price = None
+            if stars == 2:
+                local_price = self.read_local(price_area, recognition_only=True)
+                raw_price = (local_price or "").lstrip("?？")
             if stars == 2 and not re.fullmatch(r"[1-9]\d?", raw_price or ""):
+                failed("二星商品局部报价无效")
                 continue
             ceiling = 15 if stars == 2 else 5
             parsed = re.fullmatch(fr"({EMPLOYEE_NAME})([1-5])", joined) if stars == 1 else (
@@ -1122,24 +1147,37 @@ class Frame:
             elif stars == 1 and re.fullmatch(EMPLOYEE_NAME, joined):
                 name = joined
                 # 低费卡先读独立的底栏颜色。散落的金币图标会使局部 OCR 把 1 读成 4。
-                cost = self.offer_border_cost(x)
+                cost = border = self.offer_border_cost(x)
                 if cost is None:
-                    cost = self.number((x + 208, 286, x + 240, 327), 5, local=True)
-            elif not self.a820 and stars == 1 and (cost := self.offer_border_cost(x)) is not None:
+                    area = (x + 208, 286, x + 240, 327)
+                    value = self.value(r"\d{1,7}", area)
+                    if value is None:
+                        value = local_price = self.read_local(area)
+                    cost = int(value) if value and re.fullmatch(r"\d{1,7}", value) else None
+            elif not self.a820 and stars == 1 and (border := self.offer_border_cost(x)) is not None:
                 # 全屏 OCR 可能漏掉角色名的一部分。先确认该栏的颜色，再单独重读名字。
-                name = _employee_name(self.read_local((x + 3, 289, x + 159, 318)))
+                cost = border
+                local_name = self.read_local((x + 3, 289, x + 159, 318))
+                name = _employee_name(local_name)
                 if name not in S2_SUPPLY_COSTS:
+                    failed("局部名称未匹配图鉴")
                     continue
             else:
                 if not self.a820 or not names or self.shop_slot_empty(index):
+                    failed("名称和报价无法解析" if names else "名称区域无有效文本")
                     continue
                 # 名字和金币被合成噪声框时单独核对攻略要用的卡，费用必须与实际报价一致。
-                name = _employee_name(self.read_local((x + 12, 288, x + 170, 324)))
+                local_name = self.read_local((x + 12, 288, x + 170, 324))
+                name = _employee_name(local_name)
                 if name not in (A820_ENDGAME | A820_GUIDE_COMBO):
+                    failed("局部名称未匹配攻略候选")
                     continue
-                price = raw_price or self.read_local(price_area, recognition_only=True)
+                if not raw_price:
+                    local_price = self.read_local(price_area, recognition_only=True)
+                price = raw_price or local_price
                 cost = A820_COSTS.get(name)
                 if cost is None or price != str(cost * (3 if stars == 2 else 1)):
+                    failed("局部报价与攻略费用不符")
                     continue
                 cost = int(price)
             # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
@@ -1155,6 +1193,8 @@ class Frame:
                 is_back = bool((back_square.min(axis=2) > 205).sum() >= 48)
                 offers.append(Offer(name, cost, (x + 106, 194), index, is_front,
                                     is_back if is_front or is_back else None, stars))
+            else:
+                failed("商品报价未识别或超出范围")
         return tuple(offers)
 
     def shop_column_name(self, column: int) -> str:
@@ -2845,6 +2885,16 @@ class Frame:
             front = bool((role.min(axis=2) > 210).sum() >= 70)
             cards.append((Label(name, (x, 566)), "、".join(equipment), front))
         return tuple(cards)
+
+    @cached_property
+    def node_result_heading(self) -> str | None:
+        # 「挑战结束」只用于节点结算，不能据此判整局失败。
+        title = self.find("挑战成功", "挑战结束", area=RESULT_TITLE)
+        return title.text if title else None
+
+    @cached_property
+    def node_result_labels(self) -> tuple[Label, ...]:
+        return self.texts(RESULT_TITLE)
 
     @cached_property
     def result_heading(self) -> str | None:
