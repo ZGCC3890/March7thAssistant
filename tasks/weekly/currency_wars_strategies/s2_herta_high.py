@@ -1006,16 +1006,19 @@ def _lead_plans(board: Board, lead: Slot, lead_target: Slot, front_order: tuple[
                         yield (result, moves[:1], (*moves[1:], *handoff)) if moves else (result, handoff, ())
 
 
-def _level_due(board: Board) -> bool:
+def _level_due(board: Board, *, allow_early: bool = False) -> bool:
+    """检查节点和阵容门槛。提前升级的整级费用与留金由 _exp_action 核对。"""
     level = board.level
     if not level or level >= 10 or board.stage in RESTRICTED_STAGES:
         return False
     if level < 5:
         return level < 4 if board.stage == "1-1" else _progress(board) >= (1, 2)
-    if level == 9:
-        return _final(board)
     if level == 8 and not LEVEL_NINE_REQUIRED <= _names(board.slots):
         return False
+    if allow_early and level >= 6 and _progress(board)[0] in (2, 3):
+        return True
+    if level == 9:
+        return _final(board)
     schedule = LEVEL_STAGES[_final_node(board)]
     return _progress(board) >= schedule[level + 1]
 
@@ -1026,8 +1029,9 @@ def _short_for_level_ten(board: Board, price: int | None) -> bool:
             and board.purchases_to_level > 0 and board.gold < board.purchases_to_level * price)
 
 
-def _exp_action(board: Board, price: int | None, deferred: frozenset[str]) -> BuyExpAction | None:
-    if ("经验" in deferred or not _level_due(board) or not price or price < 0
+def _exp_action(board: Board, price: int | None, deferred: frozenset[str], *,
+                previous_loss: bool = False) -> BuyExpAction | None:
+    if ("经验" in deferred or not _level_due(board, allow_early=True) or not price or price < 0
             or board.gold is None or board.exp_per_purchase <= 0):
         return None
     purchases = board.purchases_to_level
@@ -1035,7 +1039,8 @@ def _exp_action(board: Board, price: int | None, deferred: frozenset[str]) -> Bu
         if board.exp is None and "经验探买" not in deferred and board.gold >= price:
             return BuyExpAction(probe=True)
         purchases = min(purchases, board.gold // price)
-    if purchases and board.gold >= purchases * price:
+    reserve = 0 if previous_loss or _level_due(board) else INTEREST_CAP
+    if purchases and board.gold >= purchases * price + reserve:
         return BuyExpAction(purchases)
     return None
 
@@ -2973,6 +2978,8 @@ class HertaAutonomousStrategy:
         self._last_protection = None
         self._last_shop_stage: str | None = None
         self._level_ready_at: tuple[str, int | None] | None = None
+        self._battle_stage: str | None = None
+        self._battle_lost: bool | None = None
         self._first_halo_on_core: bool | None = None
         self._reforge_charges = 0
         self._pending_finishers = 0
@@ -3140,6 +3147,42 @@ class HertaAutonomousStrategy:
             for zone in ("front", "back")
         )
 
+    def mark_battle(self, stage: str | None) -> None:
+        if stage != self._battle_stage:
+            self._battle_stage = stage
+            self._battle_lost = None
+
+    def record_node_result(self, stage: str | None, heading: str | None) -> None:
+        # 节点结算通常不显示节点号，用本局实际出战节点关联。缺少出战记录或标题冲突时不推断。
+        if not self._battle_stage:
+            return
+        lost = heading == "挑战失败" and stage in (None, self._battle_stage)
+        # 同一结算反复出现时，有任何矛盾都撤销战败判定。
+        if self._battle_lost is False or self._battle_lost == lost:
+            return
+        self._battle_lost = lost
+        log.info(f"{self._battle_stage} [连击大黑塔·节点结算] 标题={heading or '未确认胜负'}，"
+                 f"结算节点={stage or '未显示'}，确认战败={lost}")
+
+    def _previous_node_lost(self, board: Board) -> bool:
+        if not self._battle_lost:
+            return False
+        plane, node = _progress(board)
+        if plane not in (2, 3):
+            return False
+        if node > 1:
+            return self._battle_stage == f"{plane}-{node - 1}"
+        # 仅按已确认的模式跨位面衔接，不能把更早一场战败带过非战斗节点。
+        return node == 1 and any(board.final_node == bosses[-1] and self._battle_stage == bosses[plane - 2]
+                                 for bosses in BOSS_STAGES.values())
+
+    def _level_reason(self, board: Board) -> str:
+        if _level_due(board):
+            return f"{board.stage} 按节点升至 {board.level + 1} 级"
+        reason = (f"上一节点 {self._battle_stage} 战败，免留 {INTEREST_CAP} 金" if self._previous_node_lost(board)
+                  else f"升级后仍保留至少 {INTEREST_CAP} 金")
+        return f"{board.stage} 提前升至 {board.level + 1} 级，{reason}"
+
     def _finish_leveling(self, board: Board, price: int | None) -> None:
         """终局领完奖励、清仓并处理自然商店后再定级。不能把经验或报价漏读当成金币不足。"""
         if not _final(board) or board.level != 9:
@@ -3242,7 +3285,7 @@ class HertaAutonomousStrategy:
                                   f"单价{state.experience_cost}金，余额{board.gold}金")
             elif board.stage in RESTRICTED_STAGES:
                 trace.info.append("限消费节点，仅购买已展示商品，不刷新、不买经验")
-            elif board.level == 8 and _progress(board) >= LEVEL_STAGES[_final_node(board)][8]:
+            elif board.level == 8 and _progress(board)[0] in (2, 3):
                 missing = LEVEL_NINE_REQUIRED - _names(board.slots)
                 if missing:
                     trace.info.append(f"升9延后 缺少首张{_items(sorted(missing))}")
@@ -3251,7 +3294,8 @@ class HertaAutonomousStrategy:
                 count = f"剩余{tool.charges}次" if tool.charges is not None else "次数未确认，不计入可用次数"
                 trace.info.append(f"{tool.name}位置{tool.point}，OCR 识别{count}")
         trace.info.append(_acquired_text(self._acquired_counts(state)))
-        trace.debug.append(f"经验报价={_known(state.experience_cost)}，达到升本条件={_level_due(board)}，"
+        trace.debug.append(f"经验报价={_known(state.experience_cost)}，达到升本条件={bool(exp)}，"
+                           f"已到固定节点={_level_due(board)}，上一节点战败={self._previous_node_lost(board)}，"
                            f"延后操作={_items(sorted(deferred))}，待完成调位={_plan_text(state.pending_moves) or '无'}")
 
     @staticmethod
@@ -3321,7 +3365,7 @@ class HertaAutonomousStrategy:
         self._level_ready_at = (board.stage, board.level) if ready else None
         exp = None
         if ready and not self._stopping_at_nine:
-            exp = _exp_action(board, state.experience_cost, deferred)
+            exp = _exp_action(board, state.experience_cost, deferred, previous_loss=self._previous_node_lost(board))
         self._log_prep_options(state, board, trace, exp, sales)
         if not board.has_bench_space:
             protected = tuple(line.partition("，出售排序键=")[0] for line in trace.debug if line.startswith("出售评估 "))
@@ -3407,7 +3451,7 @@ class HertaAutonomousStrategy:
             if blocked_buy:
                 trace.info.append(f"满席无法安全腾位，先升本再核对 {buy.name}")
             return trace.choose(exp, "试买经验" if exp.probe else f"购买经验 {exp.times} 次",
-                                f"核对当前商品后余额 {board.gold} 金，{board.stage} 按节点升至 {board.level + 1} 级")
+                                f"核对当前商品后余额 {board.gold} 金，{self._level_reason(board)}")
         released = self._fillers_released
         if ready:
             self._finish_leveling(board, state.experience_cost)
@@ -3505,13 +3549,14 @@ class HertaAutonomousStrategy:
                 return trace.choose(OpenShopAction(), "打开商店", "当前搜牌目标和金币仍允许刷新")
             if buy:
                 trace.info.append(f"备战席满，无法安全腾位收下{buy.name}，停止本批购买")
-        if _level_due(board):
+        if _level_due(board, allow_early=True):
             if not ready:
                 trace.info.append("商店或余额未核实，本轮暂停升本和刷新")
             elif state.experience_cost and board.exp and board.exp_per_purchase > 0 and board.purchases_to_level:
                 goal_cost = board.purchases_to_level * state.experience_cost
+                reserve = 0 if _level_due(board) or self._previous_node_lost(board) else INTEREST_CAP
                 trace.info.append(f"升{board.level + 1}级还需 {board.purchases_to_level} 次、{goal_cost} 金，"
-                                  f"当前金币 {_known(board.gold)}，本轮暂不买经验")
+                                  f"需保留 {reserve} 金，当前金币 {_known(board.gold)}，本轮暂不买经验")
             else:
                 trace.info.append("经验或报价未核实，本轮暂停升本")
         if (board.level or _capacity(board)) >= 8 and _equipment_boss(state.stage, state.mode, state.mode_confirmed):
@@ -3586,7 +3631,8 @@ class HertaAutonomousStrategy:
         self._level_ready_at = (board.stage, board.level) if ready else None
         if ready:
             self._finish_leveling(board, state.experience_cost)
-        exp_first = ready and not self._stopping_at_nine and _exp_action(board, state.experience_cost, frozenset())
+        exp_first = ready and not self._stopping_at_nine and _exp_action(
+            board, state.experience_cost, frozenset(), previous_loss=self._previous_node_lost(board))
         targets, interest = _search_targets(board, formed, opening_done)
         minimum, budget = _refresh_budget(board, state.refresh_price, targets, interest)
         trace.debug.append(f"_search_targets={_items(sorted(targets))}，利息保留={interest}，"
@@ -3607,7 +3653,7 @@ class HertaAutonomousStrategy:
         if board.gold is None:
             return trace.choose(CloseShopAction(), "关闭商店", "未核对当前金币")
         if exp_first:
-            return trace.choose(CloseShopAction(), "关闭商店", f"刷新前先升至 {board.level + 1} 级")
+            return trace.choose(CloseShopAction(), "关闭商店", f"刷新前先升级，{self._level_reason(board)}")
         if buy:
             if not board.has_bench_space and not _can_merge(buy, _owned(board, _name(buy.name))):
                 return trace.choose(CloseShopAction(), "关闭商店", f"备战满，返回棋盘为 {buy.name} 腾位")
@@ -4098,7 +4144,8 @@ class HertaAutonomousStrategy:
         exp = None
         if (not state.optional and not self._stopping_at_nine and board.stage not in EARLY_STAGES
                 and self._level_ready_at == (board.stage, board.level) and "商店" not in state.deferred_ops):
-            exp = _exp_action(board, state.experience_cost, state.deferred_ops)
+            exp = _exp_action(board, state.experience_cost, state.deferred_ops,
+                              previous_loss=self._previous_node_lost(board))
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
         moves = _population_plan(available, state.failed_moves, overflow=True,
                                  transition=_opening_transition(board, formed))
@@ -4119,7 +4166,7 @@ class HertaAutonomousStrategy:
             return trace.choose(OverflowMoveAction(*moves[0]), _plan_text(moves), "空位补阵，直接腾出备战位")
         if exp and not sales:
             return trace.choose(OverflowBuyExpAction(exp.times, exp.probe), f"购买经验 {exp.times} 次",
-                                f"已到升 {board.level + 1} 级节点且满足升本条件")
+                                self._level_reason(board))
         if sales:
             action = _sale_action(board, sales[0], overflow=True)
             reason = "为上位成员腾位，优先继承已核实装备" if action.inherit_to else "卖出最低保留顺位候补"
@@ -4136,6 +4183,11 @@ class HertaRunner(StrategyRunner):
     independent_three_star = CORE
     catalog_halos = True
     track_enemy_affixes = True
+
+    def _mark_battle_entry(self):
+        super()._mark_battle_entry()
+        if self.autonomous_strategy is not None:
+            self.autonomous_strategy.mark_battle(self._battle_entry_stage)
 
     def _verify_merge(self, before, name, *, stars=None):
         if (self.autonomous_strategy is not None and _name(name) == CORE
@@ -4328,6 +4380,8 @@ class HertaRunner(StrategyRunner):
             self._consumable_reward = None
         if self.autonomous_strategy is not None:
             page = frame.page
+            if page == Page.NODE_RESULT:
+                self.autonomous_strategy.record_node_result(frame.stage, frame.result_heading)
             if page in AUTONOMOUS_DIALOGS or page in (Page.BOARD, Page.BENCH_FULL, Page.HALO):
                 self.tea_menu_fallback = None
             if page == Page.BOARD:

@@ -1125,7 +1125,7 @@ def test_fixed_experience_schedule_requires_the_whole_level(final_node, stages, 
     plane, node = stage.split("-")
     b = eight_targets(stage=stage, final_node=final_node, level=level, capacity=level, gold=20, exp=(1, 21))
     assert herta._exp_action(b, 4, frozenset()) == cw.BuyExpAction(5)
-    before = replace(b, stage=f"{plane}-{int(node) - 1}", gold=100)
+    before = replace(b, stage=f"{plane}-{int(node) - 1}", gold=69)
     for invalid in (before, replace(b, gold=19), replace(b, exp=None), replace(b, level=None)):
         assert herta._exp_action(invalid, 4, frozenset()) is None
     assert herta._exp_action(b, None, frozenset()) is None
@@ -1196,6 +1196,84 @@ def test_natural_shop_full_protected_bench_allows_level_to_make_space(policy):
     assert shop(deployed, card, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(card)
 
 
+@pytest.mark.parametrize("final_node", ("3-7", "3-5"))
+@pytest.mark.parametrize("level", (6, 7, 8, 9))
+def test_early_level_requires_fifty_after_full_cost_unless_previous_node_lost(final_node, level, policy):
+    b = eight_targets(stage="2-1", level=level, capacity=level, final_node=final_node, gold=66, exp=(1, 17))
+    expected = cw.BuyExpAction(4)
+    assert not herta._level_due(b)
+    assert policy.decide_prep(after_shop(b)) == expected
+    assert "升级后仍保留至少 50 金" in trace_text(policy)[0]
+    assert herta._exp_action(replace(b, gold=65), 4, frozenset()) is None
+    assert herta._exp_action(replace(b, gold=15), 4, frozenset(), previous_loss=True) is None
+    prev = "1-6" if final_node == "3-5" else "1-9"
+    policy.mark_battle(prev)
+    policy.record_node_result(None, "挑战失败")
+    assert policy.decide_prep(after_shop(replace(b, gold=16))) == expected
+    assert f"上一节点 {prev} 战败，免留 50 金" in trace_text(policy)[0]
+    for invalid in (replace(b, exp=None), replace(b, gold=None), replace(b, exp_per_purchase=0)):
+        assert herta._exp_action(invalid, 4, frozenset(), previous_loss=True) is None
+    assert herta._exp_action(b, None, frozenset(), previous_loss=True) is None
+    assert herta._exp_action(b, 4, frozenset({"经验"}), previous_loss=True) is None
+
+
+@pytest.mark.parametrize("loss, gold, levels", [
+    (False, 65, 0), (False, 66, 1), (False, 90, 2),
+    (True, 15, 0), (True, 16, 1), (True, 40, 2),
+])
+def test_early_level_rechecks_each_level_and_balance_in_same_node(policy, loss, gold, levels):
+    policy.mark_battle("2-1")
+    policy.record_node_result("2-1", "挑战失败" if loss else "挑战成功")
+    b = board(slot("front", 0, "花火", front=True, back=False), slot("bench", 0),
+              stage="2-2", level=6, capacity=6, gold=gold, exp=(0, 16))
+    for step, times in enumerate((4, 6)):
+        assert policy.decide_prep(prep(b)) == cw.OpenShopAction()
+        action = policy.decide_prep(after_shop(b))
+        if step == levels:
+            assert action == cw.AdvanceBoardAction()
+            return
+        assert action == cw.BuyExpAction(times)
+        b = replace(b, level=b.level + 1, capacity=b.capacity + 1, gold=b.gold - times * 4, exp=(0, 24))
+    assert b.gold == (0 if loss else 50)
+
+
+@pytest.mark.parametrize("stage, previous, final_node", [
+    ("3-1", "2-7", "3-7"), ("3-1", "2-5", "3-5"), ("2-2", "2-1", "3-7"),
+])
+def test_early_level_loss_is_only_for_adjacent_node_even_across_planes(stage, previous, final_node, policy):
+    policy.mark_battle(previous)
+    policy.record_node_result(None, "挑战失败")
+    b = finalized_board(stage=stage, level=9, final_node=final_node, gold=4)
+    assert policy.decide_prep(after_shop(b)) == cw.BuyExpAction()
+    skipped = replace(b, stage="3-2" if stage == "3-1" else "2-3")
+    assert policy.decide_prep(after_shop(skipped)) == cw.AdvanceBoardAction()
+    if stage == "3-1":
+        for mode_end in (None, "3-5" if final_node == "3-7" else "3-7"):
+            assert policy.decide_prep(after_shop(replace(b, final_node=mode_end))) == cw.AdvanceBoardAction()
+    policy.reset_match()
+    assert policy.decide_prep(after_shop(b)) == cw.AdvanceBoardAction()
+
+
+@pytest.mark.parametrize("loss", (False, True))
+def test_early_level_keeps_restrictions_and_buys_natural_cards_first(loss, policy):
+    for stage in ("1-7", "1-8", "1-9", "2-6", "3-6"):
+        b = eight_targets(stage=stage, level=6, gold=200)
+        assert herta._exp_action(b, 4, frozenset(), previous_loss=loss) is None
+    policy.mark_battle("2-1")
+    policy.record_node_result(None, "挑战失败" if loss else "挑战成功")
+    b = finalized_board(stage="2-2", level=8, gold=8 if loss else 58, exp=(0, 8))
+    card = offer("花火", 2, front=True, back=False)
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b, card))) == cw.OpenShopAction()
+    assert shop(b, card, policy=policy, experience_cost=4) == cw.BuyShopOfferAction(card)
+    assert policy.decide_prep(after_shop(replace(b, gold=b.gold - card.cost))) == cw.AdvanceBoardAction()
+    for missing in herta.LEVEL_NINE_REQUIRED:
+        gap = eight_targets(stage=b.stage, missing=missing, level=8, gold=99)
+        assert shop(gap, policy=policy, experience_cost=4) == cw.RefreshShopAction()
+    assert shop(b, policy=policy, experience_cost=4) == cw.CloseShopAction()
+    assert policy.decide_prep(after_shop(b, refreshes=1)) == cw.BuyExpAction(2)
+    assert policy.decide_prep(after_shop(b, deferred_ops=frozenset({"商店"}))) == cw.AdvanceBoardAction()
+
+
 @pytest.mark.parametrize("hp", (1, 60, 100, None))
 def test_hp_does_not_change_whole_level_cost(hp):
     b = board(stage="2-4", level=6, hp=hp, gold=20, exp=(0, 20))
@@ -1207,7 +1285,7 @@ def test_experience_catch_up_and_recheck_cost_after_delay():
     b = board(slot("bench", 0), stage="2-1", level=5, gold=4)
     policy = herta.HertaAutonomousStrategy()
     assert policy.decide_prep(after_shop(b)) == cw.BuyExpAction()
-    assert herta._exp_action(replace(b, level=6, gold=100), 4, frozenset()) is None
+    assert herta._exp_action(replace(b, level=6, gold=100), 4, frozenset()) == cw.BuyExpAction()
     b = replace(b, stage="2-4", level=6, exp=(20, 40), gold=19)
     assert policy.decide_prep(prep(b)) == cw.OpenShopAction()
     assert policy.decide_prep(after_shop(replace(b, stage="2-5", exp=(24, 40)))) == cw.BuyExpAction(4)
@@ -1467,7 +1545,8 @@ def test_level_eight_searches_missing_first_copy_before_leveling(stage, final_no
 def test_hp_never_changes_search_or_level_schedule(level, stage, price):
     for hp in (1, 60, 100, None):
         b = board(slot("bench", 0), stage=stage, level=level, hp=hp, gold=53 + price)
-        assert herta._exp_action(b, 4, frozenset()) is None
+        expected_exp = cw.BuyExpAction() if level != 8 and b.gold >= 54 else None
+        assert herta._exp_action(b, 4, frozenset()) == expected_exp
         assert shop(b, price=price) == cw.CloseShopAction()
         expected = cw.RefreshShopAction() if level == 8 else cw.CloseShopAction()
         assert shop(replace(b, gold=54 + price), price=price) == expected
@@ -1477,7 +1556,7 @@ def test_level_eight_with_both_required_cards_stops_refresh_and_buys_natural_upg
     complete = eight_targets(stage="2-7", gold=54)
     assert shop(complete, price=0) == cw.CloseShopAction()
     policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_prep(prep(complete, cached_shop=catalog(complete))) == cw.AdvanceBoardAction()
+    assert policy.decide_prep(prep(complete, cached_shop=catalog(complete))) == cw.BuyExpAction()
     snow = offer("雪衣", 5, front=True, back=False)
     assert shop(replace(complete, gold=5), snow) == cw.BuyShopOfferAction(snow)
     for name in herta._names(complete.slots) - {"大黑塔"}:
@@ -1533,7 +1612,7 @@ def test_terminal_shop_pauses_for_levels_in_order(stage):
 
 
 @pytest.mark.parametrize("stage,final_node", [("3-4", "3-7"), ("3-7", "3-7"), ("3-5", "3-5")])
-def test_level_nine_search_and_level_ten_only_at_final(stage, final_node):
+def test_level_nine_search_and_spending_principal_only_at_final_without_loss(stage, final_node):
     b = eight_targets(stage=stage, final_node=final_node, level=9, capacity=9, gold=7, exp=(0, 8))
     final = stage == final_node
     assert isinstance(shop(b), cw.RefreshShopAction) == final
@@ -6713,6 +6792,54 @@ def test_autonomous_advance_still_gates_combat_and_rejects_unknown_labels(monkey
         task._advance_autonomous_board(frame)
 
 
+@pytest.mark.parametrize("title, button, expected_page, lost", [
+    ("挑战失败", "继续挑战", cw.Page.NODE_RESULT, True),
+    ("挑战成功", "继续挑战", cw.Page.NODE_RESULT, False),
+    ("挑战结束", "继续挑战", cw.Page.NODE_RESULT, False),
+    ("挑战失败", "返回货币战争", cw.Page.MATCH_RESULT, False),
+])
+def test_early_level_recognizes_only_failed_node_title_without_health_inference(
+        title, button, expected_page, lost, monkeypatch, decision_logs):
+    task = SimCurrencyWars("normal")
+    task.board = finalized_board(level=9, stage="2-1", gold=4, hp=80)
+    task.last_board = task.board
+    task.screen(cw.Page.BOARD)
+    task._mark_battle_entry()
+    task._battle_entry_stage = None  # 进入战斗后公共驱动会清除此临时标记。
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), (
+        ui.Label(title, (960, 233)), ui.Label(button, (960, 899)),
+    ))
+    assert frame.page == expected_page and frame.stage is None
+    monkeypatch.setattr(task, "_result_page", lambda current: current)
+    assert task._play_step(frame) is frame
+    policy = task.autonomous_strategy
+    for hp in (80, 67, None):
+        b = replace(task.board, stage="2-2", hp=hp)
+        action = policy.decide_prep(after_shop(b))
+        assert action == (cw.BuyExpAction() if lost else cw.AdvanceBoardAction())
+    if expected_page == cw.Page.NODE_RESULT:
+        assert any(f"确认战败={lost}" in line for line in decision_logs.info)
+
+
+def test_early_level_unverified_result_or_conflict_cannot_enable_discount(policy):
+    b = finalized_board(level=9, stage="3-3", gold=4, hp=1)
+    policy.record_node_result("3-2", "挑战失败")  # 接管时无本局出战记录。
+    assert policy.decide_prep(after_shop(b)) == cw.AdvanceBoardAction()
+    policy.mark_battle("3-2")
+    assert policy.decide_prep(after_shop(b)) == cw.AdvanceBoardAction()
+    policy.record_node_result("3-1", "挑战失败")
+    assert policy.decide_prep(after_shop(b)) == cw.AdvanceBoardAction()
+    policy.reset_match()
+    policy.mark_battle("3-2")
+    policy.record_node_result("3-2", "挑战失败")
+    policy.record_node_result(None, "挑战失败")
+    assert policy.decide_prep(after_shop(b)) == cw.BuyExpAction()
+    policy.record_node_result(None, "挑战成功")
+    assert policy.decide_prep(after_shop(b)) == cw.AdvanceBoardAction()
+    policy.record_node_result(None, "挑战失败")
+    assert policy.decide_prep(after_shop(b)) == cw.AdvanceBoardAction()
+
+
 def test_battle_entry_logs_each_field_slot_with_stars_and_known_gear(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
     core = slot("front", 0, "大黑塔", front=True, back=False, stars=2, equipment=2)
@@ -7248,12 +7375,20 @@ def test_overflow_trace_reports_move_exp_sale_and_protections():
     assert isinstance(policy.decide_overflow(due), cw.OverflowAbortAction)
     assert shop(due.board, policy=policy, experience_cost=4) == cw.CloseShopAction()
     assert policy.decide_overflow(due) == cw.OverflowBuyExpAction()
-    assert "已到升 8 级节点" in trace_text(policy)[0]
+    assert "2-7 按节点升至 8 级" in trace_text(policy)[0]
     assert isinstance(policy.decide_overflow(replace(due, deferred_ops=frozenset({"商店"}))), cw.OverflowAbortAction)
     other_level = replace(due, board=replace(due.board, level=6))
     assert isinstance(policy.decide_overflow(other_level), cw.OverflowAbortAction)
     policy.reset_match()
     assert isinstance(policy.decide_overflow(due), cw.OverflowAbortAction)
+    # 同样的满席弹窗在 2-2 可按留金或上一节点战败规则提前升 8。
+    assert shop(blocked.board, policy=policy, experience_cost=4) == cw.CloseShopAction()
+    assert policy.decide_overflow(blocked) == cw.OverflowBuyExpAction()
+    poor = replace(blocked, board=replace(blocked.board, gold=4))
+    assert isinstance(policy.decide_overflow(poor), cw.OverflowAbortAction)
+    policy.mark_battle("2-1")
+    policy.record_node_result(None, "挑战失败")
+    assert policy.decide_overflow(poor) == cw.OverflowBuyExpAction()
 
 
 # 星徽、聘用书与局内装备记录
