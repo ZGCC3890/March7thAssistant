@@ -1020,6 +1020,12 @@ def _level_due(board: Board) -> bool:
     return _progress(board) >= schedule[level + 1]
 
 
+def _short_for_level_ten(board: Board, price: int | None) -> bool:
+    return (_final(board) and board.level == 9 and price is not None and price > 0
+            and board.gold is not None and board.exp_per_purchase > 0
+            and board.purchases_to_level > 0 and board.gold < board.purchases_to_level * price)
+
+
 def _exp_action(board: Board, price: int | None, deferred: frozenset[str]) -> BuyExpAction | None:
     if ("经验" in deferred or not _level_due(board) or not price or price < 0
             or board.gold is None or board.exp_per_purchase <= 0):
@@ -2966,6 +2972,7 @@ class HertaAutonomousStrategy:
         self._last_options = None
         self._last_protection = None
         self._last_shop_stage: str | None = None
+        self._level_ready_at: tuple[str, int | None] | None = None
         self._first_halo_on_core: bool | None = None
         self._reforge_charges = 0
         self._pending_finishers = 0
@@ -3134,11 +3141,10 @@ class HertaAutonomousStrategy:
         )
 
     def _finish_leveling(self, board: Board, price: int | None) -> None:
-        """终局结算完奖励和清仓后再定级。不能把经验或报价漏读当成金币不足。"""
+        """终局领完奖励、清仓并处理自然商店后再定级。不能把经验或报价漏读当成金币不足。"""
         if not _final(board) or board.level != 9:
             return
-        if (price and price > 0 and board.gold is not None and board.exp_per_purchase > 0
-                and board.purchases_to_level and board.gold < board.purchases_to_level * price):
+        if _short_for_level_ten(board, price):
             if not self._stopping_at_nine and self._last_trace:
                 self._last_trace.info.append(f"终局停级 升10需{board.purchases_to_level * price}金，"
                                              f"当前{board.gold}金，按9级收官")
@@ -3146,13 +3152,19 @@ class HertaAutonomousStrategy:
         if self._stopping_at_nine and _capacity(board) == 9 and _owned(board, "雪衣"):
             self._fillers_released = True
 
-    def _tribbie_released(self, board: Board | None) -> bool:
-        """确认停在九级后，按当前可合法部署的正式阵容复核缇宝主卡。"""
-        if (not self._stopping_at_nine or board is None or not _final(board)
-                or board.level != 9 or _capacity(board) != 9):
+    @staticmethod
+    def _final_nine_ready(board: Board | None) -> bool:
+        if board is None or not _final(board) or board.level != 9 or _capacity(board) != 9:
             return False
         front, back = _deployment_rows(board)
         return _lineup_targets(board).issubset(front + back)
+
+    def _tribbie_released(self, board: Board | None) -> bool:
+        return self._stopping_at_nine and self._final_nine_ready(board)
+
+    def _skip_tribbie_purchase(self, board: Board, price: int | None) -> bool:
+        # 余额已不足且九人齐备时不再买缇宝，但完成自然商店前不解除已有主卡的出售保护。
+        return (self._stopping_at_nine or _short_for_level_ten(board, price)) and self._final_nine_ready(board)
 
     @staticmethod
     def emblem_wearer(slot: Slot) -> bool:
@@ -3282,17 +3294,14 @@ class HertaAutonomousStrategy:
         shop_allowed = "商店" not in deferred and board.gold is not None
         tribbie_released = self._tribbie_released(board)
         cached = state.cached_shop
-        same_batch = cached and cached.stage == board.stage and cached.refreshes == state.refreshes_used
+        same_batch = cached is not None and cached.stage == board.stage and cached.refreshes == state.refreshes_used
         buy = None
         if same_batch:
             self._check_core_offers(board, cached.offers, trace)
         if shop_allowed and same_batch:
             buy = _shop_purchase(board, cached.offers, formed, carriers=carriers,
-                                 fillers_released=self._fillers_released, tribbie_released=tribbie_released)
-        # 开局只在同批商品已读全、且按当前余额没有可买角色时补经验。
-        exp = None
-        if not self._stopping_at_nine and (not early or shop_allowed and same_batch and not buy):
-            exp = _exp_action(board, state.experience_cost, deferred)
+                                 fillers_released=self._fillers_released,
+                                 tribbie_released=self._skip_tribbie_purchase(board, state.experience_cost))
         can_merge = buy and not board.has_bench_space and _can_merge(buy, _owned(board, _name(buy.name)))
         merge = can_merge and not cleanup
         fill = ()
@@ -3306,6 +3315,13 @@ class HertaAutonomousStrategy:
                                  failed_moves=state.failed_moves, carriers=carriers, debug=trace.debug,
                                  fillers_released=self._fillers_released, tribbie_released=tribbie_released,
                                  worn_gear=state.worn_gear)
+        # 买卖回执后重新按当前棋盘和余额判断。满席且无安全腾位办法时，允许升本增加人口。
+        blocked_buy = buy is not None and not (board.has_bench_space or can_merge or fill or sales)
+        ready = shop_allowed and same_batch and (state.refreshes_used > 0 or not buy or blocked_buy)
+        self._level_ready_at = (board.stage, board.level) if ready else None
+        exp = None
+        if ready and not self._stopping_at_nine:
+            exp = _exp_action(board, state.experience_cost, deferred)
         self._log_prep_options(state, board, trace, exp, sales)
         if not board.has_bench_space:
             protected = tuple(line.partition("，出售排序键=")[0] for line in trace.debug if line.startswith("出售评估 "))
@@ -3319,7 +3335,7 @@ class HertaAutonomousStrategy:
 
         if state.pending_moves:
             return self._pending_move(state, board, trace, in_transition)
-        # 可合星时先保留副本，领奖并复核升本后再开店，避免提前判定终局停在九级。
+        # 可合星时先保留副本，领奖后再开店。
         if not sales and merge and not exp and not state.has_uncollected_rewards:
             return trace.choose(OpenShopAction(), "打开商店", f"{buy.name}可直接合星，无需先卖副本")
         if not sales and fill:
@@ -3388,10 +3404,13 @@ class HertaAutonomousStrategy:
             reason = ("备战席满，按最低保护等级腾一格" if not board.has_bench_space else "常规清仓，无有效保护")
             return sell(sales[0], reason)
         if exp:
+            if blocked_buy:
+                trace.info.append(f"满席无法安全腾位，先升本再核对 {buy.name}")
             return trace.choose(exp, "试买经验" if exp.probe else f"购买经验 {exp.times} 次",
-                                f"{board.stage} 按节点升至 {board.level + 1} 级")
+                                f"核对当前商品后余额 {board.gold} 金，{board.stage} 按节点升至 {board.level + 1} 级")
         released = self._fillers_released
-        self._finish_leveling(board, state.experience_cost)
+        if ready:
+            self._finish_leveling(board, state.experience_cost)
         if self._fillers_released and not released:
             # 停级后重算补位保护，缇宝另外核对九人主力是否齐备。
             return self.decide_prep(state)
@@ -3487,7 +3506,9 @@ class HertaAutonomousStrategy:
             if buy:
                 trace.info.append(f"备战席满，无法安全腾位收下{buy.name}，停止本批购买")
         if _level_due(board):
-            if state.experience_cost and board.exp and board.exp_per_purchase > 0 and board.purchases_to_level:
+            if not ready:
+                trace.info.append("商店或余额未核实，本轮暂停升本和刷新")
+            elif state.experience_cost and board.exp and board.exp_per_purchase > 0 and board.purchases_to_level:
                 goal_cost = board.purchases_to_level * state.experience_cost
                 trace.info.append(f"升{board.level + 1}级还需 {board.purchases_to_level} 次、{goal_cost} 金，"
                                   f"当前金币 {_known(board.gold)}，本轮暂不买经验")
@@ -3556,11 +3577,16 @@ class HertaAutonomousStrategy:
         self._check_core_offers(board, offers, trace)
         evaluated: dict[int, tuple[str, tuple | None]] = {}
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
-        self._finish_leveling(board, state.experience_cost)
+        unknown = set(range(5)) - columns.keys() - state.empty_columns
         buy = _shop_purchase(board, offers, formed, carriers=carriers, evaluated=evaluated,
-                             fillers_released=self._fillers_released, tribbie_released=self._tribbie_released(board))
-        exp_first = (not self._stopping_at_nine and not (board.stage in EARLY_STAGES and buy)
-                     and _exp_action(board, state.experience_cost, frozenset()))
+                             fillers_released=self._fillers_released,
+                             tribbie_released=self._skip_tribbie_purchase(board, state.experience_cost))
+        # 首次进店和接管时先买完自然商品。主动刷新后仍可在集齐关键角色时立即升本。
+        ready = board.gold is not None and not unknown and (state.refreshes_used > 0 or not buy)
+        self._level_ready_at = (board.stage, board.level) if ready else None
+        if ready:
+            self._finish_leveling(board, state.experience_cost)
+        exp_first = ready and not self._stopping_at_nine and _exp_action(board, state.experience_cost, frozenset())
         targets, interest = _search_targets(board, formed, opening_done)
         minimum, budget = _refresh_budget(board, state.refresh_price, targets, interest)
         trace.debug.append(f"_search_targets={_items(sorted(targets))}，利息保留={interest}，"
@@ -3581,12 +3607,16 @@ class HertaAutonomousStrategy:
         if board.gold is None:
             return trace.choose(CloseShopAction(), "关闭商店", "未核对当前金币")
         if exp_first:
-            return trace.choose(CloseShopAction(), "关闭商店", f"先升至 {board.level + 1} 级")
+            return trace.choose(CloseShopAction(), "关闭商店", f"刷新前先升至 {board.level + 1} 级")
         if buy:
             if not board.has_bench_space and not _can_merge(buy, _owned(board, _name(buy.name))):
                 return trace.choose(CloseShopAction(), "关闭商店", f"备战满，返回棋盘为 {buy.name} 腾位")
+            if not state.refreshes_used:
+                trace.info.append(f"自然商店优先购买 {buy.name}，回执后按余额复核同批商品和升本条件")
             return trace.choose(BuyShopOfferAction(buy, merge_purchase(board, buy)), f"购买 {columns[buy.column]}",
                                 evaluated[buy.column][0])
+        if unknown:
+            return trace.choose(CloseShopAction(), "关闭商店", "商品栏未读全，返回棋盘重试，暂不升本或刷新")
         if not board.has_bench_space and _opening_transition(board, formed):
             return trace.choose(CloseShopAction(), "关闭商店", "过渡期满席，先返回棋盘腾一格")
         if not (formed or opening_done) and (threshold := _opening_threshold(board)):
@@ -4064,8 +4094,11 @@ class HertaAutonomousStrategy:
             for s in board.slots
         ))
         formed = self._formed(board)
-        exp = None if state.optional or self._stopping_at_nine or board.stage in EARLY_STAGES else _exp_action(
-            board, state.experience_cost, state.deferred_ops)
+        # 溢出弹窗没有商品快照，不能绕过本节点的自然商店核对。
+        exp = None
+        if (not state.optional and not self._stopping_at_nine and board.stage not in EARLY_STAGES
+                and self._level_ready_at == (board.stage, board.level) and "商店" not in state.deferred_ops):
+            exp = _exp_action(board, state.experience_cost, state.deferred_ops)
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
         moves = _population_plan(available, state.failed_moves, overflow=True,
                                  transition=_opening_transition(board, formed))
