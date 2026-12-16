@@ -1210,7 +1210,7 @@ def test_early_level_requires_fifty_after_full_cost_unless_previous_node_lost(fi
     policy.mark_battle(prev)
     policy.record_node_result(None, "挑战失败")
     assert policy.decide_prep(after_shop(replace(b, gold=16))) == expected
-    assert f"上一节点 {prev} 战败，免留 50 金" in trace_text(policy)[0]
+    assert f"上一场有效战斗 {prev} 战败，免留 50 金" in trace_text(policy)[0]
     for invalid in (replace(b, exp=None), replace(b, gold=None), replace(b, exp_per_purchase=0)):
         assert herta._exp_action(invalid, 4, frozenset(), previous_loss=True) is None
     assert herta._exp_action(b, None, frozenset(), previous_loss=True) is None
@@ -1240,7 +1240,7 @@ def test_early_level_rechecks_each_level_and_balance_in_same_node(policy, loss, 
 @pytest.mark.parametrize("stage, previous, final_node", [
     ("3-1", "2-7", "3-7"), ("3-1", "2-5", "3-5"), ("2-2", "2-1", "3-7"),
 ])
-def test_early_level_loss_is_only_for_adjacent_node_even_across_planes(stage, previous, final_node, policy):
+def test_early_level_loss_does_not_cross_unverified_nodes_or_modes(stage, previous, final_node, policy):
     policy.mark_battle(previous)
     policy.record_node_result(None, "挑战失败")
     b = finalized_board(stage=stage, level=9, final_node=final_node, gold=4)
@@ -1526,6 +1526,75 @@ def test_full_bench_reads_natural_shop_and_sells_or_deploys_to_buy():
 
 
 # 8 级搜牌预算与终局升级
+
+@pytest.mark.parametrize("stage, previous, final_node", [
+    ("2-2", "2-1", "3-7"), ("3-5", "3-4", "3-7"), ("3-1", "2-5", "3-5"),
+])
+@pytest.mark.parametrize("missing", ("千冶·刃", "寒鸦"))
+@pytest.mark.parametrize("price", (0, 2, 3))
+def test_loss_search_rechecks_ten_gold_after_refresh_in_prep_and_shop(stage, previous, final_node, missing, price, policy):
+    b = eight_targets(stage=stage, final_node=final_node, missing=missing, gold=10 + price)
+    policy.mark_battle(previous)
+    policy.record_node_result(None, "挑战失败")
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b, price=price))) == cw.OpenShopAction()
+    assert shop(b, price=price, policy=policy, experience_cost=4) == cw.RefreshShopAction()
+    info, debug = trace_text(policy)
+    assert "战败搜牌" in info and "预计剩余 10 金" in info and f"预算阈值={10 + price}" in debug
+    low = replace(b, gold=b.gold - 1)
+    assert policy.decide_prep(prep(low, cached_shop=catalog(low, price=price))) == cw.AdvanceBoardAction()
+    assert shop(low, price=price, policy=policy, refreshes_used=1) == cw.CloseShopAction()
+    card = offer(missing, 4, front=missing != "寒鸦", back=True)
+    assert shop(replace(b, gold=4), card, price=price, policy=policy, refreshes_used=1) == cw.BuyShopOfferAction(card)
+
+
+def test_loss_search_buys_both_then_rechecks_level_nine_and_ten(policy):
+    policy.mark_battle("2-1")
+    policy.record_node_result(None, "挑战失败")
+    both = eight_targets(stage="2-2", gold=12)
+    missing = replace(both, slots=tuple(s for s in both.slots if not s.unit or s.unit.name not in herta.LEVEL_NINE_REQUIRED))
+    assert policy.decide_prep(after_shop(replace(missing, level=7, gold=16))) == cw.BuyExpAction()
+    assert shop(missing, policy=policy, experience_cost=4) == cw.RefreshShopAction()
+    blade = offer("千冶·刃", 4, front=True, back=True)
+    hanya = offer("寒鸦", 4, 1, front=False, back=True)
+    assert shop(replace(missing, gold=10), blade, policy=policy, refreshes_used=1) == cw.BuyShopOfferAction(blade)
+    one = eight_targets(stage="2-2", gold=6, missing="寒鸦")
+    assert shop(one, policy=policy, refreshes_used=1) == cw.CloseShopAction()
+    assert shop(one, hanya, policy=policy, refreshes_used=1) == cw.BuyShopOfferAction(hanya)
+    assert shop(replace(both, gold=2), policy=policy, refreshes_used=1, experience_cost=4) == cw.CloseShopAction()
+    assert policy.decide_prep(after_shop(replace(both, gold=2), refreshes=1)) == cw.AdvanceBoardAction()
+    assert policy.decide_prep(after_shop(both, refreshes=1)) == cw.BuyExpAction()
+    assert "千冶·刃和寒鸦已集齐" in trace_text(policy)[0]
+    assert policy.decide_prep(after_shop(replace(both, level=9, gold=8), refreshes=1)) == cw.BuyExpAction()
+
+
+@pytest.mark.parametrize("stage, previous", (("2-6", "2-5"), ("3-6", "3-5")))
+def test_loss_search_respects_restricted_nodes_and_shop_safety(stage, previous, policy):
+    policy.mark_battle(previous)
+    policy.record_node_result(None, "挑战失败")
+    b = eight_targets(stage=stage, missing="寒鸦", gold=40)
+    assert shop(b, price=0, policy=policy) == cw.CloseShopAction()
+    assert policy.decide_prep(after_shop(b)) == cw.AdvanceBoardAction()
+    policy.mark_reward_node(stage)
+    next_board = replace(b, stage="2-7" if stage == "2-6" else "3-7")
+    assert shop(next_board, price=None, policy=policy) == cw.CloseShopAction()
+    assert shop(replace(next_board, gold=None), policy=policy) == cw.CloseShopAction()
+    assert shop(next_board, empty_columns=frozenset(range(4)), policy=policy) == cw.CloseShopAction()
+    full = replace(next_board, slots=tuple(s for s in b.slots if s.occupied))
+    assert shop(full, policy=policy, price=0) == cw.CloseShopAction()
+    assert shop(next_board, policy=policy) == cw.RefreshShopAction()
+
+
+@pytest.mark.parametrize("stage, previous", (("3-7", "3-6"), ("3-5", "3-4")))
+@pytest.mark.parametrize("price", (0, 2))
+def test_terminal_loss_search_only_reserves_the_cost_of_a_target(stage, previous, price, policy):
+    policy.mark_battle(previous)
+    policy.record_node_result(None, "挑战失败")
+    b = eight_targets(stage=stage, final_node=stage, missing="寒鸦", gold=4 + price)
+    assert policy.decide_prep(prep(b, cached_shop=catalog(b, price=price))) == cw.OpenShopAction()
+    assert shop(b, price=price, policy=policy) == cw.RefreshShopAction()
+    assert "战败搜牌" not in trace_text(policy)[0]
+    assert shop(replace(b, gold=b.gold - 1), price=price, policy=policy) == cw.CloseShopAction()
+
 
 @pytest.mark.parametrize("stage, final_node", [("2-7", "3-7"), ("3-5", "3-7"), ("3-2", "3-5")])
 @pytest.mark.parametrize("missing", ("千冶·刃", "寒鸦"))
@@ -3752,6 +3821,7 @@ def test_unknown_supply_picks_leftmost_unselected_slots_and_confirms_once(monkey
 class SimFrame:
     """中文识别结果与回执，由模拟输入更新。"""
 
+    active_reward_node = False
     preparation_banner = False
     privilege_card_unlocated = False
     locked_bench_slots = black_hole_slots = frozenset()
@@ -6819,6 +6889,95 @@ def test_early_level_recognizes_only_failed_node_title_without_health_inference(
         assert action == (cw.BuyExpAction() if lost else cw.AdvanceBoardAction())
     if expected_page == cw.Page.NODE_RESULT:
         assert any(f"确认战败={lost}" in line for line in decision_logs.info)
+
+
+@pytest.mark.parametrize("previous_title, reward_title", [
+    ("挑战失败", "挑战成功"), ("挑战失败", "挑战结束"), ("挑战失败", "挑战失败"),
+    ("挑战成功", "挑战失败"),
+])
+def test_loss_search_reward_battle_and_confirmation_cannot_change_eligible_loss(
+        previous_title, reward_title, monkeypatch, decision_logs):
+    task = SimCurrencyWars("normal")
+    policy = task.autonomous_strategy
+    policy.mark_battle("2-5")
+    policy.record_node_result("2-5", previous_title)
+    task.last_result_stage = "2-6"
+    task.last_board = task.board = finalized_board(stage="2-6")
+    frame = task.screen(cw.Page.BOARD)
+    frame.active_reward_node = True
+    task._mark_battle_entry()
+    task.screen(cw.Page.CONFIRM_FIGHT).stage = None
+    task._mark_battle_entry()
+    monkeypatch.setattr(task, "_result_page", lambda current: current)
+    result = ui.Frame(Image.new("RGB", (1920, 1080)), (
+        ui.Label(reward_title, (960, 233)), ui.Label("继续挑战", (960, 899)),
+    ))
+    assert result.page == cw.Page.NODE_RESULT
+    task._play_step(result)
+    missing = eight_targets(stage="2-7", missing="寒鸦", gold=12)
+    complete = finalized_board(stage="2-7", gold=4)
+    lost = previous_title == "挑战失败"
+    assert shop(missing, policy=policy) == (cw.RefreshShopAction() if lost else cw.CloseShopAction())
+    assert policy.decide_prep(after_shop(complete)) == (cw.BuyExpAction() if lost else cw.AdvanceBoardAction())
+    assert sum("保留 2-5 战败记录" in line for line in decision_logs.info) == int(lost)
+    # 下一场为首领战。没有结算证据时，也不能继续使用 2-5 的结果。
+    task.last_board = task.board = complete
+    task.screen(cw.Page.BOARD)
+    task._mark_battle_entry()
+    assert shop(replace(missing, stage="3-1"), policy=policy) == cw.CloseShopAction()
+    policy.record_node_result(None, "挑战失败")
+    assert shop(replace(missing, stage="3-1"), policy=policy) == cw.RefreshShopAction()
+
+
+@pytest.mark.parametrize("final_node, boss", [("3-7", "2-7"), ("3-5", "2-5")])
+@pytest.mark.parametrize("advance", cw.NON_COMBAT_ADVANCE)
+def test_loss_search_and_early_level_skip_consecutive_supply_and_reward_nodes(final_node, boss, advance, policy):
+    policy.mark_battle(boss)
+    policy.record_node_result(None, "挑战失败")
+    policy.decide_dialog(dialog("补给阶段", cw.DialogCard(0, "白露", supply_item="光能电池"), stage="3-1"))
+    b = finalized_board(stage="3-2", final_node=final_node, level=9, gold=4)
+    assert policy.decide_prep(after_shop(b, advance_text=advance)) == cw.BuyExpAction()
+    missing = eight_targets(stage="3-3", final_node=final_node, missing="千冶·刃", gold=12)
+    ready = replace(b, stage="3-3")
+    assert policy.decide_prep(after_shop(missing)) == cw.OpenShopAction()
+    assert shop(missing, policy=policy) == cw.RefreshShopAction()
+    assert policy.decide_prep(after_shop(ready)) == cw.BuyExpAction()
+    policy.reset_match()
+    # 新局相同的首领失败不能复用上局的补给和奖励记录。
+    policy.mark_battle(boss)
+    policy.record_node_result(None, "挑战失败")
+    assert shop(missing, policy=policy) == cw.CloseShopAction()
+    assert policy.decide_prep(after_shop(ready)) == cw.AdvanceBoardAction()
+
+
+@pytest.mark.parametrize("title", ["挑战成功", "挑战失败", "挑战结束", None])
+def test_loss_search_uses_latest_encounter_result_and_expires_if_missing(title, policy):
+    policy.mark_battle("2-2")
+    policy.record_node_result(None, "挑战失败")
+    policy.decide_dialog(dialog("补给阶段", cw.DialogCard(0, "花火", supply_item="光能电池"), stage="2-3"))
+    policy.decide_dialog(dialog("遭遇节点", cw.DialogCard(0, "遭遇其一"), stage="2-4"))
+    assert shop(eight_targets(stage="2-4", missing="寒鸦", gold=12), policy=policy) == cw.RefreshShopAction()
+    policy.mark_battle("2-4")
+    if title:
+        policy.record_node_result(None, title)
+    missing = eight_targets(stage="2-5", missing="寒鸦", gold=12)
+    expected = cw.RefreshShopAction() if title == "挑战失败" else cw.CloseShopAction()
+    assert shop(missing, policy=policy) == expected
+    assert shop(replace(missing, gold=56), policy=policy) == cw.RefreshShopAction()
+
+
+def test_loss_search_keeps_result_when_supply_needs_no_selection(monkeypatch):
+    task = SimCurrencyWars("normal")
+    policy = task.autonomous_strategy
+    policy.mark_battle("2-2")
+    policy.record_node_result(None, "挑战失败")
+    task.board = finalized_board(stage="2-3")
+    task.last_result_stage = "2-3"
+    supply = task.screen(cw.Page.CHOICE, choice="补给阶段")
+    supply.stage = None
+    monkeypatch.setattr(task, "_run_autonomous_dialog", lambda frame: frame)
+    assert task._play_step(supply) is supply
+    assert shop(eight_targets(stage="2-4", missing="寒鸦", gold=12), policy=policy) == cw.RefreshShopAction()
 
 
 def test_early_level_unverified_result_or_conflict_cannot_enable_discount(policy):

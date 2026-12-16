@@ -50,6 +50,7 @@ ROSTER_FILL = ("雪衣", "缇宝", "知更鸟", "寒鸦", *RETAINED_RESERVES)
 PREDECESSORS = {name: AOE_CHAIN[:i] for i, name in enumerate(AOE_CHAIN) if i}
 BOSS_SLOTS = ((CORE,), ("花火",), (BACK_LEAD,), ("星期日",), AOE_CHAIN, ("白露",))
 OPENING_RESERVE = 4
+LOSS_SEARCH_RESERVE = 10
 RESTRICTED_STAGES = frozenset(("1-8", "2-6", "3-6"))
 # 仅确认超频时应用压缩节点。键为购买整级经验后的目标等级。
 LEVEL_STAGES = {
@@ -1200,7 +1201,8 @@ def _search_targets(board: Board, formed: bool, opening_done: bool) -> tuple[set
     return set(), 0
 
 
-def _refresh_budget(board: Board, price: int | None, targets: set[str], interest: int) -> tuple[int | None, str]:
+def _refresh_budget(board: Board, price: int | None, targets: set[str], interest: int, *,
+                    previous_loss: bool = False) -> tuple[int | None, str]:
     progress = _progress(board)
     if board.stage in RESTRICTED_STAGES:
         return None, "限消费节点只买当前商品，禁止刷新"
@@ -1225,15 +1227,21 @@ def _refresh_budget(board: Board, price: int | None, targets: set[str], interest
         costs = [HERTA_COSTS.get(name, 1) for name in targets]
     if progress[0] == 1:
         return price + interest, f"刷新 {price} 金、刷新后留 {interest} 金"
+    # 只放宽非终局 8 级补首张的主动刷新。10 金已包含买牌预算，买已展示商品不受此线限制。
+    if previous_loss and board.level == 8 and not _final(board) and targets <= LEVEL_NINE_REQUIRED:
+        remaining = board.gold - price if board.gold is not None else None
+        return (price + LOSS_SEARCH_RESERVE,
+                f"战败搜牌，刷新 {price} 金，预计剩余 {_known(remaining)} 金，刷新后至少留 {LOSS_SEARCH_RESERVE} 金")
     reserve = min(costs)
     return price + interest + reserve, f"刷新 {price} 金、利息保留 {interest} 金、买卡预留 {reserve} 金"
 
 
-def _can_refresh(board: Board, price: int | None, formed: bool, opening_done: bool) -> bool:
+def _can_refresh(board: Board, price: int | None, formed: bool, opening_done: bool, *,
+                 previous_loss: bool = False) -> bool:
     if board.gold is None:
         return False
     targets, interest = _search_targets(board, formed, opening_done)
-    minimum, _ = _refresh_budget(board, price, targets, interest)
+    minimum, _ = _refresh_budget(board, price, targets, interest, previous_loss=previous_loss)
     return minimum is not None and board.gold >= minimum
 
 
@@ -2980,6 +2988,8 @@ class HertaAutonomousStrategy:
         self._level_ready_at: tuple[str, int | None] | None = None
         self._battle_stage: str | None = None
         self._battle_lost: bool | None = None
+        self._reward_stages: set[str] = set()
+        self._reward_battle = False
         self._first_halo_on_core: bool | None = None
         self._reforge_charges = 0
         self._pending_finishers = 0
@@ -3147,14 +3157,25 @@ class HertaAutonomousStrategy:
             for zone in ("front", "back")
         )
 
+    def mark_reward_node(self, stage: str | None) -> None:
+        if not stage or stage in self._reward_stages or stage == self._battle_stage:
+            return
+        self._reward_stages.add(stage)
+        if self._battle_lost:
+            log.info(f"{stage} [连击大黑塔·有效战斗记录] 补给或奖励节点，保留 {self._battle_stage} 战败记录")
+
     def mark_battle(self, stage: str | None) -> None:
+        # 奖励关也可能有出战、二次确认和节点结算。其结算通常不带节点号。
+        self._reward_battle = stage in self._reward_stages
+        if self._reward_battle:
+            return
         if stage != self._battle_stage:
             self._battle_stage = stage
             self._battle_lost = None
 
     def record_node_result(self, stage: str | None, heading: str | None) -> None:
         # 节点结算通常不显示节点号，用本局实际出战节点关联。缺少出战记录或标题冲突时不推断。
-        if not self._battle_stage:
+        if self._reward_battle or stage in self._reward_stages or not self._battle_stage:
             return
         lost = heading == "挑战失败" and stage in (None, self._battle_stage)
         # 同一结算反复出现时，有任何矛盾都撤销战败判定。
@@ -3164,22 +3185,26 @@ class HertaAutonomousStrategy:
         log.info(f"{self._battle_stage} [连击大黑塔·节点结算] 标题={heading or '未确认胜负'}，"
                  f"结算节点={stage or '未显示'}，确认战败={lost}")
 
-    def _previous_node_lost(self, board: Board) -> bool:
+    def _previous_battle_lost(self, board: Board) -> bool:
         if not self._battle_lost:
             return False
         plane, node = _progress(board)
         if plane not in (2, 3):
             return False
-        if node > 1:
-            return self._battle_stage == f"{plane}-{node - 1}"
-        # 仅按已确认的模式跨位面衔接，不能把更早一场战败带过非战斗节点。
+        # 只跨过已核实的补给、奖励节点。漏读的战斗、遭遇或结算不能让更早的战败继续生效。
+        while node > 1:
+            node -= 1
+            previous = f"{plane}-{node}"
+            if previous not in self._reward_stages:
+                return self._battle_stage == previous
+        # 跨位面时仍须核实上一位面的首领节点。
         return node == 1 and any(board.final_node == bosses[-1] and self._battle_stage == bosses[plane - 2]
                                  for bosses in BOSS_STAGES.values())
 
     def _level_reason(self, board: Board) -> str:
         if _level_due(board):
             return f"{board.stage} 按节点升至 {board.level + 1} 级"
-        reason = (f"上一节点 {self._battle_stage} 战败，免留 {INTEREST_CAP} 金" if self._previous_node_lost(board)
+        reason = (f"上一场有效战斗 {self._battle_stage} 战败，免留 {INTEREST_CAP} 金" if self._previous_battle_lost(board)
                   else f"升级后仍保留至少 {INTEREST_CAP} 金")
         return f"{board.stage} 提前升至 {board.level + 1} 级，{reason}"
 
@@ -3295,7 +3320,7 @@ class HertaAutonomousStrategy:
                 trace.info.append(f"{tool.name}位置{tool.point}，OCR 识别{count}")
         trace.info.append(_acquired_text(self._acquired_counts(state)))
         trace.debug.append(f"经验报价={_known(state.experience_cost)}，达到升本条件={bool(exp)}，"
-                           f"已到固定节点={_level_due(board)}，上一节点战败={self._previous_node_lost(board)}，"
+                           f"已到固定节点={_level_due(board)}，上一场有效战斗失败={self._previous_battle_lost(board)}，"
                            f"延后操作={_items(sorted(deferred))}，待完成调位={_plan_text(state.pending_moves) or '无'}")
 
     @staticmethod
@@ -3321,6 +3346,8 @@ class HertaAutonomousStrategy:
 
     def decide_prep(self, state: PrepSnapshot) -> PrepAction:
         self._reforge_charges = state.reforge_charges
+        if state.advance_text in NON_COMBAT_ADVANCE:
+            self.mark_reward_node(state.stage)
         trace = self._begin(state.stage, "备战")
         final_node = "3-5" if state.mode_confirmed and state.mode == "overclock" else state.board.final_node
         board = replace(state.board, lineup=HERTA_LINEUP, final_node=final_node)
@@ -3363,9 +3390,13 @@ class HertaAutonomousStrategy:
         blocked_buy = buy is not None and not (board.has_bench_space or can_merge or fill or sales)
         ready = shop_allowed and same_batch and (state.refreshes_used > 0 or not buy or blocked_buy)
         self._level_ready_at = (board.stage, board.level) if ready else None
+        previous_loss = self._previous_battle_lost(board)
         exp = None
         if ready and not self._stopping_at_nine:
-            exp = _exp_action(board, state.experience_cost, deferred, previous_loss=self._previous_node_lost(board))
+            exp = _exp_action(board, state.experience_cost, deferred, previous_loss=previous_loss)
+            if (previous_loss and state.refreshes_used and board.level == 8 and not _final(board)
+                    and LEVEL_NINE_REQUIRED <= _names(board.slots)):
+                trace.info.append("战败搜牌 千冶·刃和寒鸦已集齐，停止搜牌，复核升 9 条件")
         self._log_prep_options(state, board, trace, exp, sales)
         if not board.has_bench_space:
             protected = tuple(line.partition("，出售排序键=")[0] for line in trace.debug if line.startswith("出售评估 "))
@@ -3545,7 +3576,8 @@ class HertaAutonomousStrategy:
                 return trace.choose(OpenShopAction(), "打开商店", reason)
             if buy and board.has_bench_space:
                 return trace.choose(OpenShopAction(), "打开商店", f"缓存中有可买商品 {buy.name}")
-            if not full_opening and not buy and _can_refresh(board, cached.refresh_price, formed, opening_done):
+            if not full_opening and not buy and _can_refresh(
+                    board, cached.refresh_price, formed, opening_done, previous_loss=previous_loss):
                 return trace.choose(OpenShopAction(), "打开商店", "当前搜牌目标和金币仍允许刷新")
             if buy:
                 trace.info.append(f"备战席满，无法安全腾位收下{buy.name}，停止本批购买")
@@ -3554,7 +3586,7 @@ class HertaAutonomousStrategy:
                 trace.info.append("商店或余额未核实，本轮暂停升本和刷新")
             elif state.experience_cost and board.exp and board.exp_per_purchase > 0 and board.purchases_to_level:
                 goal_cost = board.purchases_to_level * state.experience_cost
-                reserve = 0 if _level_due(board) or self._previous_node_lost(board) else INTEREST_CAP
+                reserve = 0 if _level_due(board) or previous_loss else INTEREST_CAP
                 trace.info.append(f"升{board.level + 1}级还需 {board.purchases_to_level} 次、{goal_cost} 金，"
                                   f"需保留 {reserve} 金，当前金币 {_known(board.gold)}，本轮暂不买经验")
             else:
@@ -3631,13 +3663,14 @@ class HertaAutonomousStrategy:
         self._level_ready_at = (board.stage, board.level) if ready else None
         if ready:
             self._finish_leveling(board, state.experience_cost)
+        previous_loss = self._previous_battle_lost(board)
         exp_first = ready and not self._stopping_at_nine and _exp_action(
-            board, state.experience_cost, frozenset(), previous_loss=self._previous_node_lost(board))
+            board, state.experience_cost, frozenset(), previous_loss=previous_loss)
         targets, interest = _search_targets(board, formed, opening_done)
-        minimum, budget = _refresh_budget(board, state.refresh_price, targets, interest)
-        trace.debug.append(f"_search_targets={_items(sorted(targets))}，利息保留={interest}，"
+        minimum, budget = _refresh_budget(board, state.refresh_price, targets, interest, previous_loss=previous_loss)
+        trace.debug.append(f"_search_targets={_items(sorted(targets))}，上一场有效战斗失败={previous_loss}，"
                            f"预算阈值={minimum if minimum is not None else '不刷新'}（{budget}）")
-        trace.info.append(f"刷新预算 目标={_items(sorted(targets))}，保留{interest}金，"
+        trace.info.append(f"刷新预算 目标={_items(sorted(targets))}，"
                           f"最低余额={minimum if minimum is not None else '不刷新'}，{budget}")
         for o in state.offers:
             skipped = "已停用该栏" if o.column in state.unavailable_columns else "金币未识别"
@@ -3882,6 +3915,7 @@ class HertaAutonomousStrategy:
                 return _event_risky(text), benefit, card.index
             return select(cards, rank, "先避开风险，再按正向效果优先级和栏位排序")
         if title == "补给阶段":
+            self.mark_reward_node(state.stage)
             return self._decide_supply(state, cards, trace)
         if title == "遭遇节点":
             matched = tuple(c for c in cards if _encounter_rank(c) < 11) or cards
@@ -4145,7 +4179,7 @@ class HertaAutonomousStrategy:
         if (not state.optional and not self._stopping_at_nine and board.stage not in EARLY_STAGES
                 and self._level_ready_at == (board.stage, board.level) and "商店" not in state.deferred_ops):
             exp = _exp_action(board, state.experience_cost, state.deferred_ops,
-                              previous_loss=self._previous_node_lost(board))
+                              previous_loss=self._previous_battle_lost(board))
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
         moves = _population_plan(available, state.failed_moves, overflow=True,
                                  transition=_opening_transition(board, formed))
@@ -4187,6 +4221,8 @@ class HertaRunner(StrategyRunner):
     def _mark_battle_entry(self):
         super()._mark_battle_entry()
         if self.autonomous_strategy is not None:
+            if self.frame.page == Page.BOARD and self.frame.active_reward_node:
+                self.autonomous_strategy.mark_reward_node(self._battle_entry_stage)
             self.autonomous_strategy.mark_battle(self._battle_entry_stage)
 
     def _verify_merge(self, before, name, *, stars=None):
@@ -4391,6 +4427,9 @@ class HertaRunner(StrategyRunner):
             if page == Page.HALO:
                 return self._run_autonomous_halo(frame)
             if page == Page.CHOICE:
+                # 已选满的补给可能直接确认，不经过 decide_dialog。
+                if frame.choice == "补给阶段":
+                    self.autonomous_strategy.mark_reward_node(frame.stage or self.supply_stage or self.last_result_stage)
                 return super()._play_step(frame)
             if page in AUTONOMOUS_DIALOGS:
                 return self._run_autonomous_dialog(frame)
