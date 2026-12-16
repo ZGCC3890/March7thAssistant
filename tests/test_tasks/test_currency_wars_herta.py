@@ -5394,6 +5394,291 @@ def test_autonomous_star_read_separates_glow(monkeypatch):
     assert task._card_stars(frame, seat)
 
 
+@pytest.mark.parametrize("interruption, dialogs", [
+    (1, (cw.Page.DANCE,)),
+    (2, (cw.Page.RAIL_SHOP,)),
+    (2, (cw.Page.CHOICE, cw.Page.GARDEN, cw.Page.RAIL_SHOP)),
+])
+def test_herta_interrupted_rotation_finishes_each_drag_once(monkeypatch, interruption, dialogs):
+    task = SimCurrencyWars("normal")
+    robin = slot("front", 2, "知更鸟", front=True, back=False, stars=2, equipment=1)
+    sunday = slot("bench", 1, "星期日", front=True, back=True)
+    spare = slot("bench", 3)
+    task.board = board(robin, sunday, spare, stage="1-9", level=6, capacity=1)
+    task._remember_autonomous_worn(robin, ("永动机",))
+    frame = task.screen(cw.Page.BOARD)
+    incoming = (sunday, herta._empty(robin))
+    first = cw.MoveUnitAction(robin, spare, hold_step=True, remaining=(incoming,))
+    original = task._move
+    pages = iter((*dialogs, cw.Page.BOARD))
+    seen = []
+
+    def move(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if len(task.events) == interruption:
+            return task.screen(next(pages))
+        return result
+
+    def handle(f):
+        seen.append(f.page)
+        return task.screen(next(pages))
+
+    monkeypatch.setattr(task, "_move", move)
+    monkeypatch.setattr(task, "_play_step", handle)
+    frame = task._execute_autonomous_prep(frame, task.board, first)
+    assert frame.page == cw.Page.BOARD and task.deployment_moves == (incoming,)
+    second = task.autonomous_strategy.decide_prep(prep(task.board, pending_moves=task.deployment_moves))
+    frame = task._execute_autonomous_prep(frame, task.board, second)
+    assert frame.page == cw.Page.BOARD and tuple(seen) == dialogs
+    assert not task.held_deployment and not task.deployment_moves
+    assert task.events == ["move", "move"] and not task._deployment_retries
+    assert task.board.slots[0].unit == sunday.unit and task.board.slots[2].unit == robin.unit
+    assert task.autonomous_worn_gear[spare.point, "知更鸟", 2] == ("永动机",)
+
+
+@pytest.mark.parametrize("sent", (False, True))
+def test_herta_rail_shop_before_or_after_drag_counts_only_real_attempts(monkeypatch, sent):
+    task = SimCurrencyWars("normal")
+    source = slot("front", 2, "海瑟音", front=True, back=True)
+    target = slot("back", 1)
+    task.board = board(source, target, stage="1-8")
+    action = cw.MoveUnitAction(source, target)
+    monkeypatch.setattr(task, "_move", CurrencyWars._move.__get__(task))
+    monkeypatch.setattr(task, "_rail_shop", lambda f: task.screen(cw.Page.BOARD))
+
+    def interrupt(frame, available, moved, message, *, attempts, before_drag):
+        assert attempts == 1
+        if sent:
+            before_drag()
+        popup = task.screen(cw.Page.RAIL_SHOP)
+        assert moved(popup)
+        return popup
+
+    monkeypatch.setattr(task, "_drag_to", interrupt)
+    for _ in range(2):
+        frame = task.screen(cw.Page.BOARD)
+        frame.fixed_partner = lambda _: False
+        assert task._execute_autonomous_prep(frame, task.board, action).page == cw.Page.BOARD
+    assert bool(task._failed_moves(task.board)) == sent
+    assert sum(task._deployment_retries.values()) == (2 if sent else 0)
+    assert not task.deployment_history and not task.held_deployment
+
+
+def test_herta_unsent_second_move_keeps_stash_and_resumes_once(monkeypatch):
+    task = SimCurrencyWars("normal")
+    original = slot("front", 2, "知更鸟", front=True, back=False, stars=2, equipment=1)
+    incoming = slot("bench", 1, "星期日", front=True, back=True)
+    spare = slot("bench", 3)
+    task.board = board(original, incoming, spare, stage="1-9", capacity=1)
+    step = (incoming, herta._empty(original))
+    first = cw.MoveUnitAction(original, spare, hold_step=True, remaining=(step,))
+    frame = task._execute_autonomous_prep(task.screen(cw.Page.BOARD), task.board, first)
+    with monkeypatch.context() as patch:
+        patch.setattr(task, "_move", lambda *a, **kw: task.screen(cw.Page.DANCE))
+        patch.setattr(task, "_play_step", lambda f: task.screen(cw.Page.BOARD))
+        frame = task._execute_autonomous_prep(frame, task.board, cw.MoveUnitAction(*step))
+    assert task.held_deployment == (original, spare) and task.deployment_moves == (step,)
+    assert not task._deployment_retries
+    action = task.autonomous_strategy.decide_prep(prep(task.board, pending_moves=task.deployment_moves))
+    task._execute_autonomous_prep(frame, task.board, action)
+    assert task.events == ["move", "move"] and not task.held_deployment
+    assert task.board.slots[0].unit == incoming.unit
+
+
+@pytest.mark.parametrize("issue", ("equipment", "halo", "stars", "population", "duplicate"))
+def test_herta_interrupted_move_requires_clear_receipt_twice_before_stopping(monkeypatch, issue):
+    task = SimCurrencyWars("normal")
+    source = slot("front", 0, "星期日", front=True, back=True, equipment=1, halo=True)
+    dest = slot("back", 1)
+    before = board(source, dest)
+    landed = slot("back", 1, "星期日", front=True, back=True, equipment=int(issue != "equipment"),
+                  halo=issue != "halo", stars=None if issue == "stars" else 1)
+    extra = (slot("bench", 0, "星期日", front=True, back=True),) if issue == "duplicate" else ()
+    task.board = board(herta._empty(source), landed, *extra)
+    if issue == "population":
+        task.board = replace(task.board, used=2)
+    reads = []
+
+    def reread(f):
+        reads.append(f.page)
+        return f, task.board
+
+    monkeypatch.setattr(task, "_read_board", reread)
+    monkeypatch.setattr(task, "_observe", lambda: task.screen(cw.Page.BOARD))
+    monkeypatch.setattr(task, "_play_step", lambda f: task.screen(cw.Page.BOARD))
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="停止出战并保留现场"):
+        task._recover_move(task.screen(cw.Page.RAIL_SHOP), before, (source, dest))
+    assert reads == [cw.Page.BOARD] * 2 and not task.events and not task.deployment_history
+
+
+@pytest.mark.parametrize("page", (cw.Page.CONFIRM_FIGHT, cw.Page.END_MATCH_CONFIRM, cw.Page.DISCONNECTED))
+def test_herta_interrupted_move_never_confirms_or_exits(monkeypatch, page):
+    task = SimCurrencyWars("normal")
+    source, spare = task.board.field[0], slot("bench", 7)
+    task._hold_move(task.board, (source, spare))
+    monkeypatch.setattr(task, "_play_step", lambda f: pytest.fail("不能点出战、结束对局或返回"))
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="保留现场"):
+        task._recover_move(task.screen(page), task.board, (source, spare))
+    assert task.held_deployment and not task._move_dialog_slots
+
+
+@pytest.mark.parametrize("halo", (False, True))
+def test_herta_interrupted_same_name_upgrade_checks_original_halo(monkeypatch, halo):
+    task = SimCurrencyWars("normal")
+    active = slot("front", 1, "花火", front=True, back=True, stars=1, halo=True)
+    reserve = slot("bench", 1, "花火", front=True, back=True, stars=2)
+    spare = slot("bench", 3)
+    task._hold_move(board(active, reserve, spare), (active, spare))
+    parked = slot("bench", 3, "花火", front=True, back=True, stars=1)
+    target = herta._empty(active)
+    before = board(target, reserve, parked)
+    arrived = slot("front", 1, "花火", front=True, back=True, stars=2, halo=halo)
+    task.board = board(arrived, herta._empty(reserve), parked)
+    monkeypatch.setattr(task, "_observe", lambda: task.screen(cw.Page.BOARD))
+    monkeypatch.setattr(task, "_rail_shop", lambda f: task.screen(cw.Page.BOARD))
+    with nullcontext() if halo else pytest.raises(runtime.CurrencyWarsUnavailable, match="保留现场"):
+        task._recover_move(task.screen(cw.Page.RAIL_SHOP), before, (reserve, target))
+    assert bool(task.held_deployment) != halo and not task.events
+
+
+def test_herta_interrupted_rollback_rechecks_without_resending(monkeypatch):
+    task = SimCurrencyWars("normal")
+    source = slot("front", 0, "知更鸟", front=True, back=False, stars=2, equipment=1)
+    spare = slot("bench", 0)
+    initial = task.board = board(source, spare)
+    task._hold_move(initial, (source, spare))
+    frame = task._move(task.screen(cw.Page.BOARD), initial, source, spare, action=cw.MoveUnitAction(source, spare))
+    move = task._move
+
+    def delayed(*args, **kwargs):
+        assert kwargs["restore"]
+        task._mark_move_dispatched()
+        move(*args, **kwargs)
+        return task.screen(cw.Page.RAIL_SHOP)
+
+    monkeypatch.setattr(task, "_move", delayed)
+    monkeypatch.setattr(task, "_play_step", lambda f: task.screen(cw.Page.BOARD))
+    assert task._recover_move(frame, task.board).page == cw.Page.BOARD
+    assert task.events == ["move", "move"] and task.board == initial
+    assert not task.held_deployment and not task.deployment_moves
+
+
+@pytest.mark.parametrize("case", ("already_filled", "moved_elsewhere", "promotion"))
+def test_herta_interrupted_move_replans_after_reward_changes_slots(monkeypatch, case):
+    task = SimCurrencyWars("normal")
+    source = slot("bench", 1, "星期日", front=True, back=True)
+    target = slot("front", 2)
+    before = board(source, target)
+    if case == "already_filled":
+        task.board = board(source, slot("front", 2, "花火", front=True, back=True))
+    elif case == "promotion":
+        task.board = board(replace(source, unit=replace(source.unit, stars=2)), target)
+    else:
+        task.board = board(herta._empty(source), target, slot("back", 2, "星期日", front=True, back=True))
+    task.deployment_moves = ((source, target),)
+    monkeypatch.setattr(task, "_play_step", lambda f: task.screen(cw.Page.BOARD))
+    assert task._recover_move(task.screen(cw.Page.CHOICE), before, (source, target)).page == cw.Page.BOARD
+    assert not task.events and not task.deployment_moves and not task.deployment_history
+
+
+def test_herta_interrupted_overflow_protects_planned_slots_and_displaced_duplicates(monkeypatch):
+    task = SimCurrencyWars("normal")
+    outgoing = slot("front", 1, "桂乃芬", front=True, back=True)
+    spare = slot("bench", 0)
+    next_card = slot("bench", 1, "海瑟音", front=True, back=True)
+    displaced = slot("bench", 3, "桂乃芬", front=True, back=True)
+    free = slot("bench", 4, "阿兰", front=True, back=False)
+    task.board = board(herta._empty(outgoing), next_card, displaced, free, capacity=1)
+    task._hold_move(task.board, (outgoing, spare))
+    task.deployment_moves = ((next_card, herta._empty(outgoing)),)
+    seen = []
+
+    def overflow(state):
+        seen.append(state.blocked_points)
+        assert all(s.blocked for s in state.board.slots if s != free)
+        return cw.OverflowSellAction(free)
+
+    monkeypatch.setattr(task.autonomous_strategy, "decide_overflow", overflow)
+    monkeypatch.setattr(task, "_autonomous_sale_blocks", lambda *a, **kw: frozenset())
+    monkeypatch.setattr(task, "_sell_for_space", lambda f, s, **kw: s)
+    assert task._run_autonomous_overflow(task.screen(cw.Page.BENCH_FULL)) == free
+    assert seen == [{outgoing.point, spare.point, next_card.point, displaced.point}]
+
+
+@pytest.mark.parametrize("new_page", [cw.Page.BATTLE, cw.Page.NODE_RESULT, cw.Page.MATCH_RESULT, cw.Page.BOARD])
+def test_herta_interrupted_move_drops_old_plan_on_stage_exit(monkeypatch, new_page):
+    task = SimCurrencyWars("normal")
+    before = task.board
+    move = before.field[0], slot("bench", 7)
+    task._hold_move(before, move)
+    task.deployment_moves = (move,)
+    overlay = task.screen(cw.Page.DANCE)
+    if new_page == cw.Page.BOARD:
+        task.board = replace(before, stage="2-3")
+    monkeypatch.setattr(task, "_play_step", lambda f: task.screen(new_page))
+    assert task._recover_move(overlay, before, move).page == new_page
+    assert not task.events and not task.held_deployment and not task.deployment_moves
+
+
+def test_herta_interrupted_move_limits_repeated_overlay(monkeypatch):
+    task = SimCurrencyWars("normal")
+    calls = []
+    overlay = task.screen(cw.Page.DANCE)
+    monkeypatch.setattr(task, "_play_step", lambda f: calls.append(f) or f)
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="连续弹窗"):
+        task._resolve_move_dialogs(overlay, task.board.stage, task.board.field)
+    assert 0 < len(calls) <= 16 and not task._move_dialog_slots
+
+
+def test_herta_between_moves_handles_multiple_dialogs_with_original_plan(monkeypatch):
+    task = SimCurrencyWars("normal")
+    original, incoming = task.board.field[:2]
+    spare = slot("bench", 7)
+    task._hold_move(task.board, (original, spare))
+    pending = task.deployment_moves = ((incoming, herta._empty(original)),)
+
+    def open_reward(f):
+        assert {original.point, spare.point, incoming.point} <= task._protected_move_points(task.board)
+        return task.screen(cw.Page.DANCE)
+
+    monkeypatch.setattr(task, "_rail_shop", open_reward)
+    monkeypatch.setattr(task, "_run_autonomous_dialog", lambda f: task.screen(cw.Page.BOARD))
+    assert task._play_step(task.screen(cw.Page.RAIL_SHOP)).page == cw.Page.BOARD
+    assert task.held_deployment == (original, spare) and task.deployment_moves == pending
+    assert not task._move_dialog_slots
+
+
+@pytest.mark.parametrize("sent", (True, False))
+def test_herta_interrupted_rollback_does_not_repeat_sent_drag(monkeypatch, sent):
+    task = SimCurrencyWars("normal")
+    source = slot("front", 0, "知更鸟", front=True, back=False, equipment=1)
+    spare = slot("bench", 0)
+    initial = task.board = board(source, spare)
+    task._hold_move(initial, (source, spare))
+    frame = task._move(task.screen(cw.Page.BOARD), initial, source, spare, action=cw.MoveUnitAction(source, spare))
+    calls = []
+    move = task._move
+
+    def interrupted(*args, **kwargs):
+        calls.append(kwargs["restore"])
+        if len(calls) == 1:
+            if sent:
+                task._mark_move_dispatched()
+            return task.screen(cw.Page.RAIL_SHOP)
+        return move(*args, **kwargs)
+
+    monkeypatch.setattr(task, "_move", interrupted)
+    monkeypatch.setattr(task, "_observe", lambda: task.screen(cw.Page.BOARD))
+    monkeypatch.setattr(task, "_rail_shop", lambda f: task.screen(cw.Page.BOARD))
+    if sent:
+        with pytest.raises(runtime.CurrencyWarsUnavailable, match="停止出战并保留现场"):
+            task._recover_move(frame, task.board)
+        assert task.held_deployment and calls == [True]
+    else:
+        task._recover_move(frame, task.board)
+        assert task.board == initial and not task.held_deployment and calls == [True, True]
+
+
 def test_driver_restores_held_move_if_second_drag_fails(monkeypatch):
     task = SimCurrencyWars("normal")
     task.board = opening_team(stage="1-9")

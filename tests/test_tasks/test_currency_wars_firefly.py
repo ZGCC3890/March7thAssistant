@@ -2815,6 +2815,70 @@ def test_resume_reads_unidentified_fielded_healer_gear_before_reserving_material
     read.assert_called_once_with(frame, bailu)
 
 
+@pytest.mark.parametrize("step", (0, 1))
+def test_firefly_rotation_interrupted_by_shop_or_dance(world, monkeypatch, step):
+    war = world.war
+    war.lineup = policy.LINEUP
+    outgoing = slot("front", 1, replace(FILLER, name="桂乃芬", stars=2, equipment=1))
+    incoming = slot("bench", 0, replace(FILLER, name="花火", stars=1, front=True))
+    spare = slot("bench", 2)
+    initial = board(outgoing, spare, incoming, stage="1-9", used=1, capacity=1, lineup=war.lineup)
+    plan = ((outgoing, spare), (incoming, policy._empty(outgoing)))
+    parked = apply_deployment(initial, plan[0])
+    before = parked if step else initial
+    actual = apply_deployment(before, plan[step])
+    if step:
+        war._hold_move(initial, plan[0])
+    war.deployment_stage = initial.stage
+    war.deployment_moves = plan[step:]
+    overlay = page(Page.RAIL_SHOP if step else Page.DANCE, stage=initial.stage)
+    ready = page(Page.BOARD, stage=initial.stage, capacity=(actual.used, actual.capacity))
+    move = Mock(return_value=overlay)
+    monkeypatch.setattr(war, "_move", move)
+    monkeypatch.setattr(war, "_play_step", lambda f: ready)
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, actual))
+    assert war._deploy_move(ready, before, plan[step]) is ready
+    move.assert_called_once()
+    assert war.deployment_moves == plan[step + 1:]
+    assert bool(war.held_deployment) == (step == 0)
+    assert not war._deployment_retries
+
+
+def test_firefly_interrupted_stash_cannot_confirm_fight_between_moves(world, monkeypatch):
+    war = world.war
+    active, spare = slot("front", 1, CORE), slot("bench", 2)
+    team = board(active, spare, stage="3-5", lineup=policy.LINEUP)
+    war._hold_move(team, (active, spare))
+    monkeypatch.setattr(war, "_click_to", lambda *a, **kw: pytest.fail("不能确认出战"))
+    with pytest.raises(policy.CurrencyWarsUnavailable, match="调位尚未核实"):
+        war._play_step(page(Page.CONFIRM_FIGHT, stage=team.stage))
+    assert war.held_deployment and not war._move_dialog_slots
+
+
+def test_firefly_interrupted_overflow_only_sells_unrelated_reserve(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    outgoing = slot("front", 0, FILLER)
+    parked = slot("bench", 2, FILLER)
+    incoming = slot("bench", 1, replace(CER, name="花火"))
+    other = slot("bench", 3, replace(CER, name="阿兰"))
+    actual = board(policy._empty(outgoing), incoming, parked, other, used=0, capacity=1, lineup=war.lineup)
+    frame = page(Page.BENCH_FULL, stage=actual.stage, shop_open=False, capacity=(0, 1))
+    monkeypatch.setattr(frame, "slots", lambda: actual.slots)
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_read_board", lambda f, **kw: (f, actual))
+    monkeypatch.setattr(war, "_can_buy_exp", lambda *args: False)
+    monkeypatch.setattr(policy, "disposable_bench", lambda *a, **kw: (incoming, parked, other))
+    monkeypatch.setattr(policy, "overflow_reserves", lambda b: (parked,))
+    monkeypatch.setattr(war, "_reserve_sale_candidates", lambda f, options: options)
+    monkeypatch.setattr(war, "_sell_for_space", lambda f, s, **kw: s)
+    war._hold_move(actual, (outgoing, slot("bench", 0)))
+    war.deployment_moves = ((incoming, policy._empty(outgoing)),)
+    assert war._free_reward_slot(frame) == other
+    assert war.held_deployment and war.deployment_moves
+
+
 def test_interrupted_firefly_stash_replans_once_only_after_confirming_both_ends(monkeypatch, world):
     active = slot("front", 1, CORE)
     spare = slot("bench", 1)
@@ -4296,7 +4360,7 @@ def test_snow_inherits_two_storms_and_saw_from_actual_holders(world, monkeypatch
         assert sorted(gear["雪衣"])==sorted(("火力风暴潮","火力风暴潮","高周波电锯"))
 
 
-@pytest.mark.parametrize("late_receipt",(False,True))
+@pytest.mark.parametrize("late_receipt",(False, True, "暂存弹窗", "回场弹窗"))
 @pytest.mark.parametrize("detached", (None, "火力风暴潮", "不匹配"))
 def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,late_receipt,detached):
     ff = policy
@@ -4333,6 +4397,10 @@ def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,la
     empty=replace(fly,occupied=False,unit=None)
     moved=replace(b,used=2,slots=(empty,wind,blade,parked))
     monkeypatch.setattr(war,"_read_board",lambda frame:(frame,moved))
+    bench = page(Page.BOARD, stage=f.stage, capacity=(2, 3))
+    monkeypatch.setattr(bench, "visible_inventory_equipment", lambda: tuple(bag))
+    monkeypatch.setattr(war, "_settle_board", lambda frame: frame)
+    monkeypatch.setattr(war, "_play_step", lambda frame: bench if frame.page == Page.DANCE else f)
     calls=[]
     def move(frame,board,src,dst,**opts):
         calls.append((src.point,dst.point,opts))
@@ -4340,8 +4408,13 @@ def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,la
             bag.append(((1844, 248), worn[2]))
         if dst.point==fly.point:
             active[0]=fly.point
-            if late_receipt:
+            if late_receipt == "回场弹窗":
+                war._mark_move_dispatched()
+                return page(Page.RAIL_SHOP, stage=f.stage)
+            if late_receipt is True:
                 raise task.CurrencyWarsActionUnready("延迟回场回执")
+        elif late_receipt == "暂存弹窗":
+            return page(Page.DANCE, stage=f.stage)
         return f
     monkeypatch.setattr(war,"_move",move)
     assert war._check_blade_empowerment(f,b) is None
@@ -4352,6 +4425,7 @@ def test_blade_red_frame_only_reseats_equipped_firefly_once(world,monkeypatch,la
         equip.assert_not_called()
         return
     assert war._check_blade_empowerment(f,b) is f
+    assert not war.held_deployment and len(calls) == 2
     assert equip.call_count == int(bool(detached))
     assert calls[0]==(fly.point,spare.point,{"refresh_blade":True})
     assert calls[1][:2]==(spare.point,fly.point) and calls[1][2]["restore"]

@@ -4300,6 +4300,8 @@ class HertaRunner(StrategyRunner):
         return super()._advance_autonomous_board(frame)
 
     def _play_step(self, frame):
+        if self.held_deployment and not self._move_dialog_slots and frame.page != Page.BOARD:
+            return self._resolve_held_dialogs(frame)
         if self._consumable_reward is not None and not self._consumable_reward.matches(frame):
             self._consumable_reward = None
         if self.autonomous_strategy is not None:

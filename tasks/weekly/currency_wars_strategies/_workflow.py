@@ -178,6 +178,7 @@ ESC_RECOVERY_PAGES = (ACTIVE_PAGES - BATTLE_RESULT_PAGES
 HALO_EXIT_PAGES = (ACTIVE_PAGES | {Page.HOME, Page.WEEKLY}) - {Page.HALO}
 REWARD_PAGES = {Page.HOME, Page.WEEKLY, Page.REWARD_RECEIPT, Page.REWARD_LIMIT}
 BOARD_PAGES = {Page.BOARD, Page.BENCH_FULL}
+MOVE_INTERRUPTS = (ACTIVE_PAGES - {Page.BOARD}) | {Page.END_MATCH_CONFIRM, Page.DISCONNECTED}
 AUTONOMOUS_DIALOGS = {
     Page.CHOICE, Page.TREASURY, Page.DANCE, Page.RANGER, Page.SVAROG_MODIFICATION,
     Page.DRAGON_BOND, Page.DRAGON_CLEANSE, Page.GARDEN, Page.HACK,
@@ -1410,6 +1411,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame.page in ACTIVE_PAGES
 
     def _reset_board_tracking(self):
+        self._move_dispatched = False
+        self._move_face = None
+        self._move_dialog_slots = ()
+        self._unsent_move_interrupts = Counter()
         self.confirmed_copies = {}
         self._star_history = {}
         self._changed_copies = set()
@@ -2163,6 +2168,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return settled
 
     def _move(self, frame, board, source, destination, *, restore=False, replacement=None, named=True, action=None):
+        self._move_dispatched = False
         sends_to_bench = destination.zone == "bench"
         held = self.held_deployment
         restores_halo = bool(held and source.zone == "bench" and self._halo_field_slot(destination)
@@ -2182,7 +2188,10 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         landed = self.moved_identities.get((source.zone, source.index))
         if named and not self.default_strategy and landed is not None and landed[0] == board.stage:
-            frame = self._landed_card(frame, source)
+            settled = self._landed_card(frame, source)
+            if action is not None and settled.page != frame.page and settled.page in MOVE_INTERRUPTS:
+                return settled
+            frame = settled
         if action is None:
             upgrade = self.formation.stronger_bench_copy(board, source) if sends_to_bench and not self.default_strategy else None
             next_move = self.deployment_moves[1:2]
@@ -2211,6 +2220,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise CurrencyWarsActionUnready("角色移动前的卡位或部署人数已变化")
         wanted = board.used + int(source.zone == "bench") - int(destination.zone == "bench")
         portrait = frame.slot_mark(source.point)
+        if action is not None:
+            self._move_face = portrait
         if action is not None and self.held_deployment == (source, destination):
             self._held_face = portrait.copy()
         withdraw_core = (action is not None and action.allow_core_withdrawal and core and sends_to_bench
@@ -2286,7 +2297,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return source.point, destination.point
 
         def moved(f):
-            if f.page in PREP_OVERLAYS - {frame.page}:
+            if f.page in (MOVE_INTERRUPTS if action is not None else PREP_OVERLAYS) - {frame.page}:
                 return True
             board_visible = f.page == Page.BOARD or overflow_deploy and f.page == Page.BENCH_FULL
             if (not board_visible or f.stage != board.stage or f.capacity != (wanted, board.capacity)
@@ -2314,6 +2325,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             def mark_drag():
                 nonlocal sent
                 sent = True
+                self._mark_move_dispatched()
 
             def drag(f, a, b, *, mark_sent):
                 return self._drag(f, a, b, page=page, mark_sent=mark_sent, before_drag=mark_drag)
@@ -2334,7 +2346,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if sent and rejected(updated) and not moved(updated):
                 raise CurrencyWarsDuplicateUnit(f"{source.unit.name}已存在同名在阵角色")
         else:
-            options = {"attempts": 1} if action is not None else {}
+            options = {"attempts": 1, "before_drag": self._mark_move_dispatched} if action is not None else {}
             updated = self._drag_to(frame, available, moved, message, **options)
         if updated.page not in (Page.BOARD, frame.page):
             return updated
@@ -2721,6 +2733,8 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _rail_shop(self, frame):
         stage = frame.stage
         next_pages = PREP_OVERLAYS - {Page.RAIL_SHOP} | {Page.BOARD, Page.END_MATCH_CONFIRM}
+        if self._move_dialog_slots:
+            next_pages |= MOVE_INTERRUPTS - {Page.RAIL_SHOP}
         key = stage, "开拓商店"
 
         def current_shop(f):
@@ -2770,7 +2784,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             if not current_shop(frame):
                 return frame
             return self._action(
-                frame, close_target, close, advanced, "未从开拓商店返回备战", seconds=6, attempts=3,
+                frame, close_target, close, advanced, "未从开拓商店返回备战", seconds=6,
+                attempts=2 if self._move_dialog_slots else 3,
             )
         except CurrencyWarsRecoverable as error:
             raise CurrencyWarsUnavailable(f"{stage} {error}，已保留当前现场") from error
@@ -7298,6 +7313,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         return same_page and same_stage and same_choice
 
     def _escape_blocked_page(self, error, attempted):
+        if self._held_layout is not None or self._move_dialog_slots:
+            raise CurrencyWarsUnavailable(f"调位尚未核实，不尝试退出页面，已保留现场：{error}") from error
         before = error.frame
         unidentified = (Page.UNKNOWN, Page.CONFLICT)
         if (before is not None and self.lineup and self.lineup.a820 and (
@@ -7686,6 +7703,104 @@ class StrategyRunner(io.CurrencyWarsIO):
             ops.add("经验探买")
         return frozenset(ops)
 
+    def _mark_move_dispatched(self):
+        self._move_dispatched = True
+
+    def _deploy_move(self, frame, board, move, *, action=None):
+        """两套策略共用同一次拖动的回执。弹窗只结束等待，不代表移动已经完成。"""
+        source, target = move
+        remaining = action.remaining if action else self.deployment_moves[1:]
+        hold = action.hold_step if action else target.zone == "bench" and bool(remaining)
+        if hold and self.held_deployment is None:
+            self._hold_move(board, move)
+        self._move_dispatched = False
+        self._move_face = None
+        try:
+            options = {"action": action} if action is not None else {}
+            updated = self._move(frame, board, source, target, **options)
+        except CurrencyWarsRecoverable as error:
+            return self._recover_move(frame, board, move, error, remaining)
+        if updated.page != Page.BOARD or updated.stage != board.stage:
+            return self._recover_move(updated, board, move, remaining=remaining)
+        self._finish_move(board, remaining)
+        return updated
+
+    def _finish_move(self, board, remaining):
+        self._unsent_move_interrupts.clear()
+        self.deployment_history.add(self._deployment_layout(board))
+        self.deployment_moves = remaining
+        if not remaining:
+            self._release_move()
+        self.autonomous_equip_done.discard(board.stage)
+
+    def _protected_move_points(self, board):
+        # 弹窗奖励可能重新排列候补。原坐标和同名副本都不能用来腾位。
+        protected = self._move_dialog_slots or self.held_deployment or ()
+        if not protected and not self.deployment_moves:
+            return set()
+        involved = (*protected, *(slot for pair in self.deployment_moves for slot in pair))
+        names = {self._card_name(s.unit.name) for s in involved if s.unit}
+        return {s.point for s in involved} | {
+            s.point for s in board.slots if s.unit and self._card_name(s.unit.name) in names
+        }
+
+    @staticmethod
+    def _overflow_board(board, protected):
+        if not protected:
+            return board
+        return replace(board, slots=tuple(replace(s, blocked=True) if s.point in protected else s
+                                          for s in board.slots))
+
+    def _resolve_move_dialogs(self, frame, stage, affected):
+        """在当前移动的调用栈内处理连续弹层，保留原计划，绝不递归进入备战或推进出战。"""
+        if frame.page == Page.BOARD and frame.stage == stage:
+            return frame
+        if self._move_dialog_slots:
+            raise CurrencyWarsUnavailable(f"{stage} 弹窗内出现嵌套调位，停止并保留现场")
+        self._move_dialog_slots = affected
+        try:
+            for _ in range(16):
+                self._check_budget()
+                page = frame.page
+                if page in BATTLE_RESULT_PAGES or frame.stage not in (None, stage):
+                    self.deployment_moves = ()
+                    self._release_move()
+                    log.info(f"{stage} [调位中断] 已转到{frame.stage or ''}{page.value}，取消旧节点计划")
+                    return frame
+                if page == Page.BOARD and frame.stage == stage:
+                    frame = self._settle_board(frame)
+                    if frame.page == Page.BOARD and frame.stage == stage:
+                        return frame
+                    continue
+                if page in (Page.UNKNOWN, Page.CONFLICT, Page.BOARD):
+                    frame = self._expect(lambda f: f.page not in (Page.UNKNOWN, Page.CONFLICT)
+                                         and (f.page != Page.BOARD or f.stage is not None),
+                                         7, "调位后无法确认页面或节点")
+                    continue
+                if page not in MOVE_INTERRUPTS or page in (Page.CONFIRM_FIGHT, Page.END_MATCH_CONFIRM, Page.DISCONNECTED):
+                    raise CurrencyWarsUnavailable(f"{stage} 调位尚未核实，无法安全处理{page.value}，已保留现场")
+                if page != Page.CHOICE:
+                    self._reset_supply()
+                log.info(f"{stage} [调位中断] 先处理{page.value}，返回棋盘后核对落点")
+                frame = self._play_step(frame)
+            raise CurrencyWarsUnavailable(f"{stage} 调位期间连续弹窗未结束，停止并保留现场")
+        except CurrencyWarsError as error:
+            if isinstance(error, CurrencyWarsTerminalError) and not isinstance(error, CurrencyWarsPageBlocked):
+                raise
+            raise CurrencyWarsUnavailable(f"{stage} 调位被{frame.page.value}打断，未能安全返回棋盘，保留现场：{error}") from error
+        finally:
+            self._move_dialog_slots = ()
+
+    def _resolve_held_dialogs(self, frame):
+        # 首步回执已到、下一步尚未开始时，也可能在读盘过程中遇到弹窗。
+        pending = self.deployment_moves
+        stage = self._held_layout[0]
+        affected = (*self.held_deployment, *(s for pair in pending for s in pair))
+        current = self._resolve_move_dialogs(frame, stage, affected)
+        if current.page == Page.BOARD and current.stage == stage:
+            self.deployment_moves = pending
+        return current
+
     def _hold_move(self, board, move):
         self.held_deployment = move
         log.info(f"{board.stage} [暂存计划] {move[0].unit.name} {move[0].point} → {move[1].point}，"
@@ -7712,6 +7827,63 @@ class StrategyRunner(io.CurrencyWarsIO):
                     f"{target.zone}{target.index + 1}，{reason}，"
                     + ("按实盘重规划一次" if self._deployment_retries[key] == 1 else "当前棋盘不再重复此移动"))
 
+    def _same_moving_card(self, slot, original, *, allow_upgrade=False):
+        if not slot or slot.blocked or not slot.occupied or not slot.unit:
+            return False
+        old, new = original.unit, slot.unit
+        return (self._card_name(new.name) == self._card_name(old.name) and new.stars is not None
+                and (old.stars is None or old.stars == new.stars or allow_upgrade and new.stars > old.stars)
+                and (old.equipment is None or old.equipment == new.equipment)
+                and (slot.zone == "bench" or not old.has_halo or new.has_halo))
+
+    def _move_outcome(self, board, actual, move, slots, *, interrupted, frame, face):
+        """只根据新棋盘判断落点。返回 None 表示证据不足，不能沿用旧计划或认定拖动失败。"""
+        start, end = move
+        src, dst = slots.get(start.point), slots.get(end.point)
+        if not src or not dst:
+            return None
+        same = self._same_moving_card
+        held = self.held_deployment
+        if interrupted:
+            if held and held != move and held[1].point != start.point and not same(slots.get(held[1].point), held[0]):
+                return None
+            if (held and held[0].point == end.point and held[0].unit.has_halo
+                    and self._card_name(held[0].unit.name) == self._card_name(start.unit.name)
+                    and dst.unit and not dst.unit.has_halo):
+                return None
+            if any(s.occupied and not s.unit for s in (src, dst)):
+                return None
+            # 其它同名副本换位或星级不清时，不能只凭名字认定角色已落位。
+            def copies(b):
+                return {s.point for s in b.slots if s.unit
+                        and self._card_name(s.unit.name) == self._card_name(start.unit.name)
+                        and (start.unit.stars is None or s.unit.stars in (None, start.unit.stars))}
+
+            previous = copies(board) - {start.point}
+            found = copies(actual)
+            if found not in (previous | {start.point}, previous | {end.point}):
+                # 奖励可能使角色升星，或者将它挪至第三格。只在能唯一定位时重新布阵。
+                name = self._card_name(start.unit.name)
+                if sum(1 for s in board.slots if s.unit and self._card_name(s.unit.name) == name) != 1:
+                    return None
+                candidates = [s for s in actual.slots if s.unit and self._card_name(s.unit.name) == name]
+                return "重排" if len(candidates) == 1 and same(candidates[0], start, allow_upgrade=True) else None
+            # 场上与候补肖像尺寸不同。跨区靠重新打开详情后的身份和星级核实。
+            position = dst if end.point in found else src
+            if (face is not None and (start.zone == "bench") == (position.zone == "bench")
+                    and not frame.slot_portrait_matches(position.point, face)):
+                return None
+
+        expected = board.used + (start.zone == "bench") - (end.zone == "bench")
+        if not src.occupied and same(dst, start) and (actual.used, actual.capacity) == (expected, board.capacity):
+            return "已落位"
+        if same(src, start) and not dst.occupied and not dst.blocked and (
+                actual.used, actual.capacity) == (board.used, board.capacity):
+            return "未移动"
+        if (same(src, start) and not same(dst, start)) or (same(dst, start) and src.occupied and not same(src, start)):
+            return "重排"
+        return None
+
     @measured("调位恢复")
     def _recover_move(self, frame, board, move=None, error=None, remaining=()):
         """仅恢复调位。已发出的输入先查两端，不能把回执超时当作未移动。"""
@@ -7720,6 +7892,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         layout = self._deployment_layout(board)
         original_layout = self._held_layout or layout
         reason = str(error or "后续调位条件变化")
+        sent = self._move_dispatched
+        affected = (*(held or ()), *(move or ()), *(s for pair in remaining for s in pair))
         self.deployment_moves = ()
 
         def recover(failure):
@@ -7732,19 +7906,31 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         if error is not None:
             frame = recover(error)
-        if not held and isinstance(error, CurrencyWarsActionUnready):
+        interrupted = frame.page != Page.BOARD or frame.stage != stage
+        if not interrupted and not held and isinstance(error, CurrencyWarsActionUnready):
             self._reject_move(layout, move, reason)
             return frame
 
-        def same(s, old):
-            return (s and not s.blocked and s.occupied and s.unit
-                    and self._card_name(s.unit.name) == self._card_name(old.unit.name)
-                    and s.unit.stars is not None and old.unit.stars in (None, s.unit.stars))
+        face = self._move_face
+        same = self._same_moving_card
 
-        affected = (*(held or ()), *(move or ()))
-        for attempt in range(2):
-            if attempt and not self._return_sent:
-                frame = self._observe()
+        def resolve(f):
+            nonlocal interrupted
+            if f.page != Page.BOARD or f.stage != stage:
+                interrupted = True
+                return self._resolve_move_dialogs(f, stage, affected)
+            return f
+
+        # 回退是一条新的输入，也要单独复核。回退前又弹窗且确认未派发时，最多再准备一次。
+        returning = self._return_sent
+        checks = return_attempts = 0
+        while checks < 2:
+            checks += 1
+            try:
+                frame = resolve(self._observe() if frame is None else frame)
+            except CurrencyWarsRecoverable as failure:
+                reason = str(failure)
+                continue
             if frame.page != Page.BOARD or frame.stage != stage:
                 return frame
             for slot in affected:
@@ -7752,64 +7938,96 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.slot_cache.pop(key, None)
                 self.moved_identities.pop(key, None)
             try:
-                frame, actual = self._read_board(frame)
+                current, actual = self._read_board(frame)
             except CurrencyWarsRecoverable as failure:
                 reason = str(failure)
+                frame = None
                 continue
-            if frame.page != Page.BOARD or frame.stage != stage:
-                return frame
+            if current.page != Page.BOARD or current.stage != stage:
+                frame = resolve(current)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                continue
+            frame = None
             if actual is None:
                 continue
             slots = {s.point: s for s in actual.slots}
-            if move is not None:
+            if move is not None and not returning:
                 start, end = move
                 src, dst = slots.get(start.point), slots.get(end.point)
-                expected = board.used + (start.zone == "bench") - (end.zone == "bench")
-                if (src and not src.occupied and same(dst, start) and actual.used == expected
-                        and actual.capacity == board.capacity and (not start.unit.has_halo or dst.unit.has_halo)):
-                    self.deployment_history.add(layout)
-                    self.deployment_moves = remaining
-                    if not remaining:
-                        self._release_move()
-                    self.autonomous_equip_done.discard(stage)
+                outcome = self._move_outcome(board, actual, move, slots, interrupted=interrupted,
+                                             frame=current, face=face)
+                if interrupted:
+                    reason = "弹窗后调位结果不明确"
+                    log.info(f"{stage} [调位复核] {start.unit.name}，{'已派发' if sent else '未派发'}，"
+                             f"来源={src and src.unit}，目标={dst and dst.unit}，人口={actual.used}/{actual.capacity}，"
+                             f"结果={outcome or '待核实'}")
+                if outcome == "已落位":
+                    self._finish_move(board, remaining)
+                    self._run_log.count("调位")
                     log.info(f"{stage} 已核实{start.unit.name}实际落位，不重复拖动")
-                    return frame
-                if not held:
+                    return current
+                if interrupted:
+                    if outcome is None:
+                        continue
+                    if outcome == "重排":
+                        self._release_move()
+                        self.autonomous_equip_done.discard(stage)
+                        log.info(f"{stage} 弹窗后卡位已变，取消旧调位计划，按实盘重新布阵")
+                        return current
+                    if sent:
+                        self._reject_move(layout, move, "弹窗后仍在原位")
+                    else:
+                        key = layout, start.point, end.point
+                        self._unsent_move_interrupts[key] += 1
+                        if self._unsent_move_interrupts[key] >= MAX_PAGE_FAILURES:
+                            raise CurrencyWarsUnavailable(f"{stage} {start.unit.name}连续被弹窗打断，保留现场")
+                    if not held or held == move:
+                        self._release_move()
+                        return current
+                    if (start.point, end.point) not in self._failed_moves(actual):
+                        self.deployment_moves = ((src, dst), *remaining)
+                        return current
+                elif not held:
                     if not any(same(s, start) for s in actual.slots):
                         continue
                     self._reject_move(layout, move, reason)
-                    return frame
+                    return current
             original, temporary = held
             source, target = slots.get(temporary.point), slots.get(original.point)
-            if same(target, original) and (not original.unit.has_halo or target.unit.has_halo):
-                if original.unit.equipment and target.unit.equipment != original.unit.equipment:
+            if same(target, original):
+                if (same(source, original) or self._held_face is not None and interrupted
+                        and not current.slot_portrait_matches(target.point, self._held_face)):
+                    continue
+                if returning and interrupted and (actual.used, actual.capacity) != original_layout[1:3]:
                     continue
                 log.info(f"{stage} 已核实{original.unit.name}在原位，无需再次回退")
             elif (same(source, original) and target and not target.occupied and not target.blocked
                   and (source.zone != "bench" or actual.used < actual.capacity)):
-                if self._return_sent:
-                    break
-                self._return_sent = True
+                if self._return_sent or return_attempts >= 2:
+                    continue
+                returning = True
+                return_attempts += 1
+                checks = 0
+                self._move_dispatched = False
                 try:
                     options = {"action": cw.MoveUnitAction(source, target)} if self.autonomous_strategy else {}
-                    frame = self._move(frame, actual, source, target, restore=True, **options)
+                    frame = self._move(current, actual, source, target, restore=True, **options)
+                    self._return_sent = self._move_dispatched or frame.page == Page.BOARD
                 except CurrencyWarsRecoverable as failure:
                     reason = str(failure)
+                    self._return_sent = self._move_dispatched or not isinstance(failure, CurrencyWarsActionUnready)
                     frame = recover(failure)
-                    continue
-                if frame.page != Page.BOARD or frame.stage != stage:
-                    return frame
+                continue
             else:
                 located = [s for s in actual.slots if same(s, original)
-                           and (not original.unit.equipment or s.zone != "bench"
-                                and s.unit.equipment == original.unit.equipment)
-                           and (not original.unit.has_halo or s.unit.has_halo)]
+                           and (s.zone != "bench" or not original.unit.equipment and not original.unit.has_halo)]
                 if len(located) != 1:
                     continue
                 log.info(f"{stage} {original.unit.name}实际位于{located[0].zone}第{located[0].index + 1}格，重新布阵")
             self._reject_move(original_layout, held, reason)
             self._release_move()
-            return frame
+            return current
         name = (held or move)[0].unit.name
         raise CurrencyWarsUnavailable(f"{stage} {name}调位后无法核实落点或回场，停止出战并保留现场：{reason}")
 
@@ -7993,17 +8211,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     self.deferred_operations.add((stage, operation))
                 return updated
             if isinstance(action, cw.MoveUnitAction):
-                operation = "部署"
-                if action.hold_step and self.held_deployment is None:
-                    self._hold_move(board, (action.source, action.target))
-                updated = self._move(frame, board, action.source, action.target, action=action)
-                if updated.page == Page.BOARD and updated.stage == stage:
-                    self.deployment_history.add(self._deployment_layout(board))
-                    self.deployment_moves = action.remaining
-                    if not action.remaining:
-                        self._release_move()
-                    self.autonomous_equip_done.discard(stage)
-                return updated
+                return self._deploy_move(frame, board, (action.source, action.target), action=action)
             if isinstance(action, cw.SellUnitAction):
                 options = ({"allow_equipped": True, "inherit_to": action.inherit_to} if action.allow_equipped else {})
                 return self._sell_for_space(frame, action.slot, identified=action.identified,
@@ -8069,8 +8277,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         except CurrencyWarsRecoverable as error:
             if operation is None:
                 raise
-            if operation == "部署":
-                return self._recover_move(frame, board, (action.source, action.target), error, action.remaining)
             if operation == "光环":
                 self.halo_candidate = None
                 raise
@@ -8545,7 +8751,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                                     "备战席已有空位，未确认自动安放完成")
             return frame
         blocked = self._autonomous_sale_blocks(frame, board, allow_equipped=True)
-        state = cw.OverflowSnapshot(stage, board, visual, frame.experience_cost, frozenset(blocked), optional,
+        protected = self._protected_move_points(board)
+        blocked |= protected
+        state = cw.OverflowSnapshot(stage, self._overflow_board(board, protected), visual,
+                                    frame.experience_cost, frozenset(blocked), optional,
                                     self._autonomous_deferred(stage), self._failed_moves(board),
                                     tuple(self.autonomous_equip_inventory.elements())
                                     if self.autonomous_equip_inventory is not None else (),
@@ -8554,13 +8763,15 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._emit_autonomous_trace()
         self._autonomous_step(frame, stage)
         if isinstance(action, cw.OverflowMoveAction):
+            if action.source.point in protected or action.target.point in protected:
+                raise CurrencyWarsUnavailable(f"{stage} 腾位会占用调位中的卡位，保留棋盘")
             try:
                 move = cw.MoveUnitAction(action.source, action.target)
+                if page == Page.BOARD:
+                    return self._deploy_move(frame, board, (action.source, action.target), action=move)
                 return self._move(frame, board, action.source, action.target, action=move)
             except CurrencyWarsRecoverable as error:
                 pair = action.source, action.target
-                if page == Page.BOARD:
-                    return self._recover_move(frame, board, pair, error)
                 self._reject_move(self._deployment_layout(board), pair, str(error))
                 return self._recover_play_step(frame, error)
         if isinstance(action, cw.OverflowBuyExpAction):
@@ -8571,6 +8782,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.deferred_operations.add((stage, "经验"))
                 return self._recover_play_step(frame, error)
         if isinstance(action, cw.OverflowSellAction):
+            if action.slot.point in protected:
+                raise CurrencyWarsUnavailable(f"{stage} 腾位会出售调位中的角色，保留棋盘")
             options = ({"allow_equipped": True, "inherit_to": action.inherit_to} if action.allow_equipped else {})
             return self._sell_for_space(frame, action.slot, identified=action.identified, **options)
         if isinstance(action, cw.OverflowAbortAction):
@@ -9798,6 +10011,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         if page in (Page.NODE_RESULT, Page.MATCH_RESULT):
             return self._result_page(frame)
         if page == Page.CONFIRM_FIGHT:
+            if self._held_layout is not None or self._move_dialog_slots:
+                raise CurrencyWarsUnavailable("调位尚未核实，停止确认出战并保留现场")
             return self._click_to(
                 frame, lambda f: ui.point(f.find("确认", area=(780, 605, 1280, 830))),
                 lambda f: f.page in PLAY_PAGES - {Page.BOARD, Page.CHOICE},

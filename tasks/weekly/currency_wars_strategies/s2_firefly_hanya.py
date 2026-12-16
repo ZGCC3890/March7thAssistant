@@ -50,7 +50,7 @@ from tasks.weekly.currency_wars_strategies._workflow import (
     DEFAULT_OPENING_RECRUITMENT, EMBLEM_PREFERENCES, EVENT_RISKS, EXPERIENCE_LATE_SECONDS, EXPERIENCE_PER_PURCHASE, HALO_EXIT_PAGES,
     HALO_FOLLOWUP_SECONDS, IDENTITY_PORTRAIT_SCORE, IDENTITY_SETTLE_SECONDS, IDENTITY_STABLE_DIFF,
     INVESTMENT_RESTRICTIONS, MATCH_UNIDENTIFIED_SECONDS, MAX_AUTO_ATTEMPTS,
-    MAX_CAPTURE_ATTEMPTS, MAX_WEEKLY_MATCHES, NEUTRAL_ENVIRONMENTS, PLAY_PAGES,
+    MAX_CAPTURE_ATTEMPTS, MAX_WEEKLY_MATCHES, MOVE_INTERRUPTS, NEUTRAL_ENVIRONMENTS, PLAY_PAGES,
     POINTER_REST, POINTER_SETTLE_SECONDS, PROMOTION_CAP_ENEMY_RANK, PurchasedCard, RESULT_ACTIONS,
     REWARD_CHOICES, REWARD_PAGES, ReserveSaleAttempt, SAFE_BENEFITS, SHOP_FORCED_REFRESH_SECONDS,
     SUPPLY_ITEMS, SlotIdentity, task_limit_seconds,
@@ -4089,6 +4089,7 @@ class FireflyExecutor(SharedExecutor):
         return frame, board
 
     def _move(self, frame, board, source, destination, *, restore=False, replacement=None, named=True, refresh_blade=False, original_face=None):
+        self._move_dispatched = False
         sends_to_bench = destination.zone == "bench"
         held = self.held_deployment
         restores_halo = bool(held and source.zone == "bench" and destination.zone != "bench"
@@ -4109,7 +4110,7 @@ class FireflyExecutor(SharedExecutor):
         landed = self.moved_identities.get((source.zone, source.index))
         if named and not self.default_strategy and landed is not None and landed[0] == board.stage:
             settled = self._landed_card(frame, source)
-            if settled.page != frame.page and settled.page in PREP_OVERLAYS:
+            if settled.page != frame.page and settled.page in MOVE_INTERRUPTS:
                 # 共舞等节点可能在落位动画结束时弹出。第一步尚未拖动，回棋盘后按实况重排。
                 if self.held_deployment == (source, destination):
                     self._release_move()
@@ -4136,6 +4137,7 @@ class FireflyExecutor(SharedExecutor):
             raise CurrencyWarsActionUnready("角色移动前的卡位或部署人数已变化")
         wanted = board.used + int(source.zone == "bench") - int(destination.zone == "bench")
         portrait = frame.slot_mark(source.point)
+        self._move_face = portrait
         if self.held_deployment == (source, destination):
             self._held_face = portrait.copy()
         core = source.unit.name == board.core
@@ -4193,7 +4195,7 @@ class FireflyExecutor(SharedExecutor):
             return source.point, destination.point
 
         def moved(f):
-            if f.page in PREP_OVERLAYS - {frame.page}:
+            if f.page in MOVE_INTERRUPTS - {frame.page}:
                 return True
             board_visible = f.page == Page.BOARD or overflow_deploy and f.page == Page.BENCH_FULL
             if (not board_visible or f.stage != board.stage or f.capacity != (wanted, board.capacity)
@@ -4222,6 +4224,7 @@ class FireflyExecutor(SharedExecutor):
             def mark_drag():
                 nonlocal sent
                 sent = True
+                self._mark_move_dispatched()
 
             def drag(f, a, b, *, mark_sent):
                 return self._drag(f, a, b, page=page, mark_sent=mark_sent, before_drag=mark_drag)
@@ -4236,7 +4239,8 @@ class FireflyExecutor(SharedExecutor):
                 raise CurrencyWarsDuplicateUnit(f"{source.unit.name}已存在同名在阵角色")
         else:
             try:
-                updated = self._drag_to(frame, available, moved, message, attempts=1)
+                updated = self._drag_to(frame, available, moved, message, attempts=1,
+                                        before_drag=self._mark_move_dispatched)
             except CurrencyWarsReceiptTimeout as error:
                 raise FireflyMoveUnconfirmed(str(error)) from error
         if updated.page not in (Page.BOARD, frame.page):
@@ -4322,16 +4326,19 @@ class FireflyExecutor(SharedExecutor):
             return frame
         if frame.shop_open:
             return self._close_shop(frame)
-        moves = deployment(board, overflow=True)
+        protected = self._protected_move_points(board)
+        moves = deployment(self._overflow_board(board, protected), overflow=True)
         if moves:
             source, target = moves[0]
+            if protected and (len(moves) > 1 or source.point in protected or target.point in protected):
+                raise CurrencyWarsUnavailable(f"{stage} 弹窗腾位无法安全完成，保留棋盘")
             if (source.point, target.point) in self._failed_moves(board):
                 raise CurrencyWarsUnavailable(f"{stage} {source.unit.name}腾位调位未完成，保留棋盘")
+            if not overflow:
+                return self._deploy_move(frame, board, moves[0])
             try:
                 return self._move(frame, board, source, target)
             except CurrencyWarsRecoverable as error:
-                if not overflow:
-                    return self._recover_move(frame, board, moves[0], error)
                 self._reject_move(self._deployment_layout(board), moves[0], str(error))
                 return self._stable_preparation(stage, "部署")
         price = frame.experience_cost
@@ -4349,6 +4356,7 @@ class FireflyExecutor(SharedExecutor):
                 usual = (*usual, *(slot for slot in leftovers if slot not in usual))
         reserves = overflow_reserves(board) if overflow else ()
         candidates = (*usual, *(slot for slot in reserves if slot not in usual))
+        candidates = tuple(slot for slot in candidates if slot.point not in protected)
         saleable = self._reserve_sale_candidates(frame, candidates)
         if kept is not None:
             for slot in candidates:
@@ -6745,22 +6753,6 @@ class FireflyExecutor(SharedExecutor):
             self.firefly_equipment_state = state
         return frame, False
 
-    def _deploy_move(self, frame, board, move):
-        stage = board.stage
-        source, destination = move
-        if destination.zone == "bench" and len(self.deployment_moves) > 1 and self.held_deployment is None:
-            self._hold_move(board, move)
-        try:
-            frame = self._move(frame, board, source, destination)
-        except CurrencyWarsRecoverable as error:
-            return self._recover_move(frame, board, move, error, self.deployment_moves[1:])
-        if frame.page == Page.BOARD and frame.stage == stage:
-            self.deployment_history.add(self._deployment_layout(board))
-            self.deployment_moves = self.deployment_moves[1:]
-            if not self.deployment_moves:
-                self._release_move()
-        return frame
-
     def _prepare(self, frame):
         stage = frame.stage
         if self.lineup and self.lineup.core == "流萤" and frame.synthesis_buttons:
@@ -7101,20 +7093,38 @@ class FireflyExecutor(SharedExecutor):
         self._hold_move(board, (fly, spare))
         try:
             current = self._move(confirmed, board, fly, spare, refresh_blade=True)
+            if current.page != Page.BOARD or current.stage != board.stage:
+                current = self._resolve_move_dialogs(current, board.stage, (fly, spare))
+                if current.page != Page.BOARD or current.stage != board.stage:
+                    return current
+                if returned(current):
+                    self._release_move()
+                    log.info(f"{board.stage} 千冶·刃强化被弹窗打断，流萤仍在原位，本节点不重复暂存")
+                    return current
             current, reread = self._read_board(current)
             origin = next((s for s in reread.slots if s.point == fly.point), None) if reread else None
             parked = next((s for s in reread.slots if s.point == spare.point), None) if reread else None
             if (not parked or not parked.unit or parked.unit.name != fly.unit.name
                     or parked.unit.stars != fly.unit.stars or not origin or origin.occupied
+                    or reread.used != board.used - 1 or reread.capacity != board.capacity
                     or not (parked.unit.equipment == 3 or parked.unit.equipment == 2 and detached_item(current))):
                 raise CurrencyWarsActionUnready("流萤暂存后的原位、星级或装备未确认")
             self._return_sent = True
             current = self._move(current, reread, parked, origin, restore=True, original_face=face)
+            if current.page != Page.BOARD or current.stage != board.stage:
+                self._return_sent = self._move_dispatched
+                current = self._resolve_move_dialogs(current, board.stage, (fly, spare))
+                if current.page != Page.BOARD or current.stage != board.stage:
+                    return current
+                if not returned(current):
+                    raise CurrencyWarsActionUnready("弹窗后尚未确认流萤回场")
         except CurrencyWarsRecoverable as error:
             # 候补肖像尺寸较小。实际已经回原位时，只核对原前台肖像，绝不重发拖动。
             current = self._wait(returned, 4)
             if current is None:
                 recovered = self._recover_move(frame, board, error=error)
+                if recovered.page != Page.BOARD or recovered.stage != board.stage:
+                    return recovered
                 if returned(recovered):
                     current = recovered
                 else:
@@ -7172,10 +7182,7 @@ class FireflyExecutor(SharedExecutor):
                 source, target = moves[0]
                 if (source.point, target.point) in self._failed_moves(checked):
                     raise CurrencyWarsUnavailable(f"{stage} 出战前补前台仍未完成，保留棋盘")
-                try:
-                    frame = self._move(frame, checked, source, target)
-                except CurrencyWarsRecoverable as error:
-                    return self._recover_move(frame, checked, moves[0], error)
+                frame = self._deploy_move(frame, checked, moves[0])
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 frame, checked = self._read_board(frame)
@@ -8811,6 +8818,10 @@ class FireflyExecutor(SharedExecutor):
 
     def _play_step(self, frame):
         page = frame.page
+        if self.held_deployment and not self._move_dialog_slots and page != Page.BOARD:
+            return self._resolve_held_dialogs(frame)
+        if page in (Page.PREP_COLLAPSED, Page.INVENTORY_CRAFT):
+            return super()._play_step(frame)
         if page == Page.MODES:
             expected_mode = self.mode if self.mode_confirmed else None
             if (frame.unfinished_match and frame.menu_mode is not None
@@ -8904,6 +8915,8 @@ class FireflyExecutor(SharedExecutor):
         if page in (Page.NODE_RESULT, Page.MATCH_RESULT):
             return self._result_page(frame)
         if page == Page.CONFIRM_FIGHT:
+            if self.held_deployment or self._move_dialog_slots:
+                raise CurrencyWarsUnavailable("调位尚未核实，停止确认出战并保留现场")
             if self.lineup and self.lineup.core == "流萤":
                 board = self.last_board
                 verified = (board and board.stage == self._battle_entry_stage
@@ -9329,6 +9342,8 @@ class FireflyExecutor(SharedExecutor):
     def _rail_shop(self, frame):
         stage = frame.stage
         next_pages = PREP_OVERLAYS - {Page.RAIL_SHOP} | {Page.BOARD, Page.END_MATCH_CONFIRM}
+        if self._move_dialog_slots:
+            next_pages |= MOVE_INTERRUPTS - {Page.RAIL_SHOP}
         key = stage, "开拓商店"
 
         def current_shop(f):
@@ -9407,7 +9422,8 @@ class FireflyExecutor(SharedExecutor):
                         break
                     log.info(f"开拓商店已兑换{label.text}，开拓力 {balance} → {balance-price}")
             return self._action(
-                frame, close_target, close, advanced, "未从开拓商店返回备战", seconds=6, attempts=3,
+                frame, close_target, close, advanced, "未从开拓商店返回备战", seconds=6,
+                attempts=2 if self._move_dialog_slots else 3,
             )
         except CurrencyWarsRecoverable as error:
             raise CurrencyWarsUnavailable(f"{stage} {error}，已保留当前现场") from error
