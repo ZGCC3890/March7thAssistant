@@ -300,6 +300,9 @@ def _equipment_icon_patterns():
              (BLUE_DIAMOND, "s2_live_blue_diamond.png"))
     extra_arts = inventory_art().items()
     arts = [(name, template(f"screen/currency_wars/{path}")) for name, path in icons]
+    # 从 69×69 的完整图标居中裁取 48×48，同时保留偏左、偏下各一像素的实机模板。
+    red = template("screen/currency_wars/s2_red_diamond.png")
+    arts.append((RED_DIAMOND, next(_inventory_art_views(red, (69,)))))
     patterns = {}
     for name, art in (*arts, *extra_arts):
         images = tuple(cv2.resize(art, (size, size), interpolation=cv2.INTER_AREA) for size in (32, 36, 40))
@@ -369,9 +372,13 @@ INVENTORY_ART_NAMES = (
 )
 INNER_ICON_EQUIPMENT = ("绝对热量", "闪光手榴弹", "痛觉阻断芯片", "很硬的甲", "掩体生成枪", "生命之环")
 EQUIPMENT_ICON_OFFSETS = (
-    ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (-2, 2), (2, -2), (2, 2)),
+    tuple((dx, dy) for dy in range(-2, 3) for dx in range(-2, 3) if dx or dy),
     ((0, -8), (0, -4), (0, 4), (0, 8)),
 )
+OFFSET_ICON_ITEMS = (RED_DIAMOND, BLUE_DIAMOND, ROASTED_SWEET_POTATO)
+EXTENDED_ICON_THRESHOLD = 0.75
+EXTENDED_ICON_ART_MARGIN = 0.12
+EXTENDED_ICON_MARGIN = 0.08
 SPECIAL_ITEMS = ("财富宝钻", "破解芯片")
 OBSERVED_ITEMS = (*EQUIPMENT_NAMES, "破解芯片")
 FINISHED_ART_NAMES = (*EQUIPMENT_ADVANCED, *EQUIPMENT_EMBLEM, *SPECIAL_ITEMS)
@@ -422,6 +429,21 @@ def _privileged_originals():
     white = originals[:, 26:38, 26:38].min(axis=3) > 195
     frequency = white.mean(axis=0)
     return EQUIPMENT_PRIVILEGED, np.stack([_normalized_art(im) for im in originals]), frequency > 0.85, frequency < 0.20
+
+
+def _inventory_icon_center(x: int, y: int) -> Point:
+    """只校正图标取样，保留原格位标识和拖动坐标。"""
+    if not 240 <= y <= 665 or (x not in EXPANDED_INVENTORY_COLUMNS and x != 1767):
+        return x, y
+    # 两种读取入口的第二列分别使用 1766 和 1767，实测边框中心相同。
+    if x == 1844:
+        x = 1845
+    elif x == 1767:
+        x = 1766
+    # 实测后面三行为 478、555、632，装备追踪条出现时整列下移 23 像素。
+    if y in (479, 556, 633) or y - 23 in (479, 556, 633):
+        y -= 1
+    return x, y
 
 
 def _inventory_art_views(art, scales):
@@ -488,8 +510,8 @@ def equipment_name(mark: np.ndarray, *, extended=False, detailed_art=False, priv
         matches = {name: icon_score(patterns) for name, patterns in icons}
         ranked = sorted(((score, name) for name, score in matches.items()), reverse=True)
         score, name = ranked[0]
-        if (score >= 0.75 and (sample_name == name or score - sample_score >= 0.12)
-                and score - ranked[1][0] >= 0.08):
+        if (score >= EXTENDED_ICON_THRESHOLD and (sample_name == name or score - sample_score >= EXTENDED_ICON_ART_MARGIN)
+                and score - ranked[1][0] >= EXTENDED_ICON_MARGIN):
             return name
         # 放大裁切的中心图案只在原有扩展模板未确认时参与，并与两个图集的候选一起核对。
         for name, patterns in inventory_icons:
@@ -503,6 +525,29 @@ def equipment_name(mark: np.ndarray, *, extended=False, detailed_art=False, priv
     if sample_score >= 0.60 and margin >= 0.10 and sample_name not in INDISTINGUISHABLE_EMBLEMS:
         return sample_name
     return None
+
+
+@lru_cache(maxsize=1)
+def _offset_icon_vectors():
+    # 实机模板与格心采样都是 48×48，统一缩到 40×40 后可直接复用普通图集的归一化向量。
+    return tuple((name, np.stack([_normalized_art(art) for art in patterns if art.shape[:2] == (40, 40)]))
+                 for name, patterns in _equipment_icon_patterns()[0] if name in OFFSET_ICON_ITEMS)
+
+
+def _offset_extra_icon(samples, vectors, art_score):
+    """三种独立模板按各自的最高分比较，不套用普通图集的 0.60 阈值。"""
+    candidates = []
+    for name, templates in _offset_icon_vectors():
+        scores = np.einsum("ij,kj->ki", templates, vectors).max(axis=1)
+        index = int(scores.argmax())
+        candidates.append((float(scores[index]), name, index))
+    candidates.sort(reverse=True)
+    score, name, index = candidates[0]
+    if (score < EXTENDED_ICON_THRESHOLD or score - art_score < EXTENDED_ICON_ART_MARGIN
+            or score - candidates[1][0] < EXTENDED_ICON_MARGIN):
+        return None
+    # 只在最佳位置执行原有的 32、36、40 三种尺寸及全部扩展模板竞争检查。
+    return name if equipment_name(samples[index], extended=True) == name else None
 
 
 @lru_cache(maxsize=8)
@@ -2208,20 +2253,27 @@ class Frame:
 
     def _nearby_equipment_art(self, x: int, y: int) -> str | None:
         # 对齐轻微的格心偏移和装备入包时的垂直位移，采样范围始终在同一格内。
-        samples = [_normalized_art(self.crop((x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24)))
+        samples = [self.crop((x + dx - 24, y + dy - 24, x + dx + 24, y + dy + 24))
                    for offsets in EQUIPMENT_ICON_OFFSETS for dx, dy in offsets]
-        name, score, margin = _best_equipment(np.stack(samples), "observed")
+        vectors = np.stack([_normalized_art(sample) for sample in samples])
+        name, score, margin = _best_equipment(vectors, "observed")
         if score >= 0.60 and margin >= 0.10 and name not in INDISTINGUISHABLE_EMBLEMS:
             return name
-        return None
+        return _offset_extra_icon(samples, vectors, score)
 
     def _detailed_equipment_icon(self, x: int, y: int) -> str | None:
         cache = self.__dict__.setdefault("_detailed_equipment_icons", {})
-        if (x, y) not in cache:
+        point = x, y
+        if point not in cache:
+            x, y = _inventory_icon_center(*point)
             mark = self.crop((x - 24, y - 24, x + 24, y + 24))
             name = equipment_name(mark, detailed_art=True)
+            if name is None and (x, y) != point:
+                # 部分旧背包样本按操作点裁剪，仅在新格心未命中时复核原位置。
+                ox, oy = point
+                name = equipment_name(self.crop((ox - 24, oy - 24, ox + 24, oy + 24)), detailed_art=True)
             if name is None:
-                name = self._bag_symbol((x, y))
+                name = self._bag_symbol(point)
             if name is None:
                 name = self._nearby_equipment_art(x, y)
             if name is None:
@@ -2236,8 +2288,8 @@ class Frame:
                 name = self._inner_equipment_icon(x, y)
             if name is None and self.advanced_item_tile((x, y)):
                 name = self._finished_icon(x, y)
-            cache[x, y] = name
-        return cache[x, y]
+            cache[point] = name
+        return cache[point]
 
     def _finished_icon(self, x: int, y: int) -> str | None:
         tile = self.crop((x-35, y-35, x+35, y+35))
@@ -2331,6 +2383,7 @@ class Frame:
             return name or self._inner_equipment_icon(x, y) or self._finished_icon(x, y)
         if self.inventory_item_mark((x, y)) is not None:
             return self._detailed_equipment_icon(x, y)
+        x, y = _inventory_icon_center(x, y)
         mark = self.crop((x - 24, y - 24, x + 24, y + 24))
         name = equipment_name(mark, extended=True)
         if name is not None or mark.std(axis=(0, 1)).max() < 20:

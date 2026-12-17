@@ -153,7 +153,64 @@ def test_live_s2_equipment_crops_keep_their_names(name, filename):
     assert frame.equipped_names() == (name,)
 
 
-@pytest.mark.parametrize("offset", ((-2, 0), (2, 0), (0, -2), (0, 2), (0, -8), (0, 8)))
+def test_inventory_icon_centers_preserve_action_points_and_tracking_shift():
+    for shift in (0, 23):
+        for column, cx in ((1844, 1845), (1767, 1766), (1766, 1766)):
+            assert [ui._inventory_icon_center(column, 248 + shift + 77 * row) for row in range(6)] == [
+                (cx, y + shift) for y in (248, 325, 402, 478, 555, 632)]
+    assert ui._inventory_icon_center(1844, 163) == (1844, 163)
+    assert ui._inventory_icon_center(1646, 817) == (1646, 817)
+    assert ui.INVENTORY_COLUMNS[:2] == (1844, 1766)
+
+
+def test_red_diamond_centered_crop_and_old_live_template_are_both_recognized():
+    art = ui.template("screen/currency_wars/s2_red_diamond.png")
+    centered = cv2.resize(art, (69, 69), interpolation=cv2.INTER_AREA)[10:58, 10:58]
+    original = ui.template("screen/currency_wars/s2_live_red_diamond.png")
+    patterns = dict(ui._equipment_icon_patterns()[0])[ui.RED_DIAMOND]
+    for crop in (centered, original):
+        expected = cv2.resize(crop, (40, 40), interpolation=cv2.INTER_AREA)
+        assert any(np.array_equal(expected, template) for template in patterns)
+        assert ui.equipment_name(crop, extended=True) == ui.RED_DIAMOND
+
+
+@pytest.mark.parametrize("name, file", (
+    (ui.RED_DIAMOND, "s2_live_red_diamond.png"),
+    (ui.BLUE_DIAMOND, "s2_live_blue_diamond.png"),
+    (ui.ROASTED_SWEET_POTATO, "s2_live_roasted_sweet_potato.png"),
+))
+@pytest.mark.parametrize("dx, dy", ((1, 1), (2, -1), (0, 8)))
+def test_inventory_extra_icon_offsets_in_both_strategies(name, file, dx, dy):
+    icon = ui.template(f"screen/currency_wars/{file}")
+    image = CANVAS.copy()
+    image.paste(Image.fromarray(icon), (1845 + dx - 24, 632 + dy - 24))
+    for frame_type in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
+        frame = frame_type(image, ())
+        assert frame._nearby_equipment_art(1845, 632) == name
+        assert frame.equipment_icon(1844, 633) == name
+
+
+def test_inventory_extra_icon_rechecks_threshold_and_competing_scores(monkeypatch):
+    # 输入为归一化向量，点积就是对应模板得分。把两个近似候选放在不同位置。
+    monkeypatch.setattr(ui, "_offset_icon_vectors", lambda: (
+        (ui.RED_DIAMOND, np.array([[1., 0.]])), (ui.BLUE_DIAMOND, np.array([[0., 1.]]))))
+    confirm = Mock(return_value=ui.RED_DIAMOND)
+    monkeypatch.setattr(ui, "equipment_name", confirm)
+
+    def check(red, blue, ordinary):
+        return ui._offset_extra_icon(["left", "right"], np.array([[red, 0.], [0., blue]]), ordinary)
+
+    assert check(.749, .1, .1) is None
+    assert check(.85, .78, .1) is None
+    assert check(.85, .1, .74) is None
+    confirm.assert_not_called()
+    assert check(.75, .1, .1) == ui.RED_DIAMOND
+    confirm.assert_called_once_with("left", extended=True)
+    confirm.return_value = "生命之花"
+    assert check(.9, .1, .1) is None
+
+
+@pytest.mark.parametrize("offset", ((-2, 0), (2, 0), (0, -2), (0, 2), (0, -8), (0, 8), (1, -1), (-1, 2)))
 def test_equipment_icon_checks_pure_axis_offsets(offset):
     image = CANVAS.copy()
     x, y = 1646, 817
