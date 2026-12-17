@@ -3930,9 +3930,7 @@ class HertaAutonomousStrategy:
             return select(cards, lambda c: c.index, "优先净化最靠前的词条")
         if page == Page.SVAROG_MODIFICATION:
             free = tuple(c for c in cards if c.price == 0)
-            return select(free or tuple(c for c in cards[-1:] if c.price is None), lambda c: c.index,
-                          "优先选择明确免费的改装" if free else "未读到免费报价，核对末栏兜底",
-                          excluded="改装收费或报价不明且并非末栏")
+            return select(free, lambda c: c.index, "优先选择明确免费的改装", excluded="改装收费或报价不明")
         if page in (Page.GARDEN, Page.HACK):
             def rank(card):
                 text = card.effect_text
@@ -3942,7 +3940,8 @@ class HertaAutonomousStrategy:
                         r"我方(?:小队|全体|前台|后台)[^，。！？]{1,20}(?:提升|提高|增加)\d", text):
                     benefit -= 1
                 return _event_risky(text), benefit, card.index
-            return select(cards, rank, "先避开风险，再按正向效果优先级和栏位排序")
+            return select((c for c in cards if c.effect_text), rank, "先避开风险，再按正向效果优先级和栏位排序",
+                          excluded="未读到效果，无法判断风险")
         if title == "补给阶段":
             self.mark_reward_node(state.stage)
             return self._decide_supply(state, cards, trace)

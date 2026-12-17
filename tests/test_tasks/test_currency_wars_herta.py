@@ -4159,6 +4159,7 @@ class ConsumableSim(SimCurrencyWars):
         if page == cw.Page.CHOICE:
             frame.s2_consumable_reward_cards = lambda: tuple(
                 ui.Label(name, (550 + i * 175, 317)) for i, name in enumerate(self.reward_names))
+            frame.matching = lambda *args: ()
             frame.choice_confirm = lambda: ui.Label("确认", (960, 877))
         return frame
 
@@ -6906,6 +6907,7 @@ def test_same_title_recruitment_waits_for_changed_cards_and_counts_one_choice(mo
 
     def book(names):
         f = task.screen(cw.Page.CHOICE, choice="4费聘用书")
+        f.matching = lambda *args: ()
         f.choice_confirm = lambda: None
         f.priced_recruitment = f.choice
         f.recruitment_cards = tuple(ui.Label(n, (500 + i * 250, 382)) for i, n in enumerate(names))
@@ -6921,7 +6923,7 @@ def test_same_title_recruitment_waits_for_changed_cards_and_counts_one_choice(mo
         return True
 
     monkeypatch.setattr(task, "_tap", pick)
-    monkeypatch.setattr(task, "_observe", lambda: task.frame)
+    monkeypatch.setattr(task, "_observe", lambda **kwargs: task.frame)
     second = task._run_autonomous_dialog(first)
     assert clicks == [(500, 382)] and task._pending_recruits == {"千冶·刃": 1}
     assert task.autonomous_strategy.decide_dialog(task._autonomous_dialog_snapshot(second)).indices == (1,)

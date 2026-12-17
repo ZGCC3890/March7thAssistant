@@ -7629,69 +7629,6 @@ class FireflyExecutor(SharedExecutor):
                 log.info(f"已确认投资卡免费刷新（{quota} → {quota - 1}）：{before} → {after}")
         return frame
 
-    def _choose_single(self, frame, option, confirm, advanced, message, *, seconds=8, retry_after=2.2,
-                       can_confirm=None, ready_confirm=None, on_confirm=None, on_select=None):
-        """点选并尝试确认，已有可提交的选项时直接确认，以游戏转场为准。"""
-        page, stage, dialog = frame.action_context
-        attempts = 3
-        attempted = 0
-
-        def same_view(f):
-            current_page, current_stage, current_dialog = f.action_context
-            return (current_page == page and current_dialog == dialog
-                    and (stage is None or current_stage is None or current_stage == stage))
-
-        def locate(f):
-            if attempted >= attempts:
-                return None
-            if ready_confirm is not None and ready_confirm(f):
-                # 用空候选表示此轮直接点击确认。
-                return (None,)
-            candidate = option(f, attempted)
-            return (candidate,) if candidate else None
-
-        def mark_choice(f, candidate):
-            nonlocal attempted
-            attempted += 1
-            if candidate is not None and dialog == "补给阶段":
-                self.supply_attempted[candidate.point[0]] = f.supply_selection()
-                self._remember_supply_sale(f, candidate.point[0])
-            if candidate is not None and on_select is not None:
-                on_select(f, candidate.point)
-
-        def send_confirmation(f, point, mark_sent, *, count_attempt=False):
-            def before_click():
-                if count_attempt:
-                    mark_choice(f, None)
-                if on_confirm is not None:
-                    on_confirm(f)
-
-            return self._tap(f, point, mark_sent=mark_sent, before_click=before_click)
-
-        def send(f, candidate, *, mark_sent):
-            if candidate is None:
-                return send_confirmation(f, confirm(f), mark_sent, count_attempt=True)
-            log.info(f"{dialog or page.value}：选择「{candidate.text}」，位置{candidate.point}")
-            result = self._tap(f, candidate.point, mark_sent=mark_sent, before_click=lambda: mark_choice(f, candidate))
-            if confirm is None:
-                return result
-            current = self._observe()
-            if advanced(current):
-                return result
-            if not same_view(current):
-                current = self._wait(lambda latest: same_view(latest) or advanced(latest), 2)
-            if current is not None and same_view(current) and (can_confirm is None or can_confirm(current, candidate)):
-                if (point := confirm(current)) is not None:
-                    return send_confirmation(current, point, mark_sent)
-            return result
-
-        updated = self._action(
-            frame, locate, send, advanced, message, seconds=seconds, attempts=attempts,
-            retry_after=retry_after, track_control=False, same_view=same_view,
-        )
-        log.info(f"{stage} [选择回执] {dialog or page.value}，尝试{attempted}次，转到{updated.page.value}")
-        return updated
-
     def _refresh_opening_environment(self, frame):
         key = "1-1", "投资环境免费重选"
         titles = frame.investment_titles()
@@ -7880,17 +7817,10 @@ class FireflyExecutor(SharedExecutor):
             raise
 
     def _prepare_encounter(self, frame):
-        def ready(f):
-            return (f.page == Page.CHOICE and f.choice == "遭遇节点"
-                    and (any(stars == 1 for stars, _ in f.encounter_levels)
-                         or len(f.encounter_levels) == len(ui.ENCOUNTER_CENTERS)
-                         and f.encounter_refresh_count is not None))
-
-        if not ready(frame):
-            frame = self._expect(ready, 6, "遭遇节点未确认难度星标或刷新次数")
         key = frame.stage or self.last_result_stage, "遭遇刷新"
-        if (any(stars == 1 for stars, _ in frame.encounter_levels) or frame.encounter_refresh_count == 0
-                or key in self.deferred_operations):
+        if (len(frame.encounter_levels) != len(ui.ENCOUNTER_CENTERS)
+                or any(stars == 1 for stars, _ in frame.encounter_levels)
+                or not frame.encounter_refresh_count or key in self.deferred_operations):
             return frame
         count = frame.encounter_refresh_count
         original = frame.encounter_levels
@@ -7902,16 +7832,20 @@ class FireflyExecutor(SharedExecutor):
         )
         self.deferred_operations.add(key)
         log.info(f"遭遇两张均非 1 星，已刷新一次，剩余次数 {count} → {count - 1}")
-        return refreshed if ready(refreshed) else self._expect(ready, 6, "刷新后未确认新的遭遇难度星标")
+        return refreshed
 
     def _choose(self, frame, *, token_loadout=None):
+        return self._reviewed_selection(frame, self._submit_choice, token_loadout=token_loadout)
+
+    def _submit_choice(self, frame, *, token_loadout=None):
         title = frame.choice
         if title == ui.PRIVILEGE_CARD:
             return self._choose_s2_consumable_reward(frame)
         if title == "遭遇节点":
-            frame = self._prepare_encounter(frame)
-            if frame.page != Page.CHOICE or frame.choice != title:
-                return frame
+            refreshed = self._prepare_encounter(frame)
+            if refreshed is not frame:
+                # 刷新扣次已确认。下一步按新批次核对星标，不沿用旧候选。
+                return refreshed
         supply_preferred = None
         offers = {}
         supply_centers = ()
@@ -8024,11 +7958,12 @@ class FireflyExecutor(SharedExecutor):
         def remember_supply(f, point):
             nonlocal selected_x
             selected_x = point[0]
+            self._remember_supply_sale(f, selected_x)
 
         updated = self._choose_single(
             frame, option, None if auto_claim else confirm, advanced, f"「{title}」选择后未转场",
             ready_confirm=Frame.choice_confirm if equipment_reward else None,
-            on_select=remember_supply if offers else None,
+            on_select=remember_supply if title == "补给阶段" else None,
         )
         if offers and updated.page in ACTIVE_PAGES and updated.choice != title:
             self._record_recruits(title, (offers[selected_x][0],) if selected_x in offers else ())
@@ -8626,6 +8561,8 @@ class FireflyExecutor(SharedExecutor):
         def option(f, attempt):
             offers = []
             for label, effect in f.board_effect_cards:
+                if not effect:
+                    continue
                 risky = any(risk in effect for risk in EVENT_RISKS) or bool(re.search(
                     r"(?:敌人|敌方(?:小队|全体|目标)?)(?:获得|提高|提升|增加)", effect
                 ))
@@ -8854,17 +8791,17 @@ class FireflyExecutor(SharedExecutor):
         if page == Page.TREASURY:
             return self._claim_treasury(frame)
         if page == Page.DANCE:
-            return self._dance(frame)
+            return self._reviewed_selection(frame, self._dance)
         if page == Page.RANGER:
-            return self._appoint_ranger(frame)
+            return self._reviewed_selection(frame, self._appoint_ranger)
         if page == Page.SVAROG_MODIFICATION:
-            return self._choose_special_event(frame)
+            return self._reviewed_selection(frame, self._choose_special_event)
         if page == Page.DRAGON_CLEANSE:
             return self._choose_dragon_cleanse(frame)
         if page == Page.DRAGON_BOND:
-            return self._choose_dragon_bond(frame)
+            return self._reviewed_selection(frame, self._choose_dragon_bond)
         if page in (Page.GARDEN, Page.HACK):
-            return self._choose_board_effect(frame)
+            return self._reviewed_selection(frame, self._choose_board_effect)
         if page == Page.HALO_TIP:
             return self._click_to(
                 frame, lambda f: (125, 170) if f.page == Page.HALO_TIP else None,
@@ -9497,40 +9434,26 @@ class FireflyExecutor(SharedExecutor):
             return f.page in ACTIVE_PAGES and f.page != event
 
         def option(f, attempt):
-            free = tuple(card for card, price in f.svarog_offers if price == 0)
-            if free:
-                return free[attempt % len(free)]
-            last, price = f.svarog_offers[-1]
-            # 免费报价漏读时，用实拍三列和四列共用的末卡，下一帧仍要复核是否收费。
-            return ui.Label(last.text, ui.SVAROG_LAST_CARD) if price is None else None
+            return next((card for card, price in f.svarog_offers if price == 0), None)
 
         def can_confirm(f, selected):
+            matched = 0
             for card, price in f.svarog_offers:
                 intended = abs(card.point[0] - selected.point[0]) < 60
-                if intended and price not in (0, None):
-                    return False
+                if intended:
+                    if price != 0:
+                        return False
+                    matched += 1
                 # 点选可能尚未生效。先排除旧选中的可能付费卡，再按确认。
                 if not intended and price != 0 and f.svarog_card_outlined(card):
                     return False
-            return True
+            return matched == 1
 
         def confirm(f):
             return ui.point(f.find("确认选择", area=ui.EMPLOYEE_EVENT_CONFIRM)) or ui.SVAROG_CONFIRM_POINT
 
         message = f"{event.value}点选并确认后未转场"
-        for retry in (False, True):
-            try:
-                return self._choose_single(frame, option, confirm, advanced, message, can_confirm=can_confirm)
-            except (CurrencyWarsActionUnready, CurrencyWarsReceiptTimeout) as error:
-                if current := self._wait(advanced, 10):
-                    log.warning(f"操作回执延迟，已确认转到{current.page.value}：{error}")
-                    return current
-                frame = self.frame
-                if frame.page != event:
-                    raise
-                if retry:
-                    raise CurrencyWarsPageBlocked(self.frame, f"{message}，已保留当前现场") from error
-                log.warning(f"{event.value}仍在等待选择，复核后重试：{error}")
+        return self._choose_single(frame, option, confirm, advanced, message, can_confirm=can_confirm)
 
     def _claim_treasury(self, frame):
         try:

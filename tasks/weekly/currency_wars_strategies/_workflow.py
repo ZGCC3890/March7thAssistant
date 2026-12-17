@@ -23,6 +23,7 @@ from tasks.base.task_steps import FATAL_GAME_ERRORS
 from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly import currency_wars_catalog as registry
 from tasks.weekly.currency_wars_strategies import _formation as formation
+from tasks.weekly.currency_wars_strategies import _selection as dialog_cards
 from tasks.weekly.currency_wars_strategies._run_log import RunLog, ShopReceipt, measured
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
 from tasks.weekly.currency_wars_catalog import catalog, load_strategy
@@ -65,6 +66,10 @@ class CurrencyWarsPageBlocked(CurrencyWarsUnavailable):
 
 class CurrencyWarsEquipmentReplan(CurrencyWarsActionUnready):
     """装备回执期间棋盘已变化，先重新读取阵容。"""
+
+
+class _SelectionChanged(CurrencyWarsError):
+    """首次派发前候选已变，交回当前弹窗重新决策。"""
 
 
 class _InvestmentEnvironmentReplan(CurrencyWarsError):
@@ -416,6 +421,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def __init__(self):
         self._run_log = RunLog()
+        self._selection_check = None
         self.autonomous_strategy: cw.AutonomousStrategy | None = None
         self.autonomous_steps = Counter()
         self.autonomous_catalog_misses = Counter()
@@ -745,6 +751,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                         log.info(f"[操作中断] {context[0].value} → {frame.page.value}，输入0次，原检查项={message}")
                     return frame
                 same_context = same_view(frame) if same_view else frame.action_context == context
+                if self._selection_check is not None and frame.page not in (Page.UNKNOWN, Page.CONFLICT):
+                    self._selection_check(frame)
                 if sent and not same_context and frame.page not in (Page.UNKNOWN, Page.CONFLICT):
                     left_context = True
                 target = locate(frame) if same_context and not left_context else None
@@ -786,6 +794,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if not dispatched:
                         sent += 1
                         dispatched = True
+                        # 选择已派发。共舞第二张、确认及到账检查由各自的回执流程负责。
+                        self._selection_check = None
                         if receipt_seconds is not None and sent == attempts:
                             # 从最后一次实际输入开始限时，慢截图和迟到回执也计入预算。
                             receipt_end = now + receipt_seconds
@@ -5820,13 +5830,31 @@ class StrategyRunner(io.CurrencyWarsIO):
                        can_confirm=None, ready_confirm=None, on_confirm=None, on_select=None):
         """点选并尝试确认，已有可提交的选项时直接确认，以游戏转场为准。"""
         page, stage, dialog = frame.action_context
-        attempts = 3
+        reviewed = self._selection_check is not None
+        attempts = 1 if reviewed else 3
         attempted = 0
+        # 同名武装箱可能连续弹出，上一箱的确认不可发往下一箱。
+        original = (dialog_cards.read(frame).cards if reviewed and dialog in ui.ITEM_CHOICES
+                    and self._consumable_reward is None else ())
+        next_box = None
 
         def same_view(f):
             current_page, current_stage, current_dialog = f.action_context
             return (current_page == page and current_dialog == dialog
                     and (stage is None or current_stage is None or current_stage == stage))
+
+        def received(f):
+            nonlocal next_box
+            if advanced(f):
+                return True
+            if not attempted or len(original) < 2 or not same_view(f):
+                next_box = None
+                return False
+            names = dialog_cards.read(f).cards
+            changed = len(names) == len(original) and names != original
+            stable = changed and names == next_box
+            next_box = names if changed else None
+            return stable
 
         def locate(f):
             if attempted >= attempts:
@@ -5860,20 +5888,22 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return send_confirmation(f, confirm(f), mark_sent, count_attempt=True)
             log.info(f"{dialog or page.value}：选择「{candidate.text}」，位置{candidate.point}")
             result = self._tap(f, candidate.point, mark_sent=mark_sent, before_click=lambda: mark_choice(f, candidate))
-            if confirm is None:
+            if confirm is None or reviewed and not attempted:
                 return result
             current = self._observe()
-            if advanced(current):
+            if received(current):
                 return result
             if not same_view(current):
                 current = self._wait(lambda latest: same_view(latest) or advanced(latest), 2)
-            if current is not None and same_view(current) and (can_confirm is None or can_confirm(current, candidate)):
+            if (current is not None and same_view(current)
+                    and (not original or dialog_cards.read(current).cards == original)
+                    and (can_confirm is None or can_confirm(current, candidate))):
                 if (point := confirm(current)) is not None:
                     return send_confirmation(current, point, mark_sent)
             return result
 
         updated = self._action(
-            frame, locate, send, advanced, message, seconds=seconds, attempts=attempts,
+            frame, locate, send, received, message, seconds=seconds, attempts=attempts,
             retry_after=retry_after, track_control=False, same_view=same_view,
         )
         log.info(f"{stage} [选择回执] {dialog or page.value}，尝试{attempted}次，转到{updated.page.value}")
@@ -7685,6 +7715,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         # 正式服已核对投资和补给都需先处理选项，ESC 不推进。
         if page == Page.CHOICE and title in ("投资环境", *ui.INVESTMENT_CHOICES, "补给阶段"):
             raise error
+        # 道具已使用但选装未完成，保留弹窗，不能用 ESC 丢弃奖励。
+        if self.autonomous_strategy is not None and page == Page.CHOICE and (
+                title in ui.S2_REWARD_TOOLS
+                or self._consumable_reward is not None and self._consumable_reward.matches(before)):
+            raise error
         key = (Page.UNKNOWN if page in unidentified else page, stage or self.last_result_stage, title)
         if key in attempted:
             raise error
@@ -9296,6 +9331,68 @@ class StrategyRunner(io.CurrencyWarsIO):
         end = time.monotonic() + DIALOG_REVIEW_SECONDS
         return min(end, self.deadline) if self.deadline is not None else end
 
+    def _reviewed_selection(self, frame, submit, **kwargs):
+        """同一批只在输入前复核。重新决策沿用次数和截止时间，不跨帧拼接候选。"""
+        if not dialog_cards.applies(frame):
+            return submit(frame, **kwargs)
+        page, stage, dialog = frame.action_context
+        title = dialog or page.value
+        end = self._dialog_review_deadline()
+        reads = 0
+        consumable = self._consumable_reward is not None and self._consumable_reward.matches(frame)
+
+        def same_popup(f):
+            current, node, choice = f.action_context
+            return current == page and choice == dialog and (not stage or not node or stage == node)
+
+        def check(f):
+            if not same_popup(f):
+                raise _SelectionChanged("页面或节点变化")
+            current = dialog_cards.read(f, consumable=consumable)
+            if current != reading:
+                raise _SelectionChanged(f"候选变化，原={reading.describe()}，当前={current.describe()}")
+
+        for attempt in range(2):
+            reading = dialog_cards.read(frame, consumable=consumable)
+            while reading.missing and reads < MAX_DIALOG_REREADS and time.monotonic() < end:
+                reads += 1
+                log.info(f"{stage or ''} {title}整屏重读 {reads}/{MAX_DIALOG_REREADS}，"
+                         f"{reading.missing}，{reading.describe()}")
+                try:
+                    frame = self._observe(until=end)
+                except CurrencyWarsReadTimeout:
+                    self._check_budget()
+                    reads = MAX_DIALOG_REREADS
+                    break
+                if not same_popup(frame):
+                    return frame
+                stage = stage or frame.action_context[1]
+                reading = dialog_cards.read(frame, consumable=consumable)
+            can_leave = (not reading.usable and self.autonomous_strategy is not None
+                         and title in ("遭遇节点", "星徽秘典", *dialog_cards.STORIES)
+                         and frame.find("离开", "跳过", area=(215, 250, 1720, 1005)) is not None)
+            if not reading.usable and not can_leave:
+                if consumable or title in ui.S2_REWARD_TOOLS:
+                    raise CurrencyWarsPageBlocked(frame, f"「{title}」未稳定识别到任何可选装备，已保留选装界面")
+                raise CurrencyWarsUnavailable(f"「{title}」没有可安全选择的候选，{reading.describe()}，已保留现场")
+            if reading.missing:
+                log.warning(f"{stage or ''} {title}复核结束，{reading.missing}，按当前可确认的信息决策，"
+                            f"{reading.describe()}")
+            self._selection_check = check
+            try:
+                return submit(frame, **kwargs)
+            except (CurrencyWarsActionUnready, _SelectionChanged, CurrencyWarsReceiptTimeout) as error:
+                if self._selection_check is None or isinstance(error, CurrencyWarsReceiptTimeout):
+                    raise CurrencyWarsUnavailable(f"「{title}」已输入，回执未确认，不重复提交，保留现场：{error}") from error
+                frame = self.frame or frame
+                if not same_popup(frame):
+                    return frame
+                if attempt or time.monotonic() >= end:
+                    raise CurrencyWarsUnavailable(f"「{title}」未输入，复核后仍无法安全点选，保留现场：{error}") from error
+                log.info(f"{stage or ''} {title}未输入，重新决策 1/1：{error}")
+            finally:
+                self._selection_check = None
+
     def _run_supply_refresh(self, frame, stage, layout, *, read_cards, should_refresh, allow_partial=False):
         key = stage, "补给刷新"
         blocked = stage, "补给卡面待核对"
@@ -9599,10 +9696,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                                            and (frame.investment_refresh_count(point) or 0) > 0)
                 refresh = bool(refreshable_groups)
         elif title == "遭遇节点":
-            area = (215, 250, 1720, 1005)
-            matches = tuple(label for label in frame.texts(area) if re.fullmatch(
-                r"遭遇其[一二三四五六七八九1-9]|普通遭遇|普通挑战|稳妥迎战", label.text))
-            cards = labels(matches)
+            cards = labels(dialog_cards.encounter_labels(frame))
             fallback = ui.point(skip) or (666, 390)
         elif consumable_reward:
             entries = tuple(ui.reward_equipment_label(card, source.item if source else title)
@@ -9613,22 +9707,13 @@ class StrategyRunner(io.CurrencyWarsIO):
         elif title in ui.RECRUIT_CHOICES or frame.priced_recruitment is not None:
             cards = labels(frame.recruitment_cards)
         elif equipment_reward:
-            area = ui.ITEM_CARD_NAMES if title in (ui.EQUIPMENT_REWARD, ui.AHA_EQUIPMENT_REWARD) else (230, 220, 1750, 839)
-            names = {*ui.OBSERVED_ITEMS, cw.RED_DIAMOND, cw.BLUE_DIAMOND,
-                     *(card.text for card in frame.item_cards())}
-            cards = labels(tuple(ui.reward_equipment_label(card, title) for card in frame.texts(area)
-                                 if card.text in names or cw.base_equipment_name(card.text) in names
-                                 or re.fullmatch(r"[\u3400-\u9fff·]{1,16}星徽", card.text)))
+            cards = labels(dialog_cards.reward_labels(frame, title))
             if not cards:
                 details = frame.matching(("查看详情",), ui.ITEM_CARD_DETAILS)
                 fallback = (min(details, key=lambda label: label.point[0]).point[0], 230) if details else None
         else:
-            raw = frame.texts((200, 220, 1735, 835))
-            for i, (left, right) in enumerate(((195, 700), (700, 1225), (1225, 1740))):
-                texts = tuple(label for label in raw if left <= label.point[0] < right)
-                if texts:
-                    label = next((label for label in texts if 353 <= label.point[1] <= 559), texts[0])
-                    cards += (cw.DialogCard(i, label.text, "。".join(l.text for l in texts), label.point),)
+            cards = tuple(cw.DialogCard(i, label.text, "。".join(l.text for l in texts), label.point)
+                          for i, label, texts in dialog_cards.event_columns(frame))
         return cw.DialogSnapshot(
             page=page, title=title, stage=stage, mode=self.mode, board=board, cards=cards, groups=groups,
             catalog_first=cfg.get_value("currencywars_investment_priority", "strategy") == "catalog",
@@ -9826,6 +9911,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame
 
     def _run_autonomous_dialog(self, frame):
+        return self._reviewed_selection(frame, self._submit_autonomous_dialog)
+
+    def _submit_autonomous_dialog(self, frame):
         if frame.choice == "投资环境":
             return self._run_opening_environment(frame)
         if frame.page == Page.CHOICE and frame.choice in ui.INVESTMENT_CHOICES:
@@ -9911,14 +9999,6 @@ class StrategyRunner(io.CurrencyWarsIO):
 
             return self._dance(frame, select_card=dance_card)
 
-        if consumable_reward and not state.cards:
-            ready = self._wait(lambda f: f.page != page or f.choice != title or f.s2_consumable_reward_cards(), 3)
-            if ready is not None:
-                if ready.page != page or ready.choice != title:
-                    self._consumable_reward = None
-                    return ready
-                frame = ready
-                state = self._autonomous_dialog_snapshot(frame)
         action = decide(state)
         while isinstance(action, cw.RefreshDialogAction):
             frame = self._refresh_autonomous_investment(frame, state, action)
@@ -9931,24 +10011,14 @@ class StrategyRunner(io.CurrencyWarsIO):
             return self._claim_treasury(frame)
 
         reward = consumable_reward or title in ui.ITEM_CHOICES or "武装箱" in title or "阿哈" in title
-        selected_item = next_box = None
+        selected_item = None
         original_names = tuple(c.title for c in state.cards)
 
         def same_dialog(f):
             return f.page == page and f.stage in (None, stage) and (f.choice or page.value) == title
 
         def advanced(f):
-            nonlocal next_box
-            if not same_dialog(f):
-                return f.page in ACTIVE_PAGES
-            if reward and not consumable_reward and selected_item and len(original_names) > 1:
-                names = tuple(c.title for c in self._autonomous_dialog_snapshot(f).cards)
-                # 可能直接弹出同名的下一箱。连续两次读全新卡列才确认上一箱到账。
-                changed = len(names) == len(original_names) and names != original_names
-                stable = changed and names == next_box
-                next_box = names if changed else None
-                return stable
-            return False
+            return not same_dialog(f) and f.page in ACTIVE_PAGES
 
         if isinstance(action, cw.SkipDialogAction):
             if consumable_reward:
@@ -10003,7 +10073,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     match = abs(card.point[0] - selected.point[0]) < 60
                     if match:
                         intended += 1
-                        if price not in (0, None):
+                        if price != 0:
                             return False
                     if not match and price != 0 and f.svarog_card_outlined(card):
                         return False
