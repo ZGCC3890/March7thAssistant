@@ -344,8 +344,11 @@ def _fillers(names: set[str], released: bool) -> tuple[str, ...]:
     return RETAINED_RESERVES if names.isdisjoint(("缇宝", "雪衣")) else ("赛飞儿",)
 
 
-def _retained_reserves(board: Board, names: set[str], *, released=False) -> frozenset[Point]:
-    return _carrier_points(board, _fillers(names, released))
+def _retained_reserves(board: Board, names: set[str], *, released=False, crowded=False) -> frozenset[Point]:
+    keep = _fillers(names, released)
+    if not crowded and keep == ("赛飞儿",) and "赛飞儿" not in names:
+        keep = ("瓦尔特",)
+    return _carrier_points(board, keep)
 
 
 def _boss_missing(board: Board) -> tuple[str, ...]:
@@ -1356,7 +1359,7 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
     rank_bench = crowded and opening
     transition = _transition_roster_value(board, names) if opening and not early else ()
     token_points = _carrier_points(board, carriers)
-    fillers = _retained_reserves(board, names, released=fillers_released)
+    fillers = _retained_reserves(board, names, released=fillers_released, crowded=crowded)
     gear = dict(worn_gear)
     rows = _preferred_rows(board)
     target = _deployment_rows(board) if not opening and _capacity(board) >= 6 else ((), ())
@@ -1455,6 +1458,7 @@ GRENADE = "闪光手榴弹"
 FINISHER = "斩首行动"
 MASTER = "武器大师"
 FLEX_OWNERS = tuple(n for n in STAR_TARGETS if n not in (CORE, "白露"))
+GRENADE_OWNERS = ("花火", *(name for name in FLEX_OWNERS if name != "花火"))
 EXTRA_GEAR = {
     "信心注入器": ("花火",), "光能盾牌": ("知更鸟",), "反重力皮靴": (BACK_LEAD,),
     "掩体生成枪": ("千冶·刃",), MASTER: FLEX_OWNERS, "流星飞翼": ("花火",),
@@ -1682,6 +1686,16 @@ def _core_room(loadouts: dict, stock: Counter) -> int:
     return max(0, 3 - _core_output_count(worn) - _usable_core_stock(worn, stock))
 
 
+def _needs_grenade(loadouts, stock):
+    return not stock[GRENADE] and not any(GRENADE in items for items in loadouts.values())
+
+
+def _grenade_owner(state, targets, loadouts):
+    return next((name for name in GRENADE_OWNERS
+                 if name in targets and _gear_need(name, GRENADE, loadouts[name])
+                 and EquipInventoryItemAction(targets[name], GRENADE).key not in state.unavailable_actions), None)
+
+
 def _gear_missing(loadouts: dict[str, tuple[str, ...]], stock: Counter, *,
                   include_full=False) -> set[tuple[str, str]]:
     # 闲置成品按顺位抵扣一次，避免把同一双星航履同时算给寒鸦和花火。
@@ -1689,6 +1703,10 @@ def _gear_missing(loadouts: dict[str, tuple[str, ...]], stock: Counter, *,
     core_room = _core_room(loadouts, stock)
     missing = set()
     for name, item in GEAR_ORDER:
+        if item == GRENADE:
+            if _needs_grenade(loadouts, stock):
+                missing.add((name, item))
+            continue
         if name == CORE:
             if core_room:
                 missing.add((name, item))
@@ -1715,7 +1733,7 @@ def _same_column(state: InventoryEquipSnapshot, parts: tuple[str, str]) -> bool:
 
 def _defense_craft(state: InventoryEquipSnapshot, stock: Counter, loadouts: dict) -> CraftEquipmentAction | None:
     usable = stock.copy()
-    if GRENADE not in loadouts.get("花火", ()) and not stock[GRENADE]:
+    if _needs_grenade(loadouts, stock):
         usable[ARMOR] = max(0, usable[ARMOR] - 1)
     pairs = [parts for parts, result in S2_RECIPES.items()
              if result in DEFENSE and not (Counter(parts) - usable)
@@ -1738,7 +1756,9 @@ def _terminal_pairs(state: InventoryEquipSnapshot, stock: Counter, targets: dict
                 and EquipInventoryItemAction(targets[name], item).key not in blocked
                 and _gear_need(name, item, worn[name]))
 
-    fixed = [*GEAR_ORDER, *((owners[0], item) for item, owners in EXTRA_GEAR.items() if item != MASTER)]
+    grenade = _grenade_owner(state, targets, loadouts) if _needs_grenade(loadouts, stock) else None
+    fixed = [(grenade if item == GRENADE else name, item) for name, item in GEAR_ORDER]
+    fixed.extend((owners[0], item) for item, owners in EXTRA_GEAR.items() if item != MASTER)
     fixed = [(name, item) for name, item in fixed if usable(name, item) and not (Counter(RECIPES[item]) - parts)]
     if not fixed and not any(not (Counter(RECIPES[item]) - parts) for item in (FLAG, MASTER)):
         return ()
@@ -1948,11 +1968,20 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
         if name in loadouts:
             loadouts[name] = (*loadouts[name], *map(base_equipment_name, items))
 
+    # 核对主卡后才放行多余的连击星徽。可以优先拆装时交回备战流程处理。
+    core_worn = loadouts.get(CORE, ())
+    surplus_combo = not core_pending and (COMBO_EMBLEM in core_worn or full and not (
+        state.disassembly_tool_ready and any(item in (*CORE_GEAR, FINISHER) for item in core_worn)))
     for item, quantity in stock.items():
-        if quantity and item.endswith("星徽") and item not in CORE_EMBLEMS:
+        if quantity and item.endswith("星徽") and (
+                item not in CORE_EMBLEMS or item == COMBO_EMBLEM and surplus_combo):
             choices = [action for slot, room in flexible
                        if room and item not in verified[slot] and eligible(_name(slot.unit.name), item)
                        and (action := equip(slot, item))]
+            if item == COMBO_EMBLEM:
+                sparkle = next((a for a in choices if _name(a.slot.unit.name) == "花火"), None)
+                if sparkle:
+                    return trace.choose(sparkle, f"花火穿戴{item}", "大黑塔已满足或无法安全换装")
             if choices:
                 action = random.choice(choices)
                 return trace.choose(action, f"{action.slot.unit.name}穿戴{item}", "保留必带装备空位，随机选择无冲突成员")
@@ -1986,12 +2015,12 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
             targets[CORE] = core_slot
 
     for name, item in GEAR_ORDER:
-        owner = active.get(name, name)
+        owner = _grenade_owner(state, targets, loadouts) if item == GRENADE else active.get(name, name)
         if owner not in loadouts:
             continue
         if name in GEAR_GROUPS and any(item in loadouts.get(member, ()) for member in GEAR_GROUPS[name]):
             continue
-        need = _gear_need(name, item, loadouts[owner])
+        need = _gear_need(owner, item, loadouts[owner])
         assigned = min(available[item], need)
         available[item] -= assigned
         if owner not in targets or name in pending_groups or not assigned:
@@ -2008,6 +2037,8 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
         if room and (action := equip(slot, FLAG)):
             return trace.choose(action, f"{slot.unit.name}穿戴{FLAG}", "保留必带装备格，分配胜利之旗")
 
+    # 同名角色按主卡分配成品，但全队需求还要抵扣其他副本上已核实的手榴弹。
+    stock[GRENADE] += _equipment_totals((), state.worn_gear)[GRENADE]
     if defense := _defense_craft(state, stock, loadouts):
         return trace.choose(defense, f"合成{defense.result}", "为闪光手榴弹留甲后，花和甲有两件即配对")
 
@@ -2020,7 +2051,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
         name, item = target
         if item in DEFENSE or (core_pending and (name == CORE or "幸运星" in GEAR_RECIPES[item])):
             continue
-        owner = active.get(name, name)
+        owner = _grenade_owner(state, targets, loadouts) if item == GRENADE else active.get(name, name)
         if target not in missing:
             trace.debug.append(f"{name}合成{item}，跳过：已穿戴、已有闲置成品或装备位不足")
             continue
@@ -2270,29 +2301,29 @@ HERTA_ENVIRONMENT_SCORES: dict[str, int] = {
     "火药味": 4,
     "特权阶级": 2,
     "增发货币": 3,
-    "深井角斗场": 2,
+    "深井角斗场": 1,
     "经济过热": -1,
     "二手市场": 4,
     "人身意外险": 5,
     "过剩经费": 3,
     "人才引进": 1,
-    "彩虹时代": 4,
+    "彩虹时代": -1,
     "黄金时代": 0,
     "白银时代": 5,
-    "蓝海": 1,
+    "蓝海": -1,
     "轮岗": -1,
     "三星佩佩": 1,
     "粗星佩佩": 1,
     "战争边疆": -1,
-    "劳务派遣合同": 1,
+    "劳务派遣合同": 2,
     "经济严重过热": -1,
     "长线利好": 3,
     "人才下沉": 3,
     "联席决策": 2,
     "头彩": 0,
     "尾彩": 0,
-    "红钻贵族": 3,
-    "蓝钻贵族": 3,
+    "红钻贵族": 5,
+    "蓝钻贵族": 5,
     "英雄登场": 1,
     "命运礼物": 1,
     "银·金·彩": 4,
@@ -2303,7 +2334,7 @@ HERTA_ENVIRONMENT_SCORES: dict[str, int] = {
     "进化算法": 2,
     "敌后破坏": 4,
     "策略大师": 2,
-    "提前登场": 1,
+    "提前登场": -1,
     "刷刷刷": 2,
     "光环采购": 1,
     "青梅牛马": 0,
@@ -2328,11 +2359,11 @@ HERTA_ENVIRONMENT_SCORES: dict[str, int] = {
     "仙舟舰队概念股": 1,
     "奇兽花园概念股": 1,
     "幻月游戏概念股": 0,
-    "开拓银轨概念股": 2,
+    "开拓银轨概念股": 1,
     "千星商会概念股": 0,
     "追击概念股": 0,
     "持续伤害概念股": 2,
-    "群攻概念股": 2,
+    "群攻概念股": 1,
     "连击概念股": 1,
     "击破概念股": 0,
     "召唤概念股": 0,
@@ -2413,10 +2444,10 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "基层贡献": 1,
     "榜样的力量·银": 1,
     "当头一棒": 2,
-    "简单模式": 3,
-    "难度修改器": 3,
+    "简单模式": 4,
+    "难度修改器": 4,
     "幸运喷雾": 2,
-    "免战牌": 0,
+    "免战牌": 3,
     "定期福利": 4,
     "孪生素数": 2,
     "加油站": 4,
@@ -2450,7 +2481,7 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "剩余价值": 1,
     "成本控制": 5,
     "五百强": 1,
-    "大扩招": 5,
+    "大扩招": 4,
     "白银投资": 3,
     "专家招募": 4,
     "专家招募+": 4,
@@ -2462,10 +2493,10 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "人才大礼包++": 3,
     "新人报到": 2,
     "换角开演": 1,
-    "刷新连锁": 0,
-    "刷新连锁+": 0,
+    "刷新连锁": 1,
+    "刷新连锁+": 1,
     "再议一次·金": 3,
-    "仙舟舰队星徽": 3,
+    "仙舟舰队星徽": 4,
     "奇兽花园星徽": 0,
     "幻月游戏星徽": 0,
     "星间旅人星徽": 1,
@@ -2474,7 +2505,7 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "小小巨人星徽": 3,
     "梦境交织星徽": 0,
     "黄金大饭店星徽": 0,
-    "追击星徽": 3,
+    "追击星徽": 0,
     "持续伤害星徽": 0,
     "群攻星徽": 0,
     "连击星徽": 4,
@@ -2486,7 +2517,7 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "治疗星徽": 0,
     "守护星徽": 0,
     "幸运星祝福": 2,
-    "折叠小刀祝福": 2,
+    "折叠小刀祝福": 3,
     "和平手枪祝福": 0,
     "公司军火更新·金": -1,
     "回收计划": 1,
@@ -2501,7 +2532,7 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "精密拆装·金": 2,
     "好运令牌·金": 3,
     "好运来": -1,
-    "黄金垃圾": 4,
+    "黄金垃圾": 3,
     "奇美成长记": 0,
     "舰装焕新": 0,
     "幻月集结": 2,
@@ -2518,13 +2549,13 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "前段发力": 1,
     "三三三": 1,
     "创伤小组": -1,
-    "绕口令": 1,
-    "榜样的力量·金": 1,
+    "绕口令": 2,
+    "榜样的力量·金": 2,
     "OOTD·金": 1,
     "打人就打脸·金": 2,
     "团队力量·金": 1,
-    "钻石恒永久": 2,
-    "星魂升华": 4,
+    "钻石恒永久": 4,
+    "星魂升华": 3,
     "爆仓": 3,
     "终身雇佣": -1,
     "高端人才投资": 2,
@@ -2567,32 +2598,32 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "远见": -1,
     "搜打撤": 4,
     "不等价交换": -1,
-    "着眼当下": -1,
+    "着眼当下": 3,
     "装备变现": 2,
     "装备变现+": 2,
     "中坚接力": 1,
     "再议一次·彩": 3,
     "分批扩招": 4,
     "星徽大使叽米": 5,
-    "仙舟舰队星徽套组": 2,
+    "仙舟舰队星徽套组": 3,
     "奇兽花园星徽套组": 1,
     "幻月游戏星徽套组": 1,
     "星间旅人星徽套组": 1,
     "开拓银轨星徽套组": 1,
     "星核猎手星徽套组": 0,
     "小小巨人星徽套组": 2,
-    "梦境交织星徽套组": 2,
+    "梦境交织星徽套组": 0,
     "黄金大饭店星徽套组": 0,
     "追击星徽套组": 0,
     "持续伤害星徽套组": 0,
-    "群攻星徽套组": 2,
-    "连击星徽套组": 3,
+    "群攻星徽套组": 0,
+    "连击星徽套组": 4,
     "击破星徽套组": 0,
     "召唤星徽套组": 1,
     "欢愉星徽套组": 1,
     "反击星徽套组": 1,
     "能量星徽套组": 1,
-    "治疗星徽套组": 0,
+    "治疗星徽套组": 1,
     "守护星徽套组": 0,
     "优势火力论": 3,
     "财富就是力量": 3,
@@ -2613,7 +2644,7 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "脱颖而出": 4,
     "融合召唤": 3,
     "环保大使叽米": 5,
-    "跨界礼包": 3,
+    "跨界礼包": 4,
     "人脉网络": 2,
     "人脉网络+": 2,
     "扩编筹备": 3,
@@ -2624,7 +2655,7 @@ HERTA_INVESTMENT_SCORES: dict[str, int] = {
     "战术义眼": 2,
     "战术义眼+": 2,
     "战术义眼++": 2,
-    "榜样的力量·彩": 4,
+    "榜样的力量·彩": 3,
     "佩佩驾到": 1,
     "万箭齐发": 1,
     "后勤超响应": 0,
@@ -2652,7 +2683,7 @@ HERTA_HALO_SCORES: dict[str, int] = {
     "未来增援": 0,
     "枪炮收藏家": 0,
     "战技点奖池": 0,
-    "终结火铳": 0,
+    "终结火铳": 3,
     "渐冻寒潮": 0,
     "伤痕击破者": 0,
     "后台专家": 0,
@@ -2662,25 +2693,25 @@ HERTA_HALO_SCORES: dict[str, int] = {
     "四维狂潮": 0,
     "蚁群效应": 1,
     "一瞬提拔": 1,
-    "三项冠军": 1,
+    "三项冠军": 0,
     "集气勇者": 1,
     "共生战衣": 1,
     "疾行派对客": 1,
     "涡轮增压": 1,
-    "如履添翼": 1,
+    "如履添翼": 0,
     "守阵者": 1,
-    "速度专家": 1,
+    "速度专家": 0,
     "普攻精英": 1,
     "靴履收藏家": 1,
-    "自我拷贝·过载": 1,
-    "苦战寻宝": 1,
+    "自我拷贝·过载": 0,
+    "苦战寻宝": 0,
     "仰卧起坐": 1,
     "五冕之王": 2,
     "光环辐射": 2,
     "社交达人": 2,
     "自我拷贝": 2,
     "与死神赛跑": 2,
-    "全勤底薪": 2,
+    "全勤底薪": 0,
     "脆弱杀手": 2,
     "虚弱猎手": 2,
     "飞速进场": 2,
@@ -2692,7 +2723,7 @@ HERTA_HALO_SCORES: dict[str, int] = {
     "收割者": 2,
     "弑君王储": 2,
     "心灵激励师": 2,
-    "社交大师": 2,
+    "社交大师": 0,
     "天可汗": 3,
     "全阶共鸣": 3,
     "刷新视界": 3,
@@ -2704,11 +2735,11 @@ HERTA_HALO_SCORES: dict[str, int] = {
     "天选幸运儿": 3,
     "星狩誓言": 3,
     "富翁的梦泡": 3,
-    "命定主角": 3,
+    "命定主角": -1,
     "战场学者·精英": 4,
     "炼金术": 4,
     "信心激励": 4,
-    "毒药专家": 4,
+    "毒药专家": 5,
     "遇强则强": 4,
     "强化激素": 4,
     "黑洞引力": 4,
@@ -2728,7 +2759,6 @@ HERTA_HALO_ROLES: dict[str, tuple[str, ...]] = {
     "蚁群效应": (CORE,),
     "一瞬提拔": ("刻律德菈",),
     "双数跃迁": (CORE,),
-    "三项冠军": (CORE,),
     "五冕之王": (CORE,),
     "光环辐射": ("千冶·刃",),
     "集气勇者": (CORE,),
@@ -2745,7 +2775,6 @@ HERTA_HALO_ROLES: dict[str, tuple[str, ...]] = {
     "囤金勇者": (CORE,),
     "炼金术": (CORE,),
     "狂热连胜": (CORE,),
-    "全勤底薪": ("花火",),
     "纳米改件": (CORE,),
     "邀请函": ("刻律德菈",),
     "共生战衣": ("花火",),
@@ -2756,17 +2785,16 @@ HERTA_HALO_ROLES: dict[str, tuple[str, ...]] = {
     "刀具收藏家": (CORE,),
     "疾行派对客": ("花火",),
     "追忆回唤者": (CORE,),
-    "毒药专家": ("千冶·刃",),
+    "毒药专家": ("花火",),
     "天选幸运儿": (CORE,),
     "涡轮增压": ("花火",),
     "遇强则强": (CORE,),
     "前台专家": (CORE,),
-    "如履添翼": ("花火",),
+    "终结火铳": (CORE,),
     "终结精英": (CORE,),
     "重甲护卫": ("花火",),
     "天才医师": ("白露",),
     "守阵者": ("白露",),
-    "速度专家": ("花火",),
     "薪火相传": ("花火",),
     "强化激素": ("花火",),
     "普攻精英": (CORE,),
@@ -2777,16 +2805,12 @@ HERTA_HALO_ROLES: dict[str, tuple[str, ...]] = {
     "双数成阵": (CORE,),
     "富翁的梦泡": (CORE,),
     "弑君王储": (CORE,),
-    "靴履收藏家": ("花火",),
+    "靴履收藏家": ("寒鸦",),
     "逐日": (CORE,),
-    "心灵激励师": ("花火",),
+    "心灵激励师": ("寒鸦",),
     "闪耀蓝星": (CORE,),
-    "自我拷贝·过载": (CORE,),
-    "社交大师": ("刻律德菈",),
     "幸运勇者": (CORE,),
-    "苦战寻宝": ("白露",),
     "灵魂打击者": (CORE,),
-    "命定主角": ("刻律德菈",),
     "仰卧起坐": (CORE,),
 }
 
@@ -2991,7 +3015,9 @@ class HertaAutonomousStrategy:
         self._battle_lost: bool | None = None
         self._reward_stages: set[str] = set()
         self._reward_battle = False
-        self._first_halo_on_core: bool | None = None
+        self.core_halo: str | None = None
+        self.pending_halo_check: str | None = None
+        self.first_halo_stage: str | None = None
         self._reforge_charges = 0
         self._pending_finishers = 0
         self._terminal_wearers: dict[str, str] = {}
@@ -3012,14 +3038,14 @@ class HertaAutonomousStrategy:
         if _name(slot.unit.name) in EQUIPMENT_TARGETS:
             return True
         return (slot.unit.equipment in (0, 1, 2) and self.emblem_wearer(slot)
-                and any(item and item.endswith("星徽") and item not in CORE_EMBLEMS for item in inventory))
+                and any(item and item.endswith("星徽") and item not in (FLEET_EMBLEM, FOLLOW_UP_EMBLEM) for item in inventory))
 
     def record_loadout_sync(self, slot: Slot) -> None:
         if _name(slot.unit.name) == CORE:
             self.pending_core_merge = False
 
     def record_emblem_conflict(self, name: str, item: str) -> None:
-        if item.endswith("星徽") and item not in CORE_EMBLEMS:
+        if item.endswith("星徽") and item not in (FLEET_EMBLEM, FOLLOW_UP_EMBLEM):
             self.emblem_conflicts.add((_name(name), item))
 
     def _release_badges(self, board, worn_gear):
@@ -3041,6 +3067,7 @@ class HertaAutonomousStrategy:
         transferable = [item for item in items
                         if base_equipment_name(item) not in SMELT_ONLY
                         and base_equipment_name(item) not in EXTRA_GEAR
+                        and item != COMBO_EMBLEM and base_equipment_name(item) != GRENADE
                         and (item != FLAG or successor in FLEX_OWNERS)]
         if transferable:
             self.inherited_gear.setdefault(successor, []).extend(transferable)
@@ -3128,20 +3155,10 @@ class HertaAutonomousStrategy:
                                      for item in self.supply_items.get(x, "").split("、"))
         self.reset_supply()
 
-    def record_halo_selection(self, stage: str, target: Slot) -> None:
-        if stage.startswith("1-"):
-            self._first_halo_on_core = _name(target.unit.name) == CORE if target.unit else None
-
-    def _required_halo_on_core(self, state: HaloSnapshot) -> bool | None:
-        if not state.stage.startswith("2-"):
-            return None
-        field = state.board.field if state.board else ()
-        assigned = {_name(s.unit.name) == CORE for s in field if s.unit and s.unit.has_halo}
-        if len(assigned) == 1:
-            return not next(iter(assigned))
-        if not assigned and self._first_halo_on_core is not None:
-            return not self._first_halo_on_core
-        return None
+    def record_halo_selection(self, stage: str, target: Slot, title: str) -> None:
+        if target.unit and _name(target.unit.name) == CORE:
+            self.core_halo = title
+        self.first_halo_stage = None
 
     def consume_decision_trace(self) -> DecisionTrace | None:
         trace, self._last_trace = self._last_trace, None
@@ -3377,6 +3394,9 @@ class HertaAutonomousStrategy:
         trace.debug.extend((f"在场名单 {_roster_text(board.field)}", f"备战席名单 {bench_text}"))
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
         deferred = state.deferred_ops
+        first_halo = (board.stage.startswith("1-") and "光环" not in state.deferred_ops
+                      and (state.halo_preview or state.advance_text in ("选择主角", "返回主角选择")))
+        self.first_halo_stage = board.stage if first_halo else None
         early = board.stage in EARLY_STAGES
         shop_allowed = "商店" not in deferred and board.gold is not None
         tribbie_released = self._tribbie_released(board)
@@ -3430,8 +3450,12 @@ class HertaAutonomousStrategy:
 
         if state.pending_moves:
             return self._pending_move(state, board, trace, in_transition)
+        halo_ready = first_halo and (ready or state.refreshes_used > 0 or not shop_allowed) and not exp
+        if halo_ready and CORE in _names(board.field):
+            return trace.choose(EnterHaloAction(), "进入主角光环", "自然购买与升级已处理，大黑塔已在场")
+        deploy_for_halo = halo_ready and bool(_owned(board, CORE))
         # 可合星时先保留副本，领奖后再开店。
-        if not sales and merge and not exp and not state.has_uncollected_rewards:
+        if not deploy_for_halo and not sales and merge and not exp and not state.has_uncollected_rewards:
             return trace.choose(OpenShopAction(), "打开商店", f"{buy.name}可直接合星，无需先卖副本")
         if not sales and fill:
             return trace.choose(MoveUnitAction(*fill[0], hold_step=len(fill) == 2, remaining=fill[1:]),
@@ -3458,7 +3482,7 @@ class HertaAutonomousStrategy:
         need_space = not board.has_bench_space and bool(sales)
         if not in_transition and "部署" not in deferred and (restore := _restore_sparkle(board, state.failed_moves)) is not None:
             return trace.choose(MoveUnitAction(*restore), _plan_text((restore,)), "大黑塔接管前台1号位后优先让花火回到前台")
-        if state.halo_preview and "光环" not in deferred:
+        if not first_halo and state.halo_preview and "光环" not in deferred:
             return trace.choose(EnterHaloAction(), "进入主角光环", "已看到待处理的光环预览")
         if state.has_uncollected_rewards and not need_space and not cleanup:
             return trace.choose(CollectRewardsAction(), "领取奖励", "先处理棋盘上可领取的武装箱或晶矿")
@@ -3483,7 +3507,8 @@ class HertaAutonomousStrategy:
                 return trace.choose(RunEquipAction(merged), f"核对{_slot_text(merged)}穿戴", "升星后重新确认主核星徽")
         names = _names(board.slots)
         field_names = _names(board.field)
-        protected = _carrier_points(board, carriers) | _retained_reserves(board, names, released=self._fillers_released)
+        protected = _carrier_points(board, carriers) | _retained_reserves(
+            board, names, released=self._fillers_released, crowded=not board.has_bench_space)
         for slot in _identified(board.slots):
             name = _name(slot.unit.name)
             if (slot.unit.equipment and (name in RETAINED_RESERVES or
@@ -3510,7 +3535,7 @@ class HertaAutonomousStrategy:
             # 停级后重算补位保护，缇宝另外核对九人主力是否齐备。
             return self.decide_prep(state)
 
-        if (buy and board.has_bench_space and formed and board.used == board.capacity
+        if (not deploy_for_halo and buy and board.has_bench_space and formed and board.used == board.capacity
                 and (not cleanup or not state.has_uncollected_rewards)):
             return trace.choose(OpenShopAction(), "打开商店", f"复核同批剩余目标 {buy.name}")
         if not full_opening and ("部署" not in deferred or not board.front_count or board.used < board.capacity):
@@ -3537,6 +3562,8 @@ class HertaAutonomousStrategy:
                                                    allow_core_withdrawal=withdraw_core), _plan_text(moves), reason)
         else:
             trace.debug.append("部署已延后，保留当前阵容")
+        if deploy_for_halo:
+            raise CurrencyWarsUnavailable(f"{board.stage} 大黑塔仍在备战席且未找到安全上场方案，保留现场")
         if cleanup and state.has_uncollected_rewards:
             return trace.choose(CollectRewardsAction(), "领取奖励", "1-8 已处理可安全清仓的角色，再领取武装箱或晶矿")
         if cleanup and can_merge:
@@ -3636,7 +3663,7 @@ class HertaAutonomousStrategy:
             trace.info.append(f"首领战复核 {roster}，{stopped}{exp_status}，按现有阵容继续")
         if state.advance_text in NON_COMBAT_ADVANCE:
             return trace.choose(AdvanceBoardAction(), f"推进节点（{state.advance_text}）", "完成本节点允许的备战操作，进入非战斗阶段")
-        if state.advance_text in ("选择主角", "返回主角选择"):
+        if first_halo or state.advance_text in ("选择主角", "返回主角选择"):
             if "光环" in deferred:
                 return trace.choose(AdvanceBoardAction(), "暂缓推进", "当前节点仍需处理已延后的主角光环")
             return trace.choose(EnterHaloAction(), "进入主角光环", "棋盘的推进入口要求先选择主角")
@@ -3737,6 +3764,8 @@ class HertaAutonomousStrategy:
             return trace.choose(CloseShopAction(), "关闭商店", budget)
         if board.gold < minimum:
             return trace.choose(CloseShopAction(), "关闭商店", f"刷新后预算不足，至少需 {minimum} 金（{budget}）")
+        if self.first_halo_stage == board.stage and _owned(board, CORE):
+            return trace.choose(CloseShopAction(), "关闭商店", "第一位面主动搜牌前先为大黑塔选择光环")
         return trace.choose(RefreshShopAction(), "刷新商店", f"当前阶段继续搜 {_items(sorted(targets))}")
 
     def _mark_finishers(self, board: Board, inventory, gear: dict) -> None:
@@ -3767,6 +3796,7 @@ class HertaAutonomousStrategy:
         trace.info.append(_acquired_text(acquired))
         stock = _equipment_totals(state.inventory_items, ())
         stock[FINISHER] = max(0, stock[FINISHER] - self._pending_finishers)
+        stock[GRENADE] += _equipment_totals((), state.worn_gear)[GRENADE]
         stock.update(map(base_equipment_name, selected))
         return acquired, stock
 
@@ -4077,7 +4107,7 @@ class HertaAutonomousStrategy:
 
     def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction:
         trace = self._begin(state.stage, "光环词条")
-        required = self._required_halo_on_core(state)
+        required = True if state.stage.startswith("1-") else False if state.stage.startswith("2-") else None
         provided = state.candidates or ((state.target,) if state.target else ())
         candidates = tuple(s for s in provided if _halo_candidate(s))
         outputs = {s for s in candidates if s.unit and _halo_output(s)}
@@ -4098,6 +4128,7 @@ class HertaAutonomousStrategy:
         ranked = []
         refreshable = []
         forced_cards = []
+        other_cards = []
         for card in state.options:
             entry = resolve_halo(card.title)
             if entry is None:
@@ -4135,13 +4166,24 @@ class HertaAutonomousStrategy:
                                f"对象={_slot_text(target) if target else '无'}，排除理由={_items(exclusions)}")
             if not exclusions:
                 ranked.append((score, card, target))
-            refreshable.append(((True, plane_ok, has_space and can_pay, target is not None, score), card))
-            if has_space and can_pay:
+            viable = has_space and can_pay
+            refreshable.append(((True, plane_ok, viable, target is not None, score), card))
+            if viable:
                 forced_cards.append((card, entry, score, text, output_hazard))
+                if not plane_ok:
+                    other_cards.append((score, card))
 
         if ranked:
             score, card, target = max(ranked, key=lambda item: (item[0], -item[1].index))
             return select(card, target, f"可选词条中评分最高（{score} 分），立即停止刷新")
+
+        if state.probe_only:
+            return SkipHaloAction()
+
+        # 空白栏无法核对刷新回执，也不能因此刷掉另一栏保留的高分词条。
+        if other_cards and len(state.options) > 1:
+            _, kept = max(other_cards, key=lambda pair: (pair[0], -pair[1].index))
+            refreshable = [(key, card) for key, card in refreshable if card != kept]
 
         limit = min(10, state.refresh_limit)
         if state.attempt_round >= limit:
@@ -4161,6 +4203,36 @@ class HertaAutonomousStrategy:
         else:
             refresh_block = "没有核对到可刷新的卡标题"
         trace.debug.append(f"本轮停止刷新：{refresh_block}")
+        if required is not None:
+            free = tuple(s for s in candidates if s.unit and _name(s.unit.name) not in NON_CHARACTERS)
+            if not required:
+                # 只有实盘确认原光环且评分严格提升时，才可向执行层申请替换。
+                old = self.core_halo
+                for card, entry, score, _, hazard in sorted(forced_cards, key=lambda row: (-row[2], row[0].index)):
+                    if hazard or HERTA_HALO_ROLES.get(entry.name) != (CORE,):
+                        continue
+                    for core in provided:
+                        if (not core.unit or _name(core.unit.name) != CORE or core.blocked
+                                or not core.occupied or core.zone not in ("front", "back")):
+                            continue
+                        if core in free and not old:
+                            return select(card, core, f"{refresh_block}，大黑塔尚无光环")
+                        if core.unit.has_halo and old in HERTA_HALO_SCORES and score > HERTA_HALO_SCORES[old]:
+                            return trace.choose(SelectHaloOptionAction(card.index, core, replaces=old),
+                                                f"{title(card)} → {CORE}", f"{refresh_block}，评分高于原光环《{old}》")
+            choices = []
+            for card, entry, score, _, hazard in forced_cards:
+                safe = tuple(s for s in free if not (hazard and s in outputs)
+                             and (required or _name(s.unit.name) != CORE))
+                if not safe:
+                    continue
+                core = tuple(s for s in safe if _name(s.unit.name) == CORE)
+                choices.append(((bool(core), score, -card.index), card, core or safe))
+            if choices:
+                _, card, targets = max(choices, key=lambda row: row[0])
+                return select(card, random.choice(targets), f"{refresh_block}，按最高分安全兜底")
+            return trace.choose(SkipHaloAction(), "停止点选", f"{refresh_block}，无安全对象或词条，禁止跳过")
+
         if state.can_skip:
             return trace.choose(SkipHaloAction(), "跳过光环", f"{refresh_block}，没有可选词条")
 
@@ -4175,10 +4247,9 @@ class HertaAutonomousStrategy:
                     1 if score > 0 and safe and difficulty == 0 and not transfer_risks else 2)
             for target in candidates:
                 if target.unit is None:
-                    if required is not None or tier != 0:
+                    if tier != 0:
                         continue
-                elif ((required is not None and (_name(target.unit.name) == CORE) != required)
-                      or output_hazard and target in outputs):
+                elif output_hazard and target in outputs:
                     continue
                 key = (tier, len(risks), difficulty, -score, -benefits, card.index,
                        target.unit is None, target.unit is not None and _name(target.unit.name) == CORE,
@@ -4293,6 +4364,17 @@ class HertaRunner(StrategyRunner):
         if board is None or frame.page != Page.BOARD:
             policy.core_low_streak = 0
             return frame, board
+        if policy.pending_halo_check:
+            core = next((s for s in _identified(board.field) if _name(s.unit.name) == CORE), None)
+            if not core or not (core.unit.has_halo or frame.assigned_halo(core.point)):
+                raise CurrencyWarsUnavailable("替换后未确认大黑塔在场及光环标记，已停止备战")
+            frame, actual = self._read_worn_halo(frame, core, HERTA_HALO_SCORES)
+            if actual != policy.pending_halo_check:
+                raise CurrencyWarsUnavailable(f"大黑塔光环替换未核实，预期{policy.pending_halo_check}，实读{actual}")
+            policy.pending_halo_check = None
+            policy.core_halo = actual
+            if frame.page != Page.BOARD or frame.stage != board.stage:
+                return frame, None
         initial = _owned(board, CORE)
         has_three = any(s.unit.stars == 3 for s in initial)
         offered = policy.core_offer_stage == board.stage
@@ -4421,6 +4503,19 @@ class HertaRunner(StrategyRunner):
             failed |= frozenset((a, b) for a, b in super()._failed_moves(parked) if b == front.point)
         return failed
 
+    def _enter_autonomous_halo(self, frame, board):
+        policy = self.autonomous_strategy
+        check = (board.stage, "读取原光环")
+        if board.stage.startswith("2-") and not policy.core_halo and check not in self.deferred_operations:
+            core = next((s for s in _identified(board.field) if _name(s.unit.name) == CORE
+                         and (s.unit.has_halo or frame.assigned_halo(s.point))), None)
+            if core:
+                self.deferred_operations.add(check)
+                frame, policy.core_halo = self._read_worn_halo(frame, core, HERTA_HALO_SCORES)
+                if frame.page != Page.BOARD or frame.stage != board.stage:
+                    return frame
+        return super()._enter_autonomous_halo(frame, board)
+
     def _advance_autonomous_board(self, frame):
         board = self.last_board
         if board and board.stage == frame.stage and frame.board_advance and frame.board_advance.text == "出战":
@@ -4465,6 +4560,8 @@ class HertaRunner(StrategyRunner):
                             f"备战空位{len(board.empty_bench)}，失败调位{self._failed_moves(board)}")
             log.info(f"{board.stage} [出战检查] 人口{board.used}/{board.capacity}，"
                      f"前台{board.front_count}人，目标{rows}，备战空位{len(board.empty_bench)}")
+            if updated := self._check_blade_empowerment(frame, board):
+                return updated
         return super()._advance_autonomous_board(frame)
 
     def _play_step(self, frame):

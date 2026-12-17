@@ -1517,6 +1517,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame.page in ACTIVE_PAGES
 
     def _reset_board_tracking(self):
+        self._blade_checks = set()
         self._projector_replans = set()
         self._halo_review_stage = None
         self._halo_review_end = 0
@@ -2288,10 +2289,22 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._refresh_moved_identities(settled, (slot,), {slot.point})
         return settled
 
-    def _move(self, frame, board, source, destination, *, restore=False, replacement=None, named=True, action=None):
+    def _move(self, frame, board, source, destination, *, restore=False, replacement=None, named=True, action=None,
+              refresh_blade=False, original_face=None):
         self._move_dispatched = False
         sends_to_bench = destination.zone == "bench"
         held = self.held_deployment
+        if refresh_blade or original_face is not None:
+            # 只允许已登记的核心按原路径往返，普通部署仍禁止取下已有光环的主力。
+            if (not held or not self.autonomous_strategy or source.unit.name not in self.autonomous_strategy.cores
+                    or held[0].unit.name != source.unit.name or held[0].unit.equipment != 3
+                    or held[0].unit.stars != source.unit.stars or held[1].zone != "bench"
+                    or (refresh_blade and (held != (source, destination) or source.zone == "bench" or restore
+                                           or not any(s.unit and s.unit.name == "千冶·刃" for s in board.field)))
+                    or (original_face is not None and (not restore or held[0].point != destination.point
+                                                       or held[1].point != source.point))):
+                raise CurrencyWarsActionUnready("千冶·刃强化暂存计划与当前卡位不符")
+            action = cw.MoveUnitAction(source, destination)
         restores_halo = bool(held and source.zone == "bench" and self._halo_field_slot(destination)
                              and held[0].unit.has_halo and held[0].unit.name == source.unit.name
                              and held[0].point == destination.point)
@@ -2347,7 +2360,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._held_face = portrait.copy()
         withdraw_core = (action is not None and action.allow_core_withdrawal and core and sends_to_bench
                          and source.unit.equipment is not None and not source.unit.has_halo)
-        if sends_to_bench and (core or (board.lineup and upgrade is not None)) and not (replacing_same_name or withdraw_core):
+        if (sends_to_bench and (core or (board.lineup and upgrade is not None))
+                and not (replacing_same_name or withdraw_core or refresh_blade)):
             raise CurrencyWarsActionUnready("移出角色前未核对高星同名替换计划")
         upgrade_portrait = frame.slot_mark(upgrade.point) if upgrade else None
         replacement_portrait = frame.slot_mark(replacement.point) if replacement else None
@@ -2387,9 +2401,12 @@ class StrategyRunner(io.CurrencyWarsIO):
             if self._halo_field_slot(source) and (sends_to_bench or self.autonomous_strategy is not None):
                 source_has_halo = f.assigned_halo(source.point) or (
                     self.autonomous_strategy is not None and source.unit.has_halo)
-                if sends_to_bench and not replacing_same_name and source_has_halo:
+                if sends_to_bench and not replacing_same_name and source_has_halo and not refresh_blade:
                     return not_ready("来源卡位持有主角光环")
-            if withdraw_core and f.card_equipment(source) != source.unit.equipment:
+            if refresh_blade and (source_has_halo != source.unit.has_halo or f.blade_empowered(source)):
+                return not_ready("千冶·刃强化或主角光环状态已变化")
+            if ((withdraw_core or refresh_blade or original_face is not None)
+                    and f.card_equipment(source) != source.unit.equipment):
                 return not_ready("核心撤回前装备数量与读盘不一致")
             if replacement:
                 if (f.card_equipment(source) != 0 or not f.slot_occupied(replacement.point)
@@ -2410,7 +2427,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return not_ready("目标卡位未确认空闲")
             if cv2.absdiff(f.slot_mark(source.point), portrait).mean() > 20:
                 return not_ready("来源卡位肖像与读盘不一致")
-            if verify_stars:
+            if verify_stars or refresh_blade or original_face is not None:
                 stars = self._card_stars(f, source)
                 if stars != source.unit.stars and not (self.default_strategy and stars is None and not sent):
                     return not_ready("来源卡位星级与读盘不一致")
@@ -2428,6 +2445,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             if (restores_halo or keeps_halo) and not f.assigned_halo(destination.point):
                 return False
             if not f.slot_occupied(source.point):
+                if original_face is not None:
+                    return (f.slot_portrait_score(destination.point, original_face) >= IDENTITY_PORTRAIT_SCORE
+                            and self._card_stars(f, destination) == source.unit.stars
+                            and f.card_equipment(destination) == source.unit.equipment)
                 if action is not None and (restore or restores_halo):
                     return self._return_matches(f, source, destination, portrait, board)
                 return not (restore or restores_halo or keeps_halo) or f.slot_portrait_matches(destination.point, portrait)
@@ -2488,7 +2509,12 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.moved_identities[key] = board.stage, entry
         if autonomous and updated.stage == board.stage:
             self._record_landing(source, destination)
-            self._move_autonomous_worn(source, destination, landed_unit=replace(source.unit, stars=landed_stars))
+            if refresh_blade:
+                # 暂存可能退回第三件，不能让原来的三件缓存覆盖备战席实读数量。
+                self._forget_autonomous_worn(source.point)
+                self._forget_autonomous_worn(destination.point)
+            else:
+                self._move_autonomous_worn(source, destination, landed_unit=replace(source.unit, stars=landed_stars))
         if overflow_deploy:
             self.preparation_progress += 1
         self._run_log.count("调位")
@@ -6531,6 +6557,46 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.halo_candidate = replace(selection, cards=cards, selected_face=updated.crop(ui.HALO_TARGET_FACE).copy())
         return updated
 
+    def _read_worn_halo(self, frame, slot, catalog_names):
+        owner = slot.unit.name
+        result = None
+        stage = frame.stage
+        detail = self._open_detail(frame, slot, check_portrait=True)
+        if detail.page != Page.DETAIL:
+            return (self._close_detail(detail) if detail.page == Page.PARTNER_DETAIL else detail), None
+        tab = detail.find("主角光环", area=(1375, 485, 1885, 720))
+        if tab and detail.employee_name(local=True) == owner:
+            area = (1380, tab.point[1] + 16, 1885, min(840, tab.point[1] + 195))
+            def worn_title(f):
+                if f.page != Page.DETAIL or f.stage != stage or f.employee_name(local=True) != owner:
+                    return None
+                labels = f.texts(area)
+                names = {label.text for label in labels if label.text in catalog_names}
+                if names:
+                    return next(iter(names)) if len(names) == 1 else None
+                # 只复核本人详情页标签下方的标题行，不把效果里提到的名称当作已装备光环。
+                left, top, right, bottom = area
+                band = left, top, right, min(bottom, top + 74)
+                titles = f.texts(band)
+                if len(titles) > 1:
+                    return None
+                title = titles[0] if titles else None
+                cy = title.point[1] if title else top + 44
+                line = left, max(top, cy - 25), right, min(bottom, cy + 25)
+                read = f.review_name(title, line, catalog_names.__contains__, f"{owner}已有光环")
+                return read.text if read else None
+
+            detail = self._click_to(
+                detail, lambda f: ui.point(f.find("主角光环", area=(1375, 485, 1885, 720)))
+                if f.page == Page.DETAIL and f.employee_name(local=True) == owner else None,
+                lambda f: f.page != Page.DETAIL or bool(worn_title(f)),
+                f"未识别{owner}面板中的已有光环", seconds=5, attempts=1,
+            )
+            if title := worn_title(detail):
+                result = title
+                log.info(f"{stage} 从{owner}本人面板核实已有光环「{title}」")
+        return (self._close_detail(detail) if detail.page in (Page.DETAIL, Page.PARTNER_DETAIL) else detail), result
+
     def _select_halo_target(self, frame):
         selection = self.halo_candidate
         if selection.same_face(frame):
@@ -8675,7 +8741,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                         updated.capacity[1] > board.capacity or updated.level != board.level):
                     self.deferred_operations.discard((stage, "部署"))
                     # 本批未知栏已耗尽重试。升级不会刷新商品，不再为漏读反复开店。
-                    if not (self.shop_catalog and self.shop_catalog.unknown_columns):
+                    if self.autonomous_strategy.first_halo_stage != stage and not (
+                            self.shop_catalog and self.shop_catalog.unknown_columns):
                         self.shop_catalog = None
                 return updated
             if isinstance(action, cw.OpenShopAction):
@@ -8818,6 +8885,144 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         return self._drag_to(frame, positions, source.matches, message + "并打开装备选择",
                              before_drag=remember_source, **drag_options)
+
+    def _read_blade_gear(self, frame, core):
+        count = frame.card_equipment(core)
+        slot = replace(core, unit=replace(core.unit, equipment=count))
+        detail = self._open_equipment(frame, slot, keep_full_detail=True)
+        if detail.page != Page.DETAIL:
+            return detail, None
+        detail, gear = self._read_autonomous_detail_gear(detail, slot, frame.stage)
+        return (self._close_detail(detail) if detail.page == Page.DETAIL else detail), gear
+
+    @staticmethod
+    def _can_restore_blade_item(item):
+        return bool(item)
+
+    def _restore_blade_gear(self, frame, board, core, remaining, item):
+        slot = replace(core, unit=replace(core.unit, equipment=len(remaining)))
+        frame, applied, _ = self._inventory_equipment_action(
+            frame, board, cw.Equipment(item), slot=slot, worn=remaining, autonomous=True)
+        if not applied:
+            raise CurrencyWarsUnavailable(f"{board.core}暂存后补穿{item}未确认，停止出战")
+        self._remember_autonomous_worn(core, (*remaining, item))
+        self.autonomous_equip_inventory = Counter(n for _, n in self._inventory_equipment(frame) if n)
+        return frame
+
+    def _check_blade_empowerment(self, frame, board):
+        if self.held_deployment or not any(not s.blocked and s.unit and s.unit.name == "千冶·刃" for s in board.field):
+            return None
+        core = next((s for s in board.field if not s.blocked and s.unit and s.unit.name == board.core
+                     and s.unit.equipment == 3 and s.unit.stars), None)
+        if not core or frame.blade_empowered(core):
+            return None
+        holders = [s for s in board.field if s != core and not s.blocked and s.unit
+                   and s.unit.equipment == 3 and frame.blade_empowered(s)]
+        if len(holders) != 1:
+            return None
+        spare = next(iter(board.empty_bench), None)
+        key = self._deployment_layout(board)
+        if key in self._blade_checks or spare is None:
+            return None
+        holder = holders[0]
+        frame, worn = self._read_blade_gear(frame, core)
+        if frame.page != Page.BOARD or frame.stage != board.stage:
+            return frame
+        if not worn or len(worn) != 3 or not all(worn):
+            return None
+        def still_misplaced(f):
+            return (f.page == Page.BOARD and f.stage == board.stage and not f.shop_open
+                    and f.capacity == (board.used, board.capacity) and f.card_equipment(core) == 3
+                    and not f.blade_empowered(core) and f.card_equipment(holder) == 3
+                    and f.blade_empowered(holder)
+                    and not any(f.blade_empowered(s) for s in board.field if s not in (core, holder)
+                                and not s.blocked and s.unit and s.unit.equipment == 3))
+
+        confirmed = self._wait(still_misplaced, 3)
+        if confirmed is None:
+            return None
+        self._blade_checks.add(key)
+        face = confirmed.slot_mark(core.point).copy()
+        bag = Counter(n for _, n in confirmed.visible_inventory_equipment())
+
+        def detached_item(f):
+            # 暂存时第三件成装可能退回背包。只认背包净增一件且原本穿在核心身上的成装。
+            after = Counter(n for _, n in f.visible_inventory_equipment())
+            extra = after - bag
+            if bag <= after and extra.total() == 1:
+                item = next(iter(extra))
+                if item in worn and self._can_restore_blade_item(item):
+                    return item
+            return None
+
+        def returned(f):
+            return (f.page == Page.BOARD and f.stage == board.stage and f.capacity == (board.used, board.capacity)
+                    and f.slot_occupied(core.point) and not f.slot_occupied(spare.point)
+                    and f.slot_portrait_score(core.point, face) >= IDENTITY_PORTRAIT_SCORE
+                    and self._card_stars(f, core) == core.unit.stars
+                    and (f.card_equipment(core) == 3 or f.card_equipment(core) == 2 and detached_item(f) is not None)
+                    and (not core.unit.has_halo or f.assigned_halo(core.point)))
+
+        self._hold_move(board, (core, spare))
+        try:
+            current = self._move(confirmed, board, core, spare, refresh_blade=True)
+            if current.page != Page.BOARD or current.stage != board.stage:
+                current = self._resolve_move_dialogs(current, board.stage, (core, spare))
+                if current.page != Page.BOARD or current.stage != board.stage:
+                    return current
+                if returned(current) and current.card_equipment(core) == 3:
+                    self._release_move()
+                    log.info(f"{board.stage} 千冶·刃强化被弹窗打断，{board.core}仍在原位，本节点不重复暂存")
+                    return current
+            current, reread = self._read_board(current)
+            origin = next((s for s in reread.slots if s.point == core.point), None) if reread else None
+            parked = next((s for s in reread.slots if s.point == spare.point), None) if reread else None
+            if (not parked or not parked.unit or parked.unit.name != core.unit.name
+                    or parked.unit.stars != core.unit.stars or not origin or origin.occupied
+                    or reread.used != board.used - 1 or reread.capacity != board.capacity
+                    or not (parked.unit.equipment == 3 or parked.unit.equipment == 2 and detached_item(current))):
+                raise CurrencyWarsActionUnready(f"{board.core}暂存后的原位、星级或装备未确认")
+            self._return_sent = True
+            current = self._move(current, reread, parked, origin, restore=True, original_face=face)
+            if current.page != Page.BOARD or current.stage != board.stage:
+                self._return_sent = self._move_dispatched
+                current = self._resolve_move_dialogs(current, board.stage, (core, spare))
+                if current.page != Page.BOARD or current.stage != board.stage:
+                    return current
+                if not returned(current):
+                    raise CurrencyWarsActionUnready(f"弹窗后尚未确认{board.core}回场")
+        except CurrencyWarsRecoverable as error:
+            # 候补肖像尺寸较小。实际已经回原位时，只核对原前台肖像，绝不重发拖动。
+            current = self._wait(returned, 4)
+            if current is None:
+                recovered = self._recover_move(frame, board, error=error)
+                if recovered.page != Page.BOARD or recovered.stage != board.stage:
+                    return recovered
+                if returned(recovered):
+                    current = recovered
+                else:
+                    current = self._wait(returned, 4)
+                if current is None:
+                    raise CurrencyWarsUnavailable(f"{board.core}暂存后回原位尚未核实，保留现场") from error
+        if not returned(current):
+            raise CurrencyWarsUnavailable(f"{board.core}回场后原位、星级、装备或光环未核实，停止出战")
+        self._release_move()
+        if current.card_equipment(core) == 2:
+            item = detached_item(current)
+            if not item or not returned(current):
+                raise CurrencyWarsUnavailable(f"{board.core}回场后缺一件装备，背包和原卡未核实，停止出战")
+            current, remaining = self._read_blade_gear(current, core)
+            if (not remaining or Counter(remaining) + Counter((item,)) != Counter(worn)
+                    or not returned(current) or detached_item(current) != item):
+                raise CurrencyWarsUnavailable(f"{board.core}回场后的两件装备与退回背包的成装不匹配，停止出战")
+            current = self._restore_blade_gear(current, board, core, remaining, item)
+            if current.card_equipment(core) != 3 or not returned(current):
+                raise CurrencyWarsUnavailable(f"{board.core}回场后未确认重新穿戴{item}，停止出战")
+            log.info(f"{board.stage} 千冶·刃强化：已将暂存时退回背包的{item}装回{board.core}")
+        aligned = self._wait(lambda f: returned(f) and f.card_equipment(core) == 3 and f.blade_empowered(core), 4)
+        log.info(f"{board.stage} 千冶·刃强化：{board.core}原位回场，" +
+                 ("已核实三件装备和红色火焰外框" if aligned is not None else "红框暂未确认，保留阵容"))
+        return aligned or current
 
     def _advance_autonomous_board(self, frame):
         fight = frame.board_advance
@@ -9076,6 +9281,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 reforge_charges=(frame.reforge_charges or 0)
                 if (stage, "冶炼") not in self.deferred_operations and not self._reforgeable_items().isdisjoint(inventory) else 0,
                 before_battle=before_battle,
+                disassembly_tool_ready=(cw.COMBO_EMBLEM in available and bool(frame.disassembly_tool())
+                                        and not any((stage, f"拆装:{s.point}") in self.deferred_operations
+                                                    for s in board.slots if s.unit
+                                                    and s.unit.name in self.autonomous_strategy.cores)),
                 inventory_columns=tuple(tuple(n for (x, _), n in layout if x == col and n)
                                         for col in dict.fromkeys(p[0] for p, _ in layout)),
                 mode_confirmed=self.mode_confirmed,
@@ -9222,7 +9431,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             replace(s, unit=replace(s.unit, has_halo=True)) if s.point in assigned and s.unit else s
             for s in board.slots
         ))
-        available = tuple(s for s in board.field if not s.blocked and s.point not in assigned
+        available = tuple(s for s in board.field if not s.blocked
+                          and (s.point not in assigned or board.stage.startswith("2-") and s.unit
+                               and s.unit.name in self.autonomous_strategy.cores and self.autonomous_strategy.core_halo)
                           and s.point not in self.halo_excluded and (board.stage, s.point) not in self.halo_excluded
                           and (s.unit.name not in self.halo_excluded if s.unit else frame.slot_occupied(s.point)))
         rear = sorted((s for s in board.slots if s.zone == "back"), key=lambda s: s.index)
@@ -9265,7 +9476,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def needs_refresh(f):
             # 只探测是否已有合格词条，不能将无跳过按钮时的强制兜底误当成首选。
-            probe = replace(snapshot(f), can_skip=True)
+            probe = replace(snapshot(f), can_skip=True, probe_only=True)
             return (probe.attempt_round < probe.refresh_limit
                     and not isinstance(self.autonomous_strategy.decide_halo_option(probe), cw.SelectHaloOptionAction))
 
@@ -9288,8 +9499,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     and (f.page != Page.BOARD or not f.halo_preview()))
 
         if isinstance(action, cw.SkipHaloAction):
-            if not state.can_skip:
-                raise CurrencyWarsUnavailable(f"{stage} 没有可安全授予的光环且无法跳过，已保留选择界面")
+            if stage.startswith(("1-", "2-")) or not state.can_skip:
+                raise CurrencyWarsUnavailable(f"{stage} 没有可安全授予的光环且不允许跳过，已保留选择界面")
             updated = self._click_to(frame, lambda f: ui.point(f.halo_skip()), advanced,
                                      "跳过主角光环后未确认转场", seconds=8, attempts=1)
         elif isinstance(action, cw.SelectHaloOptionAction):
@@ -9325,9 +9536,27 @@ class StrategyRunner(io.CurrencyWarsIO):
             )
             updated = self._settle_halo_confirmation(updated)
             if updated.page == Page.HALO_REPLACE:
-                return self._cancel_halo_replacement(updated)
+                if not (confirm_sent and stage.startswith("2-") and action.replaces
+                        and action.replaces == self.autonomous_strategy.core_halo
+                        and target.unit and target.unit.has_halo and target.unit.name in self.autonomous_strategy.cores
+                        and selection.target == target and selection.selected_face is not None):
+                    return self._cancel_halo_replacement(updated)
+                updated = self._click_to(
+                    updated, lambda f: ui.point(f.find("确认", "确定", area=(980, 631, 1370, 720)))
+                    if f.page == Page.HALO_REPLACE else None, advanced,
+                    "替换主角光环后未确认转场", seconds=8, attempts=1,
+                )
+                updated = self._settle_halo_confirmation(updated)
+            if action.replaces and confirm_sent:
+                if not advanced(updated):
+                    raise CurrencyWarsUnavailable("替换光环后未确认离开选择界面，保留现场")
+                self.autonomous_strategy.pending_halo_check = title
             if confirm_sent and advanced(updated):
-                self.autonomous_strategy.record_halo_selection(stage, target)
+                if action.replaces:
+                    log.info(f"{stage} 已离开光环替换页，回场后核实{action.replaces} → {title}")
+                else:
+                    self.autonomous_strategy.record_halo_selection(stage, target, title)
+                self.shop_catalog = None
                 self._run_log.selections.append(f"{stage} 光环 {title}→{target.unit.name if target.unit else target.point}")
                 log.info(f"{stage} [光环回执] {title} → {target.unit.name if target.unit else target.point}，"
                          f"已确认转至{updated.page.value}")

@@ -2719,11 +2719,13 @@ def test_s2_catalog_and_score_tables(entries, resolve, entry_type, field_names, 
 def test_environment_and_investment_scores_match_the_selection_export():
     assert herta.HERTA_ENVIRONMENT_SCORES["追击邀请"] == 4
     assert herta.HERTA_ENVIRONMENT_SCORES["召唤邀请"] == 0
-    assert herta.HERTA_INVESTMENT_SCORES["追击星徽"] == 3
+    assert herta.HERTA_ENVIRONMENT_SCORES["提前登场"] == -1
+    assert herta.HERTA_ENVIRONMENT_SCORES["蓝海"] == -1
+    assert herta.HERTA_INVESTMENT_SCORES["追击星徽"] == 0
     assert herta.HERTA_INVESTMENT_SCORES["好运来"] == -1
     for scores, expected in (
-        (herta.HERTA_ENVIRONMENT_SCORES, "df9629889632bda246080fcbcb9bef2c2bbdd4fa915b67e605ca5e1147f016bd"),
-        (herta.HERTA_INVESTMENT_SCORES, "432eb14ed45c1d2e37e46dd0d97a24503502924d114c164d811321f675a19d30"),
+        (herta.HERTA_ENVIRONMENT_SCORES, "db082ac0aa1cc4685926c252fb8dcbfc9b127b78b4eb53a8548e5cb1af6cdd6e"),
+        (herta.HERTA_INVESTMENT_SCORES, "749f50bc75fe66ab8afb978b90acc80099e32f1f14bf06482932f0f3b1b46bc4"),
     ):
         serialized = json.dumps(scores, sort_keys=True, ensure_ascii=False).encode()
         assert hashlib.sha256(serialized).hexdigest() == expected
@@ -2732,15 +2734,18 @@ def test_environment_and_investment_scores_match_the_selection_export():
 def test_herta_halo_scores_and_roles_match_the_complete_strategy_tables():
     scores, roles = herta.HERTA_HALO_SCORES, herta.HERTA_HALO_ROLES
     assert scores.keys() == s2_catalog.S2_HALOS.keys()
-    assert Counter(scores.values()) == {-1: 8, 0: 11, 1: 15, 2: 18, 3: 12, 4: 8, 5: 10}
+    assert Counter(scores.values()) == {-1: 9, 0: 17, 1: 10, 2: 16, 3: 12, 4: 7, 5: 11}
     assert roles.keys() == {name for name, score in scores.items() if score > 0}
-    assert Counter(names == ("大黑塔",) for names in roles.values()) == {True: 31, False: 32}
+    assert Counter(names == ("大黑塔",) for names in roles.values()) == {True: 30, False: 26}
     assert roles["领猎人"] == ("千冶·刃", "寒鸦", "缇宝")
     assert roles["飞速进场"] == ("知更鸟",)
     assert roles["守阵者"] == ("白露",)
+    assert roles["终结火铳"] == ("大黑塔",)
+    assert roles["毒药专家"] == ("花火",)
+    assert roles["心灵激励师"] == roles["靴履收藏家"] == ("寒鸦",)
     # 光环评分按选择结果，授权成员顺位按策略规范 §6.3。
     encoded = json.dumps([scores, roles], sort_keys=True, ensure_ascii=False).encode()
-    assert hashlib.sha256(encoded).hexdigest() == "a2b127cc78f1a7b0eee96e2e64ec7bdcc8727f6a55ce1ce59375b034c6e616c1"
+    assert hashlib.sha256(encoded).hexdigest() == "d8ddfa7fc13cb81193771117c0742b6ca31594a1409deb9a8c1cd849d28f9050"
 
 
 def test_s2_card_catalog_stores_release_planes_and_halo_difficulty():
@@ -2757,7 +2762,7 @@ def test_s2_card_catalog_stores_release_planes_and_halo_difficulty():
 
 def test_environment_uses_catalog_score_left_ties_and_refresh_threshold():
     policy = herta.HertaAutonomousStrategy()
-    cards = (cw.DialogCard(1, "蓝 海"), cw.DialogCard(0, "三星佩佩"), cw.DialogCard(2, "战争边疆"))
+    cards = (cw.DialogCard(1, "深井 角斗场"), cw.DialogCard(0, "三星佩佩"), cw.DialogCard(2, "战争边疆"))
     state = dialog("投资环境", *cards, refresh_available=True)
     assert policy.decide_dialog(state) == cw.RefreshDialogAction()
     assert policy.decide_dialog(replace(state, refresh_available=False)) == cw.SelectDialogIndicesAction((0,))
@@ -2852,6 +2857,66 @@ def halo_option(index, title):
     return cw.HaloOptionCard(index, title, entry.effect)
 
 
+@pytest.mark.parametrize("stage, mode", [("1-9", "normal"), ("1-6", "overclock")])
+def test_first_halo_follows_natural_shop_and_experience_before_refresh(stage, mode, policy):
+    b = opening_team(stage=stage, mode=mode, level=5, capacity=6)
+    card = offer("知更鸟", 2, front=True, back=False)
+    state = prep(b, mode=mode, advance_text="选择主角", halo_preview=True)
+    assert policy.decide_prep(state) == cw.OpenShopAction()
+    assert isinstance(policy.decide_prep(replace(state, cached_shop=catalog(b, card))), cw.OpenShopAction)
+    assert isinstance(policy.decide_prep(replace(state, cached_shop=catalog(b))), cw.BuyExpAction)
+    leveled = replace(b, level=6)
+    assert shop(leveled, policy=policy) == cw.CloseShopAction()
+    assert policy.decide_prep(replace(state, board=leveled, cached_shop=catalog(b))) == cw.EnterHaloAction()
+    assert policy.decide_prep(replace(state, board=leveled, refreshes_used=1,
+                                     cached_shop=catalog(b, card, refreshes=1))) == cw.EnterHaloAction()
+    assert policy.decide_prep(replace(state, board=leveled, halo_preview=False, advance_text="出战",
+                                     cached_shop=catalog(b, card))) == cw.OpenShopAction()
+
+
+def test_first_halo_driver_opens_after_experience_without_reopening_or_refreshing(monkeypatch):
+    task = SimCurrencyWars("normal")
+    team = opening_team(stage="1-9", level=5, capacity=5)
+    task.board = replace(team, used=5, slots=tuple(herta._empty(s) if s.unit and s.unit.name == "白露" else s
+                                                   for s in team.slots))
+    task.mode_confirmed = True
+    task.pointer_parked_stage = task.board.stage
+    task.inventory = []
+    task.price = 2
+
+    def level(frame, board, price, **kwargs):
+        task.events.append("经验")
+        task.board = replace(board, level=6, capacity=6, gold=board.gold - price)
+        return task.screen(cw.Page.BOARD)
+
+    def enter(frame, board):
+        task.events.append("光环")
+        return task.screen(cw.Page.HALO)
+
+    monkeypatch.setattr(SimFrame, "board_advance", property(lambda f: ui.Label("选择主角", (1720, 951))))
+    monkeypatch.setattr(task, "_buy_exp", level)
+    monkeypatch.setattr(task, "_enter_autonomous_halo", enter)
+    monkeypatch.setattr(task, "_refresh_shop", lambda *args: pytest.fail("选光环前不能主动搜牌"))
+    assert task._run_autonomous_prepare(task.screen(cw.Page.BOARD)).page == cw.Page.HALO
+    assert task.events == ["open", "close", "经验", "光环"]
+
+
+def test_first_halo_searches_until_core_then_deploys_before_choosing(policy):
+    b = opening_team(stage="1-9")
+    core = b.field[0]
+    empty = replace(core, unit=None, occupied=False)
+    missing = replace(b, slots=(empty, *b.slots[1:]), used=b.used - 1)
+    state = after_shop(missing, advance_text="选择主角", deferred_ops=frozenset({"部署"}))
+    assert isinstance(policy.decide_prep(state), cw.MoveUnitAction)
+    assert shop(missing, policy=policy) == cw.RefreshShopAction()
+    reserve = replace(b.empty_bench[0], unit=core.unit, occupied=True)
+    found = replace(missing, slots=tuple(reserve if s.point == reserve.point else s for s in missing.slots))
+    move = policy.decide_prep(after_shop(found, refreshes=1, advance_text="选择主角"))
+    assert isinstance(move, cw.MoveUnitAction) and move.source == reserve and move.target == empty
+    assert policy.decide_prep(after_shop(b, refreshes=1, advance_text="选择主角")) == cw.EnterHaloAction()
+    assert policy.decide_prep(replace(state, board=replace(missing, gold=0, capacity=5))) == cw.EnterHaloAction()
+
+
 def halo_snapshot(b, *options, gold=24, can_skip=True, **kwargs):
     return cw.HaloSnapshot(b.stage, b, gold, refresh_price=kwargs.pop("refresh_price", 2),
                            refresh_remaining=kwargs.pop("refresh_remaining", 5), options=options, can_skip=can_skip,
@@ -2863,12 +2928,12 @@ def halo_snapshot(b, *options, gold=24, can_skip=True, **kwargs):
     ("薪火相传", "front", "花火", 2),
     ("共生战衣", "front", "花火", 2),
     ("守阵者", "back", "白露", 2),
-    ("命定主角", "back", "刻律德菈", 2),
+    ("邀请函", "back", "刻律德菈", 2),
     ("光环辐射", "back", "千冶·刃", 2),
 ))
 def test_herta_accepts_positive_catalog_halos_with_their_mapped_role(name, zone, member, gold):
     target = slot(zone, 0, member, front=True, back=zone == "back")
-    b = board(target, stage="1-2")
+    b = board(target, stage="1-9" if member == herta.CORE else "2-7")
     card = halo_option(1, name)
     state = halo_snapshot(b, halo_option(0, "风眼骑士"), card, gold=gold)
     policy = herta.HertaAutonomousStrategy()
@@ -2881,7 +2946,7 @@ def test_herta_accepts_positive_catalog_halos_with_their_mapped_role(name, zone,
 
 def test_herta_uses_catalog_capacity_instead_of_screen_text():
     core = slot("front", 0, "大黑塔", front=True, back=False)
-    b = board(core, capacity=2)
+    b = board(core, capacity=2, stage="1-9")
     card = replace(halo_option(0, "逐日"), effect_text="占用三个上阵位置")
     state = halo_snapshot(b, card)
     policy = herta.HertaAutonomousStrategy()
@@ -2906,42 +2971,47 @@ def test_herta_hunter_obeys_role_order_across_rows_and_skips_unavailable_slots()
         state = replace(state, candidates=tuple(unavailable if s == candidate else s for s in state.candidates))
 
 
-@pytest.mark.parametrize("first_on_core", (True, False))
-def test_herta_first_plane_uses_scores_and_second_plane_requires_the_complement(first_on_core):
-    policy = herta.HertaAutonomousStrategy()
+def test_herta_first_plane_selects_core_second_selects_support_even_on_takeover(policy):
     core = slot("front", 0, "大黑塔", front=True, back=False)
     support = slot("back", 0, "刻律德菈", front=False, back=True)
-    first, second = (core, support) if first_on_core else (support, core)
-    titles = ("逐日", "命定主角") if first_on_core else ("命定主角", "蚁群效应")
-    cards = tuple(halo_option(i, name) for i, name in enumerate(titles))
-    b = board(core, support, stage="1-2")
-    first_state = halo_snapshot(b, *cards)
-    second_state = replace(first_state, stage="2-2", board=replace(b, stage="2-2"))
-    assert policy.decide_halo_option(first_state) == cw.SelectHaloOptionAction(0, first)
-    assert policy.decide_halo_option(second_state) == cw.SelectHaloOptionAction(0, first)
+    cards = (halo_option(0, "逐日"), halo_option(1, "邀请函"))
+    first = halo_snapshot(board(core, support, stage="1-9"), *cards)
+    second = halo_snapshot(board(core, support, stage="2-7"), *cards)
+    assert policy.decide_halo_option(first) == cw.SelectHaloOptionAction(0, core)
+    for prior in (None, core, support):
+        policy.reset_match()
+        if prior:
+            policy.record_halo_selection(first.stage, prior, cards[prior == support].title)
+        assert policy.decide_halo_option(second) == cw.SelectHaloOptionAction(1, support)
+        assert policy.decide_halo_option(replace(second, options=cards[:1])) == cw.RefreshHaloAction(0)
 
-    policy.record_halo_selection(first_state.stage, first)
-    assert policy.decide_halo_option(second_state) == cw.SelectHaloOptionAction(1, second)
-    assert policy.decide_halo_option(replace(second_state, options=cards[:1])) == cw.RefreshHaloAction(0)
 
-    assigned = replace(first, unit=replace(first.unit, has_halo=True))
-    takeover = replace(second_state, board=board(assigned, second), candidates=(second,))
+@pytest.mark.parametrize("old, replace_old", [("终结火铳", True), ("战技精英", False), (None, False)])
+def test_herta_second_plane_keeps_best_core_card_and_only_replaces_verified_lower_score(policy, old, replace_old):
+    core = slot("front", 0, "大黑塔", front=True, back=False, halo=True)
+    other = slot("back", 0, "寒鸦", front=False, back=True)
+    state = halo_snapshot(board(core, other, stage="2-7"), halo_option(0, "逐日"), halo_option(1, "天可汗"))
+    if old:
+        policy.record_halo_selection("1-9", core, old)
+    assert policy.decide_halo_option(state) == cw.RefreshHaloAction(1)
+    assert policy.decide_halo_option(replace(state, refresh_remaining=0)) == (
+        cw.SelectHaloOptionAction(0, core, replaces=old) if replace_old else cw.SelectHaloOptionAction(0, other))
+    blank = replace(state, options=(state.options[0], cw.HaloOptionCard(1, "")))
+    assert policy.decide_halo_option(blank) == policy.decide_halo_option(replace(state, refresh_remaining=0))
+    assert policy.decide_halo_option(replace(state, options=(halo_option(0, "天可汗"), halo_option(1, "逐日")))) == (
+        cw.RefreshHaloAction(0))
     policy.reset_match()
-    assert policy.decide_halo_option(second_state) == cw.SelectHaloOptionAction(0, first)
-    assert policy.decide_halo_option(takeover) == cw.SelectHaloOptionAction(1, second)
-    # 棋盘上的明确回执优先于旧记录。
-    policy.record_halo_selection(first_state.stage, second)
-    assert policy.decide_halo_option(takeover) == cw.SelectHaloOptionAction(1, second)
-    both_assigned = tuple(replace(s, unit=replace(s.unit, has_halo=True)) for s in (core, support))
-    assert policy._required_halo_on_core(replace(second_state, board=board(*both_assigned))) is None
+    assert policy.core_halo is None
+    assert policy.decide_halo_option(replace(state, refresh_remaining=0, candidates=(other,))) == (
+        cw.SelectHaloOptionAction(0, other))
 
 
 def test_herta_immediately_selects_the_leftmost_positive_tie():
     support = slot("back", 0, "寒鸦", front=False, back=True)
     core = slot("front", 0, "大黑塔", front=True, back=False)
     state = halo_snapshot(board(core, support, stage="1-2"),
-                          halo_option(1, "逐日"), halo_option(0, "领猎人"))
-    assert herta.HertaAutonomousStrategy().decide_halo_option(state) == cw.SelectHaloOptionAction(0, support)
+                          halo_option(1, "逐日"), halo_option(0, "战技精英"))
+    assert herta.HertaAutonomousStrategy().decide_halo_option(state) == cw.SelectHaloOptionAction(0, core)
 
 
 def test_investment_freezes_leftmost_tie_and_does_not_score_incomplete_groups(monkeypatch):
@@ -3006,15 +3076,15 @@ def test_halo_refreshes_below_any_gold_reserve_until_a_card_is_selectable():
     state = halo_snapshot(b, halo_option(0, "战场学者"), halo_option(1, "闭关"), gold=2)
     assert policy.decide_halo_option(state) == cw.RefreshHaloAction(1)
     assert policy.decide_halo_option(replace(state, attempt_round=9, gold=0, refresh_price=0)) == cw.RefreshHaloAction(1)
-    assert policy.decide_halo_option(replace(state, attempt_round=10)) == cw.SkipHaloAction()
-    assert policy.decide_halo_option(replace(state, attempt_round=2, refresh_limit=2)) == cw.SkipHaloAction()
-    assert policy.decide_halo_option(replace(state, gold=1)) == cw.SkipHaloAction()
+    assert policy.decide_halo_option(replace(state, attempt_round=10)) == cw.SelectHaloOptionAction(0, core)
+    assert policy.decide_halo_option(replace(state, attempt_round=2, refresh_limit=2)) == cw.SelectHaloOptionAction(0, core)
+    assert policy.decide_halo_option(replace(state, gold=1)) == cw.SelectHaloOptionAction(0, core)
     assert policy.decide_halo_option(replace(state, options=(state.options[0], halo_option(1, "蚁群效应")))) == (
         cw.SelectHaloOptionAction(1, core)
     )
 
 
-def test_herta_forced_halo_prefers_safe_zero_then_safe_transfer_and_protects_outputs():
+def test_herta_forced_halo_uses_highest_score_on_core_and_protects_outputs():
     core = slot("front", 0, "大黑塔", front=True, back=False, output=True)
     blade = slot("back", 0, "千冶·刃", front=True, back=True)
     b = board(core, blade, stage="1-2")
@@ -3022,12 +3092,13 @@ def test_herta_forced_halo_prefers_safe_zero_then_safe_transfer_and_protects_out
     zero = halo_option(1, "未来增援")
     transfer = halo_option(0, "天才医师")
     state = halo_snapshot(b, transfer, zero, refresh_remaining=0)
-    assert policy.decide_halo_option(state) == cw.SkipHaloAction()
+    assert policy.decide_halo_option(state) == cw.SelectHaloOptionAction(0, core)
     forced = replace(state, can_skip=False)
-    assert policy.decide_halo_option(forced) == cw.SelectHaloOptionAction(1, blade)
+    assert policy.decide_halo_option(forced) == cw.SelectHaloOptionAction(0, core)
     assert policy.decide_halo_option(replace(forced, options=(transfer, halo_option(1, "替罪羊")))) == (
-        cw.SelectHaloOptionAction(0, blade)
+        cw.SelectHaloOptionAction(0, core)
     )
+    assert policy.decide_halo_option(replace(state, candidates=(blade,))) == cw.SelectHaloOptionAction(0, blade)
     for name in ("薪火相传", "共生战衣"):
         options = (halo_option(0, name), halo_option(1, "救世主"))
         assert policy.decide_halo_option(replace(forced, options=options)) == cw.SkipHaloAction()
@@ -3037,6 +3108,72 @@ def test_herta_forced_halo_prefers_safe_zero_then_safe_transfer_and_protects_out
 
 
 # 配装、合成与消耗品
+
+@pytest.mark.parametrize("owner", herta.FLEX_OWNERS)
+def test_grenade_uses_flag_roster_and_only_one_team_recipe(policy, owner):
+    parts = herta.GEAR_RECIPES[herta.GRENADE]
+    state = equip_state(parts, ("白露", ()), (owner, ()))
+    assert policy.decide_inventory_equip(state) == cw.CraftEquipmentAction(parts, herta.GRENADE)
+    extra = equip_state((herta.GRENADE,), ("白露", ()), (owner, ()))
+    assert policy.decide_inventory_equip(extra) == cw.EquipInventoryItemAction(extra.board.field[1], herta.GRENADE)
+    worn = {owner: (herta.GRENADE,)}
+    assert herta.GRENADE not in herta._supply_gear_order(worn, Counter())
+    assert herta.GRENADE not in herta._supply_gear_order({}, Counter({herta.GRENADE: 1}))
+    for inventory, items in [(parts, (herta.GRENADE,)), ((*parts, herta.GRENADE), ())]:
+        state = equip_state(inventory, (owner, items), ("白露", ()))
+        action = policy.decide_inventory_equip(state)
+        assert not isinstance(action, cw.CraftEquipmentAction)
+        assert not any(item == herta.GRENADE for _, item in herta._terminal_pairs(
+            state, Counter(inventory), {owner: state.board.field[0]}, {owner: items}))
+
+
+@pytest.mark.parametrize("sparkle_worn", [(), ("甲", "乙"), (herta.GRENADE,)])
+def test_grenade_prefers_sparkle_and_protects_sail_slot(policy, sparkle_worn):
+    state = equip_state((herta.GRENADE,), ("雪衣", ()), ("花火", sparkle_worn))
+    target = state.board.field[0 if sparkle_worn else 1]
+    assert policy.decide_inventory_equip(state) == cw.EquipInventoryItemAction(target, herta.GRENADE)
+    stocked = equip_state((herta.ARMOR, herta.FLOWER), ("雪衣", (herta.GRENADE,)), ("花火", ()))
+    assert policy.decide_inventory_equip(stocked).result == "痛觉阻断芯片"
+
+
+def test_grenade_on_bench_copy_also_stops_crafting_but_allows_extra_product(policy):
+    state = equip_state(herta.GEAR_RECIPES[herta.GRENADE], ("花火", ()), ("花火", (herta.GRENADE,)))
+    active, spare = state.board.field
+    state = replace(state, board=board(active, replace(spare, zone="bench")))
+    assert policy.decide_inventory_equip(state) == cw.SkipEquipAction()
+    extra = replace(state, inventory=(herta.GRENADE,))
+    assert policy.decide_inventory_equip(extra) == cw.EquipInventoryItemAction(active, herta.GRENADE)
+
+
+def test_combo_emblems_prioritize_actual_core_then_sparkle_without_reclaiming(policy):
+    item = cw.COMBO_EMBLEM
+    team = (("星期日", ()), ("花火", ()), ("白露", ()))
+    initial = equip_state((item, item), ("大黑塔", ()), *team)
+    assert policy.decide_inventory_equip(initial) == cw.EquipInventoryItemAction(initial.board.field[0], item)
+    verified = equip_state((item,), ("大黑塔", (item,)), *team)
+    assert policy.decide_inventory_equip(verified) == cw.EquipInventoryItemAction(verified.board.field[2], item)
+    policy.record_emblem_conflict("花火", item)
+    assert policy.decide_inventory_equip(verified) == cw.EquipInventoryItemAction(verified.board.field[1], item)
+    policy.reset_match()
+    assert policy.decide_inventory_equip(replace(verified, worn_gear=())) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(equip_state((item,), *team)) == cw.SkipEquipAction()
+    policy.pending_core_merge = True
+    assert policy.decide_inventory_equip(verified) == cw.SkipEquipAction()
+
+
+@pytest.mark.parametrize("sparkle", [("甲", "乙"), (cw.COMBO_EMBLEM,)])
+def test_surplus_combo_waits_for_safe_core_swap_or_free_teammate(policy, sparkle):
+    item = cw.COMBO_EMBLEM
+    state = equip_state((item,), ("大黑塔", (*herta.CORE_GEAR, herta.FINISHER)),
+                        ("花火", sparkle), ("白露", ()), ("星期日", ()))
+    assert policy.decide_inventory_equip(replace(state, disassembly_tool_ready=True)) == cw.SkipEquipAction()
+    assert policy.decide_inventory_equip(state) == cw.EquipInventoryItemAction(state.board.field[-1], item)
+    bench = replace(state.board.slots[-1], zone="bench")
+    away = replace(state, board=replace(state.board, slots=(*state.board.slots[:-1], bench)))
+    assert policy.decide_inventory_equip(away) == cw.SkipEquipAction()
+    for other in (cw.FLEET_EMBLEM, cw.FOLLOW_UP_EMBLEM):
+        assert policy.decide_inventory_equip(replace(state, inventory=(other,))) == cw.SkipEquipAction()
+
 
 def equip_state(inventory, *loadouts, **kwargs):
     fields = tuple(slot("front" if name in herta.FINAL_FRONT else "back", i, name, front=True, back=True,
@@ -6213,6 +6350,70 @@ def test_herta_interrupted_rollback_does_not_repeat_sent_drag(monkeypatch, sent)
         assert task.board == initial and not task.held_deployment and calls == [True, True]
 
 
+@pytest.mark.parametrize("detached", [None, cw.COMBO_EMBLEM, "高周波电锯·特权", "不匹配"])
+def test_herta_blade_reseats_only_once_and_verifies_exact_returned_gear(monkeypatch, detached):
+    task = SimCurrencyWars("normal")
+    core = slot("front", 0, herta.CORE, front=True, back=False, halo=True, equipment=3)
+    holder = slot("back", 0, "白露", front=False, back=True, equipment=3)
+    blade = slot("back", 1, "千冶·刃", front=True, back=True)
+    spare = slot("bench", 0)
+    team = replace(board(core, holder, blade, spare, capacity=3), lineup=herta.HERTA_LINEUP)
+    task.board = team
+    task.inventory = []
+    gear = ["碎星斩舰刀", "碎星斩舰刀", detached or cw.COMBO_EMBLEM]
+    original = tuple(gear)
+    task.loadouts[herta.CORE] = gear
+    task._remember_autonomous_worn(core, gear)
+    monkeypatch.setattr(SimFrame, "fixed_partner", lambda self, pt: False, raising=False)
+    monkeypatch.setattr(SimFrame, "duplicate_deployment", lambda self: False, raising=False)
+    monkeypatch.setattr(SimFrame, "front_markers", frozenset(), raising=False)
+    monkeypatch.setattr(SimFrame, "assigned_halo", lambda self, pt: pt == core.point and self.slot_occupied(pt))
+    monkeypatch.setattr(SimFrame, "blade_empowered", lambda self, s: s.point == holder.point, raising=False)
+    monkeypatch.setattr(SimFrame, "slot_portrait_score", lambda self, pt, face: float(self.slot_portrait_matches(pt, face)),
+                        raising=False)
+    monkeypatch.setattr(task, "_move", runtime.StrategyRunner._move.__get__(task))
+    monkeypatch.setattr(task, "_landed_card", lambda frame, source: frame)
+    waits, moves = [], []
+
+    def wait(check, seconds):
+        waits.append(seconds)
+        return task.frame if check(task.frame) else None
+
+    def drag(frame, start, end, **opts):
+        if start not in (core.point, spare.point):
+            return SimCurrencyWars._drag(task, frame, start, end, **opts)
+        opts["before_drag"]()
+        moves.append((start, end))
+        slots = {s.point: s for s in task.board.slots}
+        if detached and start == core.point:
+            task.inventory.append(gear.pop())
+            if detached == "不匹配":
+                gear[0] = "高周波电锯"
+        if start == spare.point:
+            assert all(point != spare.point for point, *_ in task.autonomous_worn_gear)
+        task.board = herta._after_move(task.board, slots[start], slots[end])
+        task.board = replace(task.board, slots=tuple(
+            replace(s, unit=replace(s.unit, equipment=len(gear))) if s.point == end else s for s in task.board.slots))
+        task.screen(cw.Page.BOARD)
+
+    monkeypatch.setattr(task, "_wait", wait)
+    monkeypatch.setattr(task, "_drag", drag)
+    frame = task.screen(cw.Page.BOARD)
+    assert task._check_blade_empowerment(frame, replace(team, slots=team.slots[:-1])) is None
+    assert task._check_blade_empowerment(frame, replace(team, slots=(core, holder, spare))) is None
+    assert not moves
+    if detached == "不匹配":
+        with pytest.raises(runtime.CurrencyWarsUnavailable, match="成装不匹配"):
+            task._check_blade_empowerment(frame, team)
+        assert not any(e[0] == "equip" for e in task.events)
+        return
+    result = task._check_blade_empowerment(frame, team)
+    assert result is task.frame and waits[-1] == 4
+    assert tuple(gear) == original and not task.inventory and not task.held_deployment
+    assert task._check_blade_empowerment(result, team) is None
+    assert moves == [(core.point, spare.point), (spare.point, core.point)]
+
+
 def test_driver_restores_held_move_if_second_drag_fails(monkeypatch):
     task = SimCurrencyWars("normal")
     task.board = opening_team(stage="1-9")
@@ -7572,6 +7773,48 @@ def halo_review_task(monkeypatch):
     return task, screen, clicks
 
 
+@pytest.mark.parametrize("sent", [False, True])
+def test_herta_verified_replacement_requires_this_confirmation_and_checks_title_on_return(monkeypatch, sent):
+    task, screen, _ = halo_review_task(monkeypatch)
+    core = slot("front", 0, "大黑塔", front=True, back=False, halo=True)
+    task.board = board(core, stage="2-7")
+    task.autonomous_strategy.core_halo = "终结火铳"
+    task.halo_candidate = runtime.HaloSelection("2-7", ((core, None),), board=task.board)
+    frame = screen("逐日", "天可汗", refresh=(2, 0))
+    events = []
+
+    def confirm(f, locate, advanced, message, **kwargs):
+        assert f.page == cw.Page.HALO_REPLACE and kwargs["attempts"] == 1
+        events.append("确认")
+        return task.screen(cw.Page.BOARD)
+
+    monkeypatch.setattr(task, "_choose_catalog_halo", lambda *args: (task.screen(cw.Page.HALO_REPLACE), sent))
+    monkeypatch.setattr(task, "_click_to", confirm)
+    monkeypatch.setattr(task, "_cancel_halo_replacement", lambda f: events.append("取消") or f)
+    result = task._run_autonomous_halo(frame)
+    assert events == (["确认"] if sent else ["取消"])
+    policy = task.autonomous_strategy
+    assert policy.core_halo == "终结火铳"
+    assert policy.pending_halo_check == ("逐日" if sent else None)
+    if sent:
+        monkeypatch.setattr(runtime.StrategyRunner, "_read_board", lambda self, f, **kw: (f, task.board))
+        monkeypatch.setattr(task, "_read_worn_halo", lambda f, *args: (f, "终结火铳"))
+        with pytest.raises(runtime.CurrencyWarsUnavailable, match="替换未核实"):
+            CurrencyWars._read_board(task, result)
+        monkeypatch.setattr(task, "_read_worn_halo", lambda f, *args: (f, "逐日"))
+        CurrencyWars._read_board(task, result)
+        assert policy.core_halo == "逐日" and policy.pending_halo_check is None
+
+
+def test_herta_first_plane_never_clicks_skip_when_only_forbidden_halos_remain(monkeypatch):
+    task, screen, clicks = halo_review_task(monkeypatch)
+    frame = screen("命定主角", "闭关", refresh=(2, 0))
+    frame.halo_skip = lambda: ui.Label("跳过", (1500, 900))
+    with pytest.raises(runtime.CurrencyWarsUnavailable, match="不允许跳过"):
+        task._run_autonomous_halo(frame)
+    assert not clicks
+
+
 @pytest.mark.parametrize("unread", ["", "花团锦蔟"])
 def test_halo_partial_title_uses_only_last_screen_after_five_rereads(monkeypatch, unread):
     task, screen, clicks = halo_review_task(monkeypatch)
@@ -7662,7 +7905,7 @@ def test_halo_driver_reads_cards_then_drags_to_center_and_reevaluates_replacemen
     core = task.board.slots[0]
     blade = slot("back", 0, "千冶·刃", front=True, back=True)
     sustain = slot("back", 1, "寒鸦", front=False, back=True)
-    task.board = board(core, blade, sustain, stage="1-2")
+    task.board = board(core, blade, sustain, stage="2-7")
     events = []
     selected = None
     centered = None
@@ -7745,17 +7988,18 @@ def test_halo_driver_reads_cards_then_drags_to_center_and_reevaluates_replacemen
         expected += [("cancel",), ("drag", sustain.unit.name, (797, 760))]
         assert frame.page == cw.Page.HALO
         assert (task.board.stage, blade.point) in task.halo_excluded
-        assert task.autonomous_strategy._first_halo_on_core is None
+        assert task.autonomous_strategy.core_halo is None
         frame = task._run_autonomous_halo(frame)
     assert frame.page == cw.Page.BOARD
     assert events == expected + clicks
     assert task.halo_candidate is None
-    assert task.autonomous_strategy._first_halo_on_core is False
+    assert task.autonomous_strategy.core_halo is None
 
 
 @pytest.mark.parametrize("remaining", (0, 1))
-def test_halo_driver_skips_or_refreshes_without_dragging(monkeypatch, remaining):
+def test_halo_driver_third_plane_skips_or_refreshes_without_dragging(monkeypatch, remaining):
     task = SimCurrencyWars("normal")
+    task.board = replace(task.board, stage="3-1")
     target = task.board.slots[0]
     task.halo_candidate = runtime.HaloSelection(task.board.stage, ((target, None),), board=task.board)
     cards = (halo_option(0, "未来增援"), halo_option(1, "闭关"))
@@ -7771,14 +8015,14 @@ def test_halo_driver_skips_or_refreshes_without_dragging(monkeypatch, remaining)
 
 def test_halo_option_trace_explains_winning_card_refresh_skip_and_forced_choice():
     policy = herta.HertaAutonomousStrategy()
-    b = opening_team(capacity=7)
+    b = opening_team(stage="3-1", capacity=7)
     risky = cw.HaloOptionCard(0, "怪拳", "优先施放普攻，伤害增幅提高，敌人难度提升8", True)
-    preferred = halo_option(1, "命定主角")
+    preferred = halo_option(1, "邀请函")
     support = b.slots[3]
     snapshot = halo_snapshot(b, risky, preferred, gold=3, refresh_remaining=1)
     assert policy.decide_halo_option(snapshot) == cw.SelectHaloOptionAction(1, support)
     info, debug = trace_text(policy)
-    assert all(word in info for word in ("怪拳（占额外人口）", "命定主角（不占额外人口）", "刷新报价 2", "余次 1",
+    assert all(word in info for word in ("怪拳（占额外人口）", "邀请函（不占额外人口）", "刷新报价 2", "余次 1",
                                        "光环金币 3", "评分最高", "刻律德菈"))
     assert "优先施放普攻" not in info
     assert risky.effect_text not in debug and "未匹配图鉴" in debug and "策略评分=3" in debug
@@ -8077,7 +8321,8 @@ def test_shared_loadouts_follow_the_active_strategy_for_core_emblems():
     wearer = slot("front", 0, "青雀", front=True, back=False, equipment=1)
     b = board(wearer)
     task.autonomous_strategy = herta.HertaAutonomousStrategy()
-    assert task._autonomous_loadouts(b, inventory=herta.CORE_EMBLEMS) == ((), ())
+    assert task._autonomous_loadouts(b, inventory=herta.CORE_EMBLEMS[1:]) == ((), ())
+    assert task._autonomous_loadouts(b, inventory=(cw.COMBO_EMBLEM,)) == ((), (wearer,))
     assert task._autonomous_loadouts(b, inventory=("群攻星徽",)) == ((), (wearer,))
 
     task.autonomous_strategy = SimpleNamespace(
@@ -8222,10 +8467,10 @@ def test_opening_environment_rereads_whole_frames_before_scoring(
 @pytest.mark.parametrize("missing_quota", (False, True))
 def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(monkeypatch, decision_logs, missing_quota):
     task = SimCurrencyWars("normal")
-    missing = ("战争边疆", "蓝海", None)
-    complete = ("战争边疆", "蓝海", "黄金时代")
+    missing = ("战争边疆", "深井角斗场", None)
+    complete = ("战争边疆", "深井角斗场", "黄金时代")
     review = (complete, None, False) if missing_quota else (missing, 1, False)
-    refreshed = (("二手市场", "蓝海", "黄金时代"), 0, False)
+    refreshed = (("二手市场", "深井角斗场", "黄金时代"), 0, False)
     unread = "剩余刷新次数" if missing_quota else "右栏"
     frame, events = _replay_opening_environment(monkeypatch, task, (
         *(((missing, 1, False),) * 4),
@@ -8243,7 +8488,7 @@ def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(mon
         assert task._play_step(frame).page == cw.Page.BOARD
         assert events == [ui.ENVIRONMENT_REFRESH, (460, 490), (960, 984)]
     info = "\n".join(decision_logs.info)
-    assert "刷新前复核：左=战争边疆，中=蓝海" in info
+    assert "刷新前复核：左=战争边疆，中=深井角斗场" in info
     assert info.count("整屏重读 ") == 5
     assert f"整屏重读 5/5：{unread}未识别" in info
     assert "重读 5/5 结果" in info
@@ -8251,7 +8496,7 @@ def test_opening_environment_refresh_review_shares_rereads_and_stops_at_five(mon
 
 def test_opening_environment_without_unlocked_refresh_continues_after_five_reads(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
-    titles = ("蓝海", "黄金时代", "战争边疆")
+    titles = ("深井角斗场", "黄金时代", "战争边疆")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         *((titles, None, False),) * 7,
         (titles, None, True),
@@ -8264,8 +8509,8 @@ def test_opening_environment_without_unlocked_refresh_continues_after_five_reads
 
 def test_opening_environment_rechecks_changed_cards_after_skipping_refresh(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
-    before = ("蓝海", "黄金时代", "战争边疆")
-    after = ("战争边疆", "蓝海", "黄金时代")
+    before = ("深井角斗场", "黄金时代", "战争边疆")
+    after = ("战争边疆", "深井角斗场", "黄金时代")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         *((before, None, False),) * 6,
         (after, 1, False),
@@ -8304,8 +8549,8 @@ def test_opening_environment_replans_before_click_when_complete_titles_change(
     monkeypatch, decision_logs, opening_environment_with_high_card,
 ):
     task = opening_environment_with_high_card
-    low = ("战争边疆", "蓝海", "黄金时代")
-    high = ("战争边疆", "蓝海", "长线利好")
+    low = ("战争边疆", "深井角斗场", "黄金时代")
+    high = ("战争边疆", "深井角斗场", "长线利好")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         (low, 1, False),
         (high, 1, False),
@@ -8323,8 +8568,8 @@ def test_opening_environment_replans_before_click_when_complete_titles_change(
 @pytest.mark.parametrize(("initial_quota", "extra_misses"), ((None, 0), (None, 4), (0, 0)))
 def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision_logs, initial_quota, extra_misses):
     task = SimCurrencyWars("normal")
-    low = ("蓝海", "黄金时代", "战争边疆")
-    refreshed = ("三星佩佩", "蓝海", "战争边疆")
+    low = ("深井角斗场", "黄金时代", "战争边疆")
+    refreshed = ("三星佩佩", "深井角斗场", "战争边疆")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         (low, initial_quota, False),
         *((low, initial_quota, False),) * extra_misses,
@@ -8351,7 +8596,7 @@ def test_opening_environment_refreshes_after_quota_is_read(monkeypatch, decision
 
 def test_opening_environment_selects_when_refresh_review_reads_zero(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
-    low = ("蓝海", "黄金时代", "战争边疆")
+    low = ("深井角斗场", "黄金时代", "战争边疆")
     frame, events = _replay_opening_environment(monkeypatch, task, (
         (low, 1, False),
         (low, 0, False),
@@ -8371,8 +8616,8 @@ def test_driver_environment_rerolls_once_then_selects_even_when_more_charges_rem
     task = SimCurrencyWars("normal")
     groups = ((0,), (1,), (2,))
     title = "投资环境"
-    low = ("战争边疆", "蓝海", "黄金时代")
-    newer = ("三星佩佩", "蓝海", "战争边疆")
+    low = ("战争边疆", "深井角斗场", "黄金时代")
+    newer = ("三星佩佩", "深井角斗场", "战争边疆")
     frame = _investment_screen(task, title, low, groups, (count,))
     events = []
 
@@ -8490,7 +8735,7 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
     task = SimCurrencyWars("normal")
     groups = ((0,), (1,), (2,))
     environment = title == "投资环境"
-    names = ("蓝海", "黄金时代", "战争边疆") if environment else ("延迟收益", "星级压制", "星变")
+    names = ("深井角斗场", "黄金时代", "战争边疆") if environment else ("延迟收益", "星级压制", "星变")
     updated = (names[0], "长线利好" if environment else "人海战术", names[2])
     clicks = []
     now = 0.0
@@ -8707,7 +8952,7 @@ def test_empty_investment_selects_the_left_card_after_five_reads(monkeypatch, ti
 def test_driver_blocks_unconfirmed_environment_refresh_without_clicking_an_option(monkeypatch):
     task = SimCurrencyWars("normal")
     title = "投资环境"
-    frame = _investment_screen(task, title, ("蓝海", "黄金时代", "战争边疆"), ((0,), (1,), (2,)), (1,))
+    frame = _investment_screen(task, title, ("深井角斗场", "黄金时代", "战争边疆"), ((0,), (1,), (2,)), (1,))
     events = []
 
     def timeout(f, locate, send, after, message, **kwargs):
@@ -9080,6 +9325,17 @@ def test_filler_and_token_protections_are_independent(owned, protected):
         assert herta._names(sales) == {"瓦尔特", "赛飞儿"} - keep
     assert herta._fortune_carriers((), ((b.slots[0].point, ("永动机",)),)) == frozenset()
     assert herta._fortune_target(b, Counter({"永动机": 1})).unit.name == "瓦尔特"
+
+
+@pytest.mark.parametrize("owned", ("雪衣", "缇宝"))
+def test_cleanup_keeps_welt_when_cipher_missing_without_changing_overflow_or_purchases(owned):
+    welt = slot("bench", 0, "瓦尔特", front=True, back=True)
+    b = board(*(slot("front", i, n, front=True, back=True)
+                for i, n in enumerate(("寒鸦", "千冶·刃", "白露", owned))), welt, slot("bench", 1), capacity=4)
+    assert not herta.disposable_bench(b, formed=True, carriers=())
+    assert herta.disposable_bench(b, formed=True, carriers=(), overflow=True) == (welt,)
+    assert herta.disposable_bench(b, formed=True, carriers=(), fillers_released=True) == (welt,)
+    assert herta._fillers({owned}, False) == ("赛飞儿",)
 
 
 def test_full_bench_releases_copies_then_token_then_fillers():

@@ -480,6 +480,7 @@ class InventoryEquipSnapshot:
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
     before_battle: bool = False
     inventory_columns: tuple[tuple[str, ...], ...] = ()
+    disassembly_tool_ready: bool = False
 
     @property
     def stage(self) -> str:
@@ -559,6 +560,7 @@ class HaloSnapshot:
     attempt_round: int = 0
     refresh_limit: int = 10
     candidates: tuple[Slot, ...] = ()
+    probe_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -737,6 +739,7 @@ HaloTargetAction = SelectHaloTargetAction | None
 class SelectHaloOptionAction:
     index: int
     target: Slot | None = None
+    replaces: str = ""
 
 
 @dataclass(frozen=True)
@@ -791,6 +794,9 @@ class AutonomousStrategy(Protocol):
     display_name: str
     cores: tuple[str, ...]
     allow_dual_output: bool
+    first_halo_stage: str | None
+    core_halo: str | None
+    pending_halo_check: str | None
 
     def reset_match(self) -> None: ...
     def should_read_equipment(self, slot: Slot, inventory: tuple[str, ...]) -> bool: ...
@@ -801,7 +807,7 @@ class AutonomousStrategy(Protocol):
     def decide_dialog(self, state: DialogSnapshot) -> DialogAction: ...
     def decide_halo_target(self, state: HaloTargetSnapshot) -> HaloTargetAction: ...
     def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction: ...
-    def record_halo_selection(self, stage: str, target: Slot) -> None: ...
+    def record_halo_selection(self, stage: str, target: Slot, title: str) -> None: ...
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction: ...
 
 

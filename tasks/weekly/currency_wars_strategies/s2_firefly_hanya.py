@@ -6409,42 +6409,10 @@ class FireflyExecutor(SharedExecutor):
         return frame, worn
 
     def _read_worn_firefly_halo(self, frame, fly):
-        stage = frame.stage
-        detail = self._open_detail(frame, fly, check_portrait=True)
-        if detail.page != Page.DETAIL:
-            return self._close_detail(detail) if detail.page == Page.PARTNER_DETAIL else detail
-        tab = detail.find("主角光环", area=(1375, 485, 1885, 720))
-        if tab and detail.employee_name(local=True) == "流萤":
-            area = (1380, tab.point[1] + 16, 1885, min(840, tab.point[1] + 195))
-            def worn_title(f):
-                if f.page != Page.DETAIL or f.stage != stage or f.employee_name(local=True) != "流萤":
-                    return None
-                labels = f.texts(area)
-                names = {label.text for label in labels if label.text in FIREFLY_HALO_POINTS}
-                if names:
-                    return next(iter(names)) if len(names) == 1 else None
-                # 只复核本人详情页标签下方的标题行，不把效果里提到的名称当作已装备光环。
-                left, top, right, bottom = area
-                band = left, top, right, min(bottom, top + 74)
-                titles = f.texts(band)
-                if len(titles) > 1:
-                    return None
-                title = titles[0] if titles else None
-                cy = title.point[1] if title else top + 44
-                line = left, max(top, cy - 25), right, min(bottom, cy + 25)
-                read = f.review_name(title, line, FIREFLY_HALO_POINTS.__contains__, "流萤已有光环")
-                return read.text if read else None
-
-            detail = self._click_to(
-                detail, lambda f: ui.point(f.find("主角光环", area=(1375, 485, 1885, 720)))
-                if f.page == Page.DETAIL and f.employee_name(local=True) == "流萤" else None,
-                lambda f: f.page != Page.DETAIL or bool(worn_title(f)),
-                "未识别流萤面板中的已有光环", seconds=5, attempts=1,
-            )
-            if title := worn_title(detail):
-                self.firefly_halo = title
-                log.info(f"{stage} 从流萤本人面板核实已有光环「{title}」")
-        return self._close_detail(detail) if detail.page in (Page.DETAIL, Page.PARTNER_DETAIL) else detail
+        frame, title = self._read_worn_halo(frame, fly, FIREFLY_HALO_POINTS)
+        if title:
+            self.firefly_halo = title
+        return frame
 
     def _enter_halo(self, frame, board):
         durable = {"波提欧", "大丽花", "雪衣", "乱破", "忘归人", "花火", "风堇", "寒鸦"}
@@ -7065,113 +7033,15 @@ class FireflyExecutor(SharedExecutor):
             else:
                 self.last_combat_health = self.frame.stage, hp
 
-    def _check_blade_empowerment(self, frame, board):
-        if not any(s.unit and s.unit.name == "千冶·刃" for s in board.field):
-            return None
-        fly = next((s for s in board.field if not s.blocked and s.unit and s.unit.name == "流萤"
-                    and s.unit.equipment == 3 and s.unit.stars), None)
-        if not fly or frame.blade_empowered(fly):
-            return None
-        holders = [s for s in board.field if s != fly and not s.blocked and s.unit
-                   and s.unit.equipment == 3 and frame.blade_empowered(s)]
-        if len(holders) != 1:
-            return None
-        spare = next(iter(board.empty_bench), None)
-        key = (board.stage, "千冶·刃强化", self._deployment_layout(board))
-        if key in self.deferred_operations or spare is None:
-            return None
-        holder = holders[0]
-        frame, worn = self._read_firefly_gear(frame, fly)
-        if frame.page != Page.BOARD or frame.stage != board.stage:
-            return frame
-        if not worn or len(worn) != 3 or not all(worn):
-            return None
-        confirmed = self._wait(lambda f: f.page == Page.BOARD and f.stage == board.stage and not f.shop_open
-                               and f.capacity == frame.capacity and not f.blade_empowered(fly)
-                               and f.blade_empowered(holder) and f.card_equipment(fly) == 3, 3)
-        if confirmed is None:
-            return None
-        self.deferred_operations.add(key)
-        face = confirmed.slot_mark(fly.point).copy()
-        bag = Counter(n for _, n in confirmed.visible_inventory_equipment())
+    def _read_blade_gear(self, frame, core):
+        return self._read_firefly_gear(frame, core)
 
-        def detached_item(f):
-            # 暂存时第三件成装可能退回背包。只认背包净增一件且原本穿在流萤身上的成装。
-            after = Counter(n for _, n in f.visible_inventory_equipment())
-            extra = after - bag
-            if bag <= after and extra.total() == 1:
-                item = next(iter(extra))
-                if item in worn and item in FIREFLY_GOAL_GEAR:
-                    return item
-            return None
+    @staticmethod
+    def _can_restore_blade_item(item):
+        return item in FIREFLY_GOAL_GEAR
 
-        def returned(f):
-            return (f.page == Page.BOARD and f.stage == board.stage and f.capacity == (board.used, board.capacity)
-                    and f.slot_occupied(fly.point) and not f.slot_occupied(spare.point)
-                    and f.slot_portrait_score(fly.point, face) >= IDENTITY_PORTRAIT_SCORE
-                    and self._card_stars(f, fly) == fly.unit.stars
-                    and (f.card_equipment(fly) == 3 or f.card_equipment(fly) == 2 and detached_item(f) is not None)
-                    and (not fly.unit.has_halo or f.assigned_halo(fly.point)))
-
-        self._hold_move(board, (fly, spare))
-        try:
-            current = self._move(confirmed, board, fly, spare, refresh_blade=True)
-            if current.page != Page.BOARD or current.stage != board.stage:
-                current = self._resolve_move_dialogs(current, board.stage, (fly, spare))
-                if current.page != Page.BOARD or current.stage != board.stage:
-                    return current
-                if returned(current):
-                    self._release_move()
-                    log.info(f"{board.stage} 千冶·刃强化被弹窗打断，流萤仍在原位，本节点不重复暂存")
-                    return current
-            current, reread = self._read_board(current)
-            origin = next((s for s in reread.slots if s.point == fly.point), None) if reread else None
-            parked = next((s for s in reread.slots if s.point == spare.point), None) if reread else None
-            if (not parked or not parked.unit or parked.unit.name != fly.unit.name
-                    or parked.unit.stars != fly.unit.stars or not origin or origin.occupied
-                    or reread.used != board.used - 1 or reread.capacity != board.capacity
-                    or not (parked.unit.equipment == 3 or parked.unit.equipment == 2 and detached_item(current))):
-                raise CurrencyWarsActionUnready("流萤暂存后的原位、星级或装备未确认")
-            self._return_sent = True
-            current = self._move(current, reread, parked, origin, restore=True, original_face=face)
-            if current.page != Page.BOARD or current.stage != board.stage:
-                self._return_sent = self._move_dispatched
-                current = self._resolve_move_dialogs(current, board.stage, (fly, spare))
-                if current.page != Page.BOARD or current.stage != board.stage:
-                    return current
-                if not returned(current):
-                    raise CurrencyWarsActionUnready("弹窗后尚未确认流萤回场")
-        except CurrencyWarsRecoverable as error:
-            # 候补肖像尺寸较小。实际已经回原位时，只核对原前台肖像，绝不重发拖动。
-            current = self._wait(returned, 4)
-            if current is None:
-                recovered = self._recover_move(frame, board, error=error)
-                if recovered.page != Page.BOARD or recovered.stage != board.stage:
-                    return recovered
-                if returned(recovered):
-                    current = recovered
-                else:
-                    current = self._wait(returned, 4)
-                if current is None:
-                    raise CurrencyWarsUnavailable("流萤暂存后回原位尚未核实，保留现场") from error
-        self._release_move()
-        if current.card_equipment(fly) == 2:
-            item = detached_item(current)
-            if not item or not returned(current):
-                raise CurrencyWarsUnavailable("流萤回场后缺一件装备，背包和原卡未核实，停止出战")
-            current, remaining = self._read_firefly_gear(current, fly)
-            if (not remaining or Counter(remaining) + Counter((item,)) != Counter(worn)
-                    or not returned(current) or detached_item(current) != item):
-                raise CurrencyWarsUnavailable("流萤回场后的两件装备与退回背包的成装不匹配，停止出战")
-            current = self._distribute_equipment(current, board, core=fly, worn_names=remaining, only_items=(item,))
-            if current.card_equipment(fly) != 3 or not returned(current):
-                raise CurrencyWarsUnavailable(f"流萤回场后未确认重新穿戴{item}，停止出战")
-            log.info(f"{board.stage} 千冶·刃强化：已将暂存时退回背包的{item}装回流萤")
-        aligned = self._wait(lambda f: f.page == Page.BOARD and f.stage == board.stage and
-                             f.slot_occupied(fly.point) and f.card_equipment(fly) == 3 and f.blade_empowered(fly), 4)
-        log.info(f"{board.stage} 千冶·刃强化：流萤原位回场，" +
-                 ("已核实三件装备和红色火焰外框" if aligned is not None else "红框暂未确认，保留阵容"))
-        return aligned or current
+    def _restore_blade_gear(self, frame, board, core, remaining, item):
+        return self._distribute_equipment(frame, board, core=core, worn_names=remaining, only_items=(item,))
 
     def _advance_board(self, frame, fight):
         stage = frame.stage
