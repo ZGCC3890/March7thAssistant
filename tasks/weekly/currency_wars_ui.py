@@ -921,9 +921,12 @@ class Frame:
 
         node_title = self.node_result_heading
         match_title = self.has(*MATCH_WIN_TITLES, *MATCH_LOSS_TITLES, area=RESULT_TITLE)
-        if self.promoted_rank is not None or self.has("返回货币战争", area=(500, 735, 1900, 1055)) or (
-                node_title and self.find("对局评价", area=RESULT_TITLE)) or match_title or (
-                self.has("触发晋升赛", area=RESULT_TITLE)
+        # 评价页先出现标题，随后才有「下一步」。整局的「挑战失败」不能作为节点战败标题。
+        rating = self.find("对局评价", area=RESULT_TITLE) and self.find(
+            "挑战成功", "挑战失败", "挑战结束", area=RESULT_TITLE)
+        if (rating or match_title or self.promoted_rank is not None
+                or self.has("返回货币战争", area=(500, 735, 1900, 1055))
+                or self.has("触发晋升赛", area=RESULT_TITLE)
                 and self.find("下一页", "下一步", "前往结算", area=RESULT_BUTTON)):
             return Page.CONFLICT if self.combat_buttons else Page.MATCH_RESULT
         if node_title and self.find("继续挑战", "前往结算", area=RESULT_BUTTON):

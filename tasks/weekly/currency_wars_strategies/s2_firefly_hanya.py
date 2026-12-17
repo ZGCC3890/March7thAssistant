@@ -51,8 +51,8 @@ from tasks.weekly.currency_wars_strategies._workflow import (
     DEFAULT_OPENING_RECRUITMENT, EMBLEM_PREFERENCES, EVENT_RISKS, EXPERIENCE_LATE_SECONDS, EXPERIENCE_PER_PURCHASE, HALO_EXIT_PAGES,
     HALO_FOLLOWUP_SECONDS, IDENTITY_PORTRAIT_SCORE, IDENTITY_SETTLE_SECONDS, IDENTITY_STABLE_DIFF,
     INVESTMENT_RESTRICTIONS, MATCH_UNIDENTIFIED_SECONDS, MAX_AUTO_ATTEMPTS,
-    MAX_CAPTURE_ATTEMPTS, MAX_WEEKLY_MATCHES, MOVE_INTERRUPTS, NEUTRAL_ENVIRONMENTS, PLAY_PAGES,
-    POINTER_REST, POINTER_SETTLE_SECONDS, PROMOTION_CAP_ENEMY_RANK, PurchasedCard, RESULT_ACTIONS,
+    MAX_CAPTURE_ATTEMPTS, MAX_SETTLEMENT_PAGES, MAX_WEEKLY_MATCHES, MOVE_INTERRUPTS, NEUTRAL_ENVIRONMENTS, PLAY_PAGES,
+    POINTER_REST, POINTER_SETTLE_SECONDS, PROMOTION_CAP_ENEMY_RANK, PurchasedCard,
     REWARD_CHOICES, REWARD_PAGES, ReserveSaleAttempt, SAFE_BENEFITS, SHOP_FORCED_REFRESH_SECONDS,
     SUPPLY_ITEMS, SlotIdentity, task_limit_seconds,
 )
@@ -8633,70 +8633,6 @@ class FireflyExecutor(SharedExecutor):
             return self._settle_halo_confirmation(updated)
         return self._cancel_halo_replacement(frame)
 
-    def _result_page(self, frame, *, ending_saved_match=False):
-        page = frame.page
-        button_area = (520, 735, 1900, 1055) if page == Page.MATCH_RESULT else ui.RESULT_BUTTON
-        later = {Page.MATCH_RESULT, Page.HOME, Page.MODES} if ending_saved_match else PLAY_PAGES | {Page.HOME}
-        actions = RESULT_ACTIONS if page == Page.MATCH_RESULT else (*RESULT_ACTIONS, "继续挑战")
-
-        def result_button(f):
-            options = f.matching(actions, button_area)
-            if len(options) == 1:
-                return options[0]
-            # 结算界面可能同时有下一页和返回。先读完结算流水与晋升页。
-            forward = [option for option in options if option.text in RESULT_ACTIONS[:3]]
-            if not forward and page == Page.MATCH_RESULT:
-                return f.find("返回货币战争", area=button_area)
-            return forward[0] if len(forward) == 1 else None
-
-        def ready(f):
-            if f.page != page:
-                return False
-            # 晋升赛在评价动画后会自动翻页，动画上的胜负仍是正式结果。
-            if not ending_saved_match:
-                self._record_match_result(f)
-            return result_button(f) is not None
-
-        if not ready(frame):
-            def ready_or_advanced(f):
-                if f.page == page:
-                    return ready(f)
-                if f.page not in later:
-                    return False
-                if f.page == Page.MATCH_RESULT:
-                    self._record_match_result(f)
-                    return True
-                return (ending_saved_match or page == Page.NODE_RESULT
-                        or f.page == Page.HOME and self.result is not None)
-
-            frame = self._wait(ready_or_advanced, 15)
-            if frame is None:
-                self._check_budget()
-                if page == Page.MATCH_RESULT and not ending_saved_match and self.result is not None:
-                    outcome = "胜利" if self.result else "战败"
-                    raise CurrencyWarsUnavailable(f"货币战争已确认整局{outcome}，未识别结算操作，保留当前现场")
-                raise CurrencyWarsReadTimeout("结算操作按钮未显示")
-            if frame.page != page:
-                return frame
-        before = frame
-        before_buttons = tuple(button for button in before.result_buttons(button_area) if button in actions)
-
-        def next_result(f):
-            if not ending_saved_match:
-                self._record_match_result(f)
-            if f.page not in later:
-                return False
-            if f.page != before.page:
-                return True
-            buttons = tuple(button for button in f.result_buttons(button_area) if button in actions)
-            if buttons and buttons != before_buttons:
-                return True
-            return (f.page == Page.MATCH_RESULT and result_button(f) is not None
-                    and f.result_heading and f.result_heading != before.result_heading)
-
-        return self._click_to(frame, lambda f: ui.point(result_button(f)), next_result,
-                              "结算页未确认转场", seconds=16, attempts=2, retry_after=5)
-
     def _reset_match_state(self):
         self._reset_enemy_affixes()
         self._reset_board_tracking()
@@ -8997,6 +8933,7 @@ class FireflyExecutor(SharedExecutor):
                 frame = self._observe()
                 score = None
                 if weekly and not self._can_take_over(frame, resume=resume):
+                    self._start_match_sent = False
                     frame = self._enter_match(frame, resume=resume, weekly_entry=True)
                     if frame is None:
                         return False
@@ -9021,7 +8958,11 @@ class FireflyExecutor(SharedExecutor):
                         log.info(f"货币战争第 {match_number} 局")
                         entered = None
                         try:
-                            entered = self._enter_match(frame, resume=resume)
+                            if loop:
+                                entered = self._enter_with_recovery(frame, resume=resume, loop=True)
+                            else:
+                                self._start_match_sent = False
+                                entered = self._enter_match(frame, resume=resume)
                         finally:
                             if entered is None and self.result is None:
                                 self.result, self.screenshot = previous_result
@@ -9038,6 +8979,8 @@ class FireflyExecutor(SharedExecutor):
                     log.info(f"[对局初始化] {self._run_log.entry}")
                     frame = self._play_with_restarts(frame)
                     if self.result is None:
+                        if loop:
+                            raise CurrencyWarsUnavailable("已离开货币战争对局，整局胜负未确认，已停止循环并保留现场")
                         log.warning("已离开对局，整局胜负仍待核对")
                     self._run_log.finish({True: "胜利", False: "战败", None: "胜负待核对"}[self.result])
                     frame, latest_score, just_claimed = self._check_weekly_reward(frame)
@@ -9063,8 +9006,7 @@ class FireflyExecutor(SharedExecutor):
                     )
                 return success
         except CurrencyWarsTerminalError as exc:
-            self._run_log.finish(f"{type(exc).__name__} {exc}")
-            log.warning(f"货币战争本次运行结束：{exc}")
+            self._record_terminal_failure(exc)
             raise
         except RunStopRequested:
             self._run_log.finish("用户主动停止")
@@ -9073,8 +9015,9 @@ class FireflyExecutor(SharedExecutor):
             self._run_log.finish(f"游戏异常 {type(exc).__name__} {exc}")
             raise
         except Exception as exc:
-            self._run_log.finish(f"{type(exc).__name__} {exc}")
-            raise CurrencyWarsUnavailable(f"流萤策略运行失败：{exc}") from exc
+            error = CurrencyWarsUnavailable(f"流萤策略运行失败：{exc}")
+            self._record_terminal_failure(error)
+            raise error from exc
         finally:
             self._run_log.finish("运行中断或未进入对局" if not self._run_log.stage else "对局未完成")
             log.info(f"货币战争已尝试 {matches} 局，耗时 {time.monotonic() - started:.0f} 秒")
@@ -9144,7 +9087,7 @@ class FireflyExecutor(SharedExecutor):
                 self._abandon_pending = True
             return delivered
 
-        pages_left = 6
+        pages_left = MAX_SETTLEMENT_PAGES
         try:
             if current_match and not self._abandon_pending and not self._native_exit_prompt(frame):
                 return frame
@@ -9205,33 +9148,6 @@ class FireflyExecutor(SharedExecutor):
             )
         except CurrencyWarsRecoverable as error:
             raise CurrencyWarsUnavailable("多次尝试后仍无法取消局内退局弹窗，已保留当前现场") from error
-
-    @staticmethod
-    def _can_take_over(frame, *, resume):
-        return resume and frame.page in ACTIVE_PAGES
-
-    def _enter_match(self, frame, *, resume, weekly_entry=False):
-        self._start_match_sent = False
-        if self._can_take_over(frame, resume=resume or self.mode_confirmed):
-            return frame
-        if self.result is not None:
-            return self._homepage(frame, keep_weekly=weekly_entry)
-        if self.mode_confirmed and (
-                not self._start_match_sent or frame.page != Page.RANK or frame.rank_mode != self.mode):
-            # 开局或续局请求已发出，沿用已确认的模式核对存档。
-            if frame.page != Page.MODES:
-                frame = self._mode_menu(self._homepage(frame), resume_match=True)
-            if frame.page in ACTIVE_PAGES:
-                return frame
-            return self._resume_saved_match(frame, expected_mode=self.mode)
-        if weekly_entry:
-            return self._homepage(frame, keep_weekly=True, autotry=not resume)
-        if (frame.page not in (Page.MODES, Page.RANK, Page.END_MATCH_CONFIRM)
-                or self._native_exit_prompt(frame) and not resume):
-            frame = self._homepage(frame, autotry=not resume)
-        if frame.page == Page.RANK and (resume or frame.rank_mode not in (None, self.mode)):
-            frame = self._go_back(frame, Page.MODES)
-        return self._launch(frame, resume)
 
     def _accept_recovered_match(self, frame):
         self._record_match_result(frame)

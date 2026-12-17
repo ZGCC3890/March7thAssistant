@@ -116,6 +116,7 @@ TASK_SECONDS = 4 * 60 * 60
 MAX_WEEKLY_MATCHES = 3
 MAX_ENTRY_ESCAPES = 3
 MAX_ENTRY_ATTEMPTS = 4
+MAX_SETTLEMENT_PAGES = 6
 MAX_CAPTURE_ATTEMPTS = 5
 CAPTURE_SECONDS = 3
 MATCH_UNIDENTIFIED_SECONDS = 60
@@ -1228,7 +1229,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._abandon_pending = True
             return delivered
 
-        pages_left = 6
+        pages_left = MAX_SETTLEMENT_PAGES
         try:
             if current_match and not self._abandon_pending and not self._native_exit_prompt(frame):
                 return frame
@@ -1446,33 +1447,39 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _can_take_over(frame, *, resume):
         return resume and frame.page in ACTIVE_PAGES
 
-    def _enter_with_recovery(self, frame, *, resume, weekly_entry=False):
+    def _enter_match(self, frame, *, resume, weekly_entry=False):
+        if self._can_take_over(frame, resume=resume or self.mode_confirmed):
+            return frame
+        if self.result is not None:
+            return self._homepage(frame, keep_weekly=weekly_entry)
+        if self.mode_confirmed and (
+                not self._start_match_sent or frame.page != Page.RANK or frame.rank_mode != self.mode):
+            # 开局或续局请求已发出，沿用已确认的模式核对存档。
+            if frame.page != Page.MODES:
+                frame = self._mode_menu(self._homepage(frame), resume_match=True)
+            if frame.page in ACTIVE_PAGES:
+                return frame
+            return self._resume_saved_match(frame, expected_mode=self.mode)
+        if not resume and not self.mode_confirmed and not self._start_match_sent:
+            frame = self._finish_previous_results(frame)
+        if weekly_entry:
+            return self._homepage(frame, keep_weekly=True, autotry=not resume)
+        if (frame.page not in (Page.MODES, Page.RANK, Page.END_MATCH_CONFIRM)
+                or self._native_exit_prompt(frame) and not resume):
+            frame = self._homepage(frame, autotry=not resume)
+        if frame.page == Page.RANK and (resume or frame.rank_mode not in (None, self.mode)):
+            frame = self._go_back(frame, Page.MODES)
+        return self._launch(frame, resume)
+
+    def _enter_with_recovery(self, frame, *, resume, weekly_entry=False, loop=False):
         self._start_match_sent = False
         for attempt in range(MAX_ENTRY_ATTEMPTS):
             try:
-                if self._can_take_over(frame, resume=resume or self.mode_confirmed):
-                    return frame
-                if self.result is not None:
-                    return self._homepage(frame, keep_weekly=weekly_entry)
-                if self.mode_confirmed and (
-                        not self._start_match_sent or frame.page != Page.RANK or frame.rank_mode != self.mode):
-                    # 开局或续局请求已发出，沿用已确认的模式核对存档。
-                    if frame.page != Page.MODES:
-                        frame = self._mode_menu(self._homepage(frame), resume_match=True)
-                    if frame.page in ACTIVE_PAGES:
-                        return frame
-                    return self._resume_saved_match(frame, expected_mode=self.mode)
-                if weekly_entry:
-                    return self._homepage(frame, keep_weekly=True, autotry=not resume)
-                if (frame.page not in (Page.MODES, Page.RANK, Page.END_MATCH_CONFIRM)
-                        or self._native_exit_prompt(frame) and not resume):
-                    frame = self._homepage(frame, autotry=not resume)
-                if frame.page == Page.RANK and (resume or frame.rank_mode not in (None, self.mode)):
-                    frame = self._go_back(frame, Page.MODES)
-                return self._launch(frame, resume)
-            except CurrencyWarsTerminalError:
+                return self._enter_match(frame, resume=resume, weekly_entry=weekly_entry)
+            except FATAL_GAME_ERRORS:
                 raise
             except Exception as error:
+                last_error = str(error)
                 log.warning(f"货币战争入口暂未推进（{attempt + 1}/{MAX_ENTRY_ATTEMPTS}）：{error}")
                 time.sleep(1)
                 frame = self._observe()
@@ -1480,8 +1487,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             return frame
         if frame.page in (Page.UNKNOWN, Page.CONFLICT):
             raise CurrencyWarsUnavailable("多次复核后仍无法确认货币战争入口，保留当前现场")
+        if loop:
+            raise CurrencyWarsUnavailable(
+                f"货币战争入口连续 {MAX_ENTRY_ATTEMPTS} 次未推进，已停止循环并保留现场：{last_error}")
         log.warning("暂未确认可进入的货币战争对局，保留当前游戏画面")
-        self._save_failure("暂未确认可进入的货币战争对局，保留当前游戏画面")
         return None
 
     def _on_match_result(self, frame):
@@ -7489,6 +7498,33 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.screenshot = frame.image
             self._on_match_result(frame)
 
+    @staticmethod
+    def _node_ends_match(frame):
+        return (frame.page == Page.NODE_RESULT and frame.node_result_heading == "挑战结束"
+                and frame.result_buttons(ui.RESULT_BUTTON) == ("前往结算",))
+
+    def _finish_previous_results(self, frame):
+        """仅收尾启动时已结束的旧局，不接管仍能继续挑战的节点，也不记入新局战绩。"""
+        if frame.page != Page.MATCH_RESULT and not self._node_ends_match(frame):
+            return frame
+        log.info(f"入口发现上局{frame.page.value}，先完成结算，不计入本次局数")
+        for index in range(MAX_SETTLEMENT_PAGES):
+            self._check_budget()
+            try:
+                frame = self._result_page(frame, ending_saved_match=True)
+            except FATAL_GAME_ERRORS:
+                raise
+            except Exception as error:
+                raise CurrencyWarsUnavailable(
+                    f"上局结算第 {index + 1} 页未能推进，保留当前现场：{error}") from error
+            if frame.page == Page.HOME:
+                self._reset_match_state()
+                log.info("上局结算已完成，已返回货币战争主页")
+                return frame
+            if frame.page != Page.MATCH_RESULT:
+                raise CurrencyWarsUnavailable(f"上局结算后进入{frame.page.value}，未确认返回主页，保留当前现场")
+        raise CurrencyWarsUnavailable(f"上局结算已推进 {MAX_SETTLEMENT_PAGES} 页仍未返回主页，保留当前现场")
+
     def _result_page(self, frame, *, ending_saved_match=False):
         page = frame.page
         button_area = (520, 735, 1900, 1055) if page == Page.MATCH_RESULT else ui.RESULT_BUTTON
@@ -7496,6 +7532,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         actions = RESULT_ACTIONS if page == Page.MATCH_RESULT else (*RESULT_ACTIONS, "继续挑战")
 
         def result_button(f):
+            if ending_saved_match and page == Page.NODE_RESULT:
+                # 每次实际点击前重新核实，不允许「继续挑战」替代同一位置的「前往结算」。
+                return f.find("前往结算", area=button_area) if self._node_ends_match(f) else None
             options = f.matching(actions, button_area)
             if len(options) == 1:
                 return options[0]
@@ -7520,7 +7559,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if f.page not in later:
                     return False
                 if f.page == Page.MATCH_RESULT:
-                    self._record_match_result(f)
+                    if not ending_saved_match:
+                        self._record_match_result(f)
                     return True
                 return (ending_saved_match or page == Page.NODE_RESULT
                         or f.page == Page.HOME and self.result is not None)
@@ -10554,8 +10594,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                     frame = self._a820_resume_from_live_board(frame)
                 score = None
                 if weekly and not self._can_take_over(frame, resume=resume):
-                    frame = self._enter_with_recovery(frame, resume=resume, weekly_entry=True)
+                    frame = self._enter_with_recovery(frame, resume=resume, weekly_entry=True, loop=loop)
                     if frame is None:
+                        self._save_failure("暂未确认可进入的货币战争对局，保留当前游戏画面")
                         return False
                     if frame.page in (Page.HOME, Page.WEEKLY) and self.result is None:
                         frame, score, claimed = self._check_weekly_reward(frame)
@@ -10581,11 +10622,14 @@ class StrategyRunner(io.CurrencyWarsIO):
                         log.info(f"货币战争第 {match_number} 局")
                         entered = None
                         try:
-                            entered = self._enter_with_recovery(frame, resume=resume)
+                            entered = self._enter_with_recovery(frame, resume=resume, loop=loop)
                         finally:
                             if entered is None and self.result is None:
                                 self.result, self.screenshot = previous_result
                         if entered is None:
+                            if loop:
+                                raise CurrencyWarsUnavailable("未确认进入货币战争对局，已停止循环并保留现场")
+                            self._save_failure("暂未确认可进入的货币战争对局，保留当前游戏画面")
                             break
                         frame = entered
                     if self.lineup and self.lineup.a820 and not (self.mode_confirmed and self.mode == "normal"):
@@ -10607,6 +10651,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     log.info(f"[对局初始化] {self._run_log.entry}")
                     frame = self._play_with_restarts(frame)
                     if self.result is None:
+                        if loop:
+                            raise CurrencyWarsUnavailable("已离开货币战争对局，整局胜负未确认，已停止循环并保留现场")
                         log.warning("已离开对局，整局胜负仍待核对")
                     self._run_log.finish({True: "胜利", False: "战败", None: "胜负待核对"}[self.result])
                     frame, latest_score, just_claimed = self._check_weekly_reward(frame)
@@ -10632,9 +10678,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     )
                 return success
         except CurrencyWarsTerminalError as exc:
-            self._run_log.finish(f"{type(exc).__name__} {exc}")
-            log.warning(f"货币战争本次运行结束：{exc}")
-            exc.screenshot = self._save_failure(str(exc))
+            self._record_terminal_failure(exc)
             raise
         except RunStopRequested:
             self._run_log.finish("用户主动停止")
@@ -10643,6 +10687,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._run_log.finish(f"游戏异常 {type(exc).__name__} {exc}")
             raise
         except Exception as exc:
+            if loop:
+                error = CurrencyWarsUnavailable(f"货币战争运行异常，已停止循环并保留现场：{exc}")
+                self._record_terminal_failure(error)
+                raise error from exc
             self._run_log.finish(f"{type(exc).__name__} {exc}")
             log.warning(f"货币战争暂未完成：{exc}")
             self._save_failure(str(exc))
@@ -10653,6 +10701,12 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.deadline = None
             self.frame = None
             self.screenshot = None
+
+    def _record_terminal_failure(self, error):
+        self._run_log.finish(f"{type(error).__name__} {error}")
+        log.warning(f"货币战争本次运行结束：{error}")
+        if error.screenshot is None:
+            error.screenshot = self._save_failure(str(error))
 
     def _save_failure(self, error):
         try:

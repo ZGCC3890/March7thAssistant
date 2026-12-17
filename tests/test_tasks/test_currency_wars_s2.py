@@ -280,6 +280,9 @@ def world(monkeypatch, request):
     module = registry.load_strategy(key)
     if key in (registry.HIGH_SERVAL, registry.HIGH_ANAXA):
         monkeypatch.setattr(module, "cfg", cfg)
+    if key == registry.HIGH_FIREFLY:
+        for name in ("cfg", "get_ui_profile", "time"):
+            monkeypatch.setattr(module, name, getattr(task, name))
     war = module.RUNNER()
     war.mode = "normal"
     return SimpleNamespace(war=war, auto=fake_auto, cfg=cfg, now=now)
@@ -9770,6 +9773,188 @@ def test_high_late_investment_favors_frontline_startup_over_delayed_damage(world
              ("长期主义+", 1460, 540),
              ("进入新节点时，每次获得9金币。", 1460, 582), choice="请选择投资策略")
     assert world.war._choice_option(f).text == "全队的希望"
+
+
+def defeat_pages():
+    # 1-9 首领战败录像，按钮比评价标题晚出现。用实际页面分类，不能预设 page。
+    title = (("挑战失败", 960, 233), ("小队生命值", 932, 296), ("0", 1036, 296), ("对局评价", 960, 376))
+    return (
+        Frame(CANVAS, labels(("挑战结束", 960, 228), ("1-9首领", 960, 285), ("前往结算", 960, 894))),
+        Frame(CANVAS, labels(*title)),
+        Frame(CANVAS, labels(*title, ("下一步", 960, 897))),
+        Frame(CANVAS, labels(("对局未完成", 521, 199), ("下一页", 960, 899))),
+        Frame(CANVAS, labels(("伤害统计", 1480, 267), ("返回货币战争", 960, 896))),
+    )
+
+
+@pytest.mark.parametrize("world", [registry.HIGH_HERTA, registry.HIGH_FIREFLY], indirect=True)
+def test_loop_defeat_result_follows_video_and_waits_for_rating_button(monkeypatch, world):
+    node, rating, next_step, details, stats = defeat_pages()
+    assert node.page == Page.NODE_RESULT and node.node_result_heading == "挑战结束"
+    assert all(f.page == Page.MATCH_RESULT for f in (rating, next_step, details, stats))
+    assert rating.node_result_heading is None
+    lobby, loading = home(), page(Page.UNKNOWN)
+    routes = {node: loading, next_step: details, details: stats, stats: lobby}
+    seen = Mock()
+    monkeypatch.setattr(world.war, "_on_match_result", seen)
+    monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, None, False))
+
+    def capture(state):
+        if state.frame is loading and world.now[0] > 1:
+            state.frame = rating
+        elif state.frame is rating and world.now[0] > 2:
+            assert world.war.result is False
+            state.frame = next_step
+
+    state = drive(monkeypatch, world, node, lambda s, _: setattr(s, "frame", routes[s.frame]), capture)
+    assert world.war.start(loop=True, resume=True) is False
+    assert world.war.result is False and world.war._loop_matches == 1 and state.frame is lobby
+    seen.assert_called_once_with(rating)
+    assert state.clicks == [(Page.NODE_RESULT, (960, 894)), (Page.MATCH_RESULT, (960, 897)),
+                            (Page.MATCH_RESULT, (960, 899)), (Page.MATCH_RESULT, (960, 896))]
+    task.save_error_screenshot.assert_not_called()
+
+
+@pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY, registry.HIGH_ANAXA, registry.A820_ANAXA,
+                                  registry.HIGH_SERVAL, registry.HIGH_HERTA, registry.HIGH_FIREFLY], indirect=True)
+@pytest.mark.parametrize("start_page", range(4))
+def test_loop_entry_finishes_previous_results_before_counting_new_game(world, monkeypatch, start_page):
+    node, _, rating, details, stats = defeat_pages()
+    lobby = home()
+    won = Frame(CANVAS, labels(("对局胜利", 960, 233), ("返回货币战争", 960, 896)))
+    pages = (node, rating, details, stats)
+    routes = {node: rating, rating: details, details: stats, stats: lobby, won: lobby}
+    state = drive(monkeypatch, world, pages[start_page], lambda s, _: setattr(s, "frame", routes[s.frame]))
+    war = world.war
+    war.confirmed_copies["大黑塔"] = 4
+    seen = Mock()
+    monkeypatch.setattr(war, "_on_match_result", seen)
+    monkeypatch.setattr(war, "_check_weekly_reward", lambda f: (f, None, False))
+
+    def launch(frame, resume):
+        assert frame is lobby and not resume
+        assert war.result is None and war.screenshot is None and war._loop_matches == 0
+        assert not war.confirmed_copies
+        war.mode_confirmed = war._start_match_sent = True
+        state.frame = won
+        return won
+
+    monkeypatch.setattr(war, "_launch", launch)
+    assert war.start(loop=True)
+    seen.assert_called_once_with(won)
+    assert war._loop_matches == 1 and war.result is True and state.frame is lobby
+    assert len(state.clicks) == 5 - start_page and not state.keys
+    task.save_error_screenshot.assert_not_called()
+
+
+@pytest.mark.parametrize("world", [registry.HIGH_FIREFLY, registry.HIGH_HERTA], indirect=True)
+@pytest.mark.parametrize("weekly", [False, True])
+def test_previous_results_promotion_is_not_a_win_for_new_entry(monkeypatch, world, weekly):
+    step = ("下一步", 960, 895)
+    rating = Frame(CANVAS, labels(("挑战成功", 960, 233), ("对局评价", 960, 376), step))
+    promotion = Frame(CANVAS, labels(("晋升成功", 960, 242), step))
+    lobby = home()
+    routes = {rating: promotion, promotion: lobby}
+    state = drive(monkeypatch, world, rating, lambda s, _: setattr(s, "frame", routes[s.frame]))
+    war = world.war
+    seen = Mock()
+    monkeypatch.setattr(war, "_on_match_result", seen)
+    monkeypatch.setattr(war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
+    if weekly:
+        assert war.start(weekly=True)
+        assert war.result is None and war.screenshot is None
+        seen.assert_not_called()
+    else:
+        lost = Frame(CANVAS, labels(("对局未完成", 521, 199), ("返回货币战争", 960, 896)))
+        routes[lost] = lobby
+
+        def launch(frame, resume):
+            assert frame is lobby and war.result is None and war.screenshot is None
+            war.mode_confirmed = war._start_match_sent = True
+            state.frame = lost
+            return lost
+
+        monkeypatch.setattr(war, "_launch", launch)
+        assert not war.start(loop=True)
+        assert war.result is False and war._loop_matches == 1
+        seen.assert_called_once_with(lost)
+    assert state.frame is lobby and len(state.clicks) == (2 if weekly else 3)
+    task.save_error_screenshot.assert_not_called()
+
+
+@pytest.mark.parametrize("world", [registry.HIGH_FIREFLY, registry.HIGH_HERTA], indirect=True)
+@pytest.mark.parametrize("start", ["continue", "ambiguous", "battle", "board", "shop", "investment"])
+def test_loop_entry_stops_after_four_rejections_without_taking_over(world, monkeypatch, start):
+    title = ("挑战结束", 960, 228)
+    active = {
+        "continue": Frame(CANVAS, labels(title, ("继续挑战", 960, 894))),
+        "ambiguous": page(Page.NODE_RESULT, title, ("继续挑战", 980, 894), ("前往结算", 960, 894)),
+        "battle": battle(True), "board": page(Page.BOARD, stage="1-1"),
+        "shop": page(Page.SHOP), "investment": page(Page.CHOICE, choice="投资环境"),
+    }[start]
+    state = drive(monkeypatch, world, active)
+    homepage = Mock(wraps=world.war._homepage)
+    monkeypatch.setattr(world.war, "_homepage", homepage)
+    with pytest.raises(task.CurrencyWarsUnavailable, match="连续 4 次未推进.*中途接管") as failure:
+        world.war.start(loop=True)
+    assert homepage.call_count == task.MAX_ENTRY_ATTEMPTS == 4
+    assert not state.clicks and not state.keys and not world.war._loop_matches
+    task.save_error_screenshot.assert_called_once()
+    assert failure.value.screenshot is task.save_error_screenshot.return_value
+
+
+@pytest.mark.parametrize("failure", ["button_changes", "no_button", "no_receipt", "pages"])
+def test_previous_results_recovery_is_bounded_and_does_not_record_a_loss(world, monkeypatch, failure):
+    node, rating, next_step, details, _ = defeat_pages()
+    initial = {"button_changes": node, "no_button": rating}.get(failure, next_step)
+    active = Frame(CANVAS, labels(("挑战结束", 960, 228), ("继续挑战", 960, 894)))
+
+    def capture(state):
+        if failure == "button_changes" and getattr(state, "started", False):
+            state.frame = active
+        state.started = world.war.frame is node
+
+    def click(state, point):
+        if failure == "pages":
+            state.frame = details if state.frame is next_step else next_step
+
+    state = drive(monkeypatch, world, initial, click, capture)
+    launch = Mock()
+    monkeypatch.setattr(world.war, "_launch", launch)
+    with pytest.raises(task.CurrencyWarsUnavailable, match="上局结算"):
+        world.war.start(loop=True)
+    assert world.war.result is None and not world.war._loop_matches and not state.keys
+    if failure == "pages":
+        assert len(state.clicks) == task.MAX_SETTLEMENT_PAGES == 6
+    elif failure == "no_receipt":
+        assert 1 <= len(state.clicks) <= 2
+    else:
+        assert not state.clicks
+    launch.assert_not_called()
+    task.save_error_screenshot.assert_called_once()
+
+
+@pytest.mark.parametrize("world", [registry.HIGH_FIREFLY, registry.HIGH_HERTA], indirect=True)
+@pytest.mark.parametrize("failure", ["unknown", "error", "terminal", "stop"])
+def test_loop_terminal_failure_cannot_return_as_settled_defeat(monkeypatch, world, failure):
+    war = world.war
+    state = drive(monkeypatch, world, page(Page.BATTLE))
+    previous = task.CurrencyWarsUnavailable("已有现场")
+    previous.screenshot = "existing.png"
+    error = {"error": RuntimeError("异常中断"), "terminal": previous, "stop": RunStopRequested()}.get(failure)
+    monkeypatch.setattr(war, "_play_with_restarts", Mock(return_value=home(), side_effect=error))
+    with pytest.raises(RunStopRequested if failure == "stop" else task.CurrencyWarsUnavailable) as caught:
+        war.start(resume=True, loop=True)
+    assert not state.clicks and not state.keys
+    if failure in ("stop", "terminal"):
+        assert caught.value is error
+        task.save_error_screenshot.assert_not_called()
+    else:
+        task.save_error_screenshot.assert_called_once()
+        if failure == "unknown":
+            assert "整局胜负未确认" in str(caught.value)
+        else:
+            assert caught.value.__cause__ is error
 
 
 def test_rank_result_allows_same_next_button_on_the_promotion_page(monkeypatch, world):
