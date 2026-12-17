@@ -38,7 +38,7 @@ def encounter_labels(frame):
 def reward_labels(frame, title):
     area = ui.ITEM_CARD_NAMES if title in (ui.EQUIPMENT_REWARD, ui.AHA_EQUIPMENT_REWARD) else (230, 220, 1750, 839)
     names = {*ui.OBSERVED_ITEMS, cw.RED_DIAMOND, cw.BLUE_DIAMOND, *(card.text for card in frame.item_cards())}
-    return tuple(ui.reward_equipment_label(card, title) for card in frame.texts(area)
+    return tuple(ui.reward_equipment_label(card, title) for card in frame.reward_texts(area)
                  if card.text in names or cw.base_equipment_name(card.text) in names
                  or re.fullmatch(r"[\u3400-\u9fff·]{1,16}星徽", card.text))
 
@@ -52,24 +52,24 @@ def event_columns(frame):
             yield i, label, texts
 
 
-def _names(labels, expected, details=(), *, allow_details=False):
+def _names(labels, expected, details=(), *, allow_details=False, known=None):
     labels = sorted(labels, key=lambda label: label.point)
     names = tuple(card.text for card in labels)
     # 详情入口可以发现漏读的中间栏，不能用压缩后的姓名序号代替实际卡位。
     unmatched = any(not any(abs(card.point[0] - detail.point[0]) <= 95 for card in labels) for detail in details)
     missing = (len(names) < max(expected, len(details)) or unmatched
-               or any(name in ("", "候选角色") for name in names))
+               or any(name in ("", "候选角色") or known and not known(name) for name in names))
     usable = any(name and name != "候选角色" for name in names) or (allow_details and bool(details))
     return Reading(names, "卡位或名称不全" if missing else "", usable)
 
 
-def _row(labels, details, default_count, *, allow_details=False):
+def _row(labels, details, default_count, *, allow_details=False, known=None):
     # 居中的详情行给出当前弹窗实际卡数。缺栏导致明显偏向一侧时仍按原布局复核。
     if len(details) >= 2:
         center = sum(d.point[0] for d in details) / len(details)
         if abs(center - ui.EQUIPMENT_REWARD_CENTERS[0]) < 45:
             default_count = len(details)
-    return _names(labels, default_count, details, allow_details=allow_details)
+    return _names(labels, default_count, details, allow_details=allow_details, known=known)
 
 
 def read(frame, *, consumable=False):
@@ -87,7 +87,7 @@ def read(frame, *, consumable=False):
         if frame.employee_event_confirm() or frame.unlabeled_dance_confirm:
             return Reading(("已可确认共舞",))
         return _names((card for card, _ in frame.dance_cards), 2, frame.employee_event_details,
-                      allow_details=len(frame.dance_cards) >= 2)
+                      allow_details=len(frame.dance_cards) >= 2, known=ui.known_employee)
     if page == Page.DRAGON_BOND:
         names = tuple(name if frame.dragon_bond_card(name) else "" for name in ui.DRAGON_BOND_NAMES)
         heading = all(frame.dragon_bond_heading)
@@ -116,7 +116,8 @@ def read(frame, *, consumable=False):
                        "" if len(sides) == len(ui.ENCOUNTER_CENTERS) else "遭遇标题不全", bool(levels))
     if title in ui.RECRUIT_CHOICES or re.fullmatch(r"[1-5]费聘用书", title or ""):
         details = frame.matching(("详情", "查看详情"), ui.EMPLOYEE_EVENT_DETAILS)
-        return _row(frame.recruitment_cards, details, 2 if title in ui.RECRUIT_CHOICES else 4)
+        return _row(frame.recruitment_cards, details, 2 if title in ui.RECRUIT_CHOICES else 4,
+                    known=ui.known_employee)
     if consumable or title in ui.ITEM_CHOICES or title in ui.S2_REWARD_TOOLS:
         cards = (frame.s2_consumable_reward_cards() if consumable or title in ui.S2_REWARD_TOOLS
                  else reward_labels(frame, title))
@@ -124,7 +125,8 @@ def read(frame, *, consumable=False):
         if title == "星徽秘典":
             cards = tuple(card for card in cards if card.text.endswith("星徽"))
         expected = len(ui.EQUIPMENT_REWARD_CENTERS) if title == ui.EQUIPMENT_REWARD else 4
-        return _row(cards, details, expected, allow_details=not consumable and title in ui.ITEM_CHOICES)
+        return _row(cards, details, expected, allow_details=not consumable and title in ui.ITEM_CHOICES,
+                    known=ui.known_equipment)
     columns = tuple(event_columns(frame))
     names = tuple("。".join(label.text for label in texts) for _, _, texts in columns)
     complete = len(names) == 3 and (title in PROTAGONISTS or all(len(texts) > 1 for _, _, texts in columns))

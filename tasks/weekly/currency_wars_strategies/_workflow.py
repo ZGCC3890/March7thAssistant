@@ -28,7 +28,9 @@ from tasks.weekly.currency_wars_strategies._run_log import RunLog, ShopReceipt, 
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
 from tasks.weekly.currency_wars_catalog import catalog, load_strategy
 from tasks.weekly.currency_wars_affixes import selected_affixes
-from tasks.weekly.currency_wars_s2_card_catalog import normalize_catalog_name, resolve_halo
+from tasks.weekly.currency_wars_s2_card_catalog import (
+    normalize_catalog_name, resolve_environment, resolve_halo, resolve_investment,
+)
 from tasks.weekly.currency_wars_strategies._equipment import (
     A820_CORE_GEAR, A820_GUIDE_LOADOUT, BASIC, BLUE_DIAMOND, DREAM_EMBLEM, EquipmentOption, equipment_order,
 )
@@ -554,6 +556,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                      f"截图={observation.image.size}（宽、高），窗口缩放={scale}")
         frame = frame_type.from_ocr(observation.image, observation.labels)
         frame.a820 = a820
+        frame.review_names = self.catalog_halos
         if frame.dance_overlay:
             frame.dance_observation = f"截图 {observation.capture_seconds:.2f} 秒，OCR {observation.ocr_seconds:.2f} 秒"
             log.debug(f"梦境交织共舞{frame.dance_observation}")
@@ -5541,6 +5544,18 @@ class StrategyRunner(io.CurrencyWarsIO):
             score -= 3 if plane < 3 else 7
         return score
 
+    def _investment_card_effect(self, frame, index):
+        text = "".join(label.text for label in frame.investment_card_texts(index))
+        if self.catalog_halos:
+            # 原标题也可能是错位的首行说明。补读改名不能抹掉已经读到的禁选或代价信息。
+            card = frame.investment_card_title(index)
+            if card and card.raw_text:
+                raw = investment_text(card.raw_text)
+                risks = (*INVESTMENT_BLACKLIST, *INVESTMENT_RESTRICTIONS, *EVENT_RISKS)
+                if raw != investment_text(card.text) and any(word in raw for word in risks):
+                    text += "。" + raw
+        return text
+
     def _investment_effects(self, frame, group, *, a820=False, board=None, stage=None):
         # 联动卡逐张检查。已确认的被动收益只排除本卡的风险词，不放行同组的其他卡。
         effects = []
@@ -5558,7 +5573,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if value is not None:
                 known_score += value
                 continue
-            text = "".join(label.text for label in frame.investment_card_texts(index))
+            text = self._investment_card_effect(frame, index)
             effects.append(text)
             if not safe:
                 costs.append(text)
@@ -5571,7 +5586,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         blocked = set()
         for group in frame.investment_groups:
             for index in group:
-                text = investment_text("".join(label.text for label in frame.investment_card_texts(index)))
+                text = investment_text(self._investment_card_effect(frame, index))
                 if any(name in text for name in excluded):
                     # 泡泡狼右侧卡片会成组领取，同组另一张也不能代选。
                     blocked.update(group)
@@ -9418,7 +9433,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             layout = f.supply_layout or layout
             self.supply_layout = layout
             cards = read_cards(f, layout)
-            identified = {label.point[0]: (label.text, item) for label, item, _ in cards if label.text and item}
+            incomplete = getattr(f, "incomplete_supply_columns", ())
+            identified = {label.point[0]: (label.text, item) for label, item, _ in cards
+                          if label.text and item and label.point[0] not in incomplete}
             if len(cards) != len(layout) or identified.keys() != set(layout):
                 return cards, ()
             return cards, tuple((x, *identified[x]) for x in layout)
@@ -9811,8 +9828,10 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         titles, remaining = record(frame, "首读")
         while True:
-            while not all(titles) or (remaining is None and refresh_skipped not in self.deferred_operations):
-                missing_columns = "、".join(column for column, name in zip(columns, titles) if not name)
+            while (any(not resolve_environment(name or "") for name in titles)
+                   or remaining is None and refresh_skipped not in self.deferred_operations):
+                missing_columns = "、".join(column for column, name in zip(columns, titles)
+                                           if not resolve_environment(name or ""))
                 unread = [f"{missing_columns}栏"] if missing_columns else []
                 if remaining is None and refresh_skipped not in self.deferred_operations:
                     unread.append("剩余刷新次数")
@@ -9875,16 +9894,21 @@ class StrategyRunner(io.CurrencyWarsIO):
             except CurrencyWarsRecoverable as error:
                 raise CurrencyWarsUnavailable(f"{stage} 投资环境操作未完成，已保留当前现场：{error}") from error
 
-    def _review_investment_strategy(self, frame, stage):
+    def _review_investment_strategy(self, frame, stage, *, names_only=False):
         """只按最后一张整屏的分组与余次决策，避免把不同帧的卡名拼成一组。"""
         review_end = self._dialog_review_deadline()
+        title = frame.choice
+        resolve = resolve_environment if title == "投资环境" else resolve_investment
 
         def missing_fields(f):
             if f.page in (Page.UNKNOWN, Page.CONFLICT) or f.page == Page.CHOICE and not f.choice:
-                return ["投资策略页面"]
-            if f.page != Page.CHOICE or f.choice not in ui.INVESTMENT_CHOICES or f.stage not in (None, stage):
+                return [f"{title}页面"]
+            if f.page != Page.CHOICE or f.choice != title or f.stage not in (None, stage):
                 return []
-            missing = [f"{column}栏卡名" for column, name in zip("左中右", f.investment_titles()) if not name]
+            missing = [f"{column}栏卡名" for column, name in zip("左中右", f.investment_titles())
+                       if not resolve(name or "")]
+            if names_only:
+                return missing
             for group, point in zip(f.investment_groups, f.investment_refresh_points):
                 if ((stage, f"投资刷新{group}") not in self.deferred_operations
                         and f.investment_refresh_count(point) is None):
@@ -9898,7 +9922,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if rereads >= MAX_DIALOG_REREADS or time.monotonic() >= review_end:
                 break
             rereads += 1
-            log.info(f"{stage} 投资策略整屏重读 {rereads}/{MAX_DIALOG_REREADS}：{reason}")
+            log.info(f"{stage} {title}整屏重读 {rereads}/{MAX_DIALOG_REREADS}：{reason}")
             try:
                 frame = self._observe(until=review_end)
             except CurrencyWarsReadTimeout:
@@ -9907,7 +9931,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         else:
             return frame
         self._check_budget()
-        log.warning(f"{stage} 投资策略复核结束，{reason}，仅使用当前画面可确认的信息")
+        log.warning(f"{stage} {title}复核结束，{reason}，仅使用当前画面可确认的信息")
         return frame
 
     def _run_autonomous_dialog(self, frame):
@@ -10240,7 +10264,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                            for i, (a, b) in enumerate(zip(old_names, current))):
                         stable_frame = f
             previous = f, current, quota
-            issues = [f"{columns[i]}卡名未识别" for i in group if not current[i]]
+            resolve = resolve_environment if environment else resolve_investment
+            issues = [f"{columns[i]}卡名未识别" for i in group if not resolve(current[i] or "")]
             issues.extend(f"未刷新{columns[i]}变化（{before} → {after or '未识别'}）"
                           for i, (before, after) in enumerate(zip(titles, current))
                           if i not in group and before and before != after)
@@ -10365,10 +10390,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         for attempt in range(MAX_DIALOG_REREADS + 1):
             progress = ""
             if frame.page == Page.REVEAL and frame.reveal_kind == "开局预览":
-                names = frame.intro_affixes if expected != 0 else ()
-                slots = candidate = None
+                names, slots = frame.reviewed_intro_affixes(expected) if expected != 0 else ((), None)
+                candidate = None
                 if expected and "吸星魔王" in names:
-                    slots = frame.intro_affix_slots(expected)
                     if slots is None:
                         progress = "吸星魔王位置未核实"
                     else:
@@ -10386,7 +10410,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     break
                 previous_active = candidate
                 if len(names) >= len(best):
-                    best, best_slots = names, slots
+                    best, best_slots = names, slots if "吸星魔王" in names else None
                 if expected is None and names and names == previous == best and time.monotonic() >= settle_at:
                     reason = "数量未知，连续两帧一致"
                     break

@@ -6345,7 +6345,7 @@ def test_driver_does_not_park_sparkle_if_the_step_limit_would_leave_her_on_bench
 def test_driver_confirms_investment_and_catalog_halo(monkeypatch, decision_logs):
     task = SimCurrencyWars("normal")
     monkeypatch.setattr("tasks.weekly.currency_wars.cfg", SimpleNamespace(get_value=lambda key, default: default))
-    monkeypatch.setattr(task, "_observe", lambda: task.frame)
+    monkeypatch.setattr(task, "_observe", lambda **kwargs: task.frame)
     clicks = []
 
     frame = task.screen(cw.Page.CHOICE, choice="投资策略")
@@ -8490,7 +8490,8 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
     task = SimCurrencyWars("normal")
     groups = ((0,), (1,), (2,))
     environment = title == "投资环境"
-    names = ("延迟收益", "星级压制", "星变")
+    names = ("蓝海", "黄金时代", "战争边疆") if environment else ("延迟收益", "星级压制", "星变")
+    updated = (names[0], "长线利好" if environment else "人海战术", names[2])
     clicks = []
     now = 0.0
 
@@ -8509,11 +8510,11 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
                 raise runtime.CurrencyWarsReadTimeout("到达复核时限")
             sleep(12)
             elapsed = now - clicks[0][1]
-            right = "星变"
+            right = updated[2]
             if timeout or elapsed < 25:
                 right = None if environment else "其他卡"
             quota = int(elapsed < 13)
-            frame = _investment_screen(task, title, ("延迟收益", "人海战术", right), groups,
+            frame = _investment_screen(task, title, (*updated[:2], right), groups,
                                        (quota if environment else 1, quota, 1))
         frame.same_control = lambda point, previous, old_point: point == old_point
         return frame
@@ -8541,7 +8542,7 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
         assert not any("免费刷新组" in line for line in decision_logs.info)
     else:
         result = task._refresh_autonomous_investment(frame, state, action)
-        assert result.investment_titles() == ("延迟收益", "人海战术", "星变")
+        assert result.investment_titles() == updated
         if not environment:
             assert any("稳定 1/2" in line for line in decision_logs.info)
             assert any("稳定 2/2" in line for line in decision_logs.info)
@@ -8551,6 +8552,30 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
     info = "\n".join(decision_logs.info)
     assert "中栏=星级压制" in info and "目标=中栏" in info
     assert "中栏余次未核对" in info and "未刷新右栏变化（星变 → 其他卡）" in info
+
+
+def test_investment_refresh_rejects_a_stable_non_catalog_title_after_quota_drops(monkeypatch):
+    task = SimCurrencyWars("normal")
+    title = "投资策略"
+    groups = ((0,), (1,), (2,))
+
+    def screen(right, quota):
+        return _investment_screen(task, title, ("本金充裕+", "固定理财+", right), groups, (0, 0, quota))
+
+    def click(frame, available, changed, message, *, before_click, attempts, **kwargs):
+        assert attempts == 1 and available(frame) == frame.investment_refresh_points[2]
+        before_click()
+        for name in ("李生素数", "李生素数", "孪生素数"):
+            assert not changed(screen(name, 0))
+        confirmed = screen("孪生素数", 0)
+        assert changed(confirmed)
+        return confirmed
+
+    monkeypatch.setattr(task, "_click_to", click)
+    frame = screen("星变", 1)
+    state = cw.DialogSnapshot(frame.page, title, frame.stage, groups=groups, refreshable_groups=((2,),))
+    fresh = task._refresh_autonomous_investment(frame, state, cw.RefreshDialogAction(((2,),)))
+    assert fresh.investment_titles()[2] == "孪生素数"
 
 
 def test_driver_investment_refresh_replans_after_each_stable_group_and_preserves_new_best(monkeypatch):

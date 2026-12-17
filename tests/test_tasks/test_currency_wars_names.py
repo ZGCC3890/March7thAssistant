@@ -1,0 +1,145 @@
+"""大黑塔和流萤同一帧内的名称复核与卡位约束。"""
+
+from unittest.mock import Mock, call
+
+import pytest
+from PIL import Image
+
+from tasks.weekly import currency_wars_ui as ui
+from tasks.weekly.currency_wars_catalog import load_strategy
+from tasks.weekly.currency_wars_strategies import _selection
+
+firefly = load_strategy("s2_firefly_hanya")
+
+
+@pytest.fixture(params=[ui.Frame, firefly.Frame], ids=["herta", "firefly"])
+def frame(request):
+    def make(*rows, reads=(), **properties):
+        labels = tuple(ui.Label(name, (x, y)) for name, x, y in rows)
+        current = request.param(Image.new("RGB", (1920, 1080)), labels)
+        current.__dict__.update(properties)
+        current.read_local = Mock(side_effect=reads)
+        return current
+
+    return make
+
+
+def test_halo_rechecks_only_clipped_title_and_never_borrows_another_frame(frame):
+    f = frame(("终结火", 422, 437), ("五冕之王", 1500, 434), reads=["终结火", "终结火铳"])
+    assert f.halo_title(1) == "五冕之王"
+    f.read_local.assert_not_called()
+    assert f.halo_title_label(0) == ui.Label("终结火铳", (422, 437))
+    assert f.halo_title(0) == "终结火铳"
+    area = (235, 409, 610, 463)
+    assert f.read_local.call_args_list == [call(area), call(area, recognition_only=True)]
+    other = frame(("终结火", 422, 437), reads=[None, "终结火"])
+    assert other.halo_title(0) == "终结火"
+    assert other.halo_title(0) == "终结火" and other.read_local.call_count == 2
+
+
+@pytest.mark.parametrize("choice, paired, wrong, corrected", [
+    ("投资环境", False, "长线利", "长线利好"),
+    ("请选择投资策略", False, "李生素数", "孪生素数"),
+    ("投资策略", True, "本金充裕＋?", "本金充裕+"),
+])
+def test_investment_title_effects_and_receipt_use_the_same_reading(frame, choice, paired, wrong, corrected):
+    y = 391 if choice == "投资环境" else 566 if paired else 490
+    x = (ui.PAIRED_INVESTMENT_CENTERS if paired else ui.INVESTMENT_CENTERS)[1]
+    f = frame((wrong, x, y), ("损失10点生命值", x, y + 55),
+              reads=[wrong, corrected], choice=choice, paired_investment=paired)
+    assert f.investment_card_title(1) == ui.Label(corrected, (x, y))
+    assert [label.text for label in f.investment_card_texts(1)] == [corrected, "损失10点生命值"]
+    area = f.read_local.call_args_list[0].args[0]
+    assert area[1] <= y < area[3] < y + 55
+    assert f.read_local.call_args_list == [call(area), call(area, recognition_only=True)]
+
+
+def test_missing_title_uses_only_its_column_and_keeps_exact_variants(frame):
+    f = frame(("本金充裕", 460, 490), ("本金充裕+", 1460, 490), ("效果", 960, 610),
+              choice="投资策略", reads=["孪生素数"])
+    assert f.investment_titles() == ("本金充裕", "孪生素数", "本金充裕+")
+    f.read_local.assert_called_once_with((765, 465, 1155, 515))
+
+
+def test_effect_line_is_not_overwritten_when_the_title_is_missing(frame):
+    f = frame(("立即损失10点生命值。", 960, 534), ("进入下一节点。", 960, 575),
+              choice="请选择投资策略", reads=["孪生素数"])
+    assert f.investment_card_title(1).text == "孪生素数"
+    assert [label.text for label in f.investment_card_texts(1)] == [
+        "孪生素数", "立即损失10点生命值。", "进入下一节点。"]
+    f.read_local.assert_called_once_with((765, 465, 1155, 515))
+
+
+def test_affix_recheck_requires_a_verified_slot_and_distinct_names(frame):
+    f = frame(("吸星魔王", 551, 982), ("随强化", 721, 982), ("战个痛快", 892, 982),
+              reveal_kind="开局预览", reads=["随强化", "随从强化"])
+    assert f.reviewed_intro_affixes(4) == (
+        ("吸星魔王", "随从强化", "战个痛快"), (None, "吸星魔王", "随从强化", "战个痛快"))
+    assert f.read_local.call_count == 2
+    ambiguous = frame(("吸星魔王", 551, 982), ("正当防卫", 558, 982), reveal_kind="开局预览")
+    assert ambiguous.reviewed_intro_affixes(4)[1] is None
+    ambiguous.read_local.assert_not_called()
+
+
+@pytest.mark.parametrize("stars, text, quote, border, expected", [
+    (1, "月七1", None, 1, ("三月七", 1)),
+    (1, "月七2", None, 2, None),
+    (2, "月七3", "3", None, ("三月七·巡猎", 3)),
+])
+def test_parseable_shop_typo_still_needs_independent_price(frame, stars, text, quote, border, expected):
+    reads = ([quote] if quote else []) + ["月七", "三月七·巡猎" if stars == 2 else "三月七"]
+    f = frame((text, 420, 302), reads=reads)
+    f.match = lambda _, area, threshold: stars == 2 and area[0] == 428
+    f.offer_border_cost = lambda x: border if x == 367 else None
+    f.shop_slot_empty = lambda i: i != 0
+    assert [(offer.name, offer.cost) for offer in f.offers] == ([expected] if expected else [])
+    assert f.read_local.call_count == len(reads)
+
+
+def test_detail_rechecks_only_on_request_above_the_role(frame):
+    f = frame(("前台", 1590, 287), ("黑塔", 1590, 255), reads=["大黑塔"])
+    assert f.employee_name() == "黑塔"
+    f.read_local.assert_not_called()
+    assert f.employee_name(local=True) == "大黑塔"
+    f.read_local.assert_called_once_with((ui.DETAIL_NAME[0], 226, ui.DETAIL_NAME[2], 276))
+
+
+@pytest.mark.parametrize("choice", [*ui.RECRUIT_CHOICES, "4费聘用书"])
+def test_recruitment_does_not_shift_the_missing_middle_column(frame, choice):
+    f = frame(("藿藿", 590, 380), ("详情", 882, 416), ("风堇", 1174, 380),
+              choice=choice, reads=[None, "千冶刃"])
+    assert {card.point[0]: card.text for card in f.recruitment_cards} == {590: "藿藿", 882: "千冶·刃", 1174: "风堇"}
+
+
+def test_dance_keeps_detail_column_and_name_point(frame):
+    f = frame(("详情", 775, 406), ("流荧", 751, 355), ("花火", 1050, 355), reads=["流萤"])
+    assert (ui.Label("流萤", (751, 355)), 775) in f.dance_cards
+
+
+@pytest.mark.parametrize("choice, item", [
+    ("简易武装箱", "轮滑鞋"), ("阿哈·进阶武装箱", "高周波电锯"), ("特权武装箱", "高周波电锯"),
+    ("星徽秘典", "仙舟舰队星徽"), (ui.PRIVILEGE_CARD, "高周波电锯"), (ui.FORTUNE_REWARD, "光能盾牌"),
+])
+def test_equipment_reuses_review_for_reward_and_consumable(frame, choice, item):
+    f = frame((item[:-1], 882, 332), ("查看详情", 880, 392), choice=choice, reads=[item])
+    label = ui.Label(item, (882, 332))
+    assert f.item_cards() == (label,)
+    assert f.s2_consumable_reward_cards() == (label,)
+    assert _selection.reward_labels(f, choice) == (ui.reward_equipment_label(label, choice),)
+    f.read_local.assert_called_once()
+
+
+def test_double_supply_checks_the_missing_row_without_rescanning_complete_rows(frame):
+    x, y = ui.SUPPLY_CENTERS[:2]
+    f = frame(("流荧", x - 40, 514), ("生命之花", x, 646),
+              ("白露", y - 40, 514), ("轮滑鞋", y, 646), ("光能电池", y, 750),
+              reads=["流萤", "以太钻", "以太钻头"])
+    f._supply_equipment_icon = Mock(side_effect=AssertionError("已读全两行"))
+    cards = f.supply_cards((x, y), detailed=True, equipment_icons=("红钻",))
+    assert [(label.text, items) for label, items, _ in cards] == [
+        ("流萤", "生命之花、以太钻头"), ("白露", "轮滑鞋、光能电池")]
+    assert not f.incomplete_supply_columns
+    assert f.read_local.call_count == 3
+    g = frame(("流萤", x, 514), ("生命之花", x, 646), reads=[None, "以太钻"])
+    assert g.supply_cards((x,), detailed=True)[0][1] == "生命之花"
+    assert g.incomplete_supply_columns == {x}

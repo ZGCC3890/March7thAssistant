@@ -24,7 +24,7 @@ from tasks.weekly.currency_wars_catalog import (
     resolve_strategy,
 )
 from tasks.weekly.currency_wars_driver import EQUIPMENT_SPREAD_HP
-from tasks.weekly.currency_wars_s2_card_catalog import resolve_halo
+from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment, resolve_halo, resolve_investment
 from logging import DEBUG
 from tasks.base.task_steps import FATAL_GAME_ERRORS
 from module.notification.notification import NotificationLevel
@@ -3463,11 +3463,6 @@ class Frame(ui.Frame):
         number = int(value.strip("[]"))
         return number if number <= upper else None
 
-    @cached_property
-    def recruitment_cards(self) -> tuple[Label, ...]:
-        return tuple(label for label in self.texts((375, 369, 1680, 408))
-                     if re.fullmatch(EMPLOYEE_NAME, label.text))
-
     def card_cost(self, slot: Slot) -> int | None:
         # 五档费用沿用灰、绿、蓝、紫、金底边。避开中心星标，左右两侧共同确认同一行。
         x, y = slot.point
@@ -3481,31 +3476,6 @@ class Frame(ui.Frame):
             if hits.max() >= 2 and np.count_nonzero(hits == hits.max()) == 1:
                 return int(hits.argmax()) + 1
         return None
-
-    def employee_name(self, *, local=False) -> str | None:
-        role = self.find("前台", "后台", "前后台", area=DETAIL_ROLE)
-        if role:
-            # 试用角色等详情布局会下移整行。姓名在同一面板站位标签的上方。
-            y = role.point[1]
-            area = (DETAIL_NAME[0], y - 61, DETAIL_NAME[2], y - 11)
-        else:
-            area = (1480, 228, 1806, 278) if self.halo_preview() else DETAIL_NAME
-
-        def valid(text):
-            return re.fullmatch(EMPLOYEE_NAME, text or "") and text not in (
-                "备战阶段", "试用", "试用角色", "装备追踪中", "角色详情", "前台", "后台", "前后台",
-            )
-
-        names = {label.text for label in self.texts(area) if valid(label.text)}
-        if len(names) == 1:
-            name = next(iter(names))
-        elif local and not names:
-            name = self.read_local(area)
-            if not valid(name):
-                return None
-        else:
-            return None
-        return ui._employee_name(name)
 
 
 @dataclass(frozen=True)
@@ -6449,8 +6419,21 @@ class FireflyExecutor(SharedExecutor):
             def worn_title(f):
                 if f.page != Page.DETAIL or f.stage != stage or f.employee_name(local=True) != "流萤":
                     return None
-                names = {label.text for label in f.texts(area) if label.text in FIREFLY_HALO_POINTS}
-                return next(iter(names)) if len(names) == 1 else None
+                labels = f.texts(area)
+                names = {label.text for label in labels if label.text in FIREFLY_HALO_POINTS}
+                if names:
+                    return next(iter(names)) if len(names) == 1 else None
+                # 只复核本人详情页标签下方的标题行，不把效果里提到的名称当作已装备光环。
+                left, top, right, bottom = area
+                band = left, top, right, min(bottom, top + 74)
+                titles = f.texts(band)
+                if len(titles) > 1:
+                    return None
+                title = titles[0] if titles else None
+                cy = title.point[1] if title else top + 44
+                line = left, max(top, cy - 25), right, min(bottom, cy + 25)
+                read = f.review_name(title, line, FIREFLY_HALO_POINTS.__contains__, "流萤已有光环")
+                return read.text if read else None
 
             detail = self._click_to(
                 detail, lambda f: ui.point(f.find("主角光环", area=(1375, 485, 1885, 720)))
@@ -7369,12 +7352,17 @@ class FireflyExecutor(SharedExecutor):
 
     def _choice_option(self, frame, *, token_loadout=None):
         title = frame.choice
+
+        def reward(name, area):
+            matches = [card for card in frame.reward_texts(area) if card.text == name]
+            return matches[0] if len(matches) == 1 else None
+
         if token_loadout and title in ITEM_CHOICES:
             board, target, worn = token_loadout
             names = tuple(dict.fromkeys((*FIREFLY_ITEMS, *OBSERVED_ITEMS)))
             options = []
             for name in names:
-                if label := frame.find(name, area=(230, 220, 1750, 839)):
+                if label := reward(name, (230, 220, 1750, 839)):
                     label = ui.reward_equipment_label(label, title)
                     score = equipment_score(board, EquipmentOption(target, Equipment(label.text), worn))
                     options.append((score, label))
@@ -7456,7 +7444,7 @@ class FireflyExecutor(SharedExecutor):
                 items = ("光速螺旋桨", "以太钻头", *items)
             for name in (*priorities, *items, *SUPPLY_ITEMS):
                 for candidate in (name, name + "·特权") if name + "·特权" in ui.EQUIPMENT_PRIVILEGED else (name,):
-                    if label := frame.find(candidate, area=area):
+                    if label := reward(candidate, area):
                         return ui.reward_equipment_label(label, title)
             if title in ITEM_CHOICES:
                 card = next(iter(frame.item_cards()), None)
@@ -7599,6 +7587,9 @@ class FireflyExecutor(SharedExecutor):
                 if f.investment_refresh_points != refresh_points or f.investment_refresh_count(point) != quota - 1:
                     return False
                 current = f.investment_titles()
+                if any(not resolve_investment(current[i] or "") for i in group):
+                    last_titles = None
+                    return False
                 if compare_alternatives:
                     if any(current[i] != titles[i] for i in range(len(titles)) if i not in group):
                         return False
@@ -7645,8 +7636,11 @@ class FireflyExecutor(SharedExecutor):
                 return (672, 984)
 
         def changed(f):
-            return (f.page == Page.CHOICE and f.choice == "投资环境" and all(f.investment_titles())
-                    and f.investment_titles() != titles and f.environment_refresh_remaining == remaining - 1)
+            if f.page != Page.CHOICE or f.choice != "投资环境":
+                return False
+            current = f.investment_titles()
+            return (all(resolve_environment(name or "") for name in current)
+                    and current != titles and f.environment_refresh_remaining == remaining - 1)
 
         fresh = self._click_to(frame, available, changed, "未确认投资环境整排免费重选",
                                seconds=8, attempts=1, before_click=lambda: self.deferred_operations.add(key))
@@ -7883,6 +7877,10 @@ class FireflyExecutor(SharedExecutor):
         else:
             self._reset_supply()
         if title == "投资环境" or title in ui.INVESTMENT_CHOICES:
+            stage = frame.stage or self.last_result_stage or "1-1"
+            frame = self._review_investment_strategy(frame, stage, names_only=True)
+            if frame.page != Page.CHOICE or frame.choice != title or frame.stage not in (None, stage):
+                return frame
             return self._choose_investment(frame)
         equipment_reward = title == ui.EQUIPMENT_REWARD
         reward_choice = title in REWARD_CHOICES or frame.priced_recruitment is not None

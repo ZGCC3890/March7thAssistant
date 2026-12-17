@@ -297,7 +297,7 @@ def test_firefly_refreshes_other_columns_and_protects_the_new_best_card(monkeypa
     war = world.war
     war.lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
     money = ("长期主义+", "立刻获得9金币，接下来3个节点再获得9金币。")
-    gear = ("装备方案A", "获得反重力皮靴和光速螺旋桨。")
+    gear = ("梦境交织星徽套组", "获得反重力皮靴和光速螺旋桨。")
     weak = ("绕口令", "前后台第一名角色各获得属性。")
     luck = ("超额幸运", "获得幸运一击率。")
     def catalog(cards, quotas):
@@ -335,10 +335,13 @@ def test_firefly_white_silver_investment_reads_three_free_redraws_and_stops_on_u
                     (f"刷新次数{quota}", 477, 856), choice="请选择投资策略")
     before = catalog(3, "先亏后盈", "损失10点小队生命值。")
     second = catalog(2, "长线空头", "获得金币。")
+    # 即使补读给出图鉴内的名称，原先的限制词也必须继续生效。
+    second.read_local = Mock(side_effect=["长线空头", "无害垃圾"])
     third = catalog(1, "正能量", "我方小队恢复能量。")
     following = iter((second, third))
     state = drive(monkeypatch, world, before, lambda s, _: setattr(s, "frame", next(following)))
     assert world.war._refresh_unusable_investments(before) is third
+    assert second.investment_titles()[0] == "无害垃圾" and second.read_local.call_count == 2
     assert world.war._choice_option(third).text == "正能量"
     assert state.clicks == [(Page.CHOICE, (389, 856))] * 2
 
@@ -2395,7 +2398,9 @@ def test_firefly_joint_investments_score_and_confirm_both_effects(world, monkeyp
                        ("小复制", y, 568), ("获得员工投影仪", y, 622),
                        ("片场解散", z, 568), ("主角光环全部失效", z, 622))
     assert war._choice_option(f).text == "其他投资"
-    f.image = f.image.copy()
+    # 标题复核已读取首帧像素，选中后的画面是新的一帧。
+    f = Frame(f.image.copy(), f.labels)
+    f.__dict__.update(page=Page.CHOICE, choice="请选择投资策略")
     for center in (y, z):
         ImageDraw.Draw(f.image).line((center-118, 190, center+118, 190), fill="white", width=4)
     assert f.investment_selected_column() in (1, 2)
@@ -3915,12 +3920,14 @@ def test_final_board_retries_deferred_gold_once_when_bench_has_room(world, monke
 
 
 @pytest.mark.parametrize("owner", ("流萤", "花火"))
-def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypatch, owner):
+@pytest.mark.parametrize("reading", ("五冕之王", "五冕之"))
+def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypatch, owner, reading):
     war = world.war
     fly = slot("front",0,replace(CORE,name="流萤",has_halo=True))
     before = page(Page.BOARD,stage="2-7")
     detail = page(Page.DETAIL,("主角光环",1750,590),stage="2-7")
-    worn = page(Page.DETAIL,("主角光环",1750,590),("五冕之王",1580,650),stage="2-7")
+    worn = page(Page.DETAIL,("主角光环",1750,590),(reading,1580,650),stage="2-7")
+    worn.read_local = Mock(side_effect=["五冕之", "五冕之王"])
     for panel in (detail,worn):
         monkeypatch.setattr(panel,"employee_name",lambda **kw:owner)
     monkeypatch.setattr(war,"_open_detail",lambda f,s,**kw:detail)
@@ -3928,6 +3935,7 @@ def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypa
     state = drive(monkeypatch,world,detail,lambda runtime,p:setattr(runtime,"frame",worn))
     assert war._read_worn_firefly_halo(before,fly) is before
     assert war.firefly_halo == ("五冕之王" if owner=="流萤" else None)
+    assert worn.read_local.call_count == (2 if owner == "流萤" and reading == "五冕之" else 0)
     assert state.clicks == ([(Page.DETAIL,(1750,590))] if owner=="流萤" else [])
 
 
