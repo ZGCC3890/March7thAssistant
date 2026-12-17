@@ -1,7 +1,7 @@
 """货币战争运行记录。只消费本局已有观测和回执，不在日志路径截图、识别或发送输入。"""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from time import perf_counter
 
@@ -20,8 +20,26 @@ class _Step:
     counters: Counter
     operation: int = 0
     inputs: int = 0
+    reported: int = 0
+    missed: int = 0
     first_input: float | None = None
     block: str = ""
+
+    @property
+    def delivery(self):
+        parts = []
+        if self.reported:
+            parts.append(f"已派发{self.reported}次")
+        if self.inputs > self.reported:
+            parts.append(f"仅调用输入接口{self.inputs - self.reported}次")
+        if self.missed:
+            parts.append(f"未记录派发{self.missed}次")
+        return "，".join(parts)
+
+    def status(self, fallback):
+        if self.inputs:
+            return f"{self.delivery}，{self.block or fallback}"
+        return self.block or fallback
 
 
 def measured(name):
@@ -42,6 +60,25 @@ def measured(name):
             return result
         return wrapper
     return decorate
+
+
+@dataclass
+class ShopReceipt:
+    """只暂存购买输入后目标栏的读数，未成交、跳出商店及异常退出均保留诊断。"""
+    journal: "RunLog"
+    stage: str
+    batch: int
+    column: int
+    confirmed: bool = False
+    pending: dict[str, None] = field(default_factory=dict)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if not self.confirmed:
+            for detail in self.pending:
+                self.journal.shop_failure(self.stage, self.batch, self.column, detail, "购买未确认，")
 
 
 class RunLog:
@@ -77,6 +114,10 @@ class RunLog:
         self.node[key] += amount
         self.total[key] += amount
 
+    def shop_failure(self, stage, batch, column, detail, context):
+        if self.once(("商店识别失败", stage, batch, column), detail):
+            log.info(f"{stage} [商店识别失败] 第{column + 1}栏，刷新批次={batch}，{context}{detail}")
+
     def enter(self, name, action=False):
         now = perf_counter()
         if action:
@@ -98,12 +139,12 @@ class RunLog:
                 reason = "输入后未确认" if step.inputs else "未记录派发"
                 self.failures[reason] += 1
                 self.count("操作异常")
-                log.info(f"{prefix} {reason}，{step.name}，{step.block or error}，"
+                log.info(f"{prefix} {reason}，{step.name}，{step.status(error)}，"
                          f"页面={self.page}，耗时{elapsed:.1f}秒")
             else:
                 state = "收到画面回执" if step.inputs else "输入前已满足返回条件"
                 self.last_receipt = f"#{step.operation} {state} → {page}"
-                log.info(f"{prefix} {state}，输入{step.inputs}次，页面={page}，耗时{elapsed:.1f}秒")
+                log.info(f"{prefix} {state}，{step.delivery or '输入0次'}，页面={page}，耗时{elapsed:.1f}秒")
         if step.name == "战斗":
             self.count("战斗秒", elapsed)
             log.info(f"{self.stage} [战斗观察结束] 耗时{elapsed:.1f}秒，当前页面={page}")
@@ -125,15 +166,25 @@ class RunLog:
         step = next((s for s in reversed(self.stack) if s.operation), None)
         if step is not None:
             step.inputs += 1
+            step.reported += int(reported)
+            step.block = ""
             if step.first_input is None:
                 step.first_input = perf_counter()
         source = "已派发" if reported else "调用输入接口"
         if not step:
             self.number += 1
         prefix = f"操作#{step.operation if step else self.number}"
-        attempt = f"第{step.inputs}次 " if step else ""
+        attempt = f"第{step.inputs + step.missed}次 " if step else ""
         self.last_input = f"{prefix} {attempt}{source} {description}"
         log.info(f"{self.stage} [{prefix}] {attempt}{source} {description}，页面={self.page}")
+
+    def missed_input(self, reason):
+        step = self.stack[-1]
+        step.missed += 1
+        attempt = step.inputs + step.missed
+        # 本次未派发只描述这次尝试，不能覆盖之前已派发、尚待画面确认的输入。
+        step.block = "" if step.inputs else reason
+        log.info(f"{self.stage} [操作#{step.operation}] 第{attempt}次尝试未记录派发，{reason}，页面={self.page}")
 
     @property
     def block_reason(self):
@@ -154,7 +205,8 @@ class RunLog:
                 delta = self.timing - step.counters
                 log.info(f"{self.stage} [处理中] {step.name}，已耗时{now-step.start:.1f}秒，"
                          f"当前步骤={self.stack[-1].name}，页面={self.page}，截图{delta['帧']}帧，"
-                         f"OCR {delta['OCR']:.1f}秒，详情{delta['详情']}次，{step.block or '等待复核'}")
+                         f"OCR {delta['OCR']:.1f}秒，详情{delta['详情']}次，"
+                         f"{step.status('等待画面回执' if step.inputs else '等待复核')}")
                 break
 
     def observe(self, page):

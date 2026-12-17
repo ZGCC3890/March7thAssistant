@@ -1581,7 +1581,7 @@ def _consumable_plan(state: PrepSnapshot, board: Board, *, formed=False,
     if any(tool.name in (staff, perfect) for tool in state.consumables):
         owned = _owned(board, CORE)
         if not state.deferred_ops.isdisjoint((staff, perfect)):
-            reason = "前次使用未确认，本节点不再投影"
+            reason = "本节点已暂停员工及完美投影仪"
         elif not owned:
             reason = "未持有大黑塔"
         elif not core or any(s.unit.stars not in (1, 2, 3) for s in owned):

@@ -4414,6 +4414,7 @@ def test_temporary_contract_uses_five_projectors_to_reach_three_stars(monkeypatc
     def drag(current, origin, target, **kwargs):
         tool = task.tools[0]
         assert origin == tool.point and target == task.board.field[0].point
+        kwargs["before_drag"]()
         task.board = team(next(after_use))
         task.tools = (replace(tool, charges=tool.charges - 1),)
         task.screen(cw.Page.BOARD)
@@ -4445,6 +4446,103 @@ def test_projector_driver_requires_a_copy_in_addition_to_tool_deduction(item, na
             with pytest.raises(runtime.CurrencyWarsReceiptTimeout, match="复制到账"):
                 task._use_autonomous_consumable(frame, task.board, action)
         assert task.events == [("use", item, name)]
+
+
+@pytest.mark.parametrize("outcome", ["success", "twice", "sent", "next_stage"])
+def test_projector_shop_interrupt_only_replans_once_before_dispatch(monkeypatch, outcome):
+    task = ConsumableSim("员工投影仪")
+    item = task.tools[0]
+    task.tools += (cw.Consumable("完美投影仪", (1550, 153), 1),)
+    core = slot("front", 0, "大黑塔", front=True, back=False)
+    task.board = board(core, slot("bench", 0), stage="2-6")
+    start = task.screen(cw.Page.BOARD)
+    key = task.board.stage, item.name
+    task.slot_cache["front", 0] = identity = runtime.SlotIdentity(
+        start.slot_mark(core.point).astype(np.int16), "大黑塔", True, start.slot_mark(core.point), 1)
+    monkeypatch.setattr(task, "_stable_preparation", lambda *_: task.frame)
+    original = task._drag
+
+    def interrupted(*args, **kwargs):
+        if outcome == "sent":
+            kwargs["before_drag"]()
+        if outcome == "next_stage":
+            task.board = replace(task.board, stage="2-7")
+            task.screen(cw.Page.BOARD)
+        else:
+            task.screen(cw.Page.SHOP)
+        raise CurrencyWarsActionUnready("操作环境变化")
+
+    def plan():
+        return herta._consumable_plan(prep(task.board, consumables=task.tools,
+                                          deferred_ops=task._autonomous_deferred(task.board.stage)), task.board)
+
+    monkeypatch.setattr(task, "_drag", interrupted)
+    fresh = task._execute_autonomous_prep(start, task.board, plan())
+    assert fresh.page == cw.Page.BOARD and task.slot_cache["front", 0] is identity
+    assert task.confirmed_copies.get("大黑塔") is None
+    if outcome == "sent":
+        assert key in task.deferred_operations and plan() is None
+        assert not task._projector_replans
+    elif outcome == "next_stage":
+        assert fresh.stage == "2-7" and not task.events
+        assert (fresh.stage, item.name) not in task._projector_replans
+    else:
+        assert task.events == ["close"] and key not in task.deferred_operations
+        assert plan().item == item.name
+        if outcome == "success":
+            monkeypatch.setattr(task, "_drag", original)
+        task._execute_autonomous_prep(fresh, task.board, plan())
+        if outcome == "success":
+            assert task.events == ["close", ("use", item.name, "大黑塔")]
+            assert task.confirmed_copies["大黑塔"] == 2
+        else:
+            assert task.events == ["close", "close"]
+            assert key in task.deferred_operations and plan() is None
+        assert task._projector_replans == {key}
+    task._reset_match_state()
+    assert not task._projector_replans
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_projector_keeps_portrait_cache_but_reads_new_cards_and_current_stars(monkeypatch, merge):
+    task = ConsumableSim("员工投影仪")
+    core = slot("front", 0, "大黑塔", front=True, back=False)
+    other = slot("back", 0, "刻律德菈", front=True, back=True)
+    reserve = slot("bench", 0, "大黑塔", front=True, back=False)
+    empty = slot("bench", 0)
+    task.board = board(core, other, reserve if merge else empty, slot("bench", 1))
+    start = task.screen(cw.Page.BOARD)
+    for seat in task.board.slots:
+        if seat.unit:
+            mark = start.slot_mark(seat.point)
+            task.slot_cache[seat.zone, seat.index] = runtime.SlotIdentity(
+                mark.astype(np.int16), seat.unit.name, False, mark, 1)
+    if merge:
+        def drag(*args, before_drag, **kwargs):
+            before_drag()
+            task.tools = ()
+            task.board = board(replace(core, unit=replace(core.unit, stars=2)), other, empty, slot("bench", 1))
+            task.screen(cw.Page.BOARD)
+        monkeypatch.setattr(task, "_drag", drag)
+    action = cw.UseConsumableAction("员工投影仪", core)
+    fresh = task._use_autonomous_consumable(start, task.board, action)
+    monkeypatch.setattr(task, "_board_layout", lambda f, **_: (f, task.board.slots))
+    monkeypatch.setattr(task, "_settle_identities", lambda f, slots, **_: (f, slots))
+    monkeypatch.setattr(SimFrame, "card_role", lambda *_: (True, False), raising=False)
+    opened = []
+
+    def detail(frame, seat):
+        opened.append(seat.point)
+        view = task.screen(cw.Page.DETAIL, detail_slot=seat)
+        view.employee_output = lambda **_: True
+        return view
+
+    monkeypatch.setattr(task, "_open_detail", detail)
+    _, observed = runtime.StrategyRunner._read_board(task, fresh)
+    assert observed.field[0].unit.stars == (2 if merge else 1)
+    assert opened == ([] if merge else [reserve.point])
+    assert (("bench", 0) in task.slot_cache) is not merge
+    assert task.confirmed_copies["大黑塔"] == (3 if merge else 2)
 
 
 @pytest.mark.parametrize("lower, upper, gear", [
@@ -5053,6 +5151,54 @@ def test_run_log_differentiates_input_receipts_and_unreported_backend(monkeypatc
     assert "[操作#2] 第1次 已派发 拖动" in lines and "[操作#2] 收到画面回执" in lines
 
 
+def test_run_log_failed_retry_keeps_first_dispatch_and_waits_for_receipt(monkeypatch, decision_logs):
+    task = CurrencyWars()
+    frame = SimpleNamespace(page=cw.Page.BOARD, action_context=(cw.Page.BOARD, "1-8"))
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=lambda _: None))
+    monkeypatch.setattr(runtime, "input_wait_limit", lambda *_, **__: nullcontext())
+    monkeypatch.setattr(task, "_check_budget", lambda: None)
+    monkeypatch.setattr(task, "_wait", lambda *_: None)
+    calls = []
+
+    def capture():
+        clock.now += 1
+        return frame
+
+    def send(f, point, *, mark_sent):
+        calls.append(point)
+        if len(calls) == 1:
+            task._run_log.input("拖动", reported=True)
+            mark_sent(clock.now)
+        else:
+            clock.now += 5
+            return False
+
+    monkeypatch.setattr(task, "_observe", capture)
+    with pytest.raises(runtime.CurrencyWarsReceiptTimeout):
+        task._action(frame, lambda _: ((888, 405),), send, lambda _: False, "未确认穿戴",
+                     seconds=5, attempts=2, track_control=False, retry_after=1)
+    assert len(calls) == 2
+    assert any("第2次尝试未记录派发" in line for line in decision_logs.info)
+    summary = next(line for line in decision_logs.info if "[操作#1] 输入后未确认" in line)
+    assert "已派发1次" in summary and "未记录派发1次" in summary
+    assert "输入后端未报告派发" not in summary
+
+
+def test_run_log_clears_old_block_when_dispatch_succeeds(decision_logs):
+    journal = runtime.RunLog()
+    step = journal.enter("拖动", action=True)
+    journal.missed_input("未找到目标")
+    journal.input("拖动", reported=True)
+    step.next_report = 0
+    journal.capture(SimpleNamespace(capture_seconds=0.1, ocr_seconds=0.5))
+    journal.leave(step, SimpleNamespace(page=cw.Page.BOARD))
+    progress = next(line for line in decision_logs.info if "[处理中]" in line)
+    assert "等待画面回执" in progress and "未找到目标" not in progress
+    assert any("第2次 已派发 拖动" in line for line in decision_logs.info)
+    assert any("收到画面回执，已派发1次" in line for line in decision_logs.info)
+
+
 def test_run_log_progress_snapshots_restrictions_and_summary(monkeypatch, decision_logs):
     from tasks.weekly.currency_wars_strategies import _run_log
 
@@ -5542,10 +5688,82 @@ def test_shop_failure_logs_existing_ocr_only_once(frame_type, text, two_star, bo
     calls = []
     frame.read_local = lambda area, **kwargs: calls.append(area) or local
     assert frame.offers == () and frame.offers == ()
+    assert not any("[商店识别失败]" in line for line in decision_logs.info)
+    task = CurrencyWars()
+    assert task._shop_offers(frame, "3-7", 29) == ()
+    assert task._shop_offers(frame, "3-7", 29) == ()
     assert len(calls) == 1
     failures = [line for line in decision_logs.info if "[商店识别失败]" in line]
     assert len(failures) == 1
     assert all(part in failures[0] for part in ("第3栏", "第2次识别", f"整屏OCR={[text]}", *expected))
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_herta_shop_failure_only_defers_clicked_column_until_purchase_result(monkeypatch, decision_logs, confirmed):
+    task = SimCurrencyWars("normal")
+    card = offer("花火", 2, front=True, back=False)
+    task.offers = (card,)
+    shop = task.screen(cw.Page.SHOP, offers=task.offers)
+    original = task._tap
+
+    def buy(*args, **kwargs):
+        original(*args, **kwargs)
+        task.frame.shop_read_failures = {0: ui.ShopReadFailure("目标空栏", blank=True), 2: ui.ShopReadFailure("藿蕾")}
+        if not confirmed:
+            task.frame.gold = shop.gold
+            task.frame.shop_slot_empty = lambda _: False
+            task.frame.shop_changed = lambda *_: True
+
+    def purchase():
+        return task._buy_shop_offer(shop, task.board, card, (card,), 29, merge_pair=False)
+
+    def action(frame, locate, send, after, message, **kwargs):
+        send(frame, *locate(frame), mark_sent=lambda: None)
+        for _ in range(2):
+            if after(task.frame):
+                return task.frame
+        raise runtime.CurrencyWarsReceiptTimeout(message)
+
+    monkeypatch.setattr(task, "_tap", buy)
+    monkeypatch.setattr(task, "_action", action)
+    if confirmed:
+        assert purchase()[2]
+    else:
+        with pytest.raises(runtime.CurrencyWarsReceiptTimeout):
+            purchase()
+    failures = [line for line in decision_logs.info if "[商店识别失败]" in line]
+    assert sum("第1栏" in line and "购买未确认" in line for line in failures) == int(not confirmed)
+    assert sum("第3栏" in line and "藿蕾" in line for line in failures) == 1
+    assert len(failures) == 1 + int(not confirmed)
+
+
+@pytest.mark.parametrize("frame_type", [ui.Frame, load_strategy("s2_firefly_hanya").Frame])
+@pytest.mark.parametrize("reading", ["blank", "price", "text", "before"])
+def test_shop_failure_confirmed_purchase_only_silences_blank_after_input(frame_type, reading, decision_logs):
+    task = CurrencyWars()
+    labels = (ui.Label("？", (960, 308)),) if reading == "text" else ()
+    frame = frame_type(Image.new("RGB", (1920, 1080)), labels)
+    frame.shop_slot_empty = lambda col: col != 2
+    frame.match = lambda *_: False
+    frame.offer_border_cost = lambda x: 4 if reading == "price" and x == 905 else None
+    frame.read_local = lambda *_: "藿蕾"
+    with runtime.ShopReceipt(task._run_log, "3-7", 29, 2) as receipt:
+        assert task._shop_offers(frame, "3-7", 29, receipt=None if reading == "before" else receipt) == ()
+        receipt.confirmed = True
+    failures = [line for line in decision_logs.info if "[商店识别失败]" in line]
+    assert len(failures) == int(reading != "blank")
+    if reading == "price":
+        assert "藿蕾" in failures[0] and "底栏费用=4" in failures[0]
+
+
+def test_shop_failure_logs_only_change_batch_stage_or_new_evidence(decision_logs):
+    task = CurrencyWars()
+    for stage, batch, detail in (("3-7", 29, "藿蕾"), ("3-7", 29, "藿蕾"), ("3-7", 29, "藿霍"),
+                                 ("3-7", 30, "藿霍"), ("3-6", 30, "藿霍")):
+        frame = SimpleNamespace(offers=(), shop_read_failures={2: ui.ShopReadFailure(detail)})
+        task._shop_offers(frame, stage, batch)
+    failures = [line for line in decision_logs.info if "[商店识别失败]" in line]
+    assert len(failures) == 4 and sum("藿蕾" in line for line in failures) == 1
 
 
 def test_shop_failure_logs_skip_empty_player_and_readable_columns(decision_logs):
@@ -5555,7 +5773,7 @@ def test_shop_failure_logs_skip_empty_player_and_readable_columns(decision_logs)
     frame.shop_slot_empty = lambda col: col > 1
     frame.match = lambda *_: False
     frame.offer_border_cost = lambda _: None
-    assert [item.name for item in frame.offers] == ["花火"]
+    assert [item.name for item in CurrencyWars()._shop_offers(frame, "1-1", 0)] == ["花火"]
     assert not any("[商店识别失败]" in line for line in decision_logs.info)
 
 

@@ -13,10 +13,10 @@ import time
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, Board as UpstreamBoard, COMBO_SUPPORT, CORE, COSTS, EVERNIGHT, HEALERS,
     HIGH_HEALERS, HIGH_SUSTAIN, Lineup, Move, Offer, Point, S2_SUPPLY_COSTS as SUPPLY_COST, SPECIAL, SUSTAIN, Slot, Unit,
-    Zone, _copies_short, _merge_ready, _owned, _progress,
+    PROJECTORS, Zone, _copies_short, _merge_ready, _owned, _progress,
 )
 from tasks.weekly.currency_wars_strategies._formation import _empty, _guards_front
-from tasks.weekly.currency_wars_strategies._run_log import measured
+from tasks.weekly.currency_wars_strategies._run_log import ShopReceipt, measured
 from tasks.weekly.currency_wars_strategies._equipment import DEFENSE, Equipment, EquipmentOption, OPENING, SPEED
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars_catalog import (
@@ -4557,7 +4557,8 @@ class FireflyExecutor(SharedExecutor):
         frame = self._settle_shop(frame)
         if frame.page == Page.SHOP and frame.stage == stage:
             previous = self.shop_catalog
-            self._remember_catalog(frame, stage, frame.offers, self.stage_refreshes.get(stage, 0))
+            refreshes = self.stage_refreshes.get(stage, 0)
+            self._remember_catalog(frame, stage, self._shop_offers(frame, stage, refreshes), refreshes)
             if self.lineup and self.lineup.core == "流萤" and self.shop_catalog and self.shop_catalog != previous:
                 visible = "、".join(f"{c.column + 1}栏{c.name}({c.cost}金)" for c in self.shop_catalog.offers)
                 log.info(f"{stage} 自动展开货架：{visible or '空'}")
@@ -4575,7 +4576,7 @@ class FireflyExecutor(SharedExecutor):
             if board.core == "流萤" and frame.active_reward_node:
                 natural_only = True
             shop_board = replace(board, gold=frame.gold)
-            offers = frame.offers
+            offers = self._shop_offers(frame, board.stage, refreshes)
             if survival_only:
                 offers = tuple(o for o in offers if o.name in board.sustain)
             if self.default_strategy:
@@ -4607,7 +4608,8 @@ class FireflyExecutor(SharedExecutor):
                     and all(not before.slot_occupied(s.point) for s in board.empty_bench)))
 
                 def same_offer(f):
-                    return next((card for card in f.offers if (card.name, card.cost, card.column)
+                    cards = self._shop_offers(f, board.stage, refreshes, receipt=receipt if pressed else None)
+                    return next((card for card in cards if (card.name, card.cost, card.column)
                                  == (offer.name, offer.cost, offer.column) and card.stars == offer.stars), None)
 
                 def locate(f):
@@ -4654,36 +4656,38 @@ class FireflyExecutor(SharedExecutor):
                         return True
                     return False
 
-                frame = self._action(
-                    frame, locate, buy,
-                    lambda f: f.page in PREP_OVERLAYS - {Page.SHOP} or sold(f),
-                    f"购买{offer.name}后未确认扣费和商店卡位变化", seconds=8,
-                    attempts=2 if retry_purchase else 1, retry_after=4,
-                )
-                if frame.page != Page.SHOP:
-                    if pressed:
-                        self.deferred_operations.add((board.stage, "商店"))
-                    return frame, refreshes, False
-                balance = frame.gold
-                frame = self._close_shop(frame)
-                if arrival is not None:
-                    if (frame.page != Page.BOARD or frame.stage != board.stage or frame.gold != minimum_gold
-                            or not frame.slot_occupied(arrival.point) or self._card_stars(frame, arrival) != offer.stars):
-                        raise CurrencyWarsUnavailable(f"购买{offer.name}后原栏仍有同名卡，扣款或新卡星级未确认，停止购买")
-                    detail = self._open_detail(frame, arrival, check_portrait=True)
-                    if detail.page != Page.DETAIL or detail.employee_name(local=True) != offer.name:
-                        raise CurrencyWarsUnavailable(f"已扣费，但备战席第 {arrival.index + 1} 格未确认是{offer.name}，停止购买")
-                    frame = self._close_detail(detail)
-                    log.info(f"{board.stage} 原栏仍有同名卡，已核对扣费和备战席新增的{offer.name}")
-                if frame.page == Page.BOARD and (balance is None or balance < minimum_gold
-                                                or frame.gold is not None and frame.gold < minimum_gold):
-                    # 卡位已售空，关闭商店后从另一种底色的金币栏复核，再决定下一笔。
-                    frame = self._expect(lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD
-                                         and f.gold is not None and f.gold >= minimum_gold, 8,
-                                         f"{offer.name}卡位已售空，未确认剩余金币至少 {minimum_gold}")
-                if frame.page == Page.BOARD and frame.gold is not None:
+                with ShopReceipt(self._run_log, board.stage, refreshes, offer.column) as receipt:
+                    frame = self._action(
+                        frame, locate, buy,
+                        lambda f: f.page in PREP_OVERLAYS - {Page.SHOP} or sold(f),
+                        f"购买{offer.name}后未确认扣费和商店卡位变化", seconds=8,
+                        attempts=2 if retry_purchase else 1, retry_after=4,
+                    )
+                    if frame.page != Page.SHOP:
+                        if pressed:
+                            self.deferred_operations.add((board.stage, "商店"))
+                        return frame, refreshes, False
                     balance = frame.gold
-                confirmed = balance is not None and balance >= minimum_gold
+                    frame = self._close_shop(frame)
+                    if arrival is not None:
+                        if (frame.page != Page.BOARD or frame.stage != board.stage or frame.gold != minimum_gold
+                                or not frame.slot_occupied(arrival.point) or self._card_stars(frame, arrival) != offer.stars):
+                            raise CurrencyWarsUnavailable(f"购买{offer.name}后原栏仍有同名卡，扣款或新卡星级未确认，停止购买")
+                        detail = self._open_detail(frame, arrival, check_portrait=True)
+                        if detail.page != Page.DETAIL or detail.employee_name(local=True) != offer.name:
+                            raise CurrencyWarsUnavailable(f"已扣费，但备战席第 {arrival.index + 1} 格未确认是{offer.name}，停止购买")
+                        frame = self._close_detail(detail)
+                        log.info(f"{board.stage} 原栏仍有同名卡，已核对扣费和备战席新增的{offer.name}")
+                    if frame.page == Page.BOARD and (balance is None or balance < minimum_gold
+                                                    or frame.gold is not None and frame.gold < minimum_gold):
+                        # 卡位已售空，关闭商店后从另一种底色的金币栏复核，再决定下一笔。
+                        frame = self._expect(lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD
+                                             and f.gold is not None and f.gold >= minimum_gold, 8,
+                                             f"{offer.name}卡位已售空，未确认剩余金币至少 {minimum_gold}")
+                    if frame.page == Page.BOARD and frame.gold is not None:
+                        balance = frame.gold
+                    confirmed = balance is not None and balance >= minimum_gold
+                    receipt.confirmed = confirmed
                 if confirmed:
                     stars = f"{offer.stars} 星" if offer.stars > 1 else ""
                     self._run_log.count(f"购买{offer.name}")
@@ -4723,7 +4727,8 @@ class FireflyExecutor(SharedExecutor):
                 if pressed and frame.page == Page.SHOP:
                     frame = self._settle_shop(frame)
                     if frame.page == Page.SHOP:
-                        self._remember_catalog(frame, board.stage, frame.offers, refreshes)
+                        self._remember_catalog(frame, board.stage, self._shop_offers(frame, board.stage, refreshes),
+                                               refreshes)
                         frame = self._close_shop(frame)
                         if frame.page == Page.BOARD and frame.stage == board.stage:
                             self.equipment_economy_stage = board.stage
@@ -4978,7 +4983,8 @@ class FireflyExecutor(SharedExecutor):
             target = firefly_tool_target(board, kind)
             if target is None:
                 continue
-            self.consumable_attempted.add(key)
+            if kind not in PROJECTORS:
+                self.consumable_attempted.add(key)
             return self._apply_firefly_consumable(frame, board, kind, origin, target)
         return None
 
@@ -5002,11 +5008,28 @@ class FireflyExecutor(SharedExecutor):
         x, y = origin
         badge = (x + 7, y + 11, x + 34, y + 36)
         occupied = tuple(s.occupied for s in frame.bench_slots())
+        replan = (board.stage, kind) in self._projector_replans
+        charges = None
+        unreadable = 0
+
+        def charges_match(f, point):
+            # 只利用拖动前已有的稳定性复核帧，不为重规划另开截图循环。
+            nonlocal charges, unreadable
+            current = f._projector_charges(point)
+            if not current:
+                unreadable += 1
+                if unreadable >= 3:
+                    raise CurrencyWarsActionUnready(f"重新规划时未能确认{kind}次数")
+                return False
+            if charges is None:
+                charges = current
+            return current == charges
 
         def locate(f):
             point = f.consumable_positions.get(kind)
             if (point and max(abs(a - b) for a, b in zip(point, origin)) <= 5
                     and f.capacity == (board.used, board.capacity) and f.stage == board.stage
+                    and (not replan or sent or charges_match(f, point))
                     and f.slot_occupied(target.point) and f.slot_portrait_matches(target.point, face)
                     and self._card_stars(f, target) == unit.stars
                     and (not token or f.card_equipment(target) == unit.equipment)):
@@ -5016,6 +5039,7 @@ class FireflyExecutor(SharedExecutor):
             def dispatched():
                 nonlocal sent
                 sent = True
+                self.consumable_attempted.add((board.stage, kind))
             return self._drag(f, start, end, mark_sent=mark_sent, before_drag=dispatched)
 
         def changed(f):
@@ -5029,8 +5053,17 @@ class FireflyExecutor(SharedExecutor):
                     or tuple(s.occupied for s in f.bench_slots()) != occupied
                     or not np.array_equal(frame.crop(badge), f.crop(badge)))
 
-        fresh = self._action(frame, locate, drag, changed, f"{kind}给{unit.name}后没有识别到回执",
-                             seconds=6, attempts=1, track_control=False)
+        try:
+            fresh = self._action(frame, locate, drag, changed, f"{kind}给{unit.name}后没有识别到回执",
+                                 seconds=6, attempts=1, track_control=False)
+        except CurrencyWarsRecoverable as error:
+            if kind not in PROJECTORS:
+                raise
+            if sent:
+                self._star_history.pop(self._card_name(unit.name), None)
+                if isinstance(error, CurrencyWarsActionUnready):
+                    error = CurrencyWarsReceiptTimeout(f"{kind}拖动后回执中断：{error}")
+            return self._recover_projector(board.stage, kind, error, self.consumable_attempted)
         if token:
             if fresh.page == Page.CHOICE and fresh.choice in ITEM_CHOICES:
                 log.info(f"{board.stage} 已对{unit.name}使用好运令牌，进入「{fresh.choice}」")

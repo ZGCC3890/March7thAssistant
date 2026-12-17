@@ -507,6 +507,12 @@ def scaled_equipment_name(tile, names, sizes, threshold, margin):
     return None
 
 
+@dataclass(frozen=True)
+class ShopReadFailure:
+    detail: str
+    blank: bool = False
+
+
 class Frame:
     a820 = False
     shop_read_context = ""
@@ -1105,6 +1111,7 @@ class Frame:
     @cached_property
     def offers(self) -> tuple[Offer, ...]:
         offers = []
+        self.shop_read_failures = {}
 
         def failed(reason):
             # 只记录本帧实际走过的分支。空栏、玩家自定义名和未调用的局部 OCR 均不补读。
@@ -1112,10 +1119,13 @@ class Frame:
                 return
             raw = [label.raw_text or label.text for label in names]
             match = "未核对" if not name else "匹配" if name in S2_SUPPLY_COSTS else "未匹配"
-            log.info(f"{self.stage or '节点未显示'} [商店识别失败] 第{index + 1}栏，{self.shop_read_context}"
-                     f"整屏OCR={raw}，拼接={original!r}，清洗={joined!r}，局部名称={local_name!r}，"
-                     f"局部价格={local_price!r}，星级={stars}★，底栏费用={border}，"
-                     f"解析名称={name!r}，报价={cost}，图鉴={match}，原因={reason}")
+            # 同一帧也可能用于购买回执。这里只保存已有读数，由商店流程在确认成交后决定是否输出。
+            self.shop_read_failures[index] = ShopReadFailure(
+                f"整屏OCR={raw}，拼接={original!r}，清洗={joined!r}，局部名称={local_name!r}，"
+                f"局部价格={local_price!r}，星级={stars}★，底栏费用={border}，"
+                f"解析名称={name!r}，报价={cost}，图鉴={match}，原因={reason}",
+                blank=not names and stars == 1 and border in (None, "未执行") and name is None and cost is None,
+            )
 
         # OCR 可能把价格和名字合在一个框中，也可能拆成两个框。
         for index in range(5):

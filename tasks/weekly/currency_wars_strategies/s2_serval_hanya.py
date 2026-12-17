@@ -1473,7 +1473,8 @@ class HanyaServal(StrategyRunner):
             if frame.page != Page.SHOP or frame.stage not in (None, board.stage):
                 break
             shop_board = replace(board, gold=frame.gold)
-            offers = tuple(offer for offer in frame.offers if offer.column not in unavailable_columns)
+            offers = tuple(offer for offer in self._shop_offers(frame, board.stage, refreshes)
+                           if offer.column not in unavailable_columns)
             debug = bool(board.lineup and log.logger.isEnabledFor(DEBUG))
             skipped = {} if debug else None
             offer = self.shop_rules.shop_purchase(shop_board, offers, experience_price=experience_price, skipped=skipped)

@@ -1348,6 +1348,52 @@ def test_firefly_projectors_respect_cost_bench_and_merge():
     assert policy.firefly_tool_target(replace(b, lineup=None), "好运令牌") is None
 
 
+@pytest.mark.parametrize("outcome", ["merge", "twice", "unreadable", "timeout", "late_count"])
+def test_firefly_projector_replans_only_unsent_drag(monkeypatch, world, outcome):
+    war = world.war
+    war.lineup = policy.LINEUP
+    kind = "员工投影仪"
+    unit = replace(CORE, name="流萤", stars=1, cost=2, equipment=0)
+    fly = slot("front", 0, unit)
+    b = board(fly, slot("bench", 0, unit), slot("bench", 1), used=1, capacity=1, lineup=war.lineup)
+    merged = replace(b, slots=(replace(fly, unit=replace(unit, stars=2)), slot("bench", 0), slot("bench", 1)))
+    key = b.stage, kind
+    point = (1766, 163)
+    shop = page(Page.SHOP, stage=b.stage)
+    before = page(Page.BOARD, stage=b.stage, capacity=(1, 1), consumable_positions={kind: point})
+    after = page(Page.BOARD, stage=b.stage, capacity=(1, 1), consumable_positions={})
+    monkeypatch.setattr(before, "slot_occupied", lambda _: True)
+    monkeypatch.setattr(before, "slot_portrait_matches", lambda *_: True)
+    monkeypatch.setattr(before, "card_stars", lambda s, **_: s.unit.stars)
+    readings = Mock(return_value=None if outcome == "unreadable" else 1)
+    if outcome == "late_count":
+        readings.side_effect = [None, None, 1, 1]
+    monkeypatch.setattr(before, "_projector_charges", readings)
+    state = drive(monkeypatch, world, shop)
+    monkeypatch.setattr(war, "_stable_preparation", lambda *_: state.frame)
+    monkeypatch.setattr(war, "_close_shop", lambda _: setattr(state, "frame", before))
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, merged))
+    if outcome in ("merge", "late_count"):
+        world.auto.drag_mouse.side_effect = lambda *a, **k: setattr(state, "frame", after)
+    assert war._use_firefly_consumable(before, b) is before
+    world.auto.drag_mouse.assert_not_called()
+    assert key in war._projector_replans and key not in war.consumable_attempted
+    if outcome == "twice":
+        state.frame = shop
+    result = war._use_firefly_consumable(before, b)
+    if outcome in ("merge", "late_count"):
+        assert result is after and key not in war.consumable_attempted
+    else:
+        assert result is before and key in war.consumable_attempted
+        assert war._use_firefly_consumable(before, b) is None
+    assert world.auto.drag_mouse.call_count == int(outcome in ("merge", "late_count", "timeout"))
+    if outcome == "unreadable":
+        assert readings.call_count == 3
+    war._reset_match_state()
+    assert not war._projector_replans and not war.consumable_attempted
+
+
 @pytest.mark.parametrize("receipt", ("merge", "ambiguous", "token", "token_worn"))
 def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
     war = world.war
@@ -1814,6 +1860,36 @@ def test_same_shop_card_requires_exact_debit_and_a_verified_bench_arrival(world,
         with pytest.raises(error, match="灵砂"):
             war._shop(returned, b, 0)
     assert state.clicks == [(Page.SHOP, offer.point)] * (2 if case == "missed" else 1)
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_firefly_shop_failure_during_purchase_waits_for_receipt(world, monkeypatch, confirmed):
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.default_strategy = False
+    offer = policy.Offer("灵砂", 1, (1280, 194), 3)
+    b = board(slot("front", 0, FILLER), slot("bench", 0), stage="1-1", gold=11, lineup=war.lineup)
+    shop = page(Page.SHOP, stage=b.stage, offers=(offer,), gold=11, active_reward_node=True)
+    paid = page(Page.SHOP, stage=b.stage, offers=(), gold=10 if confirmed else 11,
+                shop_read_failures={3: ui.ShopReadFailure("目标栏过渡", blank=True), 1: ui.ShopReadFailure("另一栏未匹配")})
+    returned = page(Page.BOARD, stage=b.stage, gold=paid.gold, active_reward_node=True)
+    monkeypatch.setattr(shop, "slot_occupied", lambda _: False)
+    monkeypatch.setattr(paid, "shop_changed", lambda *_: True)
+    monkeypatch.setattr(paid, "shop_slot_empty", lambda _: False)
+    monkeypatch.setattr(war, "_open_shop", lambda _: shop)
+    monkeypatch.setattr(war, "_settle_shop", lambda f: f)
+    monkeypatch.setattr(war, "_close_shop", lambda _: returned)
+    lines = []
+    monkeypatch.setattr(task.log, "info", lines.append)
+    state = drive(monkeypatch, world, shop, on_click=lambda state, _: setattr(state, "frame", paid))
+    if confirmed:
+        assert war._shop(returned, b, 0) == (returned, 0, True)
+    else:
+        with pytest.raises(task.CurrencyWarsReceiptTimeout):
+            war._shop(returned, b, 0)
+    assert state.clicks == [(Page.SHOP, offer.point)]
+    assert sum("目标栏过渡" in line for line in lines) == int(not confirmed)
+    assert sum("另一栏未匹配" in line for line in lines) == 1
 
 
 @pytest.mark.parametrize("case", ["miss", "twice", "debit", "portrait", "bench", "catalog", "rich", "earlier"])
