@@ -2833,6 +2833,61 @@ def test_shop_recovers_missing_purple_price_and_clipped_blue_name(frame_type, mo
     read.assert_called_once_with((blue + 3, 289, blue + 159, 318))
 
 
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
+@pytest.mark.parametrize("column, local, direct, expected", [
+    (2, "藿蕾", "藿藿", "藿藿"),
+    (0, None, "千冶刃", "千冶·刃"),
+    (4, "", "寒鸦", "寒鸦"),
+])
+def test_shop_direct_name_reuses_the_same_crop_once(frame_type, column, local, direct, expected):
+    x = 367 + 269 * column
+    frame = frame_type(CANVAS, labels(("4", x + 227, 302)))
+    frame.match = lambda *_: False
+    frame.shop_slot_empty = lambda index: index != column
+    frame.offer_border_cost = lambda left: 4 if left == x else None
+    frame.read_local = Mock(side_effect=(local, direct))
+    offers = frame.offers
+    assert [(o.column, o.name, o.cost) for o in offers] == [(column, expected, 4)]
+    assert frame.offers is offers and not frame.shop_read_failures
+    area = (x + 3, 289, x + 159, 318)
+    assert [(call.args, call.kwargs) for call in frame.read_local.call_args_list] == [
+        ((area,), {}), ((area,), {"recognition_only": True}),
+    ]
+
+
+@pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
+@pytest.mark.parametrize("rows, rejection", [
+    ([("藿藿", .72)], None),
+    ([("藿藿", .719)], "直接识别名称=None"),
+    ([("藿藿", .99), ("寒鸦", .99)], "直接识别名称=None"),
+    ([], "直接识别名称=None"),
+    ([("藿蕾", .99)], "直接识别名称='藿蕾'"),
+    ([("花火", .99)], "图鉴费用与底栏费用不符"),
+])
+def test_shop_direct_name_requires_one_confident_same_cost_match(frame_type, rows, rejection, monkeypatch):
+    from module.ocr import ocr
+
+    frame = frame_type(CANVAS, labels(("4", 1132, 302)))
+    frame.match = lambda *_: False
+    frame.shop_slot_empty = lambda column: column != 2
+    frame.offer_border_cost = lambda x: 4 if x == 905 else None
+    local = Mock(return_value=("藿蕾", .66))
+    direct = Mock(return_value=[(None, row) for row in rows])
+    monkeypatch.setattr(ocr, "recognize_single_line", local)
+    monkeypatch.setattr(ocr, "recognize_multi_lines", direct)
+    offers = frame.offers
+    assert local.call_count == direct.call_count == 1
+    assert direct.call_args.kwargs == {"recognition_only": True}
+    if rejection is None:
+        assert [(o.column, o.name, o.cost) for o in offers] == [(2, "藿藿", 4)]
+        assert not frame.shop_read_failures
+    else:
+        assert not offers and set(frame.shop_read_failures) == {2}
+        failure = frame.shop_read_failures[2]
+        assert not failure.blank and "局部名称='藿蕾'" in failure.detail
+        assert rejection in failure.detail
+
+
 @pytest.mark.parametrize("reading", ("干冶·刃", "千冶刃"))
 def test_shop_and_character_detail_use_the_same_blade_name(monkeypatch, reading):
     frame = Frame(CANVAS, labels((reading + "4", 420, 302)))

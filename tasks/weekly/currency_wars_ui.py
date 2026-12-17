@@ -1122,7 +1122,7 @@ class Frame:
             # 同一帧也可能用于购买回执。这里只保存已有读数，由商店流程在确认成交后决定是否输出。
             self.shop_read_failures[index] = ShopReadFailure(
                 f"整屏OCR={raw}，拼接={original!r}，清洗={joined!r}，局部名称={local_name!r}，"
-                f"局部价格={local_price!r}，星级={stars}★，底栏费用={border}，"
+                f"{direct_detail}局部价格={local_price!r}，星级={stars}★，底栏费用={border}，"
                 f"解析名称={name!r}，报价={cost}，图鉴={match}，原因={reason}",
                 blank=not names and stars == 1 and border in (None, "未执行") and name is None and cost is None,
             )
@@ -1133,6 +1133,7 @@ class Frame:
             names = sorted(self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3])), key=lambda label: label.point[0])
             original = "".join(label.text for label in names)
             local_name = local_price = border = "未执行"
+            direct_detail = ""
             name = cost = None
             # 报价前的金币图标常被识别成问号，例如「飞霄?3」。
             joined = re.sub(r"[?？](?=[1-9]\d?$)", "", original)
@@ -1170,11 +1171,20 @@ class Frame:
             elif not self.a820 and stars == 1 and (border := self.offer_border_cost(x)) is not None:
                 # 全屏 OCR 可能漏掉角色名的一部分。先确认该栏的颜色，再单独重读名字。
                 cost = border
-                local_name = self.read_local((x + 3, 289, x + 159, 318))
-                name = _employee_name(local_name)
+                name_area = (x + 3, 289, x + 159, 318)
+                local_name = self.read_local(name_area)
+                name = _employee_name(local_name or "")
                 if name not in S2_SUPPLY_COSTS:
-                    failed("局部名称未匹配图鉴")
-                    continue
+                    # 名字条已定位，跳过文本框检测再读一次，同费阶的图鉴角色才可采信。
+                    direct_name = self.read_local(name_area, recognition_only=True)
+                    direct_detail = f"直接识别名称={direct_name!r}，"
+                    name = _employee_name(direct_name or "")
+                    if name not in S2_SUPPLY_COSTS:
+                        failed("局部名称未匹配图鉴")
+                        continue
+                    if S2_SUPPLY_COSTS[name] != cost:
+                        failed("直接识别名称的图鉴费用与底栏费用不符")
+                        continue
             else:
                 if not self.a820 or not names or self.shop_slot_empty(index):
                     failed("名称和报价无法解析" if names else "名称区域无有效文本")

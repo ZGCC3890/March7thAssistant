@@ -5676,7 +5676,7 @@ def test_failed_equipment_does_not_block_an_independent_action(monkeypatch):
 
 @pytest.mark.parametrize("frame_type", [ui.Frame, load_strategy("s2_firefly_hanya").Frame])
 @pytest.mark.parametrize("text, two_star, border, local, expected", [
-    (" 【大？】 ", False, 2, "错字", ("拼接='大？'", "局部名称='错字'", "底栏费用=2", "图鉴=未匹配")),
+    (" 【大？】 ", False, 2, "错字", ("拼接='大？'", "局部名称='错字'", "直接识别名称='错字'", "底栏费用=2", "图鉴=未匹配")),
     ("花火？3", True, None, "?x", ("清洗='花火3'", "局部价格='?x'", "星级=2★", "二星商品局部报价无效")),
     ("花火", False, None, "6", ("局部价格='6'", "报价=6", "图鉴=匹配", "商品报价未识别或超出范围")),
 ])
@@ -5693,7 +5693,7 @@ def test_shop_failure_logs_existing_ocr_only_once(frame_type, text, two_star, bo
     task = CurrencyWars()
     assert task._shop_offers(frame, "3-7", 29) == ()
     assert task._shop_offers(frame, "3-7", 29) == ()
-    assert len(calls) == 1
+    assert len(calls) == (2 if border is not None else 1)
     failures = [line for line in decision_logs.info if "[商店识别失败]" in line]
     assert len(failures) == 1
     assert all(part in failures[0] for part in ("第3栏", "第2次识别", f"整屏OCR={[text]}", *expected))
@@ -5747,7 +5747,7 @@ def test_shop_failure_confirmed_purchase_only_silences_blank_after_input(frame_t
     frame.shop_slot_empty = lambda col: col != 2
     frame.match = lambda *_: False
     frame.offer_border_cost = lambda x: 4 if reading == "price" and x == 905 else None
-    frame.read_local = lambda *_: "藿蕾"
+    frame.read_local = lambda *_, **kwargs: "藿蕾"
     with runtime.ShopReceipt(task._run_log, "3-7", 29, 2) as receipt:
         assert task._shop_offers(frame, "3-7", 29, receipt=None if reading == "before" else receipt) == ()
         receipt.confirmed = True
