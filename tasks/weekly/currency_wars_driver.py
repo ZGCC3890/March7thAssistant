@@ -25,6 +25,7 @@ S2_EMPLOYEE_ALIASES = {
 Zone = Literal["front", "back", "bench"]
 Point = tuple[int, int]
 INTEREST_CAP = 50
+BOSS_STAGES = {"normal": ("1-9", "2-7", "3-7"), "overclock": ("1-6", "2-5", "3-5")}
 NON_COMBAT_ADVANCE = ("开启宝库", "幕后茶歇", "开始茶歇", "前往茶歇", "前往补给")
 
 
@@ -442,6 +443,8 @@ class PrepSnapshot:
     unavailable_equip_actions: frozenset[tuple[str, ...]] = frozenset()
     consumables: tuple[Consumable, ...] = ()
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
+    star_conflict: bool = False
+    offer_contradicts_stars: bool = False
 
     @property
     def stage(self) -> str:
@@ -462,6 +465,7 @@ class ShopSnapshot:
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
     failed_moves: frozenset[tuple[Point, Point]] = frozenset()
     allow_partial: bool = False
+    offer_contradicts_stars: bool = False
 
     @property
     def stage(self) -> str:
@@ -581,6 +585,7 @@ class OverflowSnapshot:
     failed_moves: frozenset[tuple[Point, Point]] = frozenset()
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
+    star_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -790,9 +795,46 @@ OverflowAction = OverflowMoveAction | OverflowBuyExpAction | OverflowSellAction 
 
 
 @dataclass(frozen=True)
+class NodeResult:
+    stage: str | None
+    heading: str | None
+    stages: frozenset[str] = frozenset()
+    kind: str | None = None
+    labels: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BladeAuthorization:
+    """只允许补穿已核实从原角色退回的装备。红框超时许可不覆盖回场或装备缺失。"""
+    restore_returned: bool
+    allow_unconfirmed: bool
+
+
+@dataclass(frozen=True)
+class BattlePlan:
+    """战前决策只提出要求。流程仍须核实人口、回场及所有未决输入。"""
+    lineup: Lineup
+    retry_deployment: bool = False
+    blocked: str = ""
+    warning: str = ""
+    summary: str = ""
+    blade: BladeAuthorization | None = None
+
+
+@dataclass(frozen=True)
+class HaloReview:
+    owner: str
+    expected: str | None = None
+
+
+@dataclass(frozen=True)
 class DecisionTrace:
     info: tuple[str, ...] = ()
     debug: tuple[str, ...] = ()
+    stage: str = ""
+    # 仅这些行按节点、显式事件名和内容去重，日志文本不参与状态判断。
+    once: tuple[tuple[int, str, str], ...] = ()
+    milestones: tuple[str, ...] = ()
 
 
 class AutonomousStrategy(Protocol):
@@ -800,9 +842,34 @@ class AutonomousStrategy(Protocol):
     display_name: str
     cores: tuple[str, ...]
     allow_dual_output: bool
-    first_halo_stage: str | None
-    core_halo: str | None
-    pending_halo_check: str | None
+    reforgeable_items: frozenset[str]
+
+    def mark_battle(self, stage: str | None) -> None: ...
+    def mark_reward_node(self, stage: str | None) -> str | None: ...
+    def record_node_result(self, result: NodeResult) -> str | None: ...
+    def decide_battle(self, board: Board, failed_moves: frozenset[tuple[Point, Point]], *, can_retry: bool) -> BattlePlan: ...
+    def check_disassembly(self, inventory: tuple[str, ...]) -> bool: ...
+    def keep_shop_after_level(self, stage: str) -> bool: ...
+    def halo_review(self, stage: str) -> HaloReview | None: ...
+    def record_worn_halo(self, owner: str, title: str | None) -> None: ...
+    def allow_halo_skip(self, stage: str) -> bool: ...
+    def allow_halo_replacement(self, stage: str, target: Slot, previous: str | None = None) -> bool: ...
+    def observe_merge(self, board: Board, name: str, stars: int | None) -> None: ...
+    def record_consumable(self, action: UseConsumableAction) -> None: ...
+    def record_loadout_sync(self, slot: Slot) -> None: ...
+    def record_sale(self, name: str, successor: str | None, gear: tuple[str, ...]) -> None: ...
+    def record_disassembly(self, successor: str, items: tuple[str, ...]) -> str | None: ...
+    def record_equipped(self, name: str, item: str) -> None: ...
+    def is_inherited_equipment(self, name: str, item: str) -> bool: ...
+    def record_emblem_conflict(self, name: str, item: str) -> None: ...
+    def observe_inventory(self, inventory, worn_gear) -> None: ...
+    def record_equipment_reward(self, items: Iterable[str]) -> None: ...
+    def record_reforge(self, item: str) -> None: ...
+    def equipment_restrictions(self) -> dict[str, str]: ...
+    def battle_roster(self, board: Board, worn_gear: dict[Point, tuple[str, ...]]) -> tuple[str, ...]: ...
+
+    @property
+    def acquired_basic_counts(self) -> tuple[tuple[str, int], ...]: ...
 
     def reset_match(self) -> None: ...
     def should_read_equipment(self, slot: Slot, inventory: tuple[str, ...]) -> bool: ...

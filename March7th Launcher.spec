@@ -22,6 +22,7 @@ a = Analysis(
     datas=datas,
     hiddenimports=[
         'tasks.weekly.currency_wars_strategies._workflow',
+        'tasks.weekly.currency_wars_strategies._autonomous',
         # CredRead 读取已有凭据时，pywin32 会动态导入此模块来转换 LastWritten。
         'win32timezone',
         'selenium.webdriver.chrome.webdriver',

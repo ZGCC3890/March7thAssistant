@@ -27,6 +27,19 @@ HIGH_FIREFLY = "s2_firefly_hanya"
 HIGH_HERTA = "s2_herta_high"
 HIGH_SERVAL = "s2_serval_hanya"
 
+# 尚未迁移到自主决策接口的入口沿用原有观察范围，避免修改旧策略模块。
+LEGACY_TRACKED_EMPLOYEES = ("大黑塔", "流萤")
+LEGACY_OPENING_CHECKS = {HIGH_FIREFLY: True, HIGH_ANAXA: False, HIGH_SERVAL: False, A820_ANAXA: False}
+
+
+def legacy_opening_check(lineup):
+    if not lineup:
+        return False
+    if lineup.strategy_id in LEGACY_OPENING_CHECKS:
+        return LEGACY_OPENING_CHECKS[lineup.strategy_id]
+    # 局内推荐攻略和外部旧阵容没有能力声明，保持原有入口行为。
+    return lineup.core == "流萤"
+
 
 @dataclass(frozen=True)
 class StrategyInfo:

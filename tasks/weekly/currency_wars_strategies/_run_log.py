@@ -82,7 +82,8 @@ class ShopReceipt:
 
 
 class RunLog:
-    def __init__(self):
+    def __init__(self, tracked_employees=()):
+        self.tracked_employees = tracked_employees
         self.stack = []
         self.page = ""
         self.stage = ""
@@ -250,7 +251,7 @@ class RunLog:
                 title = f"{unit.name}{unit.stars or '?'}★"
                 if unit.local_stars is not None:
                     title = f"{unit.name}{unit.local_stars}★（仅调位）"
-                if unit.name in ("大黑塔", "流萤") and unit.stars:
+                if unit.name in self.tracked_employees and unit.stars:
                     self.milestones.setdefault(f"首次观察到{title}", board.stage)
             current[f"{zone}{slot.index+1}"] = title
         changes = [f"{k} {self.roster.get(k, '空')}→{current.get(k, '空')}"

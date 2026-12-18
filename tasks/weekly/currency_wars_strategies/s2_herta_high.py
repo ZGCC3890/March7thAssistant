@@ -10,13 +10,17 @@ import re
 from typing import NamedTuple, TypeVar
 
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment, resolve_investment, resolve_halo
-from tasks.weekly.currency_wars_strategies._workflow import (
-    AUTONOMOUS_DIALOGS, MAX_AUTONOMOUS_STEPS, CurrencyWarsUnavailable, StrategyRunner, log,
+from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
+from tasks.weekly.currency_wars_strategies._facts import (
+    after_move as _after_move, employee_name as _name, empty_slot as _empty, field_names as _names,
+    halo_capacity_available as _halo_capacity_available, identified as _identified, known_worn as _known_worn,
+    owned as _owned, owned_by_name as _owned_by_name, progress as _progress,
 )
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, FLEET_EMBLEM, FOLLOW_UP_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP,
     NON_CHARACTERS, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
-    RED_DIAMOND, S2_EMBLEM_RECIPES, S2_EMPLOYEE_ALIASES, S2_RECIPES, SPECIAL,
+    RED_DIAMOND, S2_EMBLEM_RECIPES, S2_SUPPLY_COSTS, S2_RECIPES, SPECIAL,
+    BOSS_STAGES, BattlePlan, BladeAuthorization, HaloReview, NodeResult,
     AdvanceBoardAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
     ClickDialogPointAction, CloseShopAction, CollectRewardsAction, DecisionTrace, DialogAction, DialogCard,
     DialogSnapshot, DisassembleAction, EnterHaloAction, EquipInventoryItemAction,
@@ -51,21 +55,20 @@ PREDECESSORS = {name: AOE_CHAIN[:i] for i, name in enumerate(AOE_CHAIN) if i}
 BOSS_SLOTS = ((CORE,), ("花火",), (BACK_LEAD,), ("星期日",), AOE_CHAIN, ("白露",))
 OPENING_RESERVE = 4
 LOSS_SEARCH_RESERVE = 10
-CORE_REVIEW_LIMIT = 3
 RESTRICTED_STAGES = frozenset(("1-8", "2-6", "3-6"))
 # 仅确认超频时应用压缩节点。键为购买整级经验后的目标等级。
 LEVEL_STAGES = {
     "3-7": {6: (1, 9), 7: (2, 4), 8: (2, 7), 9: (3, 4)},
     "3-5": {6: (1, 6), 7: (2, 2), 8: (2, 5), 9: (3, 2)},
 }
-HERTA_COSTS = {
-    CORE: 2, "花火": 2, "知更鸟": 2, BACK_LEAD: 1, "星期日": 2, "白露": 2, "寒鸦": 4,
-    "风堇": 4, "缇宝": 4, "千冶·刃": 4, "雪衣": 5, "瓦尔特": 1, "赛飞儿": 3,
-    "那刻夏": 1, "长夜月": 1, "万敌": 2, "海瑟音": 2, "阿格莱雅": 5,
-    "景元": 1, "镜流": 3, "刃": 4, "丹恒·饮月": 5,
-    "黑天鹅": 1, "桂乃芬": 1, "娜塔莎": 2, "椒丘": 3, "希露瓦": 4, "卡芙卡": 5,
-    "灵砂": 1, "云璃": 2, "飞霄": 3, "三月七": 1, "开拓者": 3, "姬子": 4,
-}
+# 仅声明本策略参与估价的名单。价格取 S2 图鉴，保留三种商店简称。
+HERTA_COSTS = {name: S2_SUPPLY_COSTS[name] for name in (
+    CORE, "花火", "知更鸟", BACK_LEAD, "星期日", "白露", "寒鸦", "风堇", "缇宝", "千冶·刃", "雪衣",
+    "瓦尔特", "赛飞儿", "那刻夏", "长夜月", "万敌", "海瑟音", "阿格莱雅", "景元", "镜流", "刃",
+    "丹恒·饮月", "黑天鹅", "桂乃芬", "娜塔莎", "椒丘", "希露瓦", "卡芙卡", "灵砂", "云璃", "飞霄",
+)}
+HERTA_COSTS.update({"三月七": S2_SUPPLY_COSTS["三月七·巡猎"], "开拓者": S2_SUPPLY_COSTS["开拓者·欢愉"],
+                    "姬子": S2_SUPPLY_COSTS["姬子·启行"]})
 DOT = frozenset(("黑天鹅", "桂乃芬", "娜塔莎", "海瑟音", "椒丘", "希露瓦", "卡芙卡"))
 MONSTER_GARDEN = frozenset(("那刻夏", "长夜月", "万敌", "海瑟音", "赛飞儿", "风堇", "阿格莱雅"))
 QUINTET = frozenset(("景元", "白露", "镜流", "刃", "丹恒·饮月"))
@@ -108,7 +111,6 @@ HERTA_LINEUP = Lineup(
 DIALOG_PREFERENCES = (CORE, "花火", "知更鸟", "雪衣", BACK_LEAD, "千冶·刃", "白露", "寒鸦",
                       "星期日", "缇宝", *RETAINED_RESERVES)
 HALO_FRONT = (CORE, "花火", "雪衣", "知更鸟", "缇宝", "星期日")
-BOSS_STAGES = {"normal": ("1-9", "2-7", "3-7"), "overclock": ("1-6", "2-5", "3-5")}
 ZONE_NAMES = {"front": "前台", "back": "后台", "bench": "备战席"}
 ActionT = TypeVar("ActionT")
 
@@ -118,6 +120,13 @@ class _Decision:
         self.prefix = f"{stage} [连击大黑塔·{section}]"
         self.info: list[str] = []
         self.debug: list[str] = []
+        self.stage = stage
+        self.once: list[tuple[int, str, str]] = []
+        self.milestones: list[str] = []
+
+    def status(self, key: str, message: str) -> None:
+        self.once.append((len(self.info), key, message))
+        self.info.append(message)
 
     def choose(self, action: ActionT, choice: str, reason: str) -> ActionT:
         self.info.append(f"选择 {choice}，理由：{reason}")
@@ -131,6 +140,7 @@ class _Decision:
         return DecisionTrace(
             tuple(f"{self.prefix} {line}" for line in self.info),
             tuple(f"{self.prefix} {line}" for line in self.debug),
+            self.stage, tuple(self.once), tuple(self.milestones),
         )
 
 
@@ -190,15 +200,6 @@ def _move_reason(moves: tuple[Move, ...], upgrade: bool) -> str:
     return "空位补阵" if source.zone == "bench" else f"调至{_seat(target)}以提高部署顺位"
 
 
-def _name(name: str) -> str:
-    return S2_EMPLOYEE_ALIASES.get(name, name)
-
-
-def _progress(board: Board) -> tuple[int, int]:
-    plane, _, node = (board.stage or "").partition("-")
-    return (int(plane), int(node)) if plane.isdecimal() and node.isdecimal() else (0, 0)
-
-
 def _final_node(board: Board) -> str:
     return "3-5" if board.final_node == "3-5" else "3-7"
 
@@ -223,25 +224,6 @@ def _opening_transition(board: Board, formed: bool) -> bool:
 
 def _first_boss(board: Board) -> bool:
     return _progress(board) == (1, _opening_nodes(board)[1])
-
-
-def _identified(slots: tuple[Slot, ...]) -> tuple[Slot, ...]:
-    return tuple(s for s in slots if s.occupied and not s.blocked and s.unit is not None)
-
-
-def _names(slots: tuple[Slot, ...]) -> set[str]:
-    return {_name(s.unit.name) for s in _identified(slots)}
-
-
-def _owned(board: Board, name: str) -> tuple[Slot, ...]:
-    return tuple(s for s in _identified(board.slots) if _name(s.unit.name) == name)
-
-
-def _owned_by_name(board: Board) -> dict[str, list[Slot]]:
-    owned = {}
-    for slot in _identified(board.slots):
-        owned.setdefault(_name(slot.unit.name), []).append(slot)
-    return owned
 
 
 def _main_card_priority(slot: Slot) -> tuple[int, bool, int]:
@@ -471,17 +453,6 @@ def _population_plan(board: Board, failed_moves: frozenset[tuple[Point, Point]],
                 if source.unit.stars is not None and legal(current, source, _empty(shifted)):
                     return (shifted, target), (source, _empty(shifted))
     return ()
-
-
-def _empty(slot: Slot) -> Slot:
-    return replace(slot, occupied=False, unit=None)
-
-
-def _after_move(board: Board, source: Slot, target: Slot) -> Board:
-    moved = replace(target, occupied=True, unit=source.unit)
-    return replace(board, used=board.used + int(source.zone == "bench") - int(target.zone == "bench"),
-                   slots=tuple(_empty(s) if s.point == source.point else moved if s.point == target.point else s
-                               for s in board.slots))
 
 
 def _role_rank(order: tuple[str, ...], name: str) -> int:
@@ -1074,11 +1045,6 @@ def _role_gain(name: str, names: set[str], *, formed: bool) -> int:
                for members, order, goal in goals if name in members)
 
 
-def _core_offer(offer: Offer) -> bool:
-    return (_name(offer.name) == CORE and offer.stars in (1, 2)
-            and offer.cost == HERTA_COSTS[CORE] * (3 if offer.stars == 2 else 1))
-
-
 def _shop_purchase(board: Board, offers: tuple[Offer, ...], formed: bool,
                    *, fillers_released=False, tribbie_released=False,
                    carriers: frozenset[str] = frozenset(("瓦尔特",)),
@@ -1515,13 +1481,6 @@ def _gear_need(name: str, item: str, worn: tuple[str, ...]) -> int:
                and (len(worn) < 2 or not _needs_reserved_slot(name, (*worn, item))))
 
 
-def _known_worn(slot: Slot, gear: dict[Point, tuple[str, ...]]) -> tuple[str, ...] | None:
-    if slot.unit.equipment == 0:
-        return ()
-    worn = gear.get(slot.point)
-    return worn if worn is not None and all(worn) and len(worn) == slot.unit.equipment else None
-
-
 def _equipment_totals(inventory, worn_gear) -> Counter[str]:
     return Counter(base_equipment_name(item) for item in
                    (*inventory, *(item for _, gear in worn_gear for item in gear)) if item)
@@ -1607,7 +1566,8 @@ def _consumable_plan(state: PrepSnapshot, board: Board, *, formed=False,
                     trace.info.append(reason)
                 return UseConsumableAction(staff if charges[staff] else perfect, core)
         if trace:
-            trace.info.append(f"跳过投影仪，{reason}")
+            message = f"跳过投影仪，{reason}"
+            trace.status(message, message)
 
     if charges[PRIVILEGE_CARD] and core:
         return UseConsumableAction(PRIVILEGE_CARD, core)
@@ -1899,7 +1859,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
     verified = {s: worn for s in slots if (worn := _known_worn(s, gear)) is not None}
     targets, loadouts, unverified = _inventory_loadouts(slots, verified)
     trace.debug.append(f"已穿戴 {loadouts}，闲置背包 {dict(stock)}")
-    trace.info.append(_acquired_text(acquired))
+    trace.status("本局简易获取", _acquired_text(acquired))
     core_slot = targets.get(CORE) or next((s for s in verified if _name(s.unit.name) == CORE
                       and tuple(map(base_equipment_name, verified[s])) == loadouts.get(CORE)), None)
 
@@ -1920,7 +1880,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
     if core_slot or core_pending:
         wear = "待核对" if core_pending else _items(loadouts.get(CORE, ()))
         gaps = _items(item for item in CORE_EMBLEMS if not stock[item] and item not in loadouts.get(CORE, ()))
-        trace.info.append(f"核心装备 穿戴={wear}，背包星徽={_items(i for i in CORE_EMBLEMS if stock[i])}，"
+        trace.status("核心装备", f"核心装备 穿戴={wear}，背包星徽={_items(i for i in CORE_EMBLEMS if stock[i])}，"
                           f"缺口={gaps}，预留={_items(emblem_reserve.elements())}，"
                           f"暂停配方={_items(sorted(k[1] for k in state.unavailable_actions if k[0] == 'craft'))}")
     available_parts = stock.copy()
@@ -2846,7 +2806,6 @@ HALO_DAMAGE = ("前台强度", "前/后台强度", "前后台强度", "伤害增
                "自身复制", "自身的一个复制", "任一羁绊相同", "金币")
 HALO_SUPPORT = ("治疗", "护盾", "回复生命", "延后倒计时", "倒计时延后", "减伤")
 HALO_OUTPUT_HAZARDS = ("薪火相传", "共生战衣", "熄火", "卸下所有装备")
-HALO_CAPACITY = r"占用([2-9二两三四五六七八九])(?:个)?(?:团队规模|人口|上阵位置)"
 
 
 def _index(order: tuple[str, ...], value: str) -> int:
@@ -2862,17 +2821,6 @@ def _risk_matches(text: str, words: tuple[str, ...], pattern: str) -> list[str]:
     if match := re.search(pattern, text):
         matches.append(f"风险正则「{match[0]}」")
     return matches
-
-
-def _halo_capacity_available(card: HaloOptionCard, board: Board | None, text: str) -> bool:
-    match = re.search(HALO_CAPACITY, text)
-    if not card.uses_extra_capacity and match is None:
-        return True
-    total = 2
-    if match:
-        number = match[1].replace("两", "二")
-        total = int(number) if number.isdecimal() else "一二三四五六七八九".index(number) + 1
-    return board is not None and board.capacity - board.used >= total - 1
 
 
 def _halo_output(slot: Slot) -> bool:
@@ -3021,23 +2969,16 @@ class HertaAutonomousStrategy:
         self._reward_stages: set[str] = set()
         self._reward_battle = False
         self.core_halo: str | None = None
-        self.pending_halo_check: str | None = None
         self.first_halo_stage: str | None = None
         self._reforge_charges = 0
         self._pending_finishers = 0
         self._terminal_wearers: dict[str, str] = {}
         self.inherited_gear: dict[str, list[str]] = {}
         self.emblem_conflicts: set[tuple[str, str]] = set()
-        self.pending_recipes: set[tuple[str, str]] = set()
-        self.core_three_confirmed = False
-        self.core_star_conflict = False
-        self.core_offer_stage = None
-        self.reset_core_review()
         self.pending_core_merge = False
         self.basic_acquired: Counter[str] = Counter()
         self.basic_spent: Counter[str] = Counter()
         self._inventory_observed = False
-        self.reset_supply()
 
     def should_read_equipment(self, slot: Slot, inventory: tuple[str, ...]) -> bool:
         if _name(slot.unit.name) in EQUIPMENT_TARGETS:
@@ -3064,9 +3005,6 @@ class HertaAutonomousStrategy:
                         self.record_equipped(name, item)
                     seen.add(item)
 
-    def defer_recipe(self, stage: str, item: str) -> None:
-        self.pending_recipes.add((stage, item))
-
     def _inherit(self, successor: str, items) -> None:
         # 其他配方成品仍按分配表处理，不能触发交接拆装或绕过待冶炼条件。
         transferable = [item for item in items
@@ -3083,14 +3021,13 @@ class HertaAutonomousStrategy:
         if successor and items:
             self._inherit(successor, items)
 
-    def record_disassembly(self, successor: str, items: tuple[str, ...]) -> None:
+    def record_disassembly(self, successor: str, items: tuple[str, ...]) -> str | None:
         if successor == "寒鸦":
             # 扳手会卸下整套装备。只有一双星航履交给寒鸦，其余按已确认的回包还给星期日。
             returned = list(items)
             boots = next((item for item in returned if base_equipment_name(item) == "星航履"), None)
             if boots is None:
-                log.warning("星期日拆装回包未核实星航履，暂停向寒鸦交接")
-                return
+                return "星期日拆装回包未核实星航履，暂停向寒鸦交接"
             returned.remove(boots)
             if returned:
                 self._inherit("星期日", returned)
@@ -3136,29 +3073,38 @@ class HertaAutonomousStrategy:
             self._pending_finishers = max(0, self._pending_finishers - 1)
         self._reforge_charges = max(0, self._reforge_charges - 1)
 
-    def reset_supply(self) -> None:
-        self.supply_items: dict[int, str] = {}
-        self.supply_selected: set[int] = set()
+    def equipment_restrictions(self) -> dict[str, str]:
+        return {f"{name}穿戴{item}": "游戏明确拒绝，本局保持限制" for name, item in self.emblem_conflicts}
 
-    def prepare_supply(self, cards, attempted) -> None:
-        if not attempted and not self.supply_selected and not any(c.selected for c in cards):
-            self.supply_items.clear()
+    @staticmethod
+    def check_disassembly(inventory: tuple[str, ...]) -> bool:
+        return COMBO_EMBLEM in inventory
 
-    def restore_supply_cards(self, cards: tuple[DialogCard, ...]) -> tuple[DialogCard, ...]:
-        # 已选卡可能被遮住，只补回当前弹窗已识别过的装备。
-        return tuple(replace(c, supply_item=self.supply_items[c.index])
-                     if not c.supply_item and c.index in self.supply_items else c for c in cards)
+    def observe_merge(self, board: Board, name: str, stars: int | None) -> None:
+        if _name(name) == CORE and any(s.unit.stars == stars and s.unit.equipment for s in _owned(board, CORE)):
+            self.pending_core_merge = True
 
-    def remember_supply_items(self, cards: tuple[DialogCard, ...]) -> None:
-        self.supply_items.update((c.index, c.supply_item) for c in cards if c.supply_item)
+    def record_consumable(self, action: UseConsumableAction) -> None:
+        if action.item in PROJECTORS and _name(action.slot.unit.name) == CORE and action.slot.unit.equipment:
+            self.pending_core_merge = True
 
-    def record_supply_selection(self, indices) -> None:
-        self.supply_selected.update(indices)
+    def keep_shop_after_level(self, stage: str) -> bool:
+        return self.first_halo_stage == stage
 
-    def finish_supply(self) -> None:
-        self.record_equipment_reward(item for x in self.supply_selected
-                                     for item in self.supply_items.get(x, "").split("、"))
-        self.reset_supply()
+    def halo_review(self, stage: str) -> HaloReview | None:
+        return HaloReview(CORE) if stage.startswith("2-") and not self.core_halo else None
+
+    @staticmethod
+    def allow_halo_skip(stage: str) -> bool:
+        return not stage.startswith(("1-", "2-"))
+
+    def allow_halo_replacement(self, stage: str, target: Slot, previous: str | None = None) -> bool:
+        return bool(stage.startswith("2-") and target.unit and target.unit.name in self.cores
+                    and self.core_halo and (previous is None or previous == self.core_halo))
+
+    def record_worn_halo(self, owner: str, title: str | None) -> None:
+        if _name(owner) == CORE:
+            self.core_halo = title
 
     def record_halo_selection(self, stage: str, target: Slot, title: str) -> None:
         if target.unit and _name(target.unit.name) == CORE:
@@ -3181,17 +3127,12 @@ class HertaAutonomousStrategy:
             for zone in ("front", "back")
         )
 
-    def reset_core_review(self, key=None) -> None:
-        self.core_review_key = key
-        self.core_review_rounds = 0
-        self.core_low_streak = 0
-
-    def mark_reward_node(self, stage: str | None) -> None:
+    def mark_reward_node(self, stage: str | None) -> str | None:
         if not stage or stage in self._reward_stages or stage == self._battle_stage:
             return
         self._reward_stages.add(stage)
         if self._battle_lost:
-            log.info(f"{stage} [连击大黑塔·有效战斗记录] 补给或奖励节点，保留 {self._battle_stage} 战败记录")
+            return f"{stage} [连击大黑塔·有效战斗记录] 补给或奖励节点，保留 {self._battle_stage} 战败记录"
 
     def mark_battle(self, stage: str | None) -> None:
         # 奖励关也可能有出战、二次确认和节点结算。其结算通常不带节点号。
@@ -3202,13 +3143,8 @@ class HertaAutonomousStrategy:
             self._battle_stage = stage
             self._battle_lost = None
 
-    def record_node_result(self, stage: str | None, heading: str | None, *, labels=()) -> None:
-        # 标题下的小字有时含节点号和关卡类型。缺少编号时用本局实际出战记录，编号矛盾时不推断。
-        text = tuple(label.text for label in labels)
-        stages = {n for value in text for n in re.findall(r"(?<!\d)[1-3]-[1-9]\d?(?!\d)", value)}
-        if stage:
-            stages.add(stage)
-        kind = next((k for k in ("奖励", "补给", "首领", "遭遇", "战斗") if any(k in t for t in text)), None)
+    def record_node_result(self, result: NodeResult) -> str | None:
+        stage, heading, kind, stages = result.stage, result.heading, result.kind, result.stages
         if kind in ("奖励", "补给"):
             return
         if self._reward_battle or stage in self._reward_stages or not self._battle_stage:
@@ -3218,10 +3154,9 @@ class HertaAutonomousStrategy:
         if self._battle_lost is False or self._battle_lost == lost:
             return
         self._battle_lost = lost
-        raw = tuple(label.raw_text or label.text for label in labels)
-        log.info(f"{self._battle_stage} [连击大黑塔·节点结算] 类型={kind or '未显示'}，标题区域OCR={raw}，"
-                 f"标题={heading or '未确认胜负'}，结算节点={','.join(sorted(stages)) or '未显示'}，"
-                 f"确认战败={lost}，战败许可={'生效' if lost else '无'}")
+        return (f"{self._battle_stage} [连击大黑塔·节点结算] 类型={kind or '未显示'}，标题区域OCR={result.labels}，"
+                f"标题={heading or '未确认胜负'}，结算节点={','.join(sorted(stages)) or '未显示'}，"
+                f"确认战败={lost}，战败许可={'生效' if lost else '无'}")
 
     def _previous_battle_lost(self, board: Board) -> bool:
         if not self._battle_lost:
@@ -3284,6 +3219,7 @@ class HertaAutonomousStrategy:
         aoe, combo = names & FORMATION_AOE, names & FORMATION_COMBO
         if not self.formation_reached and {CORE, "花火"} <= names and len(aoe) >= 2 and len(combo) >= 2:
             self.formation_reached = True
+            trace.milestones.append("阵容成型")
             trace.info.append(f"开局过渡 -> 阵容成型，已集齐大黑塔、花火、群攻组件 {_items(sorted(aoe))}"
                               f" 与连击组件 {_items(sorted(combo))}")
         threshold = _opening_threshold(board)
@@ -3355,8 +3291,8 @@ class HertaAutonomousStrategy:
         for tool in state.consumables:
             if tool.name in PROJECTORS:
                 count = f"剩余{tool.charges}次" if tool.charges is not None else "次数未确认，不计入可用次数"
-                trace.info.append(f"{tool.name}位置{tool.point}，OCR 识别{count}")
-        trace.info.append(_acquired_text(self._acquired_counts(state)))
+                trace.status(tool.name, f"{tool.name}位置{tool.point}，OCR 识别{count}")
+        trace.status("本局简易获取", _acquired_text(self._acquired_counts(state)))
         trace.debug.append(f"经验报价={_known(state.experience_cost)}，达到升本条件={bool(exp)}，"
                            f"已到固定节点={_level_due(board)}，上一场有效战斗失败={self._previous_battle_lost(board)}，"
                            f"延后操作={_items(sorted(deferred))}，待完成调位={_plan_text(state.pending_moves) or '无'}")
@@ -3384,9 +3320,9 @@ class HertaAutonomousStrategy:
 
     def decide_prep(self, state: PrepSnapshot) -> PrepAction:
         self._reforge_charges = state.reforge_charges
-        if state.advance_text in NON_COMBAT_ADVANCE:
-            self.mark_reward_node(state.stage)
         trace = self._begin(state.stage, "备战")
+        if state.advance_text in NON_COMBAT_ADVANCE and (reason := self.mark_reward_node(state.stage)):
+            trace.info.append(reason)
         final_node = "3-5" if state.mode_confirmed and state.mode == "overclock" else state.board.final_node
         board = replace(state.board, lineup=HERTA_LINEUP, final_node=final_node)
         self._log_prep_view(state, board, trace)
@@ -3408,8 +3344,8 @@ class HertaAutonomousStrategy:
         cached = state.cached_shop
         same_batch = cached is not None and cached.stage == board.stage and cached.refreshes == state.refreshes_used
         buy = None
-        if same_batch:
-            self._check_core_offers(board, cached.offers, trace)
+        if state.offer_contradicts_stars:
+            trace.info.append("当前商店有大黑塔，撤销三星判定，回棋盘复核")
         if shop_allowed and same_batch:
             buy = _shop_purchase(board, cached.offers, formed, carriers=carriers,
                                  fillers_released=self._fillers_released,
@@ -3422,7 +3358,7 @@ class HertaAutonomousStrategy:
             fill = (_population_plan(board, state.failed_moves, overflow=True, transition=True) if in_transition
                     else deployment(board, formed=formed, failed_moves=state.failed_moves, debug=trace.debug))
         sales = disposable_bench(board, formed=formed, blocked_points=state.blocked_sales,
-                                 core_conflict=self.core_star_conflict,
+                                 core_conflict=state.star_conflict,
                                  can_free_slot=bool(fill or merge), include_field=True,
                                  failed_moves=state.failed_moves, carriers=carriers, debug=trace.debug,
                                  fillers_released=self._fillers_released, tribbie_released=tribbie_released,
@@ -3685,14 +3621,6 @@ class HertaAutonomousStrategy:
             return trace.choose(AdvanceBoardAction(), f"推进出战（{state.advance_text}）", "本轮备战没有更高优先级操作")
         return trace.choose(AdvanceBoardAction(), "核对推进按钮", "本轮备战无可执行操作，等待界面确认下一步")
 
-    def _check_core_offers(self, board, offers, trace):
-        if any(_core_offer(o) for o in offers):
-            self.core_offer_stage = board.stage
-            if self.core_three_confirmed or any(s.unit.stars == 3 for s in _owned(board, CORE)):
-                trace.info.append("当前商店有大黑塔，撤销三星判定，回棋盘复核")
-                self.core_three_confirmed = False
-                self.core_star_conflict = True
-
     def decide_shop(self, state: ShopSnapshot) -> ShopAction:
         trace = self._begin(state.stage, "商店")
         self._last_shop_stage = state.stage
@@ -3706,7 +3634,8 @@ class HertaAutonomousStrategy:
         ) + f"；刷新费 {_known(state.refresh_price)} 金，当前金币 {_known(state.gold)}")
         formed, opening_done = self._formed(board), self.opening_search_done
         offers = tuple(o for o in state.offers if o.column not in state.unavailable_columns)
-        self._check_core_offers(board, offers, trace)
+        if state.offer_contradicts_stars:
+            trace.info.append("当前商店有大黑塔，撤销三星判定，回棋盘复核")
         evaluated: dict[int, tuple[str, tuple | None]] = {}
         carriers = _fortune_carriers(state.inventory_items, state.worn_gear)
         unknown = set(range(5)) - columns.keys() - state.empty_columns
@@ -3729,7 +3658,7 @@ class HertaAutonomousStrategy:
         minimum, budget = _refresh_budget(board, state.refresh_price, targets, interest, previous_loss=previous_loss)
         trace.debug.append(f"_search_targets={_items(sorted(targets))}，上一场有效战斗失败={previous_loss}，"
                            f"预算阈值={minimum if minimum is not None else '不刷新'}（{budget}）")
-        trace.info.append(f"刷新预算 目标={_items(sorted(targets))}，"
+        trace.status("刷新预算", f"刷新预算 目标={_items(sorted(targets))}，"
                           f"最低余额={minimum if minimum is not None else '不刷新'}，{budget}")
         for o in state.offers:
             skipped = "已停用该栏" if o.column in state.unavailable_columns else "金币未识别"
@@ -3781,9 +3710,6 @@ class HertaAutonomousStrategy:
     def _plan_equipment(self, state: InventoryEquipSnapshot, trace: _Decision, *, preview=False) -> InventoryEquipAction:
         self._release_badges(state.board, state.worn_gear)
         self._mark_finishers(state.board, state.inventory, dict(state.worn_gear))
-        blocked = {("craft", item) for stage, item in self.pending_recipes if stage == state.stage}
-        if blocked:
-            state = replace(state, unavailable_actions=state.unavailable_actions | blocked)
         return _inventory_equip_plan(state, trace, acquired=self._acquired_counts(state),
                                      inherited_gear=self.inherited_gear, conflicts=self.emblem_conflicts,
                                      formed=self._formed(state.board), pending_core_merge=self.pending_core_merge,
@@ -3798,7 +3724,7 @@ class HertaAutonomousStrategy:
                        trace: _Decision) -> tuple[Counter, Counter]:
         acquired = self._acquired_counts(state)
         acquired.update(basic_equipment_counts(selected))
-        trace.info.append(_acquired_text(acquired))
+        trace.status("本局简易获取", _acquired_text(acquired))
         stock = _equipment_totals(state.inventory_items, ())
         stock[FINISHER] = max(0, stock[FINISHER] - self._pending_finishers)
         stock[GRENADE] += _equipment_totals((), state.worn_gear)[GRENADE]
@@ -3978,7 +3904,8 @@ class HertaAutonomousStrategy:
             return select((c for c in cards if c.effect_text), rank, "先避开风险，再按正向效果优先级和栏位排序",
                           excluded="未读到效果，无法判断风险")
         if title == "补给阶段":
-            self.mark_reward_node(state.stage)
+            if reason := self.mark_reward_node(state.stage):
+                trace.info.append(reason)
             return self._decide_supply(state, cards, trace)
         if title == "遭遇节点":
             matched = tuple(c for c in cards if _encounter_rank(c) < 11) or cards
@@ -4288,7 +4215,7 @@ class HertaAutonomousStrategy:
         moves = _population_plan(available, state.failed_moves, overflow=True,
                                  transition=_opening_transition(board, formed))
         sales = disposable_bench(board, formed=formed, overflow=not state.optional, carriers=carriers,
-                                 core_conflict=self.core_star_conflict,
+                                 core_conflict=state.star_conflict,
                                  can_free_slot=bool(moves), include_field=True,
                                  blocked_points=state.blocked_points, failed_moves=state.failed_moves, debug=trace.debug,
                                  fillers_released=self._fillers_released, tribbie_released=self._tribbie_released(available),
@@ -4312,8 +4239,46 @@ class HertaAutonomousStrategy:
         reason = "备战席已满，未确认可以安全出售的候补角色"
         return trace.choose(OverflowAbortAction(reason), "中止腾位", reason)
 
+    def decide_battle(self, board: Board, failed_moves: frozenset[tuple[Point, Point]], *, can_retry: bool) -> BattlePlan:
+        shortage = board.used < board.capacity and _can_fill_population(board)
+        board = replace(board, lineup=HERTA_LINEUP)
+        formed = self._formed(board)
+        transition = _opening_transition(board, formed)
+        rows = _deployment_rows(board, transition=transition)
+        front = tuple(s for s in board.field if s.zone == "front")
+        missing = set(filter(None, rows[0])) - _names(front)
+        illegal = [s for s in _identified(board.field) if _name(s.unit.name) in FRONT_ONLY | BACK_ONLY
+                   and not _can_use_zone(s.unit, s.zone)]
+        eligible = {_name(s.unit.name) for s in _identified(board.field) if _can_use_zone(s.unit, "front")}
+        short = len(_names(front)) < min(4, len(eligible - SPECIAL))
+        wrong = (set(rows[0] + rows[1]) - {""}) - _names(board.field)
+        core_displaced = CORE in _names(board.field) and not any(
+            s.index == 0 and _name(s.unit.name) == CORE for s in _identified(front))
+        unknown = {s.unit.name for s in _identified(board.slots) if s.unit.stars is None}
+        lead_displaced = any(s.zone == "back" and s.index != 0 and _name(s.unit.name) == BACK_LEAD
+                             for s in _identified(board.field))
+        if shortage or illegal or short or lead_displaced or (missing or wrong) and (
+                deployment(board, formed=formed) or (missing | wrong) & unknown):
+            if can_retry and deployment(board, formed=formed, failed_moves=failed_moves):
+                return BattlePlan(HERTA_LINEUP, retry_deployment=True)
+            reason = ("刻律德菈未站后台1号位" if lead_displaced else
+                      f"仍可补至 {_capacity(board)} 人" if shortage else "出战前站位未达标")
+            return BattlePlan(HERTA_LINEUP, blocked=(
+                f"{board.stage} {reason}，目标{rows}，实际{_items(_slot_text(s) for s in _identified(board.field))}，"
+                f"备战空位{len(board.empty_bench)}，失败调位{failed_moves}，保留现场"))
+        warning = ""
+        if core_displaced or missing:
+            warning = (f"{board.stage} 前台未按目标落位，目标{rows[0]}，实际{_items(_slot_text(s) for s in _identified(front))}，"
+                       f"备战空位{len(board.empty_bench)}，失败调位{failed_moves}")
+        summary = (f"{board.stage} [出战检查] 人口{board.used}/{board.capacity}，"
+                   f"前台{board.front_count}人，目标{rows}，备战空位{len(board.empty_bench)}")
+        return BattlePlan(HERTA_LINEUP, warning=warning, summary=summary,
+                          blade=BladeAuthorization(restore_returned=True, allow_unconfirmed=True))
 
-class HertaRunner(StrategyRunner):
+
+class HertaRunner(AutonomousRunner):
+    """只声明本策略启用的公共能力，执行与回执由公共流程负责。"""
+
     allow_partial_shop = True
     include_large_reward_orbs = True
     expanded_inventory = True
@@ -4322,293 +4287,11 @@ class HertaRunner(StrategyRunner):
     independent_three_star = CORE
     catalog_halos = True
     track_enemy_affixes = True
-
-    def _mark_battle_entry(self):
-        super()._mark_battle_entry()
-        if self.autonomous_strategy is not None:
-            if self.frame.page == Page.BOARD and self.frame.active_reward_node:
-                self.autonomous_strategy.mark_reward_node(self._battle_entry_stage)
-            self.autonomous_strategy.mark_battle(self._battle_entry_stage)
-
-    def _verify_merge(self, before, name, *, stars=None):
-        if (self.autonomous_strategy is not None and _name(name) == CORE
-                and any(s.unit.stars == stars and s.unit.equipment for s in _owned(before, CORE))):
-            self.autonomous_strategy.pending_core_merge = True
-        return super()._verify_merge(before, name, stars=stars)
-
-    def _use_autonomous_consumable(self, frame, board, action):
-        updated = super()._use_autonomous_consumable(frame, board, action)
-        if action.item in PROJECTORS and _name(action.slot.unit.name) == CORE and action.slot.unit.equipment:
-            self.autonomous_strategy.pending_core_merge = True
-        return updated
-
-    def _buy_shop_offer(self, frame, board, offer, offers, refreshes, **kwargs):
-        result = super()._buy_shop_offer(frame, board, offer, offers, refreshes, **kwargs)
-        policy = self.autonomous_strategy
-        if not policy or not result[2]:
-            return result
-        if _core_offer(offer) and (policy.core_star_conflict or self.confirmed_copies.get(CORE, 0) >= 9):
-            # 商店已否定旧的三星结论，不能从错误的九张继续累加。
-            self._change_copies(CORE, None)
-        else:
-            self._record_purchase(board, offer)
-        if _core_offer(offer):
-            # 购买回执后才允许本次合星产生新的三星判定。
-            unavailable = kwargs.get("unavailable_columns") or ()
-            remaining = any(o != offer and o.column not in unavailable and _core_offer(o) for o in offers)
-            policy.core_offer_stage = board.stage if remaining else None
-            policy.core_star_conflict = False
-            policy.reset_core_review()
-        return result
-
-    def _read_board(self, frame, *, front_only=False, bench_only=False):
-        frame, board = super()._read_board(frame, front_only=front_only, bench_only=bench_only)
-        policy = self.autonomous_strategy
-        if policy is None or front_only or bench_only:
-            return frame, board
-        if board is None or frame.page != Page.BOARD:
-            policy.core_low_streak = 0
-            return frame, board
-        if policy.pending_halo_check:
-            core = next((s for s in _identified(board.field) if _name(s.unit.name) == CORE), None)
-            if not core or not (core.unit.has_halo or frame.assigned_halo(core.point)):
-                raise CurrencyWarsUnavailable("替换后未确认大黑塔在场及光环标记，已停止备战")
-            frame, actual = self._read_worn_halo(frame, core, HERTA_HALO_SCORES)
-            if actual != policy.pending_halo_check:
-                raise CurrencyWarsUnavailable(f"大黑塔光环替换未核实，预期{policy.pending_halo_check}，实读{actual}")
-            policy.pending_halo_check = None
-            policy.core_halo = actual
-            if frame.page != Page.BOARD or frame.stage != board.stage:
-                return frame, None
-        initial = _owned(board, CORE)
-        has_three = any(s.unit.stars == 3 for s in initial)
-        offered = policy.core_offer_stage == board.stage
-        check = bool(initial and (policy.core_star_conflict or has_three != policy.core_three_confirmed
-                                  or offered and has_three))
-        prior_count = self.confirmed_copies.get(CORE)
-        layout = tuple((s.point, s.unit.stars) for s in initial)
-        key = (board.stage, prior_count, layout, offered)
-        if key != policy.core_review_key:
-            policy.reset_core_review(key)
-        # 只暂停同一结构的大黑塔额外取帧。普通角色继续核对，常规读盘仍能发现新的三星证据。
-        paused = check and policy.core_review_rounds >= CORE_REVIEW_LIMIT
-        if check and not paused:
-            policy.core_review_rounds += 1
-        frame, board = self._verify_board_stars(
-            frame, board, require_pair=CORE if check and not paused else None, skip_name=CORE if paused else None)
-        self.last_board = board
-        if board is None:
-            policy.core_low_streak = 0
-            return frame, None
-        cores = _owned(board, CORE)
-        three = {s.point for s in cores if s.unit.stars == 3}
-        if not check and not (three and not policy.core_three_confirmed):
-            self._run_log.board(board, self._run_log.board_sources)
-            return frame, board
-        conflict = policy.core_star_conflict
-        stars = tuple(s.unit.stars for s in cores)
-        # 不能把一次读盘的两张截图算成两次恢复。初读、独立复核、旧账和实际卡位须同时吻合。
-        stable_low = (not paused and not offered and conflict and prior_count is not None
-                      and all(n in (1, 2) for n in stars) and self._copy_count(stars) == prior_count
-                      and tuple((s.point, s.unit.stars) for s in cores) == layout
-                      and self._star_history.get(CORE) == dict(layout))
-        policy.core_low_streak = policy.core_low_streak + 1 if stable_low else 0
-        if stable_low:
-            log.info(f"{board.stage} [大黑塔星级恢复] 初读与复核一致{stars}，折合及历史持牌{prior_count}张，"
-                     f"稳定{policy.core_low_streak}/2")
-        # 强化往返时特效可能遮住首帧。只沿用已确认的三星，公共复核须在计划落点
-        # 连续两帧读到三星，且其他副本、折合持牌均与本次移动前相符。
-        held = self.held_deployment
-        restored_three = False
-        if (self._blade_board and self._blade_board.stage == board.stage and held
-                and policy.core_three_confirmed and not conflict
-                and check and not paused and not offered and prior_count is not None
-                and held[0].unit.name == CORE and held[0].unit.stars == 3):
-            point = held[0].point if self._return_sent else held[1].point
-            copies = {s.point: s.unit.stars for s in _owned(self._blade_board, CORE) if s.point != held[0].point}
-            restored_three = (three == {point} and self._copy_count(stars) == prior_count
-                              and dict(layout) == {**copies, point: None}
-                              and {s.point: s.unit.stars for s in cores} == {**copies, point: 3})
-        if restored_three or (not paused and not offered and any(
-                s.unit.stars == 3 and s.point in three for s in initial)):
-            policy.core_three_confirmed = True
-            policy.core_star_conflict = False
-        elif policy.core_low_streak >= 2 or (
-                not paused and offered and cores and all(s.unit.stars in (1, 2) for s in cores)):
-            policy.core_three_confirmed = False
-            policy.core_star_conflict = False
-        else:
-            policy.core_three_confirmed = False
-            policy.core_star_conflict = True
-            self._star_history.pop(CORE, None)
-            # 初读三星与复核低星冲突，不能将本次尚未确认的低星张数作为下次复核的依据。
-            if not paused and prior_count is None:
-                self._expect_copies(CORE, None)
-            evidence = (board.stage, prior_count, tuple(s.unit.stars for s in initial),
-                        tuple(s.unit.stars for s in cores), offered)
-            if not paused:
-                self._run_log.count("核心复核未决")
-                if policy.core_review_rounds == CORE_REVIEW_LIMIT:
-                    log.warning(f"{board.stage} 大黑塔同一持牌结构复核已达{CORE_REVIEW_LIMIT}轮，"
-                                "保留历史持牌和保护，等节点、卡位、商店或星标变化后再核对")
-            if not paused and (self._run_log.once("核心冲突", evidence) or not conflict):
-                log.warning(f"{board.stage} 大黑塔星级待核对，原持牌{prior_count}，初读{evidence[2]}，"
-                            f"复核{evidence[3]}，本节点商店出现={offered}，"
-                            "暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
-            # 保留已核实的低星副本，满席时仍能买入合星。
-            low = {s.point for s in initial if not paused and has_three and s.unit.stars in (1, 2)}
-            slots = tuple(self._set_slot_stars(s, None) if s in cores and not (
-                s.point in low and s.unit.stars in (1, 2)) else s for s in board.slots)
-            self.last_board = board = replace(board, slots=slots)
-        if not policy.core_star_conflict:
-            policy.reset_core_review()
-        if conflict and not policy.core_star_conflict:
-            log.info(f"{board.stage} [限制解除] 大黑塔星级已复核，三星确认={policy.core_three_confirmed}，"
-                     f"本节点此前未决{self._run_log.node['核心复核未决']}次")
-        self._run_log.board(board, self._run_log.board_sources)
-        return frame, board
-
-    def _core_sale_ready(self, frame, slot):
-        board = self.last_board
-        if (not board or board.stage != frame.stage or not self.autonomous_strategy.core_three_confirmed
-                or self.autonomous_strategy.core_offer_stage == frame.stage
-                or slot.zone != "bench" or slot.unit.has_halo or slot.unit.stars not in (1, 2) or slot.unit.equipment != 0):
-            return False
-
-        def matches(candidate):
-            identity = self._cached_identity(frame, candidate)
-            return (getattr(identity, "name", None) == CORE and frame.slot_occupied(candidate.point)
-                    and self._card_stars(frame, candidate) == candidate.unit.stars)
-
-        return matches(slot) and frame.card_equipment(slot) == 0 and any(
-            s.point != slot.point and s.unit.stars == 3 and matches(s) for s in _owned(board, CORE)
-        )
-
-    @staticmethod
-    def _autonomous_supply_cards(frame, layout):
-        return frame.supply_cards(layout, detailed=True, equipment_icons=SUPPLY_EQUIPMENT_ICONS)
-
-    def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
-                      allow_equipped=False, inherit_to=None):
-        gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars), ()) if slot.unit else ()
-        core = slot.unit is not None and _name(slot.unit.name) == CORE
-        if core and (frame.stage, slot.point) not in self.reserve_sales:
-            fresh = self._observe()
-            if (fresh.page != frame.page or fresh.stage != frame.stage or fresh.capacity != frame.capacity
-                    or not self._core_sale_ready(fresh, slot)):
-                log.warning(f"{frame.stage} 未核实另一张三星大黑塔和空装低星副本，取消出售")
-                return fresh, False
-            frame = fresh
-        return self._force_sell_reserve(frame, slot, excluded_names=NON_CHARACTERS | SPECIAL,
-                                        minimum_price=minimum_price, inheritance=(inherit_to, gear),
-                                        require_empty=core)
-
-    def _advance_existing_team(self):
-        if self.autonomous_strategy is None:
-            return super()._advance_existing_team()
-        frame = self._observe()
-        if frame.page != Page.BOARD:
-            return frame
-        if frame.shop_open:
-            return self._close_shop(frame)
-        return self._run_autonomous_prepare(frame)
-
-    def _failed_moves(self, board):
-        failed = super()._failed_moves(board)
-        if self._deployment_retries and board.front_count == 1 and len(board.empty_bench) == 1:
-            # 唯一前台撤下后若会回到刚才失败的空前台，先排除无法完成的第二步。
-            front = next(s for s in board.field if s.zone == "front")
-            parked = _after_move(board, front, board.empty_bench[0])
-            failed |= frozenset((a, b) for a, b in super()._failed_moves(parked) if b == front.point)
-        return failed
-
-    def _enter_autonomous_halo(self, frame, board):
-        policy = self.autonomous_strategy
-        check = (board.stage, "读取原光环")
-        if board.stage.startswith("2-") and not policy.core_halo and check not in self.deferred_operations:
-            core = next((s for s in _identified(board.field) if _name(s.unit.name) == CORE
-                         and (s.unit.has_halo or frame.assigned_halo(s.point))), None)
-            if core:
-                self.deferred_operations.add(check)
-                frame, policy.core_halo = self._read_worn_halo(frame, core, HERTA_HALO_SCORES)
-                if frame.page != Page.BOARD or frame.stage != board.stage:
-                    return frame
-        return super()._enter_autonomous_halo(frame, board)
-
-    def _advance_autonomous_board(self, frame):
-        board = self.last_board
-        if board and board.stage == frame.stage and frame.board_advance and frame.board_advance.text == "出战":
-            if frame.capacity != (board.used, board.capacity):
-                raise CurrencyWarsUnavailable(f"{board.stage} 出战前人口与读盘不符，已保留现场")
-            shortage = board.used < board.capacity and _can_fill_population(board)
-            board = replace(board, lineup=HERTA_LINEUP)
-            transition = _opening_transition(board, self.autonomous_strategy._formed(board))
-            rows = _deployment_rows(board, transition=transition)
-            front = tuple(s for s in board.field if s.zone == "front")
-            missing = set(filter(None, rows[0])) - _names(front)
-            illegal = [s for s in _identified(board.field) if _name(s.unit.name) in FRONT_ONLY | BACK_ONLY
-                       and not _can_use_zone(s.unit, s.zone)]
-            eligible = {_name(s.unit.name) for s in _identified(board.field) if _can_use_zone(s.unit, "front")}
-            short = len(_names(front)) < min(4, len(eligible - SPECIAL))
-            wrong = (set(rows[0] + rows[1]) - {""}) - _names(board.field)
-            core_displaced = CORE in _names(board.field) and not any(
-                s.index == 0 and _name(s.unit.name) == CORE for s in _identified(front))
-            formed = self.autonomous_strategy._formed(board)
-            unknown = {s.unit.name for s in _identified(board.slots) if s.unit.stars is None}
-            lead_displaced = any(s.zone == "back" and s.index != 0 and _name(s.unit.name) == BACK_LEAD
-                                 for s in _identified(board.field))
-            if shortage or illegal or short or lead_displaced or (missing or wrong) and (
-                    deployment(board, formed=formed) or (missing | wrong) & unknown):
-                failed = self._failed_moves(board)
-                layout = self._deployment_layout(board)
-                if (not self.held_deployment and layout not in self._failed_layouts
-                        and self.autonomous_steps[board.stage] < MAX_AUTONOMOUS_STEPS
-                        and deployment(board, formed=formed, failed_moves=failed)):
-                    self._failed_layouts.add(layout)
-                    self.deployment_history.discard(layout)
-                    self.deferred_operations.discard((board.stage, "部署"))
-                    log.info(f"{board.stage} 出战前仍有合法调位，重新读盘部署一次")
-                    return frame
-                reason = ("刻律德菈未站后台1号位" if lead_displaced else
-                          f"仍可补至 {_capacity(board)} 人" if shortage else "出战前站位未达标")
-                raise CurrencyWarsUnavailable(f"{board.stage} {reason}，目标{rows}，"
-                                              f"实际{_items(_slot_text(s) for s in _identified(board.field))}，"
-                                              f"备战空位{len(board.empty_bench)}，失败调位{failed}，保留现场")
-            if core_displaced or missing:
-                log.warning(f"{board.stage} 前台未按目标落位，目标{rows[0]}，实际{_items(_slot_text(s) for s in _identified(front))}，"
-                            f"备战空位{len(board.empty_bench)}，失败调位{self._failed_moves(board)}")
-            log.info(f"{board.stage} [出战检查] 人口{board.used}/{board.capacity}，"
-                     f"前台{board.front_count}人，目标{rows}，备战空位{len(board.empty_bench)}")
-            if updated := self._check_blade_empowerment(frame, board):
-                return updated
-        return super()._advance_autonomous_board(frame)
-
-    def _play_step(self, frame):
-        if self.held_deployment and not self._move_dialog_slots and frame.page != Page.BOARD:
-            return self._resolve_held_dialogs(frame)
-        if self._consumable_reward is not None and not self._consumable_reward.matches(frame):
-            self._consumable_reward = None
-        if self.autonomous_strategy is not None:
-            page = frame.page
-            if page == Page.NODE_RESULT:
-                self.autonomous_strategy.record_node_result(
-                    frame.stage, frame.node_result_heading, labels=frame.node_result_labels)
-            if page in AUTONOMOUS_DIALOGS or page in (Page.BOARD, Page.BENCH_FULL, Page.HALO):
-                self.tea_menu_fallback = None
-            if page == Page.BOARD:
-                return self._run_autonomous_prepare(frame)
-            if page == Page.BENCH_FULL:
-                return self._run_autonomous_overflow(frame)
-            if page == Page.HALO:
-                return self._run_autonomous_halo(frame)
-            if page == Page.CHOICE:
-                # 已选满的补给可能直接确认，不经过 decide_dialog。
-                if frame.choice == "补给阶段":
-                    self.autonomous_strategy.mark_reward_node(frame.stage or self.supply_stage or self.last_result_stage)
-                return super()._play_step(frame)
-            if page in AUTONOMOUS_DIALOGS:
-                return self._run_autonomous_dialog(frame)
-        return super()._play_step(frame)
+    review_names = True
+    verify_opening_cards = True
+    supply_equipment_icons = SUPPLY_EQUIPMENT_ICONS
+    # 保留原有两名角色的首次星级观察记录，不影响阵容与追星目标。
+    tracked_employees = (*HERTA_LINEUP.cores, "流萤")
 
 
 RUNNER = HertaRunner
