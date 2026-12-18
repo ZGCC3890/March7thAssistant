@@ -2858,7 +2858,7 @@ def test_shop_recovers_missing_purple_price_and_clipped_blue_name(frame_type, mo
     read = Mock(return_value="爻光")
     monkeypatch.setattr(frame, "read_local", read)
     assert [(o.column, o.name, o.cost) for o in frame.offers] == [(1, "藿藿", 4), (3, "爻光", 3), (4, "雪衣", 5)]
-    read.assert_called_once_with((blue + 3, 289, blue + 159, 318))
+    read.assert_called_once_with((blue + 3, 289, blue + 159, 318), original_size=True)
 
 
 @pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
@@ -2879,7 +2879,7 @@ def test_shop_direct_name_reuses_the_same_crop_once(frame_type, column, local, d
     assert frame.offers is offers and not frame.shop_read_failures
     area = (x + 3, 289, x + 159, 318)
     assert [(call.args, call.kwargs) for call in frame.read_local.call_args_list] == [
-        ((area,), {}), ((area,), {"recognition_only": True}),
+        ((area,), {"original_size": True}), ((area,), {"recognition_only": True}),
     ]
 
 

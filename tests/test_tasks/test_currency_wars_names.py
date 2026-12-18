@@ -31,14 +31,14 @@ def test_halo_rechecks_only_clipped_title_and_never_borrows_another_frame(frame)
     assert f.halo_title_label(0) == ui.Label("终结火铳", (422, 437))
     assert f.halo_title(0) == "终结火铳"
     area = (235, 409, 610, 463)
-    assert f.read_local.call_args_list == [call(area), call(area, recognition_only=True)]
+    assert f.read_local.call_args_list == [call(area, original_size=True), call(area, recognition_only=True)]
     other = frame(("终结火", 422, 437), reads=[None, "终结火", None])
     assert other.halo_title(0) == "终结火"
     assert other.halo_title(0) == "终结火" and other.read_local.call_count == 3
-    assert other.read_local.call_args == call(area, original_size=True)
+    assert other.read_local.call_args == call(area)
 
 
-def test_original_size_last_read_is_shared_by_four_name_types(frame):
+def test_original_size_first_and_double_size_last_are_shared_by_four_name_types(frame):
     employee = frame(("后台", 1546, 271), reads=["光", None, "爻光"])
     equipment = frame(("轮滑", 882, 332), ("查看详情", 880, 392),
                       choice="简易武装箱", reads=["轮滑", None, "轮滑鞋"])
@@ -52,8 +52,8 @@ def test_original_size_last_read_is_shared_by_four_name_types(frame):
         assert affix.reviewed_intro_affixes(4)[0] == ("吸星魔王", "随从强化", "战个痛快")
     for f in (employee, equipment, title, affix):
         area = f.read_local.call_args_list[0].args[0]
-        assert f.read_local.call_args_list == [call(area), call(area, recognition_only=True),
-                                               call(area, original_size=True)]
+        assert f.read_local.call_args_list == [call(area, original_size=True), call(area, recognition_only=True),
+                                               call(area)]
 
 
 @pytest.mark.parametrize("confidence, expected", [(.55, "爻光"), (.549, None)])
@@ -62,13 +62,18 @@ def test_detail_original_crop_uses_normal_ocr_threshold(frame, monkeypatch, conf
 
     f = frame(("后台", 1546, 271))
     del f.read_local
-    single = Mock(side_effect=[("光", .99), ("爻光", confidence)])
+    single = Mock(side_effect=[("爻光", confidence), ("光", .99)])
     direct = Mock(return_value=[])
     monkeypatch.setattr(ocr, "recognize_single_line", single)
     monkeypatch.setattr(ocr, "recognize_multi_lines", direct)
     assert f.employee_name(local=True) == expected
-    assert [c.args[0].shape[:2] for c in single.call_args_list] == [(100, 652), (50, 326)]
-    assert direct.call_count == 1 and direct.call_args.args[0].shape[:2] == (100, 652)
+    shapes = [c.args[0].shape[:2] for c in single.call_args_list]
+    if expected:
+        assert shapes == [(50, 326)]
+        direct.assert_not_called()
+    else:
+        assert shapes == [(50, 326), (100, 652)]
+        assert direct.call_count == 1 and direct.call_args.args[0].shape[:2] == (100, 652)
 
 
 @pytest.mark.parametrize("choice, paired, wrong, corrected", [
@@ -85,14 +90,14 @@ def test_investment_title_effects_and_receipt_use_the_same_reading(frame, choice
     assert [label.text for label in f.investment_card_texts(1)] == [corrected, "损失10点生命值"]
     area = f.read_local.call_args_list[0].args[0]
     assert area[1] <= y < area[3] < y + 55
-    assert f.read_local.call_args_list == [call(area), call(area, recognition_only=True)]
+    assert f.read_local.call_args_list == [call(area, original_size=True), call(area, recognition_only=True)]
 
 
 def test_missing_title_uses_only_its_column_and_keeps_exact_variants(frame):
     f = frame(("本金充裕", 460, 490), ("本金充裕+", 1460, 490), ("效果", 960, 610),
               choice="投资策略", reads=["孪生素数"])
     assert f.investment_titles() == ("本金充裕", "孪生素数", "本金充裕+")
-    f.read_local.assert_called_once_with((765, 465, 1155, 515))
+    f.read_local.assert_called_once_with((765, 465, 1155, 515), original_size=True)
 
 
 def test_effect_line_is_not_overwritten_when_the_title_is_missing(frame):
@@ -101,7 +106,7 @@ def test_effect_line_is_not_overwritten_when_the_title_is_missing(frame):
     assert f.investment_card_title(1).text == "孪生素数"
     assert [label.text for label in f.investment_card_texts(1)] == [
         "孪生素数", "立即损失10点生命值。", "进入下一节点。"]
-    f.read_local.assert_called_once_with((765, 465, 1155, 515))
+    f.read_local.assert_called_once_with((765, 465, 1155, 515), original_size=True)
 
 
 def test_affix_recheck_requires_a_verified_slot_and_distinct_names(frame):
@@ -137,7 +142,7 @@ def test_detail_rechecks_only_on_request_above_the_role(frame):
     assert f.employee_name() == "黑塔"
     f.read_local.assert_not_called()
     assert f.employee_name(local=True) == "大黑塔"
-    f.read_local.assert_called_once_with((ui.DETAIL_NAME[0], 226, ui.DETAIL_NAME[2], 276))
+    f.read_local.assert_called_once_with((ui.DETAIL_NAME[0], 226, ui.DETAIL_NAME[2], 276), original_size=True)
 
 
 @pytest.mark.parametrize("choice", [*ui.RECRUIT_CHOICES, "4费聘用书"])

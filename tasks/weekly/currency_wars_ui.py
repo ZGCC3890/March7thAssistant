@@ -670,8 +670,8 @@ class Frame:
             return label
         left, top, right, bottom = area
         point = label.point if label else ((left + right) // 2, (top + bottom) // 2)
-        # 放大可能令检测框贴近首字，最后再用同一行原尺寸做一次普通 OCR。
-        methods = ("local", "direct", "original") if self.review_names and not self.a820 else ("local", "direct")
+        # 放大可能漏掉首字，优先按原尺寸读取，直接识别仍使用两倍放大的图像。
+        methods = ("original", "direct", "local") if self.review_names and not self.a820 else ("local", "direct")
         for method in methods:
             key = area, method
             first = key not in self._name_reads
@@ -686,8 +686,8 @@ class Frame:
             accepted = value and matches(value)
             if first and (accepted or method == methods[-1]):
                 log.debug(f"[名称复核] {kind}{point} 整屏={label.text if label else None!r}，"
-                          f"局部={self._name_reads[area, 'local']!r}，直接={self._name_reads.get((area, 'direct'))!r}，"
                           f"原尺寸={self._name_reads.get((area, 'original'))!r}，"
+                          f"直接={self._name_reads.get((area, 'direct'))!r}，局部={self._name_reads.get((area, 'local'))!r}，"
                           f"结果={value if accepted else '未确认'}")
             if accepted:
                 return Label(value, point, raw_text=label.text if label else None)
@@ -1341,7 +1341,7 @@ class Frame:
                     return price is not None and (stars == 2 or price == cost)
 
                 reviewed = self.review_name(raw, name_area, matches_offer, "商店")
-                local_name = self._name_reads[name_area, "local"]
+                local_name = self._name_reads.get((name_area, "local"))
                 direct_name = self._name_reads.get((name_area, "direct"))
                 if (name_area, "direct") in self._name_reads:
                     direct_detail = f"直接识别名称={direct_name!r}，"
