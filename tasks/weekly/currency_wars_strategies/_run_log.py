@@ -248,6 +248,8 @@ class RunLog:
             title = "固定伙伴" if slot.fixed_partner else "锁定" if slot.blocked else "身份未知"
             if unit:
                 title = f"{unit.name}{unit.stars or '?'}★"
+                if unit.local_stars is not None:
+                    title = f"{unit.name}{unit.local_stars}★（仅调位）"
                 if unit.name in ("大黑塔", "流萤") and unit.stars:
                     self.milestones.setdefault(f"首次观察到{title}", board.stage)
             current[f"{zone}{slot.index+1}"] = title

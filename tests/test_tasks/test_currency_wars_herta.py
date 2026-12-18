@@ -6350,8 +6350,11 @@ def test_herta_interrupted_rollback_does_not_repeat_sent_drag(monkeypatch, sent)
         assert task.board == initial and not task.held_deployment and calls == [True, True]
 
 
-@pytest.mark.parametrize("detached", [None, cw.COMBO_EMBLEM, "高周波电锯·特权", "不匹配"])
-def test_herta_blade_reseats_only_once_and_verifies_exact_returned_gear(monkeypatch, detached):
+@pytest.mark.parametrize("detached,recovery", [
+    (None, None), (cw.COMBO_EMBLEM, None), ("高周波电锯·特权", None), ("不匹配", None),
+    (cw.COMBO_EMBLEM, "暂存漏读"), (None, "回场未到账"), (None, "光环丢失"),
+])
+def test_herta_blade_reseats_only_once_and_verifies_exact_returned_gear(monkeypatch, detached, recovery):
     task = SimCurrencyWars("normal")
     core = slot("front", 0, herta.CORE, front=True, back=False, halo=True, equipment=3)
     holder = slot("back", 0, "白露", front=False, back=True, equipment=3)
@@ -6374,6 +6377,20 @@ def test_herta_blade_reseats_only_once_and_verifies_exact_returned_gear(monkeypa
     monkeypatch.setattr(task, "_move", runtime.StrategyRunner._move.__get__(task))
     monkeypatch.setattr(task, "_landed_card", lambda frame, source: frame)
     waits, moves = [], []
+    if recovery:
+        monkeypatch.setattr(task, "_recover_preparation", lambda *a, **kw: task.frame)
+        monkeypatch.setattr(task, "_observe", lambda: task.frame)
+    if recovery == "暂存漏读":
+        first_read = True
+
+        def read_board(frame):
+            nonlocal first_read
+            if first_read:
+                first_read = False
+                return frame, None
+            return frame, task.board
+
+        monkeypatch.setattr(task, "_read_board", read_board)
 
     def wait(check, seconds):
         waits.append(seconds)
@@ -6391,10 +6408,15 @@ def test_herta_blade_reseats_only_once_and_verifies_exact_returned_gear(monkeypa
                 gear[0] = "高周波电锯"
         if start == spare.point:
             assert all(point != spare.point for point, *_ in task.autonomous_worn_gear)
+            if recovery == "回场未到账":
+                raise runtime.CurrencyWarsReceiptTimeout("回场未收到回执")
         task.board = herta._after_move(task.board, slots[start], slots[end])
         task.board = replace(task.board, slots=tuple(
             replace(s, unit=replace(s.unit, equipment=len(gear))) if s.point == end else s for s in task.board.slots))
         task.screen(cw.Page.BOARD)
+        if start == spare.point and recovery == "光环丢失":
+            monkeypatch.setattr(SimFrame, "assigned_halo", lambda self, pt: False)
+            raise runtime.CurrencyWarsReceiptTimeout("光环未确认")
 
     monkeypatch.setattr(task, "_wait", wait)
     monkeypatch.setattr(task, "_drag", drag)
@@ -6402,6 +6424,12 @@ def test_herta_blade_reseats_only_once_and_verifies_exact_returned_gear(monkeypa
     assert task._check_blade_empowerment(frame, replace(team, slots=team.slots[:-1])) is None
     assert task._check_blade_empowerment(frame, replace(team, slots=(core, holder, spare))) is None
     assert not moves
+    if recovery in ("回场未到账", "光环丢失"):
+        reason = "回场已派发" if recovery == "回场未到账" else "原位已占用"
+        with pytest.raises(runtime.CurrencyWarsUnavailable, match=reason):
+            task._check_blade_empowerment(frame, team)
+        assert task.held_deployment and moves == [(core.point, spare.point), (spare.point, core.point)]
+        return
     if detached == "不匹配":
         with pytest.raises(runtime.CurrencyWarsUnavailable, match="成装不匹配"):
             task._check_blade_empowerment(frame, team)
@@ -6412,6 +6440,56 @@ def test_herta_blade_reseats_only_once_and_verifies_exact_returned_gear(monkeypa
     assert tuple(gear) == original and not task.inventory and not task.held_deployment
     assert task._check_blade_empowerment(result, team) is None
     assert moves == [(core.point, spare.point), (spare.point, core.point)]
+
+
+@pytest.mark.parametrize("stars", [2, 3])
+def test_blade_pink_sides_with_dimmed_stars_require_orange_base(stars):
+    image = Image.new("RGB", (1920, 1080))
+    draw = ImageDraw.Draw(image)
+    core = cw.Slot("front", 0, (745, 405), True)
+    draw.rectangle((675, 412, 679, 458), fill=(255, 100, 42))
+    draw.rectangle((805, 412, 809, 458), fill=(250, 95, 175))
+    for n in range(stars):
+        x = 743 + 18 * n - (stars - 1) * 9
+        draw.rectangle((x-4, 440, x+4, 446), fill=(165, 171, 160) if n else (193, 205, 184))
+    assert not ui.Frame(image, ()).blade_empowered(core)
+    draw.rectangle((720, 467, 770, 470), fill=(237, 127, 32))
+    frame = ui.Frame(image, ())
+    assert frame.blade_empowered(core)
+    assert frame.card_stars(core, separate_glow=True) == stars
+    draw.rectangle((805, 412, 809, 458), fill=(0, 0, 0))
+    assert not ui.Frame(image, ()).blade_empowered(core)
+
+
+@pytest.mark.parametrize("case", ["park", "return", "normal", "offer", "disagree", "wrong_total", "low", "moved_copy"])
+def test_herta_blade_accepts_two_matching_frames_only_for_known_three_star_move(monkeypatch, case):
+    task = SimCurrencyWars("normal")
+    core = slot("front", 0, herta.CORE, front=True, back=True, stars=3, equipment=3, halo=True)
+    copy = slot("bench", 0, herta.CORE, front=True, back=True)
+    spare = slot("bench", 4)
+    start = board(core, copy, spare, stage="3-7")
+    task._hold_move(start, (core, spare))
+    task._blade_board = start if case != "normal" else None
+    task._return_sent = case == "return"
+    task.confirmed_copies[herta.CORE] = 9 if case == "wrong_total" else 10
+    task.autonomous_strategy.core_three_confirmed = True
+    if case == "offer":
+        task.autonomous_strategy.core_offer_stage = start.stage
+    moved = start if task._return_sent else herta._after_move(start, core, spare)
+    if case == "moved_copy":
+        moved = replace(moved, slots=tuple(replace(s, point=(565, 912)) if s == copy else s for s in moved.slots))
+    point = core.point if task._return_sent else spare.point
+    task.board = replace(moved, slots=tuple(
+        replace(s, unit=replace(s.unit, stars=1 if case == "low" else None)) if s.point == point else s
+        for s in moved.slots))
+    monkeypatch.setattr(runtime.StrategyRunner, "_read_board", lambda self, f, **kw: (f, task.board))
+    monkeypatch.setattr(task, "_observe", lambda: task.screen(cw.Page.BOARD))
+    reads = iter((2 if case == "disagree" else 3, 3))
+    monkeypatch.setattr(task, "_card_stars", lambda f, s: next(reads) if s.point == point else 1)
+    _, result = CurrencyWars._read_board(task, task.screen(cw.Page.BOARD))
+    actual = next(s.unit.stars for s in result.slots if s.point == point)
+    assert actual == (3 if case in ("park", "return") else None)
+    assert task.autonomous_strategy.core_three_confirmed == (actual == 3)
 
 
 def test_driver_restores_held_move_if_second_drag_fails(monkeypatch):
@@ -7100,6 +7178,81 @@ def test_unreadable_or_incomplete_bench_does_not_authorize_copy_correction(copy_
     _, current = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
     assert task.confirmed_copies["刻律德菈"] == 1
     assert not task.events and current.slots[1].unit.stars is None
+
+
+def test_incomplete_bench_supports_snow_swap_without_claiming_total(copy_board, monkeypatch):
+    task, _ = copy_board
+    team = finalized_board(level=9, stage="3-2")
+    unknown = tuple(replace(slot("bench", i), occupied=True) for i in (3, 4))
+    snow = slot("bench", 7, "雪衣", front=True, back=False)
+    task._board_names = {s.unit.name for s in team.field}
+    before = replace(team, slots=(*team.slots, *unknown))
+    task._record_purchase(before, offer("雪衣", 5, front=True, back=False))
+    task.board = replace(before, slots=(*before.slots, snow))
+    frame = task.screen(cw.Page.BOARD)
+    known = runtime.SlotIdentity(frame.slot_mark(snow.point), "雪衣", False)
+    task.slot_cache["bench", 7] = known
+    for s in unknown:
+        task.slot_cache[s.zone, s.index] = runtime.SlotIdentity(frame.slot_mark(s.point), None, False)
+    _, current = task._verify_board_stars(frame, task.board)
+    assert ("bench", 7) in task.slot_cache and all((s.zone, s.index) not in task.slot_cache for s in unknown)
+    assert "雪衣" not in task.confirmed_copies and task._copy_deltas["雪衣"] == 1
+    assert current.slots[-1].unit.stars is None and current.slots[-1].unit.move_stars == 1
+    first, second = herta.deployment(current, formed=True)
+    assert first[0].unit.name == "缇宝" and first[1].zone == "bench"
+    assert second[0].point == snow.point and second[1].point == first[0].point
+    for s in unknown:
+        task.slot_cache[s.zone, s.index] = runtime.SlotIdentity(frame.slot_mark(s.point), None, False)
+    monkeypatch.setattr(task, "_observe", lambda: pytest.fail("相同卡位和星级不应重复取帧"))
+    task.board = herta._after_move(task.board, *first)
+    _, next_board = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+    assert all((s.zone, s.index) in task.slot_cache for s in unknown)
+    action = task.autonomous_strategy.decide_prep(prep(next_board, pending_moves=(second,)))
+    assert isinstance(action, cw.MoveUnitAction) and action.source.unit.name == "雪衣"
+    task._change_copies("雪衣", -1)
+    assert task._copy_deltas["雪衣"] == 0 and "雪衣" not in task._local_star_reads
+    task._reset_match_state()
+    assert not task._copy_deltas and not task._unknown_reviews and not task._local_star_reads
+
+
+@pytest.mark.parametrize("case", ["mismatch", "high", "purchase", "unknown"])
+def test_incomplete_bench_rejects_unreliable_local_stars(copy_board, monkeypatch, case):
+    task, _ = copy_board
+    task._board_names = set()
+    seat = slot("bench", 7, "雪衣", front=True, back=False, stars=2 if case == "high" else 1)
+    task.board = board(seat, replace(slot("bench", 3), occupied=True), stage="3-2")
+    if case == "purchase":
+        task._change_copies("雪衣", 3)
+    if case in ("mismatch", "unknown"):
+        reads = iter((2 if case == "mismatch" else None, 1))
+        monkeypatch.setattr(task, "_card_stars", lambda *_: next(reads))
+    _, current = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+    assert current.slots[0].unit.move_stars is None and not task.confirmed_copies
+
+
+def test_local_stars_require_fresh_evidence_and_reconcile_on_complete_board(copy_board, monkeypatch):
+    task, read = copy_board
+    task._board_names = set()
+    task._change_copies("雪衣", 1)
+    snow = slot("bench", 0, "雪衣", front=True, back=False)
+    task.board = board(snow, replace(slot("bench", 1), occupied=True), stage="3-2")
+    frames = []
+
+    def observe():
+        frames.append(task.screen(cw.Page.BOARD))
+        return frames[-1]
+
+    monkeypatch.setattr(task, "_observe", observe)
+    frame, current = task._verify_board_stars(task.screen(cw.Page.BOARD), task.board)
+    assert len(frames) == 2 and current.slots[0].unit.local_stars == 1
+    monkeypatch.setattr(frame, "slot_portrait_matches", lambda *_: False)
+    _, current = task._verify_board_stars(frame, task.board)
+    assert len(frames) == 4 and current.slots[0].unit.local_stars == 1
+    task._change_copies("雪衣", 1)
+    assert read(1, name="雪衣", stage="3-2") == (None,)
+    assert "雪衣" not in task.confirmed_copies
+    assert read(1, 1, name="雪衣", stage="3-2") == (1, 1)
+    assert task.confirmed_copies["雪衣"] == 2 and not task._local_star_reads and not task._copy_deltas
 
 
 def test_same_title_recruitment_waits_for_changed_cards_and_counts_one_choice(monkeypatch):

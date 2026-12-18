@@ -152,6 +152,11 @@ def _slot_text(slot: Slot) -> str:
 
 
 def _roster_text(slots, *, worn_gear: dict[Point, tuple[str, ...]] | None = None) -> str:
+    def star_text(unit):
+        if unit.local_stars is not None:
+            return f"{unit.local_stars}★仅调位"
+        return f"{unit.stars}★" if unit.stars is not None else "星级未识别"
+
     def equipment_text(slot):
         quantity = slot.unit.equipment
         if worn_gear is None:
@@ -161,7 +166,7 @@ def _roster_text(slots, *, worn_gear: dict[Point, tuple[str, ...]] | None = None
         return "未识别" if quantity is None else f"{quantity} 件，名称未识别"
 
     return _items(
-        f"{_slot_text(s)}（{f'{s.unit.stars}★' if s.unit.stars is not None else '星级未识别'}，装备 {equipment_text(s)}，"
+        f"{_slot_text(s)}（{star_text(s.unit)}，装备 {equipment_text(s)}，"
         f"光环{'有' if s.unit.has_halo else '无'}{'，已锁定' if s.blocked else ''}）"
         if s.unit else f"{_slot_text(s)}{'（已锁定）' if s.blocked else ''}"
         for s in slots
@@ -679,7 +684,7 @@ def _transition_neighbors(board: Board, failed_moves: frozenset[tuple[Point, Poi
             else:
                 # 唯一前台离场时，必须有可立即补前台的第二步，交给驱动成组确认及回退。
                 for incoming in _identified(result.slots):
-                    if incoming.unit.stars is None:
+                    if incoming.unit.move_stars is None:
                         continue
                     for seat in result.slots:
                         if seat.zone == "front" and not seat.occupied and legal(incoming, seat, result):
@@ -732,7 +737,7 @@ def _transition_plan(board: Board, failed_moves: frozenset[tuple[Point, Point]] 
             for result, moves in _transition_neighbors(current, failed_moves, failure_points=failure_points,
                                                        overflow=overflow):
                 if (len(first) == 1 and first[0][1].zone == "bench" and len(moves) == 1
-                        and moves[0][0].unit.stars is None):
+                        and moves[0][0].unit.move_stars is None):
                     continue
                 key = layout(result)
                 # 临时空前台只在已有同组补位时合法，优先走全程前台有人的路线。
@@ -860,7 +865,7 @@ def deployment(board: Board, *, formed: bool, searching_opening=False, overflow=
     def consider(result: Board, plan: tuple[Move, ...], followup: tuple[Move, ...] = (), *, upgrade=False) -> None:
         nonlocal best, best_value
         evaluated = (*plan, *followup)
-        if any(s.unit.stars is None for s, _ in evaluated[1:]):
+        if any(s.unit.move_stars is None for s, _ in evaluated[1:]):
             return
         if any((a.point, b.point) in failed_moves for a, b in evaluated):
             if debug is not None:
@@ -3363,8 +3368,8 @@ class HertaAutonomousStrategy:
         current_source, current_target = actual.get(source.point), actual.get(target.point)
         if (current_source and current_target and current_source.unit and source.unit
                 and current_source.unit.name == source.unit.name
-                and current_source.unit.stars is not None
-                and source.unit.stars in (None, current_source.unit.stars)
+                and current_source.unit.move_stars is not None
+                and source.unit.move_stars in (None, current_source.unit.move_stars)
                 and (source.point, target.point) not in state.failed_moves
                 and (_can_move(board, current_source, current_target, population_fill=True)
                      if current_source.zone == "bench" and board.used < board.capacity
@@ -3372,7 +3377,7 @@ class HertaAutonomousStrategy:
                      if in_transition else _can_move(board, current_source, current_target))):
             return trace.choose(MoveUnitAction(current_source, current_target),
                                 _plan_text(((current_source, current_target),)), "完成两步保底换阵的第二步")
-        trace.info.append(f"后续调位复核失败，计划{_slot_text(source)} {source.unit.stars}★ → {_seat(target)}，"
+        trace.info.append(f"后续调位复核失败，计划{_slot_text(source)} {source.unit.move_stars}★ → {_seat(target)}，"
                           f"实际来源{current_source and current_source.unit}，目标占用{current_target and current_target.occupied}，"
                           f"目标锁定{current_target and current_target.blocked}")
         return trace.choose(AdvanceBoardAction(), "回退暂存调位", "第二步当前无法安全执行，先恢复原位")
@@ -4411,7 +4416,21 @@ class HertaRunner(StrategyRunner):
         if stable_low:
             log.info(f"{board.stage} [大黑塔星级恢复] 初读与复核一致{stars}，折合及历史持牌{prior_count}张，"
                      f"稳定{policy.core_low_streak}/2")
-        if not paused and not offered and any(s.unit.stars == 3 and s.point in three for s in initial):
+        # 强化往返时特效可能遮住首帧。只沿用已确认的三星，公共复核须在计划落点
+        # 连续两帧读到三星，且其他副本、折合持牌均与本次移动前相符。
+        held = self.held_deployment
+        restored_three = False
+        if (self._blade_board and self._blade_board.stage == board.stage and held
+                and policy.core_three_confirmed and not conflict
+                and check and not paused and not offered and prior_count is not None
+                and held[0].unit.name == CORE and held[0].unit.stars == 3):
+            point = held[0].point if self._return_sent else held[1].point
+            copies = {s.point: s.unit.stars for s in _owned(self._blade_board, CORE) if s.point != held[0].point}
+            restored_three = (three == {point} and self._copy_count(stars) == prior_count
+                              and dict(layout) == {**copies, point: None}
+                              and {s.point: s.unit.stars for s in cores} == {**copies, point: 3})
+        if restored_three or (not paused and not offered and any(
+                s.unit.stars == 3 and s.point in three for s in initial)):
             policy.core_three_confirmed = True
             policy.core_star_conflict = False
         elif policy.core_low_streak >= 2 or (

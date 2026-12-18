@@ -1625,9 +1625,12 @@ class Frame:
         if rgb.shape[:2] != (155, 167):
             return False
         r, g, b = rgb.transpose(2, 0, 1)
-        flame = (r > 183) & (g < 156) & (r > g + 68) & (g > b + 12)
+        red = (r > 183) & (g < 156) & (r > g + 68)
+        flame = red & (g > b + 12)
         # 红色衣饰和邻格特效可能压到单侧。强化火焰同时包住两侧下缘及卡片底部。
-        return (flame[73:145, :30].mean() >= .032 and flame[73:145, -30:].mean() >= .032
+        # 光环叠加时侧焰偏粉红，底部仍须有橙色火焰。
+        sides = red & (r > b + 25)
+        return (sides[73:145, :30].mean() >= .032 and sides[73:145, -30:].mean() >= .032
                 and flame[140:152, 25:143].mean() >= .02)
 
     def _star_pixels(self, slot: Slot, separate_glow: bool):
@@ -1661,12 +1664,19 @@ class Frame:
             # 火焰会压暗星标的蓝色轮廓，白色星芯仍在相同的水平线和固定间距上。
             high = img.max(axis=2)
             low = img.min(axis=2)
-            cores = sorted((cx, cy) for cx, cy in self._star_centers((low > 173) & (high - low < 65))
-                           if 10 <= cy <= 26)
-            if (1 <= len(cores) <= 4 and abs((cores[0][0] + cores[-1][0]) / 2 - radius) <= 5
-                    and max(cy for _, cy in cores) - min(cy for _, cy in cores) <= 4
-                    and all(13 <= nxt[0] - prev[0] <= 21 for prev, nxt in zip(cores, cores[1:]))):
-                return len(cores)
+            # 特效最暗时可能只剩中央一颗亮芯。较暗的星芯仅接受两颗以上的完整星列。
+            single = False
+            for floor in (173, 153):
+                cores = sorted((cx, cy) for cx, cy in self._star_centers((low > floor) & (high - low < 65))
+                               if 10 <= cy <= 26)
+                if (2 <= len(cores) <= 4 and abs((cores[0][0] + cores[-1][0]) / 2 - radius) <= 5
+                        and max(cy for _, cy in cores) - min(cy for _, cy in cores) <= 4
+                        and all(13 <= nxt[0] - prev[0] <= 21 for prev, nxt in zip(cores, cores[1:]))):
+                    return len(cores)
+                if floor == 173:
+                    single = len(cores) == 1 and abs(cores[0][0] - radius) <= 5
+            if single:
+                return 1
 
         # 星标一行只有一种颜色。主角镀金边及装备数字可能在附近形成异色亮点。
         groups = []

@@ -4019,7 +4019,7 @@ class FireflyExecutor(SharedExecutor):
                 if frame.page != board_page:
                     return frame, None
                 if not slot.blocked and frame.slot_occupied(slot.point):
-                    # 读不出姓名的卡（如单字的开拓者）也按肖像记住，卡没换就不再重开详情。
+                    # 未读出姓名也记住肖像，持牌冲突时仅复核未知格。
                     current = frame.slot_mark(slot.point)
                     self.slot_cache[key] = SlotIdentity(cv2.resize(current, (12, 12)).astype(np.int16),
                                                         name, output, current.copy())
@@ -4164,9 +4164,9 @@ class FireflyExecutor(SharedExecutor):
             if (f.capacity != (board.used, board.capacity) or not source_ready(f) or not destination_free(f)
                     or cv2.absdiff(f.slot_mark(source.point), portrait).mean() > 20):
                 return None
-            if verify_stars:
+            if verify_stars or source.unit.local_stars is not None or original_face is not None:
                 stars = self._card_stars(f, source)
-                if stars != source.unit.stars and not (self.default_strategy and stars is None and not sent):
+                if stars != source.unit.move_stars and not (self.default_strategy and stars is None and not sent):
                     return None
             return source.point, destination.point
 
@@ -6497,7 +6497,7 @@ class FireflyExecutor(SharedExecutor):
     def _deployment_layout(board):
         field = frozenset((s.zone, s.index, s.occupied, s.blocked, s.unit) for s in board.slots if s.zone != "bench")
         reserves = tuple(sorted((s.occupied, s.blocked, s.unit.name if s.unit else "",
-                                 (s.unit.stars or 0) if s.unit else 0, (s.unit.equipment or 0) if s.unit else 0)
+                                 (s.unit.move_stars or 0) if s.unit else 0, (s.unit.equipment or 0) if s.unit else 0)
                                 for s in board.slots if s.zone == "bench"))
         return board.stage, board.used, board.capacity, board.hp, field, reserves
 
@@ -6515,7 +6515,7 @@ class FireflyExecutor(SharedExecutor):
             def same_unit(slot):
                 return (slot.unit and slot.unit.name == original.unit.name
                         and (not board.lineup and original.unit.name != board.core
-                             or slot.unit.stars is not None and original.unit.stars in (None, slot.unit.stars)))
+                             or slot.unit.move_stars is not None and original.unit.move_stars in (None, slot.unit.move_stars)))
 
             if source and destination:
                 # 暂存核心前重新从当前棋盘确认两张卡；补位时核对原计划的星级。
@@ -6545,7 +6545,7 @@ class FireflyExecutor(SharedExecutor):
             return None
         moves = deployment(board)
         failed = self._failed_moves(board)
-        if board.core == "流萤" and any(s.unit.stars is None for s, _ in moves[1:]):
+        if board.core == "流萤" and any(s.unit.move_stars is None for s, _ in moves[1:]):
             log.info(f"{board.stage} 后续调位角色星级未确认，暂缓本次换阵")
             return None
         if any((source.point, target.point) in failed for source, target in moves):

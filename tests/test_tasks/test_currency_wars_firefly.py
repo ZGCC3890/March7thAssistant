@@ -2090,6 +2090,27 @@ def test_firefly_book_only_uses_pending_picks_to_break_ties(world):
     assert not war.confirmed_copies
 
 
+def test_firefly_pending_move_uses_local_stars_without_counting_unknown_bench(world, monkeypatch):
+    war = world.war
+    war.lineup = policy.LINEUP
+    target = slot("back", 1)
+    team = board(slot("bench", 0, BAILU), slot("bench", 1, occupied=True), target, lineup=policy.LINEUP)
+    frame = page(Page.BOARD, stage=team.stage, capacity=(2, 3), slots=lambda: team.slots,
+                 slot_portrait_matches=lambda *_: True)
+    war._board_names = set()
+    war._change_copies("白露", 1)
+    observe = Mock(return_value=frame)
+    monkeypatch.setattr(war, "_observe", observe)
+    monkeypatch.setattr(war, "_card_stars", lambda *_: 1)
+    _, current = war._verify_board_stars(frame, team)
+    source = current.slots[0]
+    assert source.unit.stars is None and source.unit.move_stars == 1
+    assert not war.confirmed_copies and observe.call_count == 2
+    war.deployment_stage = team.stage
+    war.deployment_moves = ((source, target),)
+    assert war._next_deployment(current) == (source, target)
+
+
 def test_firefly_extra_copy_after_purchase_needs_identity_check(world, monkeypatch):
     war = world.war
     war.lineup = policy.LINEUP

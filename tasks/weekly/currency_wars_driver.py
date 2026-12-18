@@ -82,6 +82,12 @@ class Unit:
     equipment: int | None = None
     has_halo: bool = False
     cost: int | None = None
+    # 读盘不全时，单卡复核只供调位使用，不能据此计算持牌、出售或投影。
+    local_stars: int | None = None
+
+    @property
+    def move_stars(self) -> int | None:
+        return self.stars if self.stars is not None else self.local_stars
 
     @property
     def removable_equipment(self) -> int | None:
