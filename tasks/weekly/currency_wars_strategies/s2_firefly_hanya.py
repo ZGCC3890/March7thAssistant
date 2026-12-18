@@ -9017,11 +9017,12 @@ class FireflyExecutor(SharedExecutor):
                 return slot.point
             return None
 
-        return self._click_to(
+        detail = self._click_to(
             frame, card,
             lambda f: f.page in (Page.DETAIL, Page.PARTNER_DETAIL) or f.page in overlays,
             f"未确认{slot.zone}第 {slot.index + 1} 格的角色详情", seconds=6, track_control=False,
         )
+        return self._review_employee_detail(detail, slot, frame.stage)
 
     def _close_detail(self, frame):
         return self._click_to(frame, lambda f: (12, 12),

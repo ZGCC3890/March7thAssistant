@@ -66,10 +66,10 @@ class CurrencyWarsIO:
         return auto.screenshot
 
     @staticmethod
-    def read_region_text(image, *, recognition_only=False, all_lines=False):
+    def read_region_text(image, *, recognition_only=False, all_lines=False, original_size=False):
         from module.ocr import ocr
 
-        crop = cv2.resize(image, None, fx=2, fy=2)
+        crop = image if original_size else cv2.resize(image, None, fx=2, fy=2)
         if recognition_only:
             rows = ocr.recognize_multi_lines(crop, recognition_only=True)
             if not rows or len(rows) != 1:

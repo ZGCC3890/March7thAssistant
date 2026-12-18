@@ -2302,13 +2302,14 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return slot.point
             return None
 
-        return self._click_to(
+        detail = self._click_to(
             frame, card,
             lambda f: f.page in (Page.DETAIL, Page.PARTNER_DETAIL) or f.page in overlays,
             f"未确认{slot.zone}第 {slot.index + 1} 格的角色详情",
             seconds=AUTONOMOUS_DETAIL_SECONDS if self.autonomous_strategy is not None else 6,
             track_control=False,
         )
+        return self._review_employee_detail(detail, slot, frame.stage)
 
     def _close_detail(self, frame):
         def closed(f):
@@ -9675,6 +9676,60 @@ class StrategyRunner(io.CurrencyWarsIO):
         end = time.monotonic() + DIALOG_REVIEW_SECONDS
         return min(end, self.deadline) if self.deadline is not None else end
 
+    def _read_dialog(self, frame, *, title, read, same_popup, end, reads=0):
+        """详情和选择弹窗只在原页面重读，每次都用最新整帧，转场后交还新页面。"""
+        reading = read(frame)
+        while reading.missing and reads < MAX_DIALOG_REREADS and time.monotonic() < end:
+            reads += 1
+            log.info(f"{frame.action_context[1] or ''} {title}整屏重读 {reads}/{MAX_DIALOG_REREADS}，"
+                     f"{reading.missing}，{reading.describe()}")
+            try:
+                frame = self._observe(until=end)
+            except CurrencyWarsReadTimeout:
+                self._check_budget()
+                reads = MAX_DIALOG_REREADS
+                break
+            if not same_popup(frame):
+                return frame, None, reads
+            reading = read(frame)
+        return frame, reading, reads
+
+    def _review_employee_detail(self, frame, slot, stage):
+        if (not self.catalog_halos or frame.page != Page.DETAIL or frame.a820 or slot.blocked
+                or slot.fixed_partner or not frame.review_names):
+            return frame
+        zone = {"front": "前台", "back": "后台", "bench": "备战席"}[slot.zone]
+        title = f"{zone}第{slot.index + 1}格角色详情"
+
+        def read(f):
+            nonlocal stage
+            stage = stage or f.stage
+            if stage and f.stage and f.stage != stage:
+                raise CurrencyWarsActionUnready(f"{title}复核时节点变化，取消原卡位操作")
+            if slot.zone == "bench" and f.employee_deployment_locked():
+                return dialog_cards.Reading(("锁定",))
+            name = f.employee_name(local=True)
+            return dialog_cards.Reading((name or "",), "" if name and ui.known_employee(name) else "姓名未确认")
+
+        def same_detail(f):
+            if f.page != Page.DETAIL:
+                return False
+            # 对照详情页头像，备战席第九格等位置会被面板遮住，不能只看棋盘。
+            point = ui.DETAIL_PORTRAIT
+            portrait = frame.slot_mark(point)
+            if (cv2.absdiff(f.slot_mark(point), portrait).mean() > 20
+                    and not f.slot_portrait_matches(point, portrait)):
+                raise CurrencyWarsActionUnready(f"{title}复核时头像变化，取消原卡位操作")
+            return True
+
+        current, reading, _ = self._read_dialog(frame, title=title, read=read, same_popup=same_detail,
+                                                end=self._dialog_review_deadline())
+        if reading and reading.missing:
+            # 耗尽后不将疑似自定义名的错字写入身份缓存。
+            current.detail_name_unconfirmed = True
+            log.warning(f"{stage or ''} {title}复核后姓名仍未确认，保留未知身份，{reading.describe()}")
+        return current
+
     def _reviewed_selection(self, frame, submit, **kwargs):
         """同一批只在输入前复核。重新决策沿用次数和截止时间，不跨帧拼接候选。"""
         if not dialog_cards.applies(frame):
@@ -9684,6 +9739,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         end = self._dialog_review_deadline()
         reads = 0
         consumable = self._consumable_reward is not None and self._consumable_reward.matches(frame)
+
+        def read(f):
+            nonlocal stage
+            stage = stage or f.action_context[1]
+            return dialog_cards.read(f, consumable=consumable)
 
         def same_popup(f):
             current, node, choice = f.action_context
@@ -9697,21 +9757,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 raise _SelectionChanged(f"候选变化，原={reading.describe()}，当前={current.describe()}")
 
         for attempt in range(2):
-            reading = dialog_cards.read(frame, consumable=consumable)
-            while reading.missing and reads < MAX_DIALOG_REREADS and time.monotonic() < end:
-                reads += 1
-                log.info(f"{stage or ''} {title}整屏重读 {reads}/{MAX_DIALOG_REREADS}，"
-                         f"{reading.missing}，{reading.describe()}")
-                try:
-                    frame = self._observe(until=end)
-                except CurrencyWarsReadTimeout:
-                    self._check_budget()
-                    reads = MAX_DIALOG_REREADS
-                    break
-                if not same_popup(frame):
-                    return frame
-                stage = stage or frame.action_context[1]
-                reading = dialog_cards.read(frame, consumable=consumable)
+            frame, reading, reads = self._read_dialog(frame, title=title, read=read, same_popup=same_popup,
+                                                      end=end, reads=reads)
+            if reading is None:
+                return frame
             can_leave = (not reading.usable and self.autonomous_strategy is not None
                          and title in ("遭遇节点", "星徽秘典", *dialog_cards.STORIES)
                          and frame.find("离开", "跳过", area=(215, 250, 1720, 1005)) is not None)

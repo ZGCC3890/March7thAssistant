@@ -81,6 +81,7 @@ SHOP_REFRESH = (1540, 451, 1700, 564)
 SHOP_REFRESH_LABELS = ('刷新', '免费刷新')
 SHOP_REFRESH_COST = (1594, 505, 1670, 558)
 DETAIL_NAME = (1480, 199, 1806, 251)
+DETAIL_PORTRAIT = (1446, 239)
 # 角色名通常不少于两个字，单字名只有「刃」。开拓者显示玩家自定的名字，可能是任意单字。
 SINGLE_CHARACTER_NAMES = frozenset(("刃",))
 EMPLOYEE_NAME = r"(?:[\u3400-\u9fffA-Za-z&＆·.★☆]{2,18}|刃)(?:\d{1,3})?"
@@ -581,6 +582,7 @@ class ShopReadFailure:
 class Frame:
     a820 = False
     review_names = True
+    detail_name_unconfirmed = False
     shop_read_context = ""
     synthesis_preview_on_board = False
     encounter_icons_only = False
@@ -648,9 +650,10 @@ class Frame:
 
     normalize_local_text = staticmethod(normalized)
 
-    def read_local(self, area: Area, *, recognition_only=False, all_lines=False) -> str | None:
+    def read_local(self, area: Area, *, recognition_only=False, all_lines=False, original_size=False) -> str | None:
         try:
-            value = CurrencyWarsIO.read_region_text(self.crop(area), recognition_only=recognition_only, all_lines=all_lines)
+            value = CurrencyWarsIO.read_region_text(self.crop(area), recognition_only=recognition_only,
+                                                    all_lines=all_lines, original_size=original_size)
             return self.normalize_local_text(value) if value is not None else None
         except Exception as error:
             log.debug(f"货币战争局部文字暂未识别（{area}）：{error}")
@@ -667,16 +670,24 @@ class Frame:
             return label
         left, top, right, bottom = area
         point = label.point if label else ((left + right) // 2, (top + bottom) // 2)
-        for direct in (False, True):
-            key = area, direct
+        # 放大可能令检测框贴近首字，最后再用同一行原尺寸做一次普通 OCR。
+        methods = ("local", "direct", "original") if self.review_names and not self.a820 else ("local", "direct")
+        for method in methods:
+            key = area, method
             first = key not in self._name_reads
             if first:
-                self._name_reads[key] = self.read_local(area, recognition_only=True) if direct else self.read_local(area)
+                if method == "direct":
+                    self._name_reads[key] = self.read_local(area, recognition_only=True)
+                elif method == "original":
+                    self._name_reads[key] = self.read_local(area, original_size=True)
+                else:
+                    self._name_reads[key] = self.read_local(area)
             value = self._name_reads[key]
             accepted = value and matches(value)
-            if first and (accepted or direct):
+            if first and (accepted or method == methods[-1]):
                 log.debug(f"[名称复核] {kind}{point} 整屏={label.text if label else None!r}，"
-                          f"局部={self._name_reads[area, False]!r}，直接={self._name_reads.get((area, True))!r}，"
+                          f"局部={self._name_reads[area, 'local']!r}，直接={self._name_reads.get((area, 'direct'))!r}，"
+                          f"原尺寸={self._name_reads.get((area, 'original'))!r}，"
                           f"结果={value if accepted else '未确认'}")
             if accepted:
                 return Label(value, point, raw_text=label.text if label else None)
@@ -1330,10 +1341,12 @@ class Frame:
                     return price is not None and (stars == 2 or price == cost)
 
                 reviewed = self.review_name(raw, name_area, matches_offer, "商店")
-                local_name = self._name_reads[name_area, False]
-                direct_name = self._name_reads.get((name_area, True))
-                if (name_area, True) in self._name_reads:
+                local_name = self._name_reads[name_area, "local"]
+                direct_name = self._name_reads.get((name_area, "direct"))
+                if (name_area, "direct") in self._name_reads:
                     direct_detail = f"直接识别名称={direct_name!r}，"
+                if (name_area, "original") in self._name_reads:
+                    direct_detail += f"原尺寸名称={self._name_reads[name_area, 'original']!r}，"
                 name = _employee_name(reviewed.text if reviewed else direct_name or local_name or name)
                 if not reviewed:
                     failed("复核名称的图鉴费用与底栏费用不符" if name in DISPLAY_COSTS else "局部名称未匹配图鉴")
@@ -1763,6 +1776,8 @@ class Frame:
         return self.has("备战阶段", "等级提升", "获得经验", area=(580, 170, 1385, 558), contains=True)
 
     def employee_name(self, *, local=False) -> str | None:
+        if self.detail_name_unconfirmed:
+            return None
         role = self.find("前台", "后台", "前后台", area=DETAIL_ROLE)
         if role:
             # 试用角色等详情布局会下移整行。姓名在同一面板站位标签的上方。
@@ -1783,7 +1798,7 @@ class Frame:
             if reviewed:
                 return _employee_name(reviewed.text)
             # 保留原有自定义名兼容，不以未经图鉴确认的直接识别结果建立身份。
-            name = label.text if label else self._name_reads[area, False]
+            name = label.text if label else self._name_reads[area, "local"]
             return _employee_name(name) if valid(name) else None
         if len(names) == 1:
             name = next(iter(names))

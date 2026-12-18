@@ -2771,8 +2771,10 @@ def test_1_9_dance_interrupts_bag_action_without_claiming_a_receipt(world, monke
     assert world.now[0] < 5
     handler = Mock(return_value=before)
     monkeypatch.setattr(war, "_dance", handler)
+    # 首帧只有共舞弹窗，公共复核应当等到下一帧读全两名角色才交给选择流程。
+    state.frame = page(Page.DANCE, ("流萤", 751, 355), ("花火", 1050, 355), stage=b.stage)
     assert war._play_step(dance) is before
-    handler.assert_called_once_with(dance)
+    handler.assert_called_once_with(state.frame)
 
 
 def test_reforge_accepts_a_box_only_in_a_previously_empty_seat(world, monkeypatch):
@@ -2902,7 +2904,8 @@ def test_shop_direct_name_requires_one_confident_same_cost_match(frame_type, row
     monkeypatch.setattr(ocr, "recognize_single_line", local)
     monkeypatch.setattr(ocr, "recognize_multi_lines", direct)
     offers = frame.offers
-    assert local.call_count == direct.call_count == 1
+    assert direct.call_count == 1
+    assert local.call_count == (1 if rejection is None else 2)
     assert direct.call_args.kwargs == {"recognition_only": True}
     if rejection is None:
         assert [(o.column, o.name, o.cost) for o in offers] == [(2, "藿藿", 4)]

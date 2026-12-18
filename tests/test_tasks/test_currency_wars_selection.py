@@ -1,5 +1,6 @@
 """连击大黑塔、流萤共用的选择弹窗复核与派发保护。"""
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -66,6 +67,84 @@ def runner(request, monkeypatch):
     monkeypatch.setattr(task, "_tap", tap)
     monkeypatch.setattr(task, "_settle_board", lambda frame: frame)
     return state
+
+
+def detail_screen(runner, name="光", **fields):
+    return screen(Page.DETAIL, ("后台", 1546, 271), (name, 1522, 231), frame_type=runner.frame_type,
+                  read_local=Mock(return_value=None), **fields)
+
+
+def test_detail_review_keeps_panel_open_until_name_is_confirmed(runner, monkeypatch):
+    first = detail_screen(runner)
+    second = detail_screen(runner, "交光")
+    final = detail_screen(runner, "爻光")
+    runner.frames.extend([second, final])
+    open_card = Mock(return_value=first)
+    monkeypatch.setattr(runner.task, "_click_to", open_card)
+    slot = ui.Slot("bench", 3, (815, 912), True)
+    result = runner.task._open_detail(runner.board, slot)
+    assert result is final and result.employee_name(local=True) == "爻光"
+    assert first.read_local.call_count == second.read_local.call_count == 3
+    final.read_local.assert_not_called()
+    open_card.assert_called_once()
+    assert runner.reads == [160, 160] and not runner.clicks
+
+
+def test_detail_review_stops_at_five_rereads_and_leaves_unconfirmed_name_unknown(runner):
+    slot = ui.Slot("bench", 4, (940, 912), True)
+    frames = [detail_screen(runner, "交光") for _ in range(6)]
+    runner.frames.extend(frames[1:] + [detail_screen(runner, "爻光")])
+    result = runner.task._review_employee_detail(frames[0], slot, "1-3")
+    assert result is frames[-1] and result.employee_name(local=True) is None
+    assert all(f.read_local.call_count == 3 for f in frames)
+    assert runner.reads == [160] * 5 and not runner.clicks
+
+
+@pytest.mark.parametrize("deadline", [None, 105])
+def test_detail_review_obeys_both_dialog_and_task_deadlines(runner, monkeypatch, deadline):
+    task = runner.task
+    task.deadline = deadline
+    first = detail_screen(runner, "交光")
+    slot = ui.Slot("bench", 3, (815, 912), True)
+
+    def timeout(*, until):
+        assert until == (deadline or 160)
+        runner.clock.now = until
+        raise workflow.CurrencyWarsReadTimeout("超时")
+
+    monkeypatch.setattr(task, "_observe", timeout)
+    if deadline:
+        with pytest.raises(workflow.CurrencyWarsBudgetExceeded):
+            task._review_employee_detail(first, slot, "1-3")
+    else:
+        assert task._review_employee_detail(first, slot, "1-3") is first
+        assert first.employee_name(local=True) is None
+    assert not runner.clicks
+
+
+def test_detail_review_skips_complete_locked_and_partner_and_stops_on_page_change(runner):
+    slot = ui.Slot("bench", 3, (815, 912), True)
+    for f in (detail_screen(runner, "爻光"), detail_screen(runner, employee_deployment_locked=lambda: True),
+              screen(Page.PARTNER_DETAIL), detail_screen(runner, review_names=False), detail_screen(runner, a820=True)):
+        assert runner.task._review_employee_detail(f, slot, "1-3") is f
+    assert not runner.reads
+    runner.frames.append(runner.board)
+    assert runner.task._review_employee_detail(detail_screen(runner), slot, "1-3") is runner.board
+    assert runner.reads == [160] and not runner.clicks
+
+
+@pytest.mark.parametrize("change", ["头像变化", "节点变化"])
+def test_detail_review_does_not_assign_a_new_employee_to_the_previous_slot(runner, change):
+    slot = ui.Slot("back", 1, (745, 660), True)
+    new = detail_screen(runner, "花火")
+    if change == "头像变化":
+        new.image = Image.new("RGB", IMAGE.size, "white")
+    else:
+        new.stage = "1-4"
+    runner.frames.append(new)
+    with pytest.raises(workflow.CurrencyWarsActionUnready, match=change):
+        runner.task._review_employee_detail(detail_screen(runner), slot, "1-3")
+    assert runner.reads == [160] and not runner.clicks
 
 
 @pytest.mark.parametrize("page", [Page.GARDEN, Page.HACK])

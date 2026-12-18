@@ -5830,7 +5830,9 @@ def test_shop_failure_logs_existing_ocr_only_once(frame_type, text, two_star, bo
     task = CurrencyWars()
     assert task._shop_offers(frame, "3-7", 29) == ()
     assert task._shop_offers(frame, "3-7", 29) == ()
-    assert len(calls) == (2 if border is not None else 1)
+    assert len(calls) == (3 if border is not None else 1)
+    if border is not None:
+        assert f"原尺寸名称={local!r}" in frame.shop_read_failures[2].detail
     failures = [line for line in decision_logs.info if "[商店识别失败]" in line]
     assert len(failures) == 1
     assert all(part in failures[0] for part in ("第3栏", "第2次识别", f"整屏OCR={[text]}", *expected))

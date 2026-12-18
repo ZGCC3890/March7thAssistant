@@ -32,9 +32,43 @@ def test_halo_rechecks_only_clipped_title_and_never_borrows_another_frame(frame)
     assert f.halo_title(0) == "终结火铳"
     area = (235, 409, 610, 463)
     assert f.read_local.call_args_list == [call(area), call(area, recognition_only=True)]
-    other = frame(("终结火", 422, 437), reads=[None, "终结火"])
+    other = frame(("终结火", 422, 437), reads=[None, "终结火", None])
     assert other.halo_title(0) == "终结火"
-    assert other.halo_title(0) == "终结火" and other.read_local.call_count == 2
+    assert other.halo_title(0) == "终结火" and other.read_local.call_count == 3
+    assert other.read_local.call_args == call(area, original_size=True)
+
+
+def test_original_size_last_read_is_shared_by_four_name_types(frame):
+    employee = frame(("后台", 1546, 271), reads=["光", None, "爻光"])
+    equipment = frame(("轮滑", 882, 332), ("查看详情", 880, 392),
+                      choice="简易武装箱", reads=["轮滑", None, "轮滑鞋"])
+    title = frame(("终结火", 422, 437), reads=["终结火", None, "终结火铳"])
+    affix = frame(("吸星魔王", 551, 982), ("随强化", 721, 982), ("战个痛快", 892, 982),
+                  reveal_kind="开局预览", reads=["随强化", None, "随从强化"])
+    for _ in range(2):
+        assert employee.employee_name(local=True) == "爻光"
+        assert equipment.item_cards() == (ui.Label("轮滑鞋", (882, 332)),)
+        assert title.halo_title(0) == "终结火铳"
+        assert affix.reviewed_intro_affixes(4)[0] == ("吸星魔王", "随从强化", "战个痛快")
+    for f in (employee, equipment, title, affix):
+        area = f.read_local.call_args_list[0].args[0]
+        assert f.read_local.call_args_list == [call(area), call(area, recognition_only=True),
+                                               call(area, original_size=True)]
+
+
+@pytest.mark.parametrize("confidence, expected", [(.55, "爻光"), (.549, None)])
+def test_detail_original_crop_uses_normal_ocr_threshold(frame, monkeypatch, confidence, expected):
+    from module.ocr import ocr
+
+    f = frame(("后台", 1546, 271))
+    del f.read_local
+    single = Mock(side_effect=[("光", .99), ("爻光", confidence)])
+    direct = Mock(return_value=[])
+    monkeypatch.setattr(ocr, "recognize_single_line", single)
+    monkeypatch.setattr(ocr, "recognize_multi_lines", direct)
+    assert f.employee_name(local=True) == expected
+    assert [c.args[0].shape[:2] for c in single.call_args_list] == [(100, 652), (50, 326)]
+    assert direct.call_count == 1 and direct.call_args.args[0].shape[:2] == (100, 652)
 
 
 @pytest.mark.parametrize("choice, paired, wrong, corrected", [
@@ -88,6 +122,8 @@ def test_affix_recheck_requires_a_verified_slot_and_distinct_names(frame):
 ])
 def test_parseable_shop_typo_still_needs_independent_price(frame, stars, text, quote, border, expected):
     reads = ([quote] if quote else []) + ["月七", "三月七·巡猎" if stars == 2 else "三月七"]
+    if expected is None:
+        reads.append("三月七")
     f = frame((text, 420, 302), reads=reads)
     f.match = lambda _, area, threshold: stars == 2 and area[0] == 428
     f.offer_border_cost = lambda x: border if x == 367 else None
@@ -140,6 +176,6 @@ def test_double_supply_checks_the_missing_row_without_rescanning_complete_rows(f
         ("流萤", "生命之花、以太钻头"), ("白露", "轮滑鞋、光能电池")]
     assert not f.incomplete_supply_columns
     assert f.read_local.call_count == 3
-    g = frame(("流萤", x, 514), ("生命之花", x, 646), reads=[None, "以太钻"])
+    g = frame(("流萤", x, 514), ("生命之花", x, 646), reads=[None, "以太钻", None])
     assert g.supply_cards((x,), detailed=True)[0][1] == "生命之花"
     assert g.incomplete_supply_columns == {x}
