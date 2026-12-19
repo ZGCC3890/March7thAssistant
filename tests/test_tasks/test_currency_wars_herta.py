@@ -283,9 +283,9 @@ def test_s2_ui_does_not_inherit_a820_exclusive_recognition(monkeypatch):
 
         shop = ui.Frame(image, (ui.Label("??", (440, 306)),))
         shop.a820 = a820
-        monkeypatch.setattr(shop, "shop_slot_empty", lambda _: False)
-        monkeypatch.setattr(shop, "read_local", lambda _, recognition_only=False: "2" if recognition_only else "花火")
-        assert tuple(offer.name for offer in shop.offers) == (("花火",) if a820 else ())
+        monkeypatch.setattr(shop, "shop_slot_empty", lambda col: col != 0)
+        monkeypatch.setattr(shop, "read_local", lambda _, recognition_only=False, **kw: "2" if recognition_only else "花火")
+        assert tuple(offer.name for offer in shop.offers) == ("花火",)
 
 
 def test_s2_recipe_table_covers_all_standard_ingredient_pairs():
@@ -4160,6 +4160,9 @@ class SimFrame:
     def equipment_refused(self):
         return False
 
+    def shop_price_matches(self, offer):
+        return offer in self.offers
+
     def shop_slot_empty(self, column):
         return not any(card.column == column for card in self.offers)
 
@@ -4279,7 +4282,7 @@ class SimCurrencyWars(CurrencyWars):
             bought = self.offers[0]
             self.offers = ()
             reserve = slot("bench", self.board.empty_bench[0].index, bought.name,
-                           front=bought.front, back=bool(bought.back))
+                           front=bought.front, back=bool(bought.back), stars=bought.stars)
             self.board = replace(self.board, gold=self.board.gold - bought.cost,
                                  slots=tuple(reserve if s.point == reserve.point else s for s in self.board.slots))
         self.screen(cw.Page.SHOP, offers=self.offers, price=self.price)
@@ -5906,16 +5909,15 @@ def test_failed_equipment_does_not_block_an_independent_action(monkeypatch):
 
 
 @pytest.mark.parametrize("frame_type", [ui.Frame, load_strategy("s2_firefly_hanya").Frame])
-@pytest.mark.parametrize("text, two_star, border, local, expected", [
-    (" 【大？】 ", False, 2, "错字", ("拼接='大？'", "局部名称='错字'", "直接识别名称='错字'", "底栏费用=2", "图鉴=未匹配")),
-    ("花火？3", True, None, "?x", ("清洗='花火3'", "局部价格='?x'", "星级=2★", "二星商品局部报价无效")),
-    ("花火", False, None, "6", ("局部价格='6'", "报价=6", "图鉴=匹配", "商品报价未识别或超出范围")),
+@pytest.mark.parametrize("text, border, local, expected", [
+    (" 【大？】 ", 2, "错字", ("拼接='大？'", "局部名称='错字'", "直接识别名称='错字'", "底栏费用=2", "图鉴=未匹配")),
+    ("花火？6", None, "?x", ("整屏报价=6", "局部价格='?x'", "宽框价格='?x'", "商品实际报价未核实")),
+    ("花火", None, "5", ("局部价格='5'", "图鉴费用=2", "图鉴=匹配", "商品实际报价未核实")),
 ])
-def test_shop_failure_logs_existing_ocr_only_once(frame_type, text, two_star, border, local, expected, decision_logs):
+def test_shop_failure_logs_existing_ocr_only_once(frame_type, text, border, local, expected, decision_logs):
     frame = frame_type.from_ocr(Image.new("RGB", (1920, 1080)), (([(960, 308)], (text, .99)),))
     frame.shop_read_context = "第2次识别，"
     frame.shop_slot_empty = lambda col: col != 2
-    frame.match = lambda _, area, threshold: two_star and area[0] == 966
     frame.offer_border_cost = lambda x: border if x == 905 else None
     calls = []
     frame.read_local = lambda area, **kwargs: calls.append(area) or local
@@ -5924,7 +5926,7 @@ def test_shop_failure_logs_existing_ocr_only_once(frame_type, text, two_star, bo
     task = CurrencyWars()
     assert task._shop_offers(frame, "3-7", 29) == ()
     assert task._shop_offers(frame, "3-7", 29) == ()
-    assert len(calls) == (3 if border is not None else 1)
+    assert len(calls) == (3 if border is not None else 2)
     if border is not None:
         assert f"原尺寸名称={local!r}" in frame.shop_read_failures[2].detail
     failures = [line for line in decision_logs.info if "[商店识别失败]" in line]
@@ -5969,6 +5971,22 @@ def test_herta_shop_failure_only_defers_clicked_column_until_purchase_result(mon
     assert sum("第1栏" in line and "购买未确认" in line for line in failures) == int(not confirmed)
     assert sum("第3栏" in line and "藿蕾" in line for line in failures) == 1
     assert len(failures) == 1 + int(not confirmed)
+
+
+def test_herta_two_star_purchase_charges_actual_quote_and_adds_three_copies():
+    task = SimCurrencyWars("normal")
+    shop = ui.Frame(Image.new("RGB", (1920, 1080)), (ui.Label("花火6", (475, 302)),))
+    shop.__dict__.update(page=cw.Page.SHOP, stage=task.board.stage, gold=task.board.gold, shop_refresh_price=2)
+    shop.shop_slot_empty = lambda col: col != 0
+    shop.read_local = lambda *args, **kwargs: "6"
+    task.offers = shop.offers
+    card, = task.offers
+    assert card.stars == 2 and card.cost == 6
+    before = task.board
+    _, _, confirmed = task._buy_shop_offer(shop, before, card, task.offers, 0, merge_pair=False)
+    assert confirmed and task.events == ["buy", "close"]
+    assert task.board.gold == before.gold - 6
+    assert task.confirmed_copies["花火"] == 4
 
 
 @pytest.mark.parametrize("frame_type", [ui.Frame, load_strategy("s2_firefly_hanya").Frame])

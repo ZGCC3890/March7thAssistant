@@ -126,15 +126,60 @@ def test_affix_recheck_requires_a_verified_slot_and_distinct_names(frame):
     (2, "月七3", "3", None, ("三月七·巡猎", 3)),
 ])
 def test_parseable_shop_typo_still_needs_independent_price(frame, stars, text, quote, border, expected):
-    reads = ([quote] if quote else []) + ["月七", "三月七·巡猎" if stars == 2 else "三月七"]
+    reads = ["月七", "三月七·巡猎" if stars == 2 else "三月七"] + ([quote] if quote else [])
     if expected is None:
         reads.append("三月七")
     f = frame((text, 420, 302), reads=reads)
-    f.match = lambda _, area, threshold: stars == 2 and area[0] == 428
     f.offer_border_cost = lambda x: border if x == 367 else None
     f.shop_slot_empty = lambda i: i != 0
     assert [(offer.name, offer.cost) for offer in f.offers] == ([expected] if expected else [])
     assert f.read_local.call_count == len(reads)
+
+
+@pytest.mark.parametrize("name, base", [
+    ("那刻夏", 1), ("流萤", 2), ("银狼LV.999", 3), ("姬子·启行", 4), ("卡芙卡", 5),
+])
+@pytest.mark.parametrize("stars", [1, 2])
+@pytest.mark.parametrize("separate", [False, True])
+def test_shop_derives_stars_from_exact_quote_without_marker(frame, name, base, stars, separate):
+    price = base if stars == 1 else base * 3
+    rows = [(name, 430, 302), (str(price), 590, 302)] if separate else [(f"{name}{price}", 470, 302)]
+    f = frame(*rows, reads=[str(price)] * 2)
+    f.match = Mock(side_effect=AssertionError("商店判星不应读取模板"))
+    f.shop_slot_empty = lambda i: i != 0
+    card, = f.offers
+    assert (card.name, card.cost, card.stars) == (name, price, stars)
+    assert f.shop_column_name(0) == name
+    assert f.shop_price_matches(card) and f.shop_price_matches(card)
+    assert f.read_local.call_count == (2 if base == 5 else 1)
+
+
+@pytest.mark.parametrize("label, narrow, wide", [
+    ("流萤", None, None), ("流萤4", "4", "4"), ("流萤6", "2", None),
+    ("卡芙卡5", "5", "15"), ("卡芙卡15", "5", "15"), ("卡芙卡", None, "5"),
+    ("姬子·启行12", None, None), ("那刻夏", "3", "1"),
+])
+def test_shop_rejects_unknown_or_conflicting_quotes(frame, label, narrow, wide):
+    f = frame((label, 430, 302), reads=[narrow, wide])
+    f.shop_slot_empty = lambda i: i != 0
+    assert not f.offers
+    assert "商品实际报价" in f.shop_read_failures[0].detail
+
+
+@pytest.mark.parametrize("name, price", [("姬子·启行", 12), ("卡芙卡", 15)])
+def test_shop_joins_two_digit_quote_split_across_price_boxes(frame, name, price):
+    f = frame((name, 430, 302), ("1", 580, 302), (str(price % 10), 594, 302), reads=[str(price)] * 2)
+    f.shop_slot_empty = lambda i: i != 0
+    card, = f.offers
+    assert (card.name, card.cost, card.stars) == (name, price, 2)
+
+
+def test_shop_keeps_name_digits_when_only_local_ocr_saw_the_price(frame):
+    f = frame(("银狼LV.999", 430, 302), reads=["9", "9"])
+    f.shop_slot_empty = lambda i: i != 0
+    card, = f.offers
+    assert f.shop_column_name(0) == card.name == "银狼LV.999"
+    assert (card.cost, card.stars) == (9, 2)
 
 
 def test_detail_rechecks_only_on_request_above_the_role(frame):

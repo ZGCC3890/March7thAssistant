@@ -38,6 +38,9 @@ def labels(*entries):
 def page(kind, *entries, **properties):
     frame = Frame(CANVAS, labels(*entries))
     frame.__dict__.update(page=kind, **properties)
+    if "offers" in properties:
+        # 直接注入货架的流程测试不含像素，模拟同一栏的独立报价。
+        frame._local_shop_price = lambda col, **_: next((o.cost for o in frame.offers if o.column == col), None)
     return frame
 
 
@@ -1865,15 +1868,15 @@ def test_same_shop_card_requires_exact_debit_and_a_verified_bench_arrival(world,
     assert state.clicks == [(Page.SHOP, offer.point)] * (2 if case == "missed" else 1)
 
 
-@pytest.mark.parametrize("confirmed", [True, False])
-def test_firefly_shop_failure_during_purchase_waits_for_receipt(world, monkeypatch, confirmed):
+@pytest.mark.parametrize("confirmed, stars", [(True, 1), (True, 2), (False, 1)])
+def test_firefly_shop_failure_during_purchase_waits_for_receipt(world, monkeypatch, confirmed, stars):
     war = world.war
     war.lineup = policy.LINEUP
     war.default_strategy = False
-    offer = policy.Offer("灵砂", 1, (1280, 194), 3)
+    offer = policy.Offer("灵砂", 1 if stars == 1 else 3, (1280, 194), 3, stars=stars)
     b = board(slot("front", 0, FILLER), slot("bench", 0), stage="1-1", gold=11, lineup=war.lineup)
     shop = page(Page.SHOP, stage=b.stage, offers=(offer,), gold=11, active_reward_node=True)
-    paid = page(Page.SHOP, stage=b.stage, offers=(), gold=10 if confirmed else 11,
+    paid = page(Page.SHOP, stage=b.stage, offers=(), gold=11 - offer.cost if confirmed else 11,
                 shop_read_failures={3: ui.ShopReadFailure("目标栏过渡", blank=True), 1: ui.ShopReadFailure("另一栏未匹配")})
     returned = page(Page.BOARD, stage=b.stage, gold=paid.gold, active_reward_node=True)
     monkeypatch.setattr(shop, "slot_occupied", lambda _: False)
@@ -1891,6 +1894,8 @@ def test_firefly_shop_failure_during_purchase_waits_for_receipt(world, monkeypat
         with pytest.raises(task.CurrencyWarsReceiptTimeout):
             war._shop(returned, b, 0)
     assert state.clicks == [(Page.SHOP, offer.point)]
+    copies = 1 if stars == 1 else 3
+    assert war.confirmed_copies.get("灵砂") == (copies if confirmed else None)
     assert sum("目标栏过渡" in line for line in lines) == int(not confirmed)
     assert sum("另一栏未匹配" in line for line in lines) == 1
 
@@ -2846,7 +2851,7 @@ def test_shared_supply_observes_unknown_characters_without_choosing_cards():
 
 
 @pytest.mark.parametrize("frame_type", (ui.Frame, Frame))
-def test_shop_recovers_missing_purple_price_and_clipped_blue_name(frame_type, monkeypatch):
+def test_shop_recovers_actual_quotes_and_clipped_blue_name(frame_type, monkeypatch):
     purple, blue, gold = (367 + 269 * i for i in (1, 3, 4))
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)
@@ -2855,10 +2860,10 @@ def test_shop_recovers_missing_purple_price_and_clipped_blue_name(frame_type, mo
     frame = frame_type(image, labels(("藿藿", purple + 50, 302), ("光", blue + 45, 302),
                                 ("3", blue + 227, 302), ("雪衣", gold + 48, 302)))
     monkeypatch.setattr(frame, "match", lambda *args, **kwargs: None)
-    read = Mock(return_value="爻光")
+    read = Mock(side_effect=lambda area, **_: "4" if area[0] < blue else "爻光" if area[0] < gold else "5")
     monkeypatch.setattr(frame, "read_local", read)
     assert [(o.column, o.name, o.cost) for o in frame.offers] == [(1, "藿藿", 4), (3, "爻光", 3), (4, "雪衣", 5)]
-    read.assert_called_once_with((blue + 3, 289, blue + 159, 318), original_size=True)
+    read.assert_any_call((blue + 3, 289, blue + 159, 318), original_size=True)
 
 
 @pytest.mark.parametrize("frame_type", (ui.Frame, Frame))

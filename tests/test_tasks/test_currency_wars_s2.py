@@ -264,6 +264,9 @@ def labels(*entries):
 def page(kind, *entries, **properties):
     frame = Frame(CANVAS, labels(*entries))
     frame.__dict__.update(page=kind, **properties)
+    if "offers" in properties:
+        # 直接注入货架的流程测试不含像素，模拟同一栏的独立报价。
+        frame._local_shop_price = lambda col, **_: next((o.cost for o in frame.offers if o.column == col), None)
     return frame
 
 
@@ -2037,7 +2040,7 @@ def test_shop_skips_paid_refresh_while_an_upgrade_can_add_a_legal_employee(monke
     assert not state.clicks
 
 
-def test_low_cost_card_uses_stable_name_and_fee_bar_without_coin_icon_ocr(monkeypatch):
+def test_low_cost_card_cannot_use_fee_bar_in_place_of_a_quote(monkeypatch):
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)
     x = 367 + 269 * 2
@@ -2045,8 +2048,8 @@ def test_low_cost_card_uses_stable_name_and_fee_bar_without_coin_icon_ocr(monkey
     f = Frame(image, labels(("那刻夏", x + 55, 310)))
     fallback = Mock(return_value="4")
     monkeypatch.setattr(f, "read_local", fallback)
-    assert [(offer.name, offer.cost) for offer in f.offers] == [("那刻夏", 1)]
-    fallback.assert_not_called()
+    assert not f.offers
+    assert fallback.call_count == 2
 
 
 @pytest.mark.parametrize("legacy", registry.LEGACY_STRATEGIES)
@@ -3217,6 +3220,36 @@ def test_purchase_needs_both_gold_delta_and_slot_change(monkeypatch, world, conf
     assert state.clicks.count((Page.SHOP, (470, 192))) == 1
 
 
+@pytest.mark.parametrize("price", [None, 3])
+def test_shop_purchase_blocked_when_local_quote_is_unknown_or_disagrees(monkeypatch, world, price):
+    offer = model.Offer("那刻夏", 1, (470, 192), 0)
+    shop = page(Page.SHOP, ("收起", 1624, 983), gold=7, offers=(offer,))
+    monkeypatch.setattr(shop, "_local_shop_price", lambda *a, **kw: price)
+    state = drive(monkeypatch, world, shop, lambda *_: pytest.fail("未核价就发出了输入"))
+    before = board(slot("bench", 0), gold=7, lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP)
+    with pytest.raises(task.CurrencyWarsActionUnready):
+        world.war._buy_shop_offer(shop, before, offer, (offer,), 0, merge_pair=False)
+    assert not state.clicks
+
+
+@pytest.mark.parametrize("balance", [None, 5, 7])
+def test_shop_sold_before_overlay_defers_unverified_balance(monkeypatch, world, balance):
+    offer = model.Offer("那刻夏", 3, (470, 192), 0, stars=2)
+    shop = page(Page.SHOP, gold=9, offers=(offer,))
+    sold = page(Page.SHOP, gold=balance, offers=())
+    overlay = page(Page.CHOICE)
+    monkeypatch.setattr(sold, "shop_changed", lambda *_: True)
+    monkeypatch.setattr(sold, "shop_slot_empty", lambda _: True)
+    monkeypatch.setattr(world.war, "_close_shop", lambda _: overlay)
+    state = drive(monkeypatch, world, shop, lambda s, p: setattr(s, "frame", sold))
+    before = board(slot("bench", 0), gold=9, lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP)
+    result = world.war._buy_shop_offer(shop, before, offer, (offer,), 0, merge_pair=False)
+    assert result == (overlay, 0, False)
+    assert (before.stage, "商店") in world.war.deferred_operations
+    assert not world.war.purchased_card
+    assert state.clicks == [(Page.SHOP, offer.point)]
+
+
 @pytest.mark.parametrize("credited_gold", (4, 8))
 def test_sold_slot_with_unclear_balance_is_checked_on_board_without_repurchase(monkeypatch, world, credited_gold):
     offer = model.Offer("那刻夏", 1, (470, 192), 0)
@@ -3332,17 +3365,17 @@ def test_shop_retry_keeps_refresh_budget_after_a_recognition_failure(monkeypatch
         shop.image = CANVAS.copy()
         ImageDraw.Draw(shop.image).rectangle((387, 78, 588, 185), fill=(70 * index,) * 3)
         shops.append(shop)
-    local_template = ui.template
     failures = []
+    original = shops[1].texts
 
-    def template(path):
-        if path == "screen/currency_wars/s2_shop_two_star.png" and not failures:
-            failures.append(path)
-            raise OSError("暂时无法读取二星模板")
-        return local_template(path)
+    def read_row(area):
+        if area == (367, 283, 609, 335) and not failures:
+            failures.append(area)
+            raise OSError("暂时无法读取商店栏位")
+        return original(area)
 
     shops[0].__dict__["offers"] = ()
-    monkeypatch.setattr(ui, "template", template)
+    monkeypatch.setattr(shops[1], "texts", read_row)
     # 是否继续刷新交给策略自身的用例，这里只核对识别失败后本节点的刷新次数不丢。
     monkeypatch.setattr(world.war.shop_rules, "should_refresh", lambda team, price, refreshes, **_: refreshes < 2)
     monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
@@ -10608,8 +10641,10 @@ def test_high_preparation_diagnoses_skipped_purchase_and_retained_bench(
                  slot("bench", 4, occupied=True),
                  lineup=high_lineup, stage=stage, gold=2, used=2, capacity=2, level=9)
     initial = page(Page.BOARD, ("商店", *shop_button), ("出战", *fight_button), stage=stage, gold=2)
-    shop = page(Page.SHOP, ("收起", *shop_button), ("那刻夏1", 470, 310), ("花火4", 730, 310),
-                ("真珠3", 990, 310), stage=stage, gold=2, shop_refresh_price=None)
+    # 直接给策略传入异常报价，验证其独立的价格保护和跳过原因。
+    offers = (model.Offer("那刻夏", 1, (470, 192), 0), model.Offer("花火", 4, (730, 192), 1),
+              model.Offer("真珠", 3, (990, 192), 2, stars=2))
+    shop = page(Page.SHOP, ("收起", *shop_button), offers=offers, stage=stage, gold=2, shop_refresh_price=None)
     fighting = battle(True)
     routes = {(initial, shop_button): shop, (shop, shop_button): initial, (initial, fight_button): fighting}
     world.war.lineup = high_lineup
@@ -10632,7 +10667,7 @@ def test_high_preparation_diagnoses_skipped_purchase_and_retained_bench(
         assert len(shop_logs) == 1
         assert "那刻夏（1 星，1 金）保留最后一格" in shop_logs[0]
         assert "花火（1 星，4 金）报价不符合购买规则" in shop_logs[0]
-        assert "真珠（1 星，3 金）金币不足" in shop_logs[0]
+        assert "真珠（2 星，3 金）金币不足" in shop_logs[0]
         assert bench_logs and "知更鸟（常规清理仅考虑一星卡）" in bench_logs[0]
         assert "第 4 格（卡位不可用）" in bench_logs[0]
         assert "第 5 格（占用对象未确认）" in bench_logs[0]
@@ -10760,8 +10795,6 @@ def test_shop_and_recruitment_normalize_blade_aliases_without_changing_blade(a82
 
 def test_two_star_shop_offer_uses_displayed_quote_and_considers_existing_core(monkeypatch, high_lineup):
     image = CANVAS.copy()
-    marker = Image.open("assets/images/screen/currency_wars/s2_shop_two_star.png")
-    image.paste(marker, (1262, 69))
     f = Frame(image, labels(("那刻夏", 1244, 310)))
     monkeypatch.setattr(f, "read_local", lambda *_args, **_kwargs: "3")
     assert len(f.offers) == 1
@@ -12982,10 +13015,9 @@ def test_shop_reads_a_price_whose_coin_icon_is_read_as_a_question_mark():
 
 @pytest.mark.parametrize(("labels", "expected"), (
     ((("昔涟", 90), ("h", 180), ("4", 225)), ("昔涟", 4)),
-    ((("姬子·启行", 90), ("12", 225)), ("姬子·启行", 2)),
-    ((("千冶·刃1", 90), ("2", 225)), ("千冶·刃", 2)),
+    ((("千冶·刃1", 90), ("4", 225)), ("千冶·刃", 4)),
     ((("飞霄Y3", 120),), ("飞霄", 3)),
-    ((("刃1", 90), ("3", 225)), ("刃", 3)),
+    ((("刃1", 90), ("4", 225)), ("刃", 4)),
     ((("银狼LV.999", 90), ("3", 225)), ("银狼LV.999", 3)),
 ))
 def test_shop_drops_a_coin_icon_read_as_a_letter_or_digit_after_the_name(labels, expected):
@@ -13260,8 +13292,8 @@ def test_shop_record_treats_a_single_character_name_as_the_player_trailblazer(wo
 def test_single_character_blade_is_read_as_a_character():
     """「刃」是单字名的角色：商店按商品读出，详情页读出姓名；其他单字名仍是玩家自定的开拓者名，读不出。"""
     x = 367 + 269 * 2
-    shop = page(Page.SHOP, ("刃", x + 90, 306), ("?3", x + 225, 306), stage="2-5")
-    assert [(offer.name, offer.cost, offer.column) for offer in shop.offers] == [("刃", 3, 2)]
+    shop = page(Page.SHOP, ("刃", x + 90, 306), ("?4", x + 225, 306), stage="2-5")
+    assert [(offer.name, offer.cost, offer.column) for offer in shop.offers] == [("刃", 4, 2)]
     assert page(Page.DETAIL, ("刃", 1610, 228), ("前后台", 1575, 279)).employee_name() == "刃"
     assert page(Page.DETAIL, ("星", 1610, 228), ("前后台", 1575, 279)).employee_name() is None
     assert page(Page.DETAIL, ("千冶·刃", 1610, 228), ("后台", 1575, 279)).employee_name() == "千冶·刃"

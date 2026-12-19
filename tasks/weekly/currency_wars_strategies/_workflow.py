@@ -3222,6 +3222,33 @@ class StrategyRunner(io.CurrencyWarsIO):
             frame = self._close_shop(frame)
         return frame, refreshes, False
 
+    def _shop_purchase_target(self, frame, before, offer, same_offer):
+        if frame.gold != before.gold or frame.gold is None or frame.gold < offer.cost:
+            self._input_block = f"金币{before.gold}→{frame.gold}，需{offer.cost}金"
+            return None
+        card = same_offer(frame)
+        if card is None or (self.default_strategy and not card.front):
+            self._input_block = f"第{offer.column + 1}栏未核对到{offer.name} {offer.stars}★ {offer.cost}金"
+            return None
+        if not frame.shop_price_matches(card):
+            self._input_block = f"第{card.column + 1}栏{card.name}局部报价未确认，预期{card.cost}金"
+            return None
+        return (card.point,)
+
+    def _shop_purchase_balance(self, frame, balance, minimum_gold, offer, stage):
+        # 售空后金币可能尚未更新，或成交时有额外收入。读数不符时用备战页复核。
+        if balance == minimum_gold and (frame.page != Page.BOARD or frame.gold in (None, minimum_gold)):
+            return frame, balance
+        if frame.page == Page.BOARD:
+            frame = self._expect(lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD
+                                 and f.gold is not None and f.gold >= minimum_gold, 8,
+                                 f"{offer.name}卡位已售空，未确认剩余金币至少 {minimum_gold}")
+            if frame.page == Page.BOARD:
+                return frame, frame.gold
+        self.deferred_operations.add((stage, "商店"))
+        log.warning(f"{stage} {offer.name}成交余额复核被{frame.page.value}打断，本节点暂停购买，等待读盘核对")
+        return frame, None
+
     def _buy_shop_offer(self, frame, board, offer, offers, refreshes, *, merge_pair, unavailable_columns=None):
         before = frame
         minimum_gold = before.gold - offer.cost
@@ -3239,11 +3266,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     and not f.shop_changed(before, offer.column))
 
         def locate(f):
-            if (f.gold == before.gold and (card := same_offer(f)) is not None
-                    and (not self.default_strategy or card.front)):
-                return (card.point,)
-            self._input_block = (f"金币{before.gold}→{f.gold}" if f.gold != before.gold
-                                 else f"第{offer.column + 1}栏未核对到{offer.name} {offer.stars}★ {offer.cost}金")
+            return self._shop_purchase_target(f, before, offer, same_offer)
 
         def mark_purchase():
             nonlocal pressed
@@ -3255,7 +3278,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return self._tap(f, point, mark_sent=mark_sent, before_click=mark_purchase)
 
         def sold(f):
-            return (f.page == Page.SHOP and f.shop_changed(before, offer.column)
+            return (pressed and f.page == Page.SHOP and f.shop_changed(before, offer.column)
                     and same_offer(f) is None
                     and (f.gold == minimum_gold or f.shop_slot_empty(offer.column)))
 
@@ -3295,14 +3318,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return frame, refreshes, False
             balance = frame.gold
             frame = self._close_shop(frame)
-            if frame.page == Page.BOARD and (balance is None or balance < minimum_gold
-                                            or frame.gold is not None and frame.gold < minimum_gold):
-                # 卡位已售空，关闭商店后从另一种底色的金币栏复核，再决定下一笔。
-                frame = self._expect(lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD
-                                     and f.gold is not None and f.gold >= minimum_gold, 8,
-                                     f"{offer.name}卡位已售空，未确认剩余金币至少 {minimum_gold}")
-            if frame.page == Page.BOARD and frame.gold is not None:
-                balance = frame.gold
+            frame, balance = self._shop_purchase_balance(frame, balance, minimum_gold, offer, board.stage)
             confirmed = balance is not None and balance >= minimum_gold
             receipt.confirmed = confirmed
         if confirmed:

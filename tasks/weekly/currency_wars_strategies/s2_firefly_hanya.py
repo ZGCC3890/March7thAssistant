@@ -4585,9 +4585,7 @@ class FireflyExecutor(SharedExecutor):
                 def locate(f):
                     if pressed and not retry_purchase:
                         return None
-                    if (f.gold == before.gold and (card := same_offer(f)) is not None
-                            and (not self.default_strategy or card.front)):
-                        return (card.point,)
+                    return self._shop_purchase_target(f, before, offer, same_offer)
 
                 def mark_purchase():
                     nonlocal pressed
@@ -4611,12 +4609,12 @@ class FireflyExecutor(SharedExecutor):
                                        and all(f.slot_occupied(s.point) and f.slot_portrait_score(
                                            s.point, before.slot_mark(s.point)) >= IDENTITY_PORTRAIT_SCORE for s in pair)
                                        and not any(f.slot_occupied(s.point) for s in board.empty_bench))
-                    if f.page != Page.SHOP:
+                    if not pressed or f.page != Page.SHOP:
                         return False
                     if f.shop_changed(before, offer.column) and same_offer(f) is None:
                         return f.gold == minimum_gold or f.shop_slot_empty(offer.column)
                     # 实机曾在购入灵砂后原栏仍有同名商品。精确扣款且唯一空格变有卡时核对实物。
-                    if (not pressed or merge_pair or f.gold != minimum_gold or f.stage != board.stage
+                    if (merge_pair or f.gold != minimum_gold or f.stage != board.stage
                             or same_offer(f) is None):
                         return False
                     fresh = [s for s in board.empty_bench if not before.slot_occupied(s.point)
@@ -4648,14 +4646,7 @@ class FireflyExecutor(SharedExecutor):
                             raise CurrencyWarsUnavailable(f"已扣费，但备战席第 {arrival.index + 1} 格未确认是{offer.name}，停止购买")
                         frame = self._close_detail(detail)
                         log.info(f"{board.stage} 原栏仍有同名卡，已核对扣费和备战席新增的{offer.name}")
-                    if frame.page == Page.BOARD and (balance is None or balance < minimum_gold
-                                                    or frame.gold is not None and frame.gold < minimum_gold):
-                        # 卡位已售空，关闭商店后从另一种底色的金币栏复核，再决定下一笔。
-                        frame = self._expect(lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD
-                                             and f.gold is not None and f.gold >= minimum_gold, 8,
-                                             f"{offer.name}卡位已售空，未确认剩余金币至少 {minimum_gold}")
-                    if frame.page == Page.BOARD and frame.gold is not None:
-                        balance = frame.gold
+                    frame, balance = self._shop_purchase_balance(frame, balance, minimum_gold, offer, board.stage)
                     confirmed = balance is not None and balance >= minimum_gold
                     receipt.confirmed = confirmed
                 if confirmed:

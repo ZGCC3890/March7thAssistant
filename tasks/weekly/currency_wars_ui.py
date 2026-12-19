@@ -25,7 +25,7 @@ from tasks.weekly.currency_wars_strategies._equipment import (
     A820_RECIPES, Equipment, ITEMS,
 )
 from tasks.weekly.currency_wars_driver import (
-    A820_COSTS, A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, S2_SUPPLY_COSTS, Offer, Point, Slot,
+    A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, S2_SUPPLY_COSTS, Offer, Point, Slot,
 )
 
 Area = tuple[int, int, int, int]
@@ -260,13 +260,54 @@ DISPLAY_COSTS = {
     **S2_SUPPLY_COSTS,
     "三月七": S2_SUPPLY_COSTS["三月七·巡猎"],
     "开拓者": S2_SUPPLY_COSTS["开拓者·欢愉"],
+    "无名氏": S2_SUPPLY_COSTS["开拓者·欢愉"],
     "星神☆阿哈": S2_SUPPLY_COSTS["星神★阿哈"],
 }
 
 
 def known_employee(text: str) -> bool:
     name = _employee_name(text)
-    return name in DISPLAY_COSTS or name == "无名氏"
+    return name in DISPLAY_COSTS
+
+
+def offer_stars(base: int, price: int | None) -> int | None:
+    """货架星级只取决于图鉴费阶和实际报价。"""
+    if price == base:
+        return 1
+    if price == 3 * base:
+        return 2
+    return None
+
+
+def _shop_label(labels: list[Label], x: int) -> tuple[str, int | None]:
+    """先分离独立报价。合框时保留完整图鉴名和两位数报价。"""
+    text = "".join(label.text for label in labels)
+    if known_employee(text):
+        return _employee_name(text), None
+    if labels and labels[-1].point[0] >= x + 200:
+        start = -1
+        if (len(labels) >= 2 and labels[-2].point[0] >= x + 200
+                and labels[-2].text == "1" and re.fullmatch(r"[0-9]", labels[-1].text)):
+            start = -2
+        quote = "".join(label.text for label in labels[start:]).lstrip("?？")
+        if re.fullmatch(r"[1-9][0-9]?", quote):
+            name = "".join(label.text for label in labels[:start]).rstrip("?？")
+            # 金币图标有时粘在姓名末尾。不能截断银狼LV.999。
+            if not known_employee(name) and re.search(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", name):
+                name = name[:-1]
+            return _employee_name(name), int(quote)
+    for width in (2, 1):
+        quote = text[-width:]
+        if not re.fullmatch(r"[1-9][0-9]?", quote):
+            continue
+        name = text[:-width].rstrip("?？")
+        if not known_employee(name) and re.search(r"(?<=[\u3400-\u9fff])[a-zA-Z]$", name):
+            name = name[:-1]
+        if known_employee(name):
+            return _employee_name(name), int(quote)
+    # 姓名漏字时保留报价，供局部姓名复核后校验。
+    match = re.fullmatch(r"(.*?)[?？]?([1-9][0-9]?)", text)
+    return (_employee_name(match[1]), int(match[2])) if match else (_employee_name(text), None)
 
 
 def known_equipment(text: str) -> bool:
@@ -1238,141 +1279,124 @@ class Frame:
         return bool(slots and self.field_count_matches(slots))
 
     @cached_property
+    def _shop_price_reads(self):
+        return {}
+
+    def _local_shop_price(self, column: int, *, wide: bool) -> int | None:
+        key = column, wide
+        if key not in self._shop_price_reads:
+            x = 367 + 269 * column
+            area = (x + (198 if wide else 208), 282, x + 245, 333)
+            self._shop_price_reads[key] = self.read_local(area, recognition_only=True)
+        raw = (self._shop_price_reads[key] or "").lstrip("?？")
+        return int(raw) if re.fullmatch(r"[1-9][0-9]?", raw) else None
+
+    def _shop_price(self, column: int, base: int, whole: int | None, *, buying=False) -> int | None:
+        """普通一星浏览走快路径。购买前、疑似二星及五费商品须独立核价。"""
+        stars = offer_stars(base, whole)
+        if not buying and stars == 1 and base != 5:
+            return whole
+        local = self._local_shop_price(column, wide=False)
+        if offer_stars(base, local) is None:
+            local = None
+        if stars and local is not None and whole != local:
+            return None
+        # 15 漏掉十位仍是合法的 5。五费必须看宽框；没有整屏报价时二星也须交叉核对。
+        if base == 5 or local is None or (not stars and local == 3 * base):
+            wide = self._local_shop_price(column, wide=True)
+            if offer_stars(base, wide) is None or (stars and wide != whole) or (local and wide != local):
+                return None
+            if not stars and local is None and (base == 5 or wide == 3 * base):
+                return None
+            return wide
+        return local
+
+    def shop_price_matches(self, offer: Offer) -> bool:
+        base = DISPLAY_COSTS.get(offer.name)
+        return (base is not None and offer_stars(base, offer.cost) == offer.stars
+                and self._shop_price(offer.column, base, offer.cost, buying=True) == offer.cost)
+
+    @cached_property
     def offers(self) -> tuple[Offer, ...]:
         offers = []
         self.shop_read_failures = {}
 
         def failed(reason):
-            # 只记录本帧实际走过的分支。空栏、玩家自定义名和未调用的局部 OCR 均不补读。
             if self.shop_slot_empty(index) or player_trailblazer(self.shop_column_name(index)):
                 return
             raw = [label.raw_text or label.text for label in names]
             match = "未核对" if not name else "匹配" if name in DISPLAY_COSTS else "未匹配"
-            # 同一帧也可能用于购买回执。这里只保存已有读数，由商店流程在确认成交后决定是否输出。
+            # 不为日志发起额外 OCR。售空过渡帧由购买回执决定是否输出。
+            reads = self._name_reads
+            local = self._shop_price_reads.get((index, False), "未执行")
+            wide = self._shop_price_reads.get((index, True), "未执行")
             self.shop_read_failures[index] = ShopReadFailure(
-                f"整屏OCR={raw}，拼接={original!r}，清洗={joined!r}，局部名称={local_name!r}，"
-                f"{direct_detail}局部价格={local_price!r}，星级={stars}★，底栏费用={border}，"
-                f"解析名称={name!r}，报价={cost}，图鉴={match}，原因={reason}",
-                blank=not names and stars == 1 and border in (None, "未执行") and name is None and cost is None,
+                f"整屏OCR={raw}，拼接={original!r}，整屏报价={whole}，局部名称={reads.get((area, 'local'))!r}，"
+                f"原尺寸名称={reads.get((area, 'original'))!r}，直接识别名称={reads.get((area, 'direct'))!r}，"
+                f"局部价格={local!r}，宽框价格={wide!r}，图鉴费用={DISPLAY_COSTS.get(name)}，底栏费用={border}，"
+                f"解析名称={name!r}，图鉴={match}，原因={reason}",
+                blank=not names and border is None and name not in DISPLAY_COSTS and whole is None,
             )
 
-        # OCR 可能把价格和名字合在一个框中，也可能拆成两个框。
         for index in range(5):
             x = 367 + 269 * index
             names = sorted(self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3])), key=lambda label: label.point[0])
             original = "".join(label.text for label in names)
-            local_name = local_price = border = "未执行"
-            direct_detail = ""
-            name = cost = None
-            # 报价前的金币图标常被识别成问号，例如「飞霄?3」。
-            joined = re.sub(r"[?？](?=[1-9]\d?$)", "", original)
-            # 二星商店卡的底栏仍显示原费阶颜色。只根据可见金币报价成交。
-            stars = 2 if self.match("screen/currency_wars/s2_shop_two_star.png",
-                                    (x + 61, 61, x + 181, 125), 0.72) else 1
-            price_area = (x + 208, 282, x + 245, 333)
-            raw_price = None
-            if stars == 2:
-                local_price = self.read_local(price_area, recognition_only=True)
-                raw_price = (local_price or "").lstrip("?？")
-            if stars == 2 and not re.fullmatch(r"[1-9]\d?", raw_price or ""):
-                failed("二星商品局部报价无效")
-                continue
-            ceiling = 15 if stars == 2 else 5
-            parsed = re.fullmatch(fr"({EMPLOYEE_NAME})([1-5])", joined) if stars == 1 else (
-                re.fullmatch(fr"({EMPLOYEE_NAME}){raw_price}", joined) if raw_price else None
-            )
-            if stars == 2 and (parsed or re.fullmatch(EMPLOYEE_NAME, joined)):
-                name = parsed[1] if parsed else joined
-                cost = int(raw_price)
-            elif parsed:
-                name, raw_cost = parsed.groups()
-                cost = int(raw_cost)
-            elif stars == 1 and re.fullmatch(EMPLOYEE_NAME, joined):
-                name = joined
-                # 低费卡先读独立的底栏颜色。散落的金币图标会使局部 OCR 把 1 读成 4。
-                cost = border = self.offer_border_cost(x)
-                if cost is None:
-                    area = (x + 208, 286, x + 240, 327)
-                    value = self.value(r"\d{1,7}", area)
-                    if value is None:
-                        value = local_price = self.read_local(area)
-                    cost = int(value) if value and re.fullmatch(r"\d{1,7}", value) else None
-            elif not self.a820 and (stars == 2 and self.review_names
-                                    or stars == 1 and (border := self.offer_border_cost(x)) is not None):
-                name = ""
-                cost = int(raw_price) if stars == 2 else border
-            else:
-                if not self.a820 or not names or self.shop_slot_empty(index):
-                    failed("名称和报价无法解析" if names else "名称区域无有效文本")
+            name, whole = _shop_label(names, x)
+            area = (x + 3, 289, x + 159, 318)
+            border = None
+            if name not in DISPLAY_COSTS:
+                if self.shop_slot_empty(index):
                     continue
-                # 名字和金币被合成噪声框时单独核对攻略要用的卡，费用必须与实际报价一致。
-                local_name = self.read_local((x + 12, 288, x + 170, 324))
-                name = _employee_name(local_name)
-                if name not in (A820_ENDGAME | A820_GUIDE_COMBO):
-                    failed("局部名称未匹配攻略候选")
+                border = self.offer_border_cost(x)
+                # 整屏无文字且底栏无色时，仍可从有卡面的栏位复核名称与实际报价。
+                if not names and border is None and self.shop_card_image(index).std(axis=(0, 1)).max() < 13:
+                    failed("名称区域无有效文本")
                     continue
-                if not raw_price:
-                    local_price = self.read_local(price_area, recognition_only=True)
-                price = raw_price or local_price
-                cost = A820_COSTS.get(name)
-                if cost is None or price != str(cost * (3 if stars == 2 else 1)):
-                    failed("局部报价与攻略费用不符")
+                if border is None and player_trailblazer(self.shop_column_name(index)):
                     continue
-                cost = int(price)
-            # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
-            # 角色名没有以汉字加单个字母或数字结尾的（银狼LV.999 末尾的数字前面也是数字）。
-            name = re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name)
-            name = _employee_name(name)
-            if not self.a820 and (not name or self.review_names and not known_employee(name)):
-                # 漏字也可能通过姓名正则。补读必须有独立费用证据，二星仍沿用实际金币报价。
-                if stars == 1:
-                    if border == "未执行":
-                        border = self.offer_border_cost(x)
-                    if border is None or border != cost:
-                        failed("名称未匹配图鉴且底栏费用未核实")
+                if self.a820:
+                    if not names:
+                        failed("名称区域无有效文本")
                         continue
-                name_area = (x + 3, 289, x + 159, 318)
-                raw = Label(name, (x + 81, 304)) if name else None
+                    name = _employee_name(self.read_local((x + 12, 288, x + 170, 324)) or "")
+                    if name not in (A820_ENDGAME | A820_GUIDE_COMBO):
+                        failed("局部名称未匹配攻略候选")
+                        continue
+                else:
+                    def matches_offer(value):
+                        fee = DISPLAY_COSTS.get(_employee_name(value))
+                        return fee is not None and (border is None or fee == border)
 
-                def matches_offer(value):
-                    if not self.review_names:
-                        return _employee_name(value) in S2_SUPPLY_COSTS
-                    price = DISPLAY_COSTS.get(_employee_name(value))
-                    return price is not None and (stars == 2 or price == cost)
-
-                reviewed = self.review_name(raw, name_area, matches_offer, "商店")
-                local_name = self._name_reads.get((name_area, "local"))
-                direct_name = self._name_reads.get((name_area, "direct"))
-                if (name_area, "direct") in self._name_reads:
-                    direct_detail = f"直接识别名称={direct_name!r}，"
-                if (name_area, "original") in self._name_reads:
-                    direct_detail += f"原尺寸名称={self._name_reads[name_area, 'original']!r}，"
-                name = _employee_name(reviewed.text if reviewed else direct_name or local_name or name)
-                if not reviewed:
-                    failed("复核名称的图鉴费用与底栏费用不符" if name in DISPLAY_COSTS else "局部名称未匹配图鉴")
-                    continue
-                if not self.review_names and direct_name and S2_SUPPLY_COSTS[name] != cost:
-                    failed("直接识别名称的图鉴费用与底栏费用不符")
-                    continue
-            if cost is not None and 1 <= cost <= ceiling:
-                # 卡面右上角上下两枚方块，实心表示能上前台、后台，空心表示不能。只取方块内部，
-                # 避开空心方块的边框和下方的「试用」角标。
-                front_square = self.crop((x + 212, 79, x + 220, 87))
-                is_front = bool((front_square.min(axis=2) > 205).sum() >= 48)
-                back_square = self.crop((x + 212, 97, x + 220, 105))
-                is_back = bool((back_square.min(axis=2) > 205).sum() >= 48)
-                offers.append(Offer(name, cost, (x + 106, 194), index, is_front,
-                                    is_back if is_front or is_back else None, stars))
-            else:
-                failed("商品报价未识别或超出范围")
+                    reviewed = self.review_name(None, area, matches_offer, "商店")
+                    direct = self._name_reads.get((area, "direct"))
+                    name = _employee_name(reviewed.text if reviewed else direct or self._name_reads.get((area, "local")) or name)
+                    if not reviewed:
+                        failed("复核名称的图鉴费用与底栏费用不符" if name in DISPLAY_COSTS else "局部名称未匹配图鉴")
+                        continue
+            base = DISPLAY_COSTS.get(name)
+            if base is None or (border is not None and base != border):
+                failed("角色基础费用未核实")
+                continue
+            cost = self._shop_price(index, base, whole)
+            stars = offer_stars(base, cost)
+            if stars is None:
+                failed("商品实际报价未核实或与费阶冲突")
+                continue
+            # 卡面右上角两枚方块的实心部分表示可上前台、后台，避开边框和「试用」角标。
+            front_square = self.crop((x + 212, 79, x + 220, 87))
+            is_front = bool((front_square.min(axis=2) > 205).sum() >= 48)
+            back_square = self.crop((x + 212, 97, x + 220, 105))
+            is_back = bool((back_square.min(axis=2) > 205).sum() >= 48)
+            offers.append(Offer(name, cost, (x + 106, 194), index, is_front,
+                                is_back if is_front or is_back else None, stars))
         return tuple(offers)
 
     def shop_column_name(self, column: int) -> str:
         """商店一栏底部名字条上的文字，去掉末尾的报价。"""
         x = 367 + 269 * column
         names = self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3]))
-        joined = "".join(label.text for label in sorted(names, key=lambda label: label.point[0]))
-        return re.sub(r"[?？]?[1-9]\d?$", "", joined)
+        return _shop_label(sorted(names, key=lambda label: label.point[0]), x)[0]
 
     def shop_card_image(self, column: int) -> np.ndarray:
         x = 367 + 269 * column
@@ -1740,7 +1764,7 @@ class Frame:
                     and (stars == 2 or abs(row[1][0] - middle) <= 2))
 
     def offer_border_cost(self, x: int) -> int | None:
-        # 商店的底栏与角色费用档位使用同色。只在明确命中一个原色时补足漏识别的数字。
+        # 底栏只辅助核对漏识别的角色名称。它表示原费阶，不能当作商品报价。
         color = np.median(self.crop((x + 152, 293, x + 169, 316)).reshape(-1, 3), axis=0)
         low_cost_palette = np.array(((128, 131, 146), (52, 139, 119), (90, 107, 220)))
         distance = np.abs(CARD_COST_PALETTE - color).sum(axis=1)
