@@ -10638,8 +10638,8 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _intro_affix_status(slots):
         position = slots.index("吸星魔王")
         missing = [i + 1 for i, name in enumerate(slots) if i > position and name is None]
-        total = len(slots) - position
-        detail = (f"吸星魔王位于第{position + 1}位，忽略左侧{position}条词缀，"
+        total = len(ui.absorber_active_affixes(slots))
+        detail = (f"吸星魔王位于第{position + 1}位，忽略左侧{len(slots) - total}条词缀，"
                   f"生效词缀识别{total - len(missing)}/{total}")
         if missing:
             detail += "，" + "、".join(f"第{i}位" for i in missing) + "未识别"
@@ -10665,12 +10665,12 @@ class StrategyRunner(io.CurrencyWarsIO):
                         progress = "吸星魔王位置未核实"
                     else:
                         progress = self._intro_affix_status(slots)
-                        suffix = slots[slots.index("吸星魔王"):]
-                        if None not in suffix:
-                            # 预期总数固定，后缀长度相同即表示吸星魔王所在格一致。
-                            candidate = suffix
+                        effective = ui.absorber_active_affixes(slots)
+                        if None not in effective:
+                            # 左侧侵蚀仍生效，不能再用生效清单长度推断吸星魔王的位置。
+                            candidate = slots.index("吸星魔王"), effective
                             if len(names) == expected or candidate == previous_active:
-                                best, best_slots, active = names, slots, candidate
+                                best, best_slots, active = names, slots, effective
                                 break
                             progress += "，等待下一帧确认"
                 elif len(names) == expected:

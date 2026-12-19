@@ -24,6 +24,39 @@ def frame(request):
     return make
 
 
+@pytest.mark.parametrize("missing", range(4))
+def test_intro_uses_actual_boxes_after_a_long_title(frame, missing):
+    boxes = ((303, 558), (571, 728), (741, 899), (912, 1069))
+    names = ("侵蚀·第一位面强化", "忽快忽慢", "同步行动", "时间刺客")
+    rows = [(name, x, 982) for i, (name, x) in enumerate(zip(names, (454, 650, 819, 992))) if i != missing]
+    f = frame(*rows, reads=(names[missing],), reveal_kind="开局预览")
+    f.image.paste((90, 90, 90), (0, 0, 1920, 1080))
+    for left, right in boxes:
+        f.image.paste((65, 65, 65), (left, 964, right, 1003))
+    assert f.reviewed_intro_affixes(4) == (names, names)
+    left, right = boxes[missing]
+    f.read_local.assert_called_once_with((left, 959, right, 1005), original_size=True)
+
+
+def test_intro_incomplete_boxes_do_not_shift_a_missing_title(frame):
+    f = frame(("吸星魔王", 551, 982), reveal_kind="开局预览")
+    f.image.paste((105, 105, 105), (300, 947, 1205, 959))
+    assert f.reviewed_intro_affixes(4) == (("吸星魔王",), None)
+    f.read_local.assert_not_called()
+
+
+def test_intro_dynamic_absorber_only_rereads_the_missing_right_title(frame):
+    f = frame(("侵蚀·随从强化", 434, 982), ("吸星魔王", 770, 982),
+              reads=("时间刺客",), reveal_kind="开局预览")
+    f.image.paste((90, 90, 90), (0, 0, 1920, 1080))
+    for left, right in ((303, 509), (522, 680), (693, 851), (864, 1022)):
+        f.image.paste((65, 65, 65), (left, 964, right, 1003))
+    names, slots = f.reviewed_intro_affixes(4)
+    assert slots == ("侵蚀·随从强化", None, "吸星魔王", "时间刺客")
+    assert ui.absorber_active_affixes(slots) == names == ("侵蚀·随从强化", "吸星魔王", "时间刺客")
+    f.read_local.assert_called_once_with((864, 959, 1022, 1005), original_size=True)
+
+
 def test_halo_rechecks_only_clipped_title_and_never_borrows_another_frame(frame):
     f = frame(("终结", 422, 437), ("五冕之王", 1500, 434), reads=["终结", "终结火铳"])
     assert f.halo_title(1) == "五冕之王"

@@ -5142,14 +5142,15 @@ def test_dangerous_affixes_no_late_decision_or_previous_match_reuse(world, monke
 
 @pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
 @pytest.mark.parametrize("names, active", (
+    (("侵蚀·第一位面强化", None, "吸星魔王", "首领强化"), ("侵蚀·第一位面强化", "吸星魔王", "首领强化")),
     ((None, None, None, "吸星魔王"), ("吸星魔王",)),
     (("随强化", "榜激励", "吸星魔王", "首领强化"), ("吸星魔王", "首领强化")),
     ((None, "吸星魔王", "正当防卫", "首领强化"), ("吸星魔王", "正当防卫", "首领强化")),
 ))
-def test_enemy_affixes_absorber_requires_only_the_verified_suffix(monkeypatch, world, names, active):
+def test_enemy_affixes_absorber_verifies_active_names_with_hidden_titles(monkeypatch, world, names, active):
     war = configure_dangerous_opening(world, profiles={world.cfg.currencywars_strategy: [active[-1]]})
     frame = intro_frame(*names)
-    assert frame.intro_affix_slots(4) == (None,) * (4 - len(active)) + active
+    assert frame.intro_affix_slots(4) == tuple(name if name in active else None for name in names)
     observe = Mock(return_value=frame)
     monkeypatch.setattr(war, "_observe", observe)
     monkeypatch.setattr(war, "_restartable_board", lambda f: True)
@@ -5159,6 +5160,29 @@ def test_enemy_affixes_absorber_requires_only_the_verified_suffix(monkeypatch, w
     assert not war.enemy_affixes.complete
     with pytest.raises(task.DangerousOpening, match=active[-1]):
         war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
+
+
+def test_enemy_affixes_absorber_keeps_only_recognized_left_erosion_and_checks_danger(monkeypatch, world):
+    danger = "侵蚀·随从强化"
+    war = configure_dangerous_opening(world, profiles={world.cfg.currencywars_strategy: [danger]})
+    preview = intro_frame(danger, "随从强化", "侵蚀·第三位面强化", "吸星魔王")
+    war._review_intro_affixes(preview)
+    assert war.enemy_affixes.active == (danger, "侵蚀·第三位面强化", "吸星魔王")
+    assert "忽略左侧1条" in war._intro_affix_status(war.enemy_affixes.opening)
+    monkeypatch.setattr(war, "_restartable_board", lambda f: True)
+    with pytest.raises(task.DangerousOpening, match=danger):
+        war._check_opening_affixes(page(Page.BOARD, stage="1-1"))
+
+
+def test_enemy_affixes_absorber_rechecks_erosion_when_left_titles_are_hidden(monkeypatch, world):
+    war = configure_dangerous_opening(world)
+    first = intro_frame(None, None, "吸星魔王", "首领强化")
+    second = intro_frame("侵蚀·随从强化", None, "吸星魔王", "首领强化")
+    observe = Mock(side_effect=[second, second])
+    monkeypatch.setattr(war, "_observe", observe)
+    war._review_intro_affixes(first)
+    assert observe.call_count == 2
+    assert war.enemy_affixes.active == ("侵蚀·随从强化", "吸星魔王", "首领强化")
 
 
 def test_enemy_affixes_absorber_ignores_left_ocr_changes_and_excludes_left_dangers(monkeypatch, world):

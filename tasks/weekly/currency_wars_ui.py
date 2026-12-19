@@ -46,7 +46,7 @@ RANK_ENEMY = (498, 925, 590, 990)
 RANK_TIER = (75, 297, 335, 344)
 RANK_AFFIXES = (629, 922, 720, 989)
 INTRO_AFFIXES = (300, 950, 1220, 1015)  # 敌人难度右侧、下一步按钮左侧
-# 1920×1080 预览底栏实测的词条中心。只在已核实的格位内允许推断漏读位置。
+# 底栏未检出框线时，仍可按原有的短标题布局严格核对。
 INTRO_AFFIX_CENTERS = (382, 551, 722, 892)
 RANK_EFFECTS = (710, 342, 1770, 491)
 RANK_DOWN = (900, 809, 1021, 885)
@@ -627,6 +627,13 @@ def scaled_equipment_name(tile, names, sizes, threshold, margin):
 class ShopReadFailure:
     detail: str
     blank: bool = False
+
+
+def absorber_active_affixes(slots: tuple[str | None, ...]) -> tuple[str | None, ...]:
+    """吸星魔王左侧仅保留已识别的侵蚀，右侧未识别的位置仍须复核。"""
+    position = slots.index("吸星魔王")
+    erosion = tuple(name for name in slots[:position] if name and name.startswith("侵蚀·"))
+    return erosion + slots[position:]
 
 
 class Frame:
@@ -3254,8 +3261,26 @@ class Frame:
     def intro_affixes(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys(name for _, name in self.intro_affix_labels if name))
 
+    @cached_property
+    def _intro_affix_boxes(self) -> tuple[Area, ...]:
+        """长标题会推移后面的框。按底栏相对上方背景的亮度下降找边界，和词条类型无关。"""
+        left = INTRO_AFFIXES[0]
+        strip = cv2.cvtColor(self.crop((left, 947, 1205, 1001)), cv2.COLOR_RGB2GRAY)
+        background = np.median(strip[:12], axis=0)
+        # 用较暗的像素避开文字和图标，跨过框内的小断点，保留约 12 像素的框间隔。
+        columns = np.flatnonzero(background - np.percentile(strip[18:], 25, axis=0) > 12)
+        spans = np.split(columns, np.flatnonzero(np.diff(columns) > 6) + 1)
+        return tuple((left + int(span[0]), 959, left + int(span[-1]) + 1, 1005)
+                     for span in spans if len(span) >= 60)
+
+    def _intro_affix_index(self, x, expected):
+        if self._intro_affix_boxes:
+            return next((i for i, (left, _, right, _) in enumerate(self._intro_affix_boxes)
+                         if left <= x < right), None)
+        return next((i for i, cx in enumerate(INTRO_AFFIX_CENTERS[:expected]) if abs(x - cx) <= 32), None)
+
     def reviewed_intro_affixes(self, expected):
-        """只在预览已确认的固定格位补读，不为错位、重叠或重复的词条猜位置。"""
+        """只在预览已确认的格位补读，不为错位、重叠或重复的词条猜位置。"""
         names = self.intro_affixes
         slots = self.intro_affix_slots(expected) if expected else None
         if not self.review_names or self.a820 or not slots or None not in slots:
@@ -3264,9 +3289,13 @@ class Frame:
         for i, name in enumerate(slots):
             if name or "吸星魔王" in slots[i + 1:]:
                 continue
-            x = INTRO_AFFIX_CENTERS[i]
-            area = (x - 81, 959, x + 81, 1005)
-            raw = next((label for label, _ in self.intro_affix_labels if abs(label.point[0] - x) <= 32), None)
+            if self._intro_affix_boxes:
+                area = self._intro_affix_boxes[i]
+            else:
+                x = INTRO_AFFIX_CENTERS[i]
+                area = (x - 81, 959, x + 81, 1005)
+            raw = next((label for label, _ in self.intro_affix_labels
+                        if self._intro_affix_index(label.point[0], expected) == i), None)
             label = self.review_name(raw, area, resolve_affix, "开局词条")
             if label:
                 value = resolve_affix(label.text).name
@@ -3277,19 +3306,23 @@ class Frame:
 
 
     def intro_affix_slots(self, expected: int) -> tuple[str | None, ...] | None:
-        """按底栏固定位置留空缺。偏离已知布局、同格冲突或重复标题时不推断序号。"""
+        """按底栏实测位置留空缺。框数不符、同格冲突或重复标题时不推断序号。"""
         # 名称全读到时按原顺序判断，兼容长标题。重叠的文字框不能算作两个格位。
         if len(self.intro_affixes) == expected:
             xs = [label.point[0] for label, name in self.intro_affix_labels if name]
             if len(xs) != expected or any(right - left < 85 for left, right in zip(xs, xs[1:])):
                 return None
             return self.intro_affixes
-        if not 1 <= expected <= len(INTRO_AFFIX_CENTERS):
+        boxes = self._intro_affix_boxes
+        if boxes:
+            if len(boxes) != expected or any(right - left < 85 for left, _, right, _ in boxes):
+                return None
+        elif not 1 <= expected <= len(INTRO_AFFIX_CENTERS):
             return None
         slots = {}
         for label, name in self.intro_affix_labels:
             x, y = label.point
-            index = next((i for i, cx in enumerate(INTRO_AFFIX_CENTERS[:expected]) if abs(x - cx) <= 32), None)
+            index = self._intro_affix_index(x, expected)
             if index is None or abs(y - 982) > 18 or index in slots or (name and name in slots.values()):
                 return None
             slots[index] = name
