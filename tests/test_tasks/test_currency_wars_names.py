@@ -25,24 +25,73 @@ def frame(request):
 
 
 def test_halo_rechecks_only_clipped_title_and_never_borrows_another_frame(frame):
-    f = frame(("终结火", 422, 437), ("五冕之王", 1500, 434), reads=["终结火", "终结火铳"])
+    f = frame(("终结", 422, 437), ("五冕之王", 1500, 434), reads=["终结", "终结火铳"])
     assert f.halo_title(1) == "五冕之王"
     f.read_local.assert_not_called()
     assert f.halo_title_label(0) == ui.Label("终结火铳", (422, 437))
     assert f.halo_title(0) == "终结火铳"
     area = (235, 409, 610, 463)
     assert f.read_local.call_args_list == [call(area, original_size=True), call(area, recognition_only=True)]
-    other = frame(("终结火", 422, 437), reads=[None, "终结火", None])
-    assert other.halo_title(0) == "终结火"
-    assert other.halo_title(0) == "终结火" and other.read_local.call_count == 3
+    other = frame(("终结", 422, 437), reads=[None, "终结", None])
+    assert other.halo_title(0) == "终结"
+    assert other.halo_title(0) == "终结" and other.read_local.call_count == 3
     assert other.read_local.call_args == call(area)
+
+
+@pytest.mark.parametrize("review, a820", [(True, False), (False, False), (False, True)])
+def test_title_corrections_keep_full_screen_evidence_and_need_no_extra_ocr(frame, review, a820):
+    f = frame(choice="请选择投资策略", review_names=review, a820=a820)
+    f.labels = (ui.Label("李生素数", (1460, 490), .93, "【李生素数】"), ui.Label("李生素数", (1460, 565)))
+    halo = frame(review_names=review, a820=a820)
+    halo.labels = (ui.Label("终结火", (1500, 436), .97, " 终结火 "),)
+    card = f.investment_card_title(2)
+    assert card == ui.Label("孪生素数", (1460, 490), .93)
+    assert card.raw_text == "【李生素数】"
+    assert f.investment_card_texts(2) == (card, f.labels[1])
+    assert f.labels[0].text == "李生素数"
+    title = halo.halo_title_label(1)
+    assert title == ui.Label("终结火铳", (1500, 436), .97)
+    assert title.raw_text == " 终结火 "
+    assert halo.labels[0].text == "终结火"
+    for current in (f, halo):
+        current.read_local.assert_not_called()
+
+
+@pytest.mark.parametrize("attempt", [1, 2, 3])
+def test_title_corrections_cover_all_local_reads_in_paired_investments_and_halos(frame, attempt):
+    x = ui.PAIRED_INVESTMENT_CENTERS[1]
+    f = frame(("效果说明", x, 630), choice="投资策略", paired_investment=True,
+              reads=[None] * (attempt - 1) + ["李生素数"])
+    h = frame(("终结", 420, 436), reads=[None] * (attempt - 1) + ["终结火"])
+    for _ in range(2):
+        card = f.investment_card_title(1)
+        assert (card.text, card.raw_text, card.point) == ("孪生素数", "李生素数", (x, 567))
+        title = h.halo_title_label(0)
+        assert (title.text, title.raw_text, title.point) == ("终结火铳", "终结火", (420, 436))
+    assert f.read_local.call_count == h.read_local.call_count == attempt
+    assert "李生素数" in f._name_reads.values() and "终结火" in h._name_reads.values()
+
+
+def test_title_fixes_never_rewrite_other_cards_effects_or_partial_matches(frame):
+    f = frame(("终结火", 460, 490), ("李生素数", 460, 604), ("李生素数+", 960, 490),
+              ("描述", 960, 604), ("李生姵姵", 1460, 490), ("描述", 1460, 604),
+              choice="投资策略", reads=[None] * 9)
+    assert f.investment_titles() == ("终结火", "李生素数+", "李生姵姵")
+    assert f.investment_card_texts(0)[1].text == "李生素数"
+    other = frame(("李生素数", 460, 393), ("描述", 460, 485), choice="投资环境", reads=[None] * 3)
+    assert other.investment_card_title(0).text == "李生素数"
+    h = frame(("李生素数", 420, 435), ("终结火", 420, 550), ("终结火焰", 1500, 435), reads=[None] * 6)
+    assert (h.halo_title(0), h.halo_title(1)) == ("李生素数", "终结火焰")
+    ambiguous = frame(("终结火", 420, 435), ("五冕之王", 405, 430))
+    assert ambiguous.halo_title(0) is None
+    ambiguous.read_local.assert_not_called()
 
 
 def test_original_size_first_and_double_size_last_are_shared_by_four_name_types(frame):
     employee = frame(("后台", 1546, 271), reads=["光", None, "爻光"])
     equipment = frame(("轮滑", 882, 332), ("查看详情", 880, 392),
                       choice="简易武装箱", reads=["轮滑", None, "轮滑鞋"])
-    title = frame(("终结火", 422, 437), reads=["终结火", None, "终结火铳"])
+    title = frame(("终结", 422, 437), reads=["终结", None, "终结火铳"])
     affix = frame(("吸星魔王", 551, 982), ("随强化", 721, 982), ("战个痛快", 892, 982),
                   reveal_kind="开局预览", reads=["随强化", None, "随从强化"])
     for _ in range(2):
@@ -78,7 +127,7 @@ def test_detail_original_crop_uses_normal_ocr_threshold(frame, monkeypatch, conf
 
 @pytest.mark.parametrize("choice, paired, wrong, corrected", [
     ("投资环境", False, "长线利", "长线利好"),
-    ("请选择投资策略", False, "李生素数", "孪生素数"),
+    ("请选择投资策略", False, "孪生素", "孪生素数"),
     ("投资策略", True, "本金充裕＋?", "本金充裕+"),
 ])
 def test_investment_title_effects_and_receipt_use_the_same_reading(frame, choice, paired, wrong, corrected):

@@ -3949,8 +3949,10 @@ def test_final_board_retries_deferred_gold_once_when_bench_has_room(world, monke
 
 
 @pytest.mark.parametrize("owner", ("流萤", "花火"))
-@pytest.mark.parametrize("reading", ("五冕之王", "五冕之"))
-def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypatch, owner, reading):
+@pytest.mark.parametrize("reading, expected", [
+    ("五冕之王", "五冕之王"), ("五冕之", "五冕之王"), ("终结火", "终结火铳"),
+])
+def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypatch, owner, reading, expected):
     war = world.war
     fly = slot("front",0,replace(CORE,name="流萤",has_halo=True))
     before = page(Page.BOARD,stage="2-7")
@@ -3963,7 +3965,7 @@ def test_read_worn_halo_from_holder_panel_after_mid_match_resume(world, monkeypa
     monkeypatch.setattr(war,"_close_detail",lambda f:before)
     state = drive(monkeypatch,world,detail,lambda runtime,p:setattr(runtime,"frame",worn))
     assert war._read_worn_firefly_halo(before,fly) is before
-    assert war.firefly_halo == ("五冕之王" if owner=="流萤" else None)
+    assert war.firefly_halo == (expected if owner=="流萤" else None)
     assert worn.read_local.call_count == (2 if owner == "流萤" and reading == "五冕之" else 0)
     assert state.clicks == ([(Page.DETAIL,(1750,590))] if owner=="流萤" else [])
 

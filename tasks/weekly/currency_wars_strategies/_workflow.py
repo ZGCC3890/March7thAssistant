@@ -6676,7 +6676,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 title = titles[0] if titles else None
                 cy = title.point[1] if title else top + 44
                 line = left, max(top, cy - 25), right, min(bottom, cy + 25)
-                read = f.review_name(title, line, catalog_names.__contains__, f"{owner}已有光环")
+                read = f.review_name(title, line, catalog_names.__contains__, f"{owner}已有光环",
+                                     title_fixes=ui.HALO_TITLE_FIXES)
                 return read.text if read else None
 
             detail = self._click_to(

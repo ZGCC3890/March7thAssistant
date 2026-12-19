@@ -220,6 +220,9 @@ ITEM_CHOICES = (*WEAPON_BOXES, *(f"阿哈·{box}" for box in WEAPON_BOXES),
                 "星徽秘典", "阿哈", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
 RECRUIT_CHOICES = ("员工招募书", "员工聘用书", "专家邀请函")
 INVESTMENT_CHOICES = ("请选择投资策略", "投资策略")
+# PP-OCRv4 容易把「孪」读成「李」，字表不含「铳」。仅在对应卡牌的标题行整词纠正。
+_INVESTMENT_TITLE_FIXES = {"李生素数": "孪生素数"}
+HALO_TITLE_FIXES = {"终结火": "终结火铳"}
 CHOICES = (
     "投资环境", *INVESTMENT_CHOICES, "奇遇伙伴", "选择奇遇", "奇遇效果",
     "请选择主角", "选择主角", "选择主角光环", "主角光环",
@@ -243,6 +246,12 @@ class Label:
     point: Point
     confidence: float = 1.0
     raw_text: str | None = field(default=None, compare=False, repr=False)
+
+
+def _title_correction(label: Label | None, fixes: dict[str, str] | None) -> Label | None:
+    if label and fixes and label.text in fixes:
+        return Label(fixes[label.text], label.point, label.confidence, label.raw_text or label.text)
+    return None
 
 
 def reward_equipment_label(label: Label, title: str) -> Label:
@@ -705,8 +714,10 @@ class Frame:
         # 同帧内评分、选项核对和输入回执可能重复取名。包括失败在内，每个区域每种读法只做一次。
         return {}
 
-    def review_name(self, label: Label | None, area: Area, matches, kind: str) -> Label | None:
+    def review_name(self, label: Label | None, area: Area, matches, kind: str, *,
+                    title_fixes: dict[str, str] | None = None) -> Label | None:
         """只在当前卡位复核一行名称。未命中时由调用方决定是否保留原文作未识别处理。"""
+        label = _title_correction(label, title_fixes) or label
         if label and matches(label.text):
             return label
         left, top, right, bottom = area
@@ -723,7 +734,9 @@ class Frame:
                     self._name_reads[key] = self.read_local(area, original_size=True)
                 else:
                     self._name_reads[key] = self.read_local(area)
-            value = self._name_reads[key]
+            # 缓存保留局部识别原文，供同帧复查和诊断。
+            raw = self._name_reads[key]
+            value = title_fixes.get(raw, raw) if title_fixes and raw else raw
             accepted = value and matches(value)
             if first and (accepted or method == methods[-1]):
                 log.debug(f"[名称复核] {kind}{point} 整屏={label.text if label else None!r}，"
@@ -731,7 +744,8 @@ class Frame:
                           f"直接={self._name_reads.get((area, 'direct'))!r}，局部={self._name_reads.get((area, 'local'))!r}，"
                           f"结果={value if accepted else '未确认'}")
             if accepted:
-                return Label(value, point, raw_text=label.text if label else None)
+                source = raw if value != raw else (label.text if label else None)
+                return Label(value, point, raw_text=source)
         return None
 
 
@@ -2686,22 +2700,25 @@ class Frame:
         title = min(candidates, key=lambda label: label.point[1], default=None)
         if title and title.text in controls:
             return None, texts
+        fixes = _INVESTMENT_TITLE_FIXES if self.choice in INVESTMENT_CHOICES else None
+        raw = title
         if self.review_names and not self.a820:
             resolve = resolve_environment if environment else resolve_investment
             # 普通和配对卡的标题行高度不同。只重读单行，绝不从整段说明中搜索卡名。
             # 标题整行消失时，普通卡的首行说明也可能落在候选区内。保留说明中的代价信息。
-            raw = title
             if (title and not environment and not self.paired_investment and title.point[1] > y + 25
                     and not resolve(title.text) and (re.search(r"[，。！？：]", title.text)
                                                      or not any(t.point[1] >= title.point[1] + 24 for t in texts))):
                 raw = None
             cy = raw.point[1] if raw else (567 if self.paired_investment else y)
             area = (x - 195, max(top, cy - 25), x + 195, min(bottom, cy + 25))
-            verified = self.review_name(raw, area, resolve, self.choice)
-            if verified:
-                if verified is not raw:
-                    texts = tuple(verified if t is raw else t for t in texts) if raw else (verified, *texts)
-                return verified, texts
+            verified = self.review_name(raw, area, resolve, self.choice, title_fixes=fixes)
+        else:
+            verified = _title_correction(raw, fixes)
+        if verified:
+            if verified is not raw:
+                texts = tuple(verified if t is raw else t for t in texts) if raw else (verified, *texts)
+            return verified, texts
         if title and environment and (title.text in A820_ENVIRONMENT_SCORES if self.a820
                                       else resolve_environment(title.text)):
             return title, texts
@@ -3390,8 +3407,9 @@ class Frame:
                   if re.search(r"[\u3400-\u9fff]{2}", label.text)}
         title = next(iter(labels.values())) if len(labels) == 1 else None
         if self.review_names and not self.a820 and len(labels) <= 1:
-            return self.review_name(title, (left, 409, right, 463), resolve_halo, "主角光环") or title
-        return title
+            return self.review_name(title, (left, 409, right, 463), resolve_halo, "主角光环",
+                                    title_fixes=HALO_TITLE_FIXES) or title
+        return _title_correction(title, HALO_TITLE_FIXES) or title
 
     def halo_title(self, index) -> str | None:
         label = self.halo_title_label(index)

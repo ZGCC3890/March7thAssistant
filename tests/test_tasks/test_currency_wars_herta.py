@@ -8102,6 +8102,26 @@ def test_halo_partial_title_uses_only_last_screen_after_five_rereads(monkeypatch
     assert clicks == [ui.HALO_OPTION_POINTS[1], (969, 954)]
 
 
+def test_herta_corrected_halo_is_scored_and_confirmed_in_original_column(monkeypatch):
+    task, screen, clicks = halo_review_task(monkeypatch)
+    frame = screen("飞速进场", "终结火")
+    reading = ui.Frame(Image.new("RGB", (1920, 1080)), (
+        ui.Label("飞速进场", ui.HALO_OPTION_POINTS[0]), ui.Label("终结火", ui.HALO_OPTION_POINTS[1]),
+    ))
+    frame.halo_title = reading.halo_title
+    frame.halo_title_label = reading.halo_title_label
+
+    def observe(*, until=None):
+        assert until is None, "已确认两个标题，不应再进行有时限的标题复核"
+        return task.frame
+
+    monkeypatch.setattr(task, "_observe", observe)
+    assert task._run_autonomous_halo(frame).page == cw.Page.BOARD
+    assert task._halo_rereads == 0
+    assert clicks == [ui.HALO_OPTION_POINTS[1], (969, 954)]
+    assert task.autonomous_strategy.core_halo == "终结火铳"
+
+
 def test_halo_deadline_reentry_and_page_change(monkeypatch):
     task, screen, clicks = halo_review_task(monkeypatch)
     now = [1]
@@ -9072,6 +9092,39 @@ def test_investment_refresh_checks_slow_receipts_for_sixty_seconds(monkeypatch, 
     assert "中栏余次未核对" in info and "未刷新右栏变化（星变 → 其他卡）" in info
 
 
+def test_investment_refresh_accepts_two_corrected_titles_then_scores_the_same_card(monkeypatch):
+    task = SimCurrencyWars("normal")
+    task.board = replace(task.board, stage="2-2")
+    title = "请选择投资策略"
+
+    def screen(right, quota):
+        f = ui.Frame(Image.new("RGB", (1920, 1080)), (
+            ui.Label(title, (960, 100)), ui.Label("延迟收益", (460, 490)),
+            ui.Label("固定理财+", (960, 490)), ui.Label(right, (1460, 490)),
+        ))
+        f.__dict__.update(page=cw.Page.CHOICE, stage=task.board.stage, uncollected_investment_columns=frozenset())
+        f.investment_refresh_count = lambda point: quota if point == f.investment_refresh_points[2] else 0
+        f.investment_confirm = lambda **_: None
+        return f
+
+    def click(frame, available, changed, message, *, before_click, attempts, **kwargs):
+        assert attempts == 1 and available(frame) == frame.investment_refresh_points[2]
+        before_click()
+        assert not changed(screen("李生素数", 0))
+        confirmed = screen("李生素数", 0)
+        assert changed(confirmed)
+        return confirmed
+
+    monkeypatch.setattr(task, "_click_to", click)
+    before = screen("星变", 1)
+    state = task._autonomous_dialog_snapshot(before)
+    fresh = task._refresh_autonomous_investment(before, state, cw.RefreshDialogAction(((2,),)))
+    assert fresh.investment_titles() == ("延迟收益", "固定理财+", "孪生素数")
+    after = task._autonomous_dialog_snapshot(fresh)
+    assert after.cards[2].title == "孪生素数"
+    assert task.autonomous_strategy.decide_dialog(after) == cw.SelectDialogIndicesAction((2,))
+
+
 def test_investment_refresh_rejects_a_stable_non_catalog_title_after_quota_drops(monkeypatch):
     task = SimCurrencyWars("normal")
     title = "投资策略"
@@ -9083,7 +9136,7 @@ def test_investment_refresh_rejects_a_stable_non_catalog_title_after_quota_drops
     def click(frame, available, changed, message, *, before_click, attempts, **kwargs):
         assert attempts == 1 and available(frame) == frame.investment_refresh_points[2]
         before_click()
-        for name in ("李生素数", "李生素数", "孪生素数"):
+        for name in ("李生素", "李生素", "孪生素数"):
             assert not changed(screen(name, 0))
         confirmed = screen("孪生素数", 0)
         assert changed(confirmed)
