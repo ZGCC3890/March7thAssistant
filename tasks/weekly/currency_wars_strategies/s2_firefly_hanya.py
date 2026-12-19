@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections import Counter
+from enum import Enum
 from functools import cached_property
 from PIL import Image
 from dataclasses import replace, dataclass
@@ -259,6 +260,56 @@ OPENING_BONDS = (
     ("奇兽花园", 3, frozenset(("阿格莱雅", "风堇", "赛飞儿", "万敌", "海瑟音", "那刻夏", "长夜月"))),
     ("击破", 2, FIREFLY_BREAK),
 )
+
+# 只在流萤分配星徽时排除原生羁绊，不改变开局过渡羁绊的评分与人数。
+NATIVE_EMBLEM_MEMBERS = {
+    **{bond + "星徽": members for bond, _, members in OPENING_BONDS},
+    "星间旅人星徽": {"波提欧", "忘归人", "娜塔莎", "大黑塔", "罗刹", "砂金", "克拉拉"},
+    "星核猎手星徽": {"流萤", "银狼LV.999", "开拓者", "千冶·刃", "卡芙卡"},
+    "小小巨人星徽": {"刻律德菈", "花火", "符玄", "藿藿", "缇宝"},
+    "梦境交织星徽": {"长夜月", "黑天鹅", "花火", "大丽花", "黄泉"},
+    "黄金大饭店星徽": {"万敌", "遐蝶", "昔涟"},
+    "追击星徽": {"三月七", "托帕&账账", "知更鸟", "飞霄", "砂金", "缇宝", "不死途"},
+    "召唤星徽": {"景元", "长夜月", "知更鸟·晴歌", "遐蝶", "昔涟", "风堇"},
+    "欢愉星徽": {"火花", "花火", "银狼LV.999", "爻光", "砂金·戏浪"},
+    "反击星徽": {"万敌", "云璃", "符玄", "刃", "克拉拉"},
+    "能量星徽": {"知更鸟·晴歌", "绯英", "开拓者", "姬子", "藿藿"},
+    "治疗星徽": {"灵砂", "白露", "娜塔莎", "罗刹", "藿藿", "风堇"},
+    "守护星徽": {"真珠", "符玄", "砂金"},
+}
+NATIVE_EMBLEM_MEMBERS["开拓银轨星徽"] |= {"帕姆王"}
+EMBLEM_WEARER_ALIASES = {
+    "三月七·巡猎": "三月七", "开拓者·欢愉": "开拓者", "无名氏": "开拓者", "姬子·启行": "姬子",
+}
+
+
+class EmblemReceipt(Enum):
+    APPLIED = "已穿戴"
+    REFUSED = "游戏明确拒绝"
+    UNCHANGED = "复核星徽仍在原格、角色未穿戴"
+
+
+class FireflyEmblems:
+    """流萤独立决定星徽候选。普通失败仅限制当前节点的该名队员，游戏明确拒绝才记到局末。"""
+
+    def __init__(self):
+        self.conflicts = set()
+        self.failed = set()
+
+    def eligible(self, stage, slot, item, worn):
+        name = EMBLEM_WEARER_ALIASES.get(slot.unit.name, slot.unit.name)
+        return (name not in NATIVE_EMBLEM_MEMBERS.get(item, ()) and item not in worn
+                and (name, item) not in self.conflicts
+                and (stage, name, item) not in self.failed)
+
+    def exclude(self, stage, slot, item, result):
+        name = EMBLEM_WEARER_ALIASES.get(slot.unit.name, slot.unit.name)
+        if result == EmblemReceipt.REFUSED:
+            self.conflicts.add((name, item))
+        elif result == EmblemReceipt.UNCHANGED:
+            self.failed.add((stage, name, item))
+
+
 OPENING_CARRIES = frozenset(("瓦尔特", "那刻夏", "波提欧", "云璃", "景元", "流萤", "雪衣", "大黑塔",
                            "希露瓦", "镜流", "黄泉", "乱破", "飞霄", "阿格莱雅", "卡芙卡"))
 
@@ -3530,6 +3581,7 @@ class FireflyExecutor(SharedExecutor):
         # 因备战席已满没能收下的晶矿位置，按节点记录。满席时先收其余晶矿并腾位，不再反复扫它。
         self.blocked_orbs = {}
         self.equipment_checks = {}
+        self.firefly_emblems = FireflyEmblems()
         self.firefly_equipment_state = None
         self.equipment_economy_stage = None
         self.priority_gear_reads = {}
@@ -5933,42 +5985,99 @@ class FireflyExecutor(SharedExecutor):
             raise FireflyAssetChanged(updated)
         return updated
 
+    def _wear_firefly_emblem(self, frame, board, origin, item, holder):
+        """只向指定目标拖一次。回执不明确时保留原异常，不授权再次消耗星徽。"""
+        portrait = frame.slot_mark(holder.point)
+        count = frame.card_equipment(holder)
+        breaks = frame.active_break_count if item == "击破星徽" else None
+        bag = frame.visible_inventory_equipment()
+        before = Counter(n for _, n in bag)
+        expected = before - Counter((item,))
+        sent = refused = refusal_cleared = False
+        previous = last = None
+
+        def same_card(f):
+            return (f.page == Page.BOARD and f.stage == board.stage and f.capacity == frame.capacity
+                    and f.slot_occupied(holder.point) and f.slot_portrait_matches(holder.point, portrait))
+
+        def unchanged(f):
+            return (same_card(f) and f.card_equipment(holder) == count
+                    and (breaks is None or f.active_break_count == breaks)
+                    and f.visible_inventory_equipment() == bag and (origin, item) in bag)
+
+        def locate(f):
+            nonlocal refusal_cleared
+            if not sent and unchanged(f):
+                refusal_cleared = not f.equipment_refused()
+                return origin, holder.point
+
+        def dispatched():
+            nonlocal sent
+            sent = True
+
+        def received(f):
+            nonlocal previous, last, refused, refusal_cleared
+            if not sent:
+                return False
+            previous, last = last, f
+            if not same_card(f):
+                return False
+            # 上一次拒绝提示可能尚未消失，不能把它算到新目标名下。
+            if not f.equipment_refused():
+                refusal_cleared = True
+            elif refusal_cleared and unchanged(f):
+                refused = True
+                return True
+            if breaks is not None:
+                return (f.active_break_count == breaks + 1
+                        and Counter(n for _, n in f.visible_inventory_equipment()) == expected)
+            return (f.card_equipment(holder) == count + 1
+                    and sum(n == item for _, n in f.visible_inventory_equipment()) < before[item])
+
+        try:
+            updated = self._drag_to(frame, locate, received, f"{board.stage} 未确认{holder.unit.name}穿戴{item}",
+                                    seconds=8 if breaks is not None else 12, attempts=1,
+                                    track_control=False, before_drag=dispatched)
+        except CurrencyWarsReceiptTimeout:
+            # _action 已等待迟到回执。只接受派发后最后两次观察一致的无变化证据。
+            if previous is None or last is not self.frame or not unchanged(previous) or not unchanged(last):
+                raise
+            return last, EmblemReceipt.UNCHANGED
+        return updated, EmblemReceipt.REFUSED if refused else EmblemReceipt.APPLIED
+
+    def _try_firefly_emblem(self, frame, board, origin, item, holder):
+        updated, result = self._wear_firefly_emblem(frame, board, origin, item, holder)
+        if result != EmblemReceipt.APPLIED:
+            self.firefly_emblems.exclude(board.stage, holder, item, result)
+            log.info(f"{board.stage} {holder.unit.name}穿戴{item}，{result.value}，排除该组合并重新评估队友")
+            return updated, False
+        detail = (f"，棋盘击破人数 {frame.active_break_count} → {updated.active_break_count}"
+                  if item == "击破星徽" else "")
+        log.info(f"{board.stage} 已确认{holder.unit.name}穿戴{item}{detail}")
+        if self.checking_firefly_assets:
+            raise FireflyAssetChanged(updated)
+        return updated, True
+
     def _equip_break_emblem(self, frame, board, origin):
         count = frame.active_break_count
         if count not in (1, 3, 5, 7):
             return frame
         native_count = len({s.unit.name for s in board.field if s.unit and not s.blocked} & FIREFLY_BREAK)
-        candidates = [s for s in board.field if s.unit and not s.blocked and s.unit.name not in FIREFLY_BREAK | SPECIAL
-                      and frame.card_equipment(s) in (0, 1, 2)
-                      and not any(name == "击破星徽" or name is None and count > native_count
-                                  for name in frame.field_equipment(s))]
-        if not candidates:
-            return frame
         priority = ("寒鸦", "花火", "风堇", "白露")
-        holder = min(candidates, key=lambda s: (priority.index(s.unit.name) if s.unit.name in priority else len(priority),
-                                                 frame.card_equipment(s)))
-        portrait = frame.slot_mark(holder.point)
-        before = Counter(n for _, n in frame.visible_inventory_equipment())
-        expected = before - Counter(("击破星徽",))
-
-        def same_board(f):
-            return (f.page == Page.BOARD and f.stage == board.stage and f.capacity == frame.capacity
-                    and f.slot_occupied(holder.point) and f.slot_portrait_matches(holder.point, portrait))
-
-        def locate(f):
-            if same_board(f) and f.active_break_count == count and (origin, "击破星徽") in f.visible_inventory_equipment():
-                return origin, holder.point
-
-        def received(f):
-            return (same_board(f) and f.active_break_count == count + 1
-                    and Counter(n for _, n in f.visible_inventory_equipment()) == expected)
-
-        updated = self._drag_to(frame, locate, received, f"{board.stage} 未确认{holder.unit.name}接收击破星徽并激活羁绊",
-                                seconds=8, attempts=1, track_control=False)
-        log.info(f"{board.stage} {holder.unit.name}已穿戴击破星徽，棋盘击破人数 {count} → {updated.active_break_count}")
-        if self.checking_firefly_assets:
-            raise FireflyAssetChanged(updated)
-        return updated
+        candidates = [s for s in board.field if s.unit and not s.blocked and s.unit.name not in SPECIAL
+                      and frame.card_equipment(s) in (0, 1, 2)]
+        for holder in sorted(candidates, key=lambda s: (
+                priority.index(s.unit.name) if s.unit.name in priority else len(priority), frame.card_equipment(s))):
+            if frame.card_equipment(holder) not in (0, 1, 2) or not frame.slot_occupied(holder.point):
+                continue
+            worn = frame.field_equipment(holder)
+            if (not self.firefly_emblems.eligible(board.stage, holder, "击破星徽", worn)
+                    or None in worn and count > native_count):
+                continue
+            frame, applied = self._try_firefly_emblem(frame, board, origin, "击破星徽", holder)
+            if applied:
+                break
+        return frame
 
     def _equip_firefly_allies(self, frame, board):
         # 从背包实物出发选择可穿戴人，整个流程无需访问推荐页。
@@ -5979,9 +6088,9 @@ class FireflyExecutor(SharedExecutor):
                 break
             emblem = next((point for point, name in bag if name == "击破星徽"), None)
             if emblem:
-                updated = self._equip_break_emblem(frame, board, emblem)
-                if updated is not frame:
-                    return updated
+                frame = self._equip_break_emblem(frame, board, emblem)
+                if frame.visible_inventory_equipment() != bag:
+                    return frame
             chip = next((point for point, name in bag if name == HACKER_CHIP), None)
             if chip:
                 updated = self._equip_hacker_chip(frame, board, bag, chip)
@@ -5989,7 +6098,8 @@ class FireflyExecutor(SharedExecutor):
                     return updated
             spare = ally_inventory(bag, board)
             options = []
-            recipes = [(n, (), None) for _, n in spare if n and n not in (*EQUIPMENT_BASIC, *DIAMOND_MATERIALS, HACKER_CHIP)]
+            recipes = [(n, (), None) for _, n in spare
+                       if n and n not in (*EQUIPMENT_BASIC, *DIAMOND_MATERIALS, HACKER_CHIP, "击破星徽")]
             finished = {n for n, _, _ in recipes}
             spend_pistols = one_loss_from_exit(board) or board.stage == board.final_node
             recipes.extend((product, (a[1], b[1]), (a, b)) for a, b in combinations(spare, 2)
@@ -6036,6 +6146,8 @@ class FireflyExecutor(SharedExecutor):
                 if len(worn) != count:
                     worn = (None,) * count
                 for name, ingredients, pair in recipes:
+                    if name.endswith("星徽") and not self.firefly_emblems.eligible(board.stage, slot, name, worn):
+                        continue
                     if (slot == temporary_core and name not in temporary_items
                             or name == XUEYI_SAW and temporary_core and slot != temporary_core):
                         continue
@@ -6137,6 +6249,9 @@ class FireflyExecutor(SharedExecutor):
                     # 钻石和角色已穿的散件会就地合成星徽。它们只按明确配方使用。
                     if name in (*DIAMOND_MATERIALS, HACKER_CHIP, "击破星徽") or only_items and name not in only_items:
                         continue
+                    if (name and name.endswith("星徽") and not self.firefly_emblems.eligible(
+                            board.stage, slot, name, frame.field_equipment(slot) if worn else ())):
+                        continue
                     if slot.unit.name != board.core and uses_second_boot_material(Equipment(name), spare_skates):
                         continue
                     if (board.core == "流萤" and name == "火力风暴潮" and board.xueyi_storm_count < 2
@@ -6188,6 +6303,11 @@ class FireflyExecutor(SharedExecutor):
                 log.info(f"{board.stage}终战清点：金币 {frame.gold}，装备栏剩余 {len(inventory)} 格 {remaining}")
                 return frame
             _, _, _, point, name, slot = max(options, key=lambda option: option[:3])
+            if name and name.endswith("星徽"):
+                frame, applied = self._try_firefly_emblem(frame, board, point, name, slot)
+                if recipient or only_items and applied:
+                    return frame
+                continue
             item = name or f"未识别装备（{point[0]}, {point[1]}）"
             source_mark = frame.inventory_item_mark(point)
             portrait = frame.slot_mark(slot.point)
@@ -8471,6 +8591,7 @@ class FireflyExecutor(SharedExecutor):
         self.moved_identities.clear()
         self.blocked_orbs.clear()
         self.equipment_checks.clear()
+        self.firefly_emblems = FireflyEmblems()
         self.firefly_equipment_state = None
         self.equipment_economy_stage = None
         self.priority_gear_reads.clear()

@@ -1072,6 +1072,118 @@ def test_xueyi_handoff_checks_one_bag_icon_and_waits_for_her_own_gear_slot(monke
     assert world.war._distribute_equipment(before, team, recipient=snow, only_items=(item,)) is after
 
 
+def emblem_board(team, item, *, refusal=False, equipped=None, consumed=False, same=True, breaks=1):
+    entries = (("当前装备不符合穿戴条件", 960, 300),) if refusal else ()
+    f = page(Page.BOARD, *entries, stage=team.stage, capacity=(team.used, team.capacity),
+             active_break_count=breaks)
+    f.visible_inventory_equipment = lambda: () if consumed else (((1844, 479), item),)
+    f.slot_occupied = lambda _: True
+    f.slot_portrait_matches = lambda *_: same
+    f.card_equipment = lambda s: int(s == equipped)
+    f.field_equipment = lambda s: (item,) if s == equipped else ()
+    return f
+
+
+@pytest.mark.parametrize("item", ["欢愉星徽", "小小巨人星徽", "击破星徽"])
+@pytest.mark.parametrize("refusal", [True, False])
+def test_firefly_emblem_reselects_once_after_confirmed_failure(monkeypatch, world, item, refusal):
+    first = slot("back", 0, replace(CER, name="寒鸦", equipment=0))
+    second = slot("back", 1, replace(BAILU, equipment=0))
+    team = board(first, second, lineup=policy.LINEUP)
+    monkeypatch.setattr(policy, "deployment", lambda _: ())
+    before = emblem_board(team, item)
+    failed = emblem_board(team, item, refusal=refusal)
+    accepted = emblem_board(team, item, equipped=second, consumed=True, breaks=2)
+    state = drive(monkeypatch, world, before)
+    targets = []
+
+    def drag(src, dst, **kwargs):
+        targets.append((round(dst[0] * 1920), round(dst[1] * 1080)))
+        state.frame = failed if len(targets) == 1 else accepted
+
+    world.auto.drag_mouse.side_effect = drag
+    assert world.war._equip_firefly_allies(before, team) is accepted
+    assert targets == [first.point, second.point]
+    plan = world.war.firefly_emblems
+    assert not plan.eligible(team.stage, first, item, ())
+    assert plan.eligible("2-1", first, item, ()) is (not refusal)
+    assert plan.eligible(team.stage, second, item, ())
+    world.war._reset_match_state()
+    assert world.war.firefly_emblems.eligible(team.stage, first, item, ())
+
+
+@pytest.mark.parametrize("final", [True, False])
+def test_firefly_emblem_excludes_native_duplicate_and_exhausted_targets(monkeypatch, world, final):
+    item = "欢愉星徽"
+    native = slot("front", 0, replace(CORE, name="火花"))
+    duplicate = slot("back", 0, replace(BAILU, equipment=1))
+    last = slot("back", 1, replace(CER, equipment=0))
+    team = board(native, duplicate, last, lineup=policy.LINEUP, used=3, stage="3-7" if final else "1-3")
+    monkeypatch.setattr(policy, "deployment", lambda _: ())
+    before = emblem_board(team, item, equipped=duplicate)
+    failed = emblem_board(team, item, equipped=duplicate, refusal=True)
+    state = drive(monkeypatch, world, before)
+    world.auto.drag_mouse.side_effect = lambda *a, **kw: setattr(state, "frame", failed)
+    equip = world.war._distribute_final_inventory if final else world.war._equip_firefly_allies
+    assert equip(before, team) is failed
+    assert equip(failed, team) is failed
+    assert world.auto.drag_mouse.call_count == 1
+    assert world.war.firefly_emblems.conflicts == {("刻律德菈", item)}
+    assert not world.war.firefly_emblems.eligible(team.stage, last, "小小巨人星徽", ())
+
+
+@pytest.mark.parametrize("change", ["星徽消失", "目标变化", "装备数变化", "击破人数未增加"])
+def test_firefly_emblem_ambiguous_receipt_does_not_retarget(monkeypatch, world, change):
+    first = slot("back", 0, replace(CER, name="寒鸦", equipment=0))
+    second = slot("back", 1, replace(BAILU, equipment=0))
+    team = board(first, second, lineup=policy.LINEUP)
+    item = "击破星徽" if change == "击破人数未增加" else "欢愉星徽"
+    before = emblem_board(team, item)
+    uncertain = emblem_board(team, item, consumed=change in ("星徽消失", "击破人数未增加"),
+                             same=change != "目标变化",
+                             equipped=first if change in ("装备数变化", "击破人数未增加") else None)
+    monkeypatch.setattr(policy, "deployment", lambda _: ())
+    state = drive(monkeypatch, world, before)
+    world.auto.drag_mouse.side_effect = lambda *a, **kw: setattr(state, "frame", uncertain)
+    with pytest.raises(task.CurrencyWarsReceiptTimeout, match=item):
+        world.war._equip_firefly_allies(before, team)
+    assert world.auto.drag_mouse.call_count == 1
+    assert world.war.firefly_emblems.eligible(team.stage, first, item, ())
+
+
+def test_firefly_emblem_waits_for_late_receipt_despite_old_refusal(monkeypatch, world):
+    holder = slot("back", 0, replace(BAILU, equipment=0))
+    team = board(holder, lineup=policy.LINEUP, used=1)
+    item = "欢愉星徽"
+    before = emblem_board(team, item, refusal=True)
+    after = emblem_board(team, item, equipped=holder, consumed=True)
+
+    def observe(state):
+        if world.now[0] >= 13:
+            state.frame = after
+
+    drive(monkeypatch, world, before, after_capture=observe)
+    assert world.war._try_firefly_emblem(before, team, (1844, 479), item, holder) == (after, True)
+    assert world.auto.drag_mouse.call_count == 1
+    assert world.war.firefly_emblems.eligible(team.stage, holder, item, ())
+
+
+def test_firefly_emblem_one_unchanged_frame_is_not_a_rejection(monkeypatch, world):
+    holder = slot("back", 0, replace(BAILU, equipment=0))
+    team = board(holder, lineup=policy.LINEUP, used=1)
+    before = emblem_board(team, "欢愉星徽")
+
+    def observe(state):
+        if world.auto.drag_mouse.called:
+            world.now[0] += 30
+
+    drive(monkeypatch, world, before, after_capture=observe)
+    with pytest.raises(task.CurrencyWarsReceiptTimeout, match="欢愉星徽"):
+        world.war._try_firefly_emblem(before, team, (1844, 479), "欢愉星徽", holder)
+    assert world.auto.drag_mouse.call_count == 1
+    assert world.war.firefly_emblems.eligible(team.stage, holder, "欢愉星徽", ())
+
+
 @pytest.mark.parametrize("outcome", ["retry", "duplicate", "moved", "equipped", "timeout"])
 def test_targeted_gear_retries_once_only_with_the_original_empty_slot(monkeypatch, world, outcome):
     healer = slot("back", 0, replace(BAILU, equipment=0))
