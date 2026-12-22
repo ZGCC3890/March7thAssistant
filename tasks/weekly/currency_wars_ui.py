@@ -2037,7 +2037,10 @@ class Frame:
 
     @cached_property
     def active_break_count(self):
-        title = self.find("击破", area=(105, 210, 205, 845))
+        return self.active_bond_count("击破")
+
+    def active_bond_count(self, name: str) -> int | None:
+        title = self.find(name, area=(105, 210, 205, 845))
         if title:
             y = title.point[1]
             count = self.read_local((80, y+21, 101, y+45), recognition_only=True)

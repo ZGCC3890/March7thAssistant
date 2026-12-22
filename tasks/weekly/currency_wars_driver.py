@@ -495,6 +495,9 @@ class PrepSnapshot:
     offer_contradicts_stars: bool = False
     is_reward_node: bool = False
     rail_entry: Point | None = None
+    inventory_cells: tuple[InventoryCell, ...] = ()
+    furnace: Point | None = None
+    wrench_charges: int | float | None = None
 
     @property
     def stage(self) -> str:
@@ -545,6 +548,8 @@ class InventoryEquipSnapshot:
     disassembly_tool_ready: bool = False
     deferred_disassembly: frozenset[Point] = frozenset()
     inventory_cells: tuple[InventoryCell, ...] = ()
+    furnace: Point | None = None
+    wrench_charges: int | float | None = None
 
     @property
     def stage(self) -> str:
@@ -599,6 +604,8 @@ class DialogSnapshot:
     refresh_remaining: int | None = None
     mentor_candidates: tuple[DialogCard, ...] = ()
     learner: str | None = None
+    box_source: Point | None = None
+    consumable_slot: Slot | None = None
 
 
 @dataclass(frozen=True)
@@ -704,12 +711,17 @@ class DisassembleAction:
     inherit_to: str | None = None
     same_owner_refit: bool = False
     expected_worn: tuple[str, ...] = ()
+    purpose: Literal["upgrade", "reclaim", "refit", "transfer"] | None = None
+    retained: tuple[str, ...] = ()
+    min_charges: int = 1
 
 
 @dataclass(frozen=True)
 class UseConsumableAction:
     item: str
     slot: Slot
+    source_point: Point | None = None
+    allow_unread_charges: bool = False
 
 
 @dataclass(frozen=True)
@@ -820,6 +832,7 @@ class CraftEquipmentAction:
     result: str
     source_cells: tuple[Point, ...] = ()
     allow_reverse_once: bool = False
+    substitute: str | None = None
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -842,6 +855,8 @@ class EquipInventoryItemAction:
     expected_worn: tuple[str, ...] = ()
     same_owner_refit: bool = False
     allow_retry_once: bool = False
+    emblem: bool = False
+    active_bond: str | None = None
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -852,6 +867,9 @@ class EquipInventoryItemAction:
 class ReforgeItemAction:
     item: str
     min_charges: int = 1
+    source_cell: Point | None = None
+    furnace: Point | None = None
+    allow_icon_only: bool = False
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -863,7 +881,18 @@ class SkipEquipAction:
     pass
 
 
-InventoryEquipAction = CraftEquipmentAction | EquipInventoryItemAction | ReforgeItemAction | SkipEquipAction
+InventoryEquipAction = (CraftEquipmentAction | EquipInventoryItemAction | ReforgeItemAction
+                        | DisassembleAction | SkipEquipAction)
+
+
+@dataclass(frozen=True)
+class EquipmentReceipt:
+    """仅记录已核实的单次实物变化，实际新增与计划产物分开。"""
+    stage: str | None = None
+    action: InventoryEquipAction | UseConsumableAction | CollectRewardsAction | None = None
+    consumed: tuple[str | None, ...] = ()
+    gained: tuple[str, ...] = ()
+    new_box: bool = False
 
 
 class EmblemResult(Enum):
@@ -1022,6 +1051,7 @@ class BattlePlan:
     blade: BladeAuthorization | None = None
     # 仅允许本节点退回一次，重新推进须有可核实的备战进展。
     return_to_prep_once: bool = False
+    allow_confirmation: bool | None = None
 
 
 @dataclass(frozen=True)

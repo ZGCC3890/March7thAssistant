@@ -1,5 +1,6 @@
 """L4 自主策略调度。以棋盘、弹窗和行为回执为边界，向当前策略请求决策。"""
 
+from collections import Counter
 from dataclasses import replace
 
 from module.logger import log
@@ -7,6 +8,7 @@ from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars_driver import Page
 from tasks.weekly.currency_wars_io import CurrencyWarsRecoverable
+from tasks.weekly.currency_wars_strategies import _workflow
 from tasks.weekly.currency_wars_strategies._actions import AutonomousActions
 from tasks.weekly.currency_wars_strategies._facts import after_move, halo_options, halo_owner, node_result, owned
 from tasks.weekly.currency_wars_strategies._workflow import (
@@ -17,6 +19,7 @@ from tasks.weekly.currency_wars_strategies._workflow import (
 
 class AutonomousRunner(AutonomousActions, StrategyRunner):
     tracked_employees = ()
+    decide_mentor = False
 
     def _reread_autonomous(self, before, stage):
         # 保留暂存原位、肖像和未核实的输入。读到新盘前不能继续旧队列。
@@ -26,6 +29,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         self.deployment_history.clear()
         self.purchased_card = self.shop_catalog = self.last_board = None
         self.autonomous_worn_gear.clear()
+        self._gear_marks.clear()
         self.autonomous_equip_inventory = None
         self.autonomous_equip_done.discard(stage)
         self.equipment_checks.clear()
@@ -53,6 +57,16 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
     def _reset_board_tracking(self):
         super()._reset_board_tracking()
         self.pending_halo_check: cw.HaloReview | None = None
+        self._battle_sequence = 0
+        self._battle_sources = set()
+        self._pending_health = None
+        self._battle_permit = None
+        self._fight_returns = {}
+        self._fight_cancellations = set()
+        self._halo_spent = Counter()
+        self._previous_halos = {}
+        self._last_learner = None
+        self._replacement = None
 
     def _notify_reward(self, stage):
         if stage and self.track_reward_nodes:
@@ -63,11 +77,113 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             log.info(reason)
 
     def _mark_battle_entry(self):
+        if self.track_battle_health or self.verify_fight:
+            frame = self.frame
+            if frame.page != Page.BOARD:
+                return
+            if self.track_supply:
+                self._supply_assets = self._reward_assets(frame)
+            button = frame.board_advance
+            if not frame.stage or not button or button.text != "出战":
+                self._cancel_registration()
+                return
+            if frame.stage in self._battle_sources or (
+                    self._pending_health and self._pending_health.source_stage == frame.stage):
+                return
+            super()._mark_battle_entry()
+            if frame.active_reward_node or frame.stage in self._reward_nodes:
+                self._notify_reward(frame.stage)
+                self._pending_health = None
+                return
+            hp = frame.squad_health if self.track_battle_health else None
+            self._pending_health = cw.BattleHealth(self._battle_sequence + 1, frame.stage,
+                                                   hp_before=hp if hp is not None and 0 < hp <= 150 else None)
+            return
         super()._mark_battle_entry()
+        if self.track_supply and self.frame.page == Page.BOARD:
+            self._supply_assets = self._reward_assets(self.frame)
         if self.autonomous_strategy is not None:
             if self.frame.page == Page.BOARD and self.frame.active_reward_node:
                 self._notify_reward(self._battle_entry_stage)
             self.autonomous_strategy.mark_battle(self._battle_entry_stage)
+
+    def _cancel_registration(self):
+        self._battle_entry_stage = self._battle_permit = self._pending_health = None
+
+    def _observe_battle_progress(self, frame):
+        pending = self._pending_health
+        if not pending or frame.page not in PLAY_PAGES or frame.page == Page.EMPTY_FRONT:
+            if frame.page == Page.EMPTY_FRONT:
+                self._cancel_registration()
+            return
+        stage = pending.source_stage
+        if stage in self._reward_nodes:
+            self._cancel_registration()
+            return
+        crossed = bool(frame.stage and frame.stage != stage and frame.page not in (
+            Page.NODE_RESULT, Page.MATCH_RESULT, Page.BATTLE))
+        if pending.battle_id > self._battle_sequence:
+            if not crossed and frame.page not in (Page.BATTLE, Page.NODE_RESULT, Page.MATCH_RESULT):
+                if frame.page == Page.BOARD and frame.stage == stage:
+                    self._cancel_registration()
+                return
+            self._battle_sequence = pending.battle_id
+            self._battle_sources.add(stage)
+            self._battle_permit = None
+            self.autonomous_strategy.mark_battle(stage)
+        if not self.track_battle_health or pending.hp_before is None:
+            self._pending_health = None
+            return
+        if crossed and (hp := frame.squad_health) is not None and 0 <= hp <= 150:
+            self._pending_health = None
+            if self.last_board and self.last_board.stage == stage:
+                self.last_board = replace(self.last_board, hp=hp)
+            self.autonomous_strategy.record_battle_health(replace(pending, next_stage=frame.stage, hp_after=hp))
+
+    def _confirm_authorized_fight(self, frame):
+        if self.held_deployment or self._held_layout is not None or self._move_dialog_slots or self._pending_move_check:
+            raise CurrencyWarsUnavailable("调位尚未核实，停止确认出战并保留现场")
+        source = self._pending_health.source_stage if self._pending_health else self._battle_entry_stage
+
+        def permitted(f):
+            return (source and source == self._battle_entry_stage and self._battle_permit is not None
+                    and self._battle_permit == self.last_board
+                    and self._battle_permit.stage == source and f.stage in (None, source)
+                    and f.page == Page.CONFIRM_FIGHT)
+
+        if permitted(frame):
+            sent = False
+
+            def dispatched():
+                nonlocal sent
+                sent = True
+
+            updated = self._click_to(
+                frame, lambda f: ui.point(f.find("确认", area=(780, 605, 1280, 830))) if permitted(f) else None,
+                lambda f: f.page in PLAY_PAGES - {Page.BOARD, Page.CHOICE}
+                or not sent and f.page == Page.CONFIRM_FIGHT and not permitted(f),
+                "出战确认后未进入战斗", seconds=22, attempts=1, before_click=dispatched,
+                same_view=lambda f: f.page == Page.CONFIRM_FIGHT)
+            if updated.page != Page.CONFIRM_FIGHT:
+                return updated
+            frame = updated
+        key = source or frame.stage
+        self._cancel_registration()
+        if key in self._fight_cancellations:
+            raise CurrencyWarsUnavailable("已返回备战核对一次，出战凭据仍不足")
+
+        def cancel(_, *, mark_sent):
+            self._fight_cancellations.add(key)
+            return self._press_key("esc", mark_sent=mark_sent)
+
+        try:
+            return self._action(
+                frame, lambda f: () if f.page == Page.CONFIRM_FIGHT else None, cancel,
+                lambda f: f.page == Page.BOARD, "出战凭据不足，未能返回备战",
+                seconds=6, attempts=1, until=_workflow.time.monotonic() + 6,
+                same_view=lambda f: f.page == Page.CONFIRM_FIGHT)
+        except CurrencyWarsRecoverable as error:
+            raise CurrencyWarsUnavailable("出战确认退回失败，保留页面") from error
 
     def _verify_merge(self, before, name, *, stars=None):
         if self.autonomous_strategy is not None:
@@ -75,8 +191,16 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         return super()._verify_merge(before, name, stars=stars)
 
     def _use_autonomous_consumable(self, frame, board, action):
-        updated = super()._use_autonomous_consumable(frame, board, action)
-        self.autonomous_strategy.record_consumable(action)
+        try:
+            updated = super()._use_autonomous_consumable(frame, board, action)
+        except CurrencyWarsRecoverable as error:
+            if (board.stage, action.item) in self._pending_consumables:
+                raise CurrencyWarsUnavailable("道具已拖动，未确认结果，禁止重发") from error
+            if action.allow_unread_charges:
+                self._projector_replans.add((board.stage, action.item))
+            raise
+        if action.source_point is None or action.item in cw.PROJECTORS:
+            self.autonomous_strategy.record_consumable(action)
         return updated
 
     def _buy_shop_offer(self, frame, board, offer, offers, refreshes, **kwargs):
@@ -101,6 +225,8 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
     def _read_board(self, frame, *, front_only=False, bench_only=False):
         frame, board = super()._read_board(frame, front_only=front_only, bench_only=bench_only)
         policy = self.autonomous_strategy
+        if self.track_battle_health and policy is not None:
+            self._observe_battle_progress(frame)
         if policy is None or front_only or bench_only:
             return frame, board
         review = self.star_review
@@ -110,10 +236,21 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             return frame, board
         if request := self.pending_halo_check:
             owner = halo_owner(frame, board, request)
+            if self._replacement:
+                stage, target, before, title = self._replacement
+                if (board.stage != stage or not owner or target.point != owner.point
+                        or target.unit.stars != owner.unit.stars):
+                    raise CurrencyWarsUnavailable("替换后未核实光环原角色、原位或星级")
             if not owner:
                 raise CurrencyWarsUnavailable(f"替换后未确认{request.owner}在场及光环标记，已停止备战")
             frame, actual = self._inspect_worn_halo(frame, owner, request)
             policy.record_worn_halo(request.owner, actual)
+            if self._replacement:
+                self._previous_halos[stage, owner.point] = actual
+                self._replacement = None
+                policy.record_halo_selection(stage, owner, title)
+                if record := getattr(policy, "record_halo_replacement", None):
+                    record(stage, owner, before, title)
             self.pending_halo_check = None
             if frame.page != Page.BOARD or frame.stage != board.stage:
                 return frame, None
@@ -129,6 +266,11 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             return frame, None
         if check:
             self.last_board = board = self._finish_star_review(board, review, check)
+        if self.track_supply and self._pending_supply and all(
+                not s.occupied or s.blocked or s.unit for s in board.slots):
+            pending, self._pending_supply = self._pending_supply, []
+            for state, selected in pending:
+                policy.record_supply_board(state, selected, board)
         self._run_log.board(board, self._run_log.board_sources)
         return frame, board
 
@@ -185,11 +327,16 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
     def _enter_autonomous_halo(self, frame, board):
         policy = self.autonomous_strategy
         check = (board.stage, "读取原光环")
-        if check not in self.deferred_operations and (request := policy.halo_review(board.stage)):
-            if owner := halo_owner(frame, board, request):
+        if (self.halo_target_first or check not in self.deferred_operations) and (request := policy.halo_review(board.stage)):
+            owner = halo_owner(frame, board, request)
+            if owner and self.halo_target_first:
+                check = board.stage, f"读取原光环:{owner.point}"
+            if owner and check not in self.deferred_operations:
                 self.deferred_operations.add(check)
                 frame, actual = self._inspect_worn_halo(frame, owner, request)
                 policy.record_worn_halo(request.owner, actual)
+                if self.halo_target_first:
+                    self._previous_halos[board.stage, owner.point] = actual
                 if frame.page != Page.BOARD or frame.stage != board.stage:
                     return frame
         assigned = {s.point for s in board.field if (s.unit and s.unit.has_halo) or frame.assigned_halo(s.point)}
@@ -217,21 +364,55 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             return frame
         stage = selection.stage
         candidates = tuple(s for s, _ in selection.cards)
+        excluded = frozenset(s.point for s in selection.board.field
+                             if (stage, s.point) in self.halo_excluded) if self.halo_target_first else frozenset()
+        if self.halo_target_first:
+            if selection.target is None:
+                choice = self.autonomous_strategy.decide_halo_target(cw.HaloTargetSnapshot(
+                    stage, selection.board, tuple(s for s in candidates if s.unit),
+                    tuple(s for s in candidates if not s.unit), excluded=excluded, target_first=True))
+                self._emit_autonomous_trace()
+                if (not isinstance(choice, cw.SelectHaloTargetAction) or choice.slot not in candidates
+                        or choice.slot.point in excluded or not choice.slot.unit):
+                    raise CurrencyWarsUnavailable("未获有效光环目标许可，保留选择页")
+                chosen = next(pair for pair in selection.cards if pair[0] == choice.slot)
+                self.halo_candidate = replace(selection, target=choice.slot, strict_identity=choice.strict_identity,
+                                              selected_face=None, cards=(chosen, *(pair for pair in selection.cards
+                                                                                if pair[0] != choice.slot)))
+            frame = self._select_halo_target(frame)
+            selection = self.halo_candidate
+            if not self._same_halo_page(frame, stage):
+                return frame
+            if not selection or not selection.same_face(frame):
+                raise CurrencyWarsUnavailable("光环中央角色未核实，停止评估词条")
 
         def snapshot(f):
             price, remaining = self._halo_refresh_quote(f) or (None, None)
             if (stage, "光环刷新") in self.deferred_operations:
                 remaining = 0
-            options = halo_options(f, ui.HALO_OPTION_POINTS)
+            extra = {}
+            if self.halo_target_first:
+                if not selection.same_face(f):
+                    raise CurrencyWarsUnavailable("光环目标已变化，停止评估词条")
+                extra = dict(target=selection.target, target_verified=True, target_first=True,
+                             strict_identity=selection.strict_identity, excluded=excluded,
+                             refresh_spent=self._halo_spent[stage])
+                options = halo_options(f, ui.HALO_OPTION_POINTS, include_effects=True)
+            else:
+                options = halo_options(f, ui.HALO_OPTION_POINTS)
             return cw.HaloSnapshot(
                 stage, selection.board, f.halo_gold, refresh_price=price, refresh_remaining=remaining,
                 options=options, can_skip=bool(f.halo_skip()),
-                attempt_round=self.autonomous_halo_refreshes[stage], candidates=candidates,
+                attempt_round=self.autonomous_halo_refreshes[stage], candidates=candidates, **extra,
             )
 
         def needs_refresh(f):
             # 只探测是否已有合格词条，不能将无跳过按钮时的强制兜底误当成首选。
             probe = replace(snapshot(f), can_skip=True, probe_only=True)
+            if self.halo_target_first:
+                probe_only = getattr(self.autonomous_strategy, "probe_halo_option", None)
+                return (probe.attempt_round < probe.refresh_limit and
+                        (probe_only is None or not isinstance(probe_only(probe), cw.SelectHaloOptionAction)))
             return (probe.attempt_round < probe.refresh_limit
                     and not isinstance(self.autonomous_strategy.decide_halo_option(probe), cw.SelectHaloOptionAction))
 
@@ -242,7 +423,31 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         self._autonomous_step(frame, stage)
         action = self.autonomous_strategy.decide_halo_option(state)
         self._emit_autonomous_trace()
+        if isinstance(action, cw.ReselectHaloTargetAction):
+            if (not self.halo_target_first or not selection.target or not selection.same_face(frame)
+                    or action.previous not in (None, selection.target)):
+                raise CurrencyWarsUnavailable("光环改选未核实原目标")
+            updated = self._return_halo_board(frame)
+            if updated.page != Page.BOARD or updated.stage != stage:
+                raise CurrencyWarsUnavailable("光环改选未返回原棋盘")
+            self.halo_excluded.add((stage, selection.target.point))
+            self.halo_candidate = None
+            self._halo_review_stage = None
+            return updated
         if isinstance(action, cw.RefreshHaloAction):
+            if self.halo_target_first:
+                if (state.refresh_price is None or state.refresh_remaining == 0
+                        or action.index not in (0, 1) or state.attempt_round >= state.refresh_limit):
+                    raise CurrencyWarsUnavailable("未核实光环刷新报价或余次")
+                try:
+                    updated = self._refresh_halo(frame, (state.refresh_price, state.refresh_remaining), action.index)
+                except CurrencyWarsRecoverable as error:
+                    raise CurrencyWarsUnavailable("光环刷新未核实，停止重复消费") from error
+                self.autonomous_halo_refreshes[stage] += 1
+                self._halo_spent[stage] += state.refresh_price
+                if record := getattr(self.autonomous_strategy, "record_halo_refresh", None):
+                    record(state, action)
+                return updated
             self.autonomous_halo_refreshes[stage] += 1
             try:
                 return self._refresh_halo(frame, (state.refresh_price, state.refresh_remaining), action.index)
@@ -259,6 +464,13 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             updated = self._skip_halo(frame, advanced)
         elif isinstance(action, cw.SelectHaloOptionAction):
             target = action.target
+            strict = action.strict_identity
+            if self.halo_target_first:
+                if (target not in (None, selection.target) or action.index not in (0, 1)
+                        or strict and not selection.strict_identity):
+                    raise CurrencyWarsUnavailable("词条授权与已验证光环目标不符")
+                target = selection.target
+                strict = selection.strict_identity
             if target is None:
                 named = tuple(s for s in candidates if s.unit)
                 unidentified = tuple(s for s in candidates if s.unit is None)
@@ -266,17 +478,22 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                     cw.HaloTargetSnapshot(stage, selection.board, named, unidentified))
                 self._emit_autonomous_trace()
                 target = choice.slot if choice else None
+                strict = strict or bool(choice and choice.strict_identity)
             if target is None or target not in candidates:
                 raise CurrencyWarsPageBlocked(frame, f"{stage} 光环词条已选定，未核对到可授予的角色")
 
-            if selection.target != target:
+            if selection.target != target or strict and not selection.strict_identity:
                 chosen = next(pair for pair in selection.cards if pair[0] == target)
-                selection = replace(selection, target=target, selected_face=None,
+                selection = replace(selection, target=target, selected_face=None, strict_identity=strict,
                                     cards=(chosen, *(pair for pair in selection.cards if pair[0] != target)))
                 self.halo_candidate = selection
             title = state.options[action.index].title
             allow_replace = bool(action.replaces and self.autonomous_strategy.allow_halo_replacement(
                 stage, target, action.replaces))
+            if self.halo_target_first and (action.replaces or target.unit.has_halo) and not (
+                    allow_replace and target.unit.has_halo and self._previous_halos.get((stage, target.point))
+                    == action.replaces and title and title != action.replaces):
+                raise CurrencyWarsUnavailable("原光环、目标或替换授权不匹配")
             updated, confirm_sent = self._apply_halo_option(
                 frame, stage, target, action.index, title, allow_replace=allow_replace, advanced=advanced,
             )
@@ -286,7 +503,11 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 if not advanced(updated):
                     raise CurrencyWarsUnavailable("替换光环后未确认离开选择界面，保留现场")
                 self.pending_halo_check = cw.HaloReview(target.unit.name, title)
+                if self.halo_target_first:
+                    self._replacement = stage, target, action.replaces, title
             if confirm_sent and advanced(updated):
+                if self.decide_mentor:
+                    self._last_learner = target.unit.name if target.unit else None
                 if action.replaces:
                     log.info(f"{stage} 已离开光环替换页，回场后核实{action.replaces} → {title}")
                 else:
@@ -300,10 +521,67 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         if advanced(updated):
             self.halo_candidate = None
             self.autonomous_halo_refreshes.pop(stage, None)
+            if self.halo_target_first:
+                self._halo_spent.pop(stage, None)
+        return updated
+
+    def _halo_mentor(self, frame):
+        if not self.decide_mentor:
+            return super()._halo_mentor(frame)
+        stage = frame.stage or self.last_result_stage
+        attempted = set()
+        original = tuple(cw.DialogCard(i, label.text, point=label.point)
+                         for i, label in enumerate(frame.mentor_candidates))
+        choice = None
+
+        def option(f, attempt):
+            nonlocal choice
+            if (f.stage not in (None, stage) or tuple((q.text, q.point) for q in f.mentor_candidates)
+                    != tuple((c.title, c.point) for c in original)):
+                return None
+            if choice is None:
+                state = cw.DialogSnapshot(Page.HALO_MENTOR, f.page.value, stage, self.last_board, original,
+                                          attempted_indices=frozenset(attempted), mentor_candidates=original,
+                                          learner=self._last_learner)
+                result = self.autonomous_strategy.decide_dialog(state)
+                if (not isinstance(result, cw.SelectDialogIndicesAction) or len(result.indices) != 1
+                        or result.learner not in (None, self._last_learner)
+                        or result.indices[0] in attempted or result.indices[0] not in range(len(original))):
+                    raise CurrencyWarsUnavailable("从师未获有效候选许可，保留当前页面")
+                choice = result.indices[0]
+            return f.mentor_candidates[choice]
+
+        def selected(f, point):
+            nonlocal choice
+            attempted.add(choice)
+            choice = None
+
+        def confirm(f):
+            return ui.point(f.mentor_confirm()) if attempted and f.stage in (None, stage) else None
+
+        updated = self._choose_single(
+            frame, option, confirm, lambda f: f.page == Page.BOARD and not f.halo_preview(),
+            "从师选择后未确认返回备战", seconds=6, ready_confirm=confirm, on_select=selected)
+        self._last_learner = None
         return updated
 
     def _advance_autonomous_board(self, frame):
         board = self.last_board
+        if self._pending_equipment or self._pending_box or self._pending_consumables:
+            raise CurrencyWarsUnavailable("出战前仍有未结清的装备或道具，停止推进")
+        if self.verify_fight and frame.board_advance and frame.board_advance.text == "出战":
+            self._battle_permit = None
+            if self._pending_move_check or self._move_dialog_slots or self.held_deployment:
+                raise CurrencyWarsUnavailable("出战前仍有调位待核实")
+            stage = frame.stage
+            frame = self._observe()
+            if frame.page != Page.BOARD or frame.stage != stage:
+                return frame
+            frame, board = self._read_board(frame)
+            if frame.page != Page.BOARD or frame.stage != stage:
+                return frame
+            if not board or board.stage != stage or not frame.board_advance or frame.board_advance.text != "出战":
+                raise CurrencyWarsUnavailable("出战前未核实同节点完整棋盘")
         if board and board.stage == frame.stage and frame.board_advance and frame.board_advance.text == "出战":
             if frame.capacity != (board.used, board.capacity):
                 raise CurrencyWarsUnavailable(f"{board.stage} 出战前人口与读盘不符，已保留现场")
@@ -312,6 +590,14 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                          else self.autonomous_steps[board.stage] < MAX_AUTONOMOUS_STEPS)
             can_retry = not self.held_deployment and layout not in self._failed_layouts and remaining
             plan = self.autonomous_strategy.decide_battle(board, self._failed_moves(board), can_retry=can_retry)
+            progress = self.preparation_progress, board.used, board.capacity, board.slots
+            if self._fight_returns.get(board.stage) == progress:
+                raise CurrencyWarsUnavailable("返回备战后无已确认进展，停止再次推进")
+            if plan.return_to_prep_once:
+                if not can_retry or board.stage in self._fight_returns:
+                    raise CurrencyWarsUnavailable("本节点返回备战机会已耗尽")
+                self._fight_returns[board.stage] = progress
+                return frame
             if plan.retry_deployment:
                 if not can_retry:
                     raise CurrencyWarsUnavailable(f"{board.stage} 出战前部署重试已耗尽，保留现场")
@@ -330,9 +616,15 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                                                         authorization=plan.blade)
                 if updated:
                     return updated
+            if self.verify_fight and plan.allow_confirmation is True:
+                self._battle_permit = board
         return super()._advance_autonomous_board(frame)
 
     def _play_step(self, frame):
+        if self.autonomous_strategy is not None and (self.track_battle_health or self.verify_fight):
+            if frame.page == Page.CONFIRM_FIGHT and self.verify_fight:
+                return self._confirm_authorized_fight(frame)
+            self._observe_battle_progress(frame)
         if self._pending_move_check and frame.stage and frame.stage != self._pending_move_check[0].stage:
             raise CurrencyWarsUnavailable("移动回执未确认时节点变化，保留现场")
         if self.held_deployment and not self._move_dialog_slots and frame.page != Page.BOARD:

@@ -14991,3 +14991,741 @@ class TestPhase3A:
         frame = page(Page.BOARD, stage="1-3")
         assert self.war._force_sell_reserve(frame, special, excluded_names=frozenset()) == (frame, False)
         world.auto.click_element_with_pos.assert_not_called()
+
+
+@pytest.mark.parametrize("world", [HIGH_HERTA], indirect=True)
+class TestPhase3B:
+    @pytest.fixture(autouse=True)
+    def runner(self, world, monkeypatch):
+        from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
+        self.war = world.war = AutonomousRunner()
+        self.war.mode = "normal"
+        self.policy = self.war.autonomous_strategy = SimpleNamespace(
+            record_equipment_progress=Mock(), record_emblem_receipt=Mock(),
+            record_disassembly=Mock(return_value=None), record_equipped=Mock(),
+            record_consumable=Mock(), record_equipment_reward=Mock(), record_battle_health=Mock(),
+            record_node_result=Mock(return_value=None), mark_battle=Mock(), mark_reward_node=Mock(return_value=None),
+            record_supply_selection=Mock(), record_supply_board=Mock(), record_investment=Mock(),
+            should_read_equipment=lambda *_: True, check_disassembly=lambda *_: False,
+            decide_inventory_equip=Mock(), decide_dialog=Mock(), decide_battle=Mock(),
+            decide_halo_target=Mock(), decide_halo_option=Mock(), record_halo_selection=Mock(),
+            allow_halo_replacement=Mock(return_value=True), record_halo_refresh=Mock(), record_worn_halo=Mock(),
+            record_halo_replacement=Mock())
+        self.owner = slot("front", 0, CORE)
+        self.team = self.war.last_board = board(self.owner)
+        self.a, self.b = (1766, 248), (1844, 325)
+        self.world, self.patch = world, monkeypatch
+        monkeypatch.setattr(self.war, "_emit_autonomous_trace", Mock())
+
+    def screen(self, items=(), count=0, **kw):
+        cells = tuple(model.InventoryCell(point, True, name, False, True) for point, name in items)
+        props = dict(stage=self.team.stage, capacity=(2, 3), inventory_cells=cells,
+                     inventory_equipment=lambda: items, card_equipment=lambda _: count,
+                     slot_portrait_matches=lambda *_: True, slot_occupied=lambda _: True,
+                     locked_bench_slots=set(), black_hole_slots=set(), card_stars=lambda s, **_: s.unit.stars,
+                     same_inventory_item=lambda *_: True, equipment_refused=lambda: False,
+                     field_equipment=lambda s: ("原装",) * count, synthesis_buttons=None,
+                     board_advance=Label("出战", (1630, 968)), squad_health=75, active_reward_node=False,
+                     disassembly_tool=lambda: None, smelting_furnace=None, reforge_charges=None,
+                     same_control=lambda *_: True, s2_consumables=(), shop_open=False)
+        return page(Page.BOARD, **(props | kw))
+
+    def inputs(self, frame, *results):
+        state = drive(self.patch, self.world, frame)
+        self.drags = []
+        queue = iter(results)
+
+        def drag(f, start, end, *, before_drag, mark_sent, **kwargs):
+            self.drags.append((start, end))
+            mark_sent()
+            before_drag()
+            state.frame = next(queue)
+            return True
+
+        self.patch.setattr(self.war, "_drag", drag)
+        return state
+
+    def test_neutral_defaults_no_extra_reads(self, world):
+        war = self.war
+        assert not any((war.track_box_rewards, war.track_supply, war.verify_gear_icons, war.read_inventory_cells,
+                        war.halo_target_first, war.verify_fight, war.decide_mentor, war.track_battle_health,
+                        war.investment_evidence, war.controlled_consumables, war.track_equipment_progress))
+        assert war.allow_tea_menu_change and war.frame_options is None
+        assert war._equipment_facts(object()) == {}
+        war.frame = self.screen()
+        war._mark_battle_entry()
+        self.policy.mark_battle.assert_called_once_with(self.team.stage)
+        assert war._pending_health is None
+
+    def test_box_wait_for_real_return_and_reward_source(self):
+        self.war.track_box_rewards = True
+        bench = slot("bench", 0, occupied=True)
+        box = Label("开启", (bench.point[0], 930))
+        initial = self.screen(((self.a, "甲"),), texts=lambda _: (box,), bench_slots=lambda: (bench,))
+        dialog = page(Page.CHOICE, choice="武装箱", stage=None, gold=5, squad_health=None)
+        self.patch.setattr(self.war, "_settled_box", lambda *_: (initial, box))
+        def click(frame, locate, after, message, **kw):
+            assert kw["attempts"] == 1 and kw["hold"] == task.BOX_HOLD
+            kw["before_click"]()
+            assert after(dialog)
+            return dialog
+        self.patch.setattr(self.war, "_click_to", click)
+        assert self.war._open_box(initial, box) is dialog
+        state = self.war._autonomous_dialog_snapshot(dialog)
+        assert state.box_source == bench.point and state.inventory_items == ("甲",)
+        assert self.war.preparation_progress == 0
+        after = self.screen(((self.a, "甲"), (self.b, "乙")), texts=lambda _: ())
+        self.patch.setattr(self.war, "_wait", lambda check, _: after if check(after) else None)
+        assert self.war._settle_pending_box(initial) is after
+        assert self.war._pending_box is None and self.war.preparation_progress == 1
+        assert self.policy.record_equipment_progress.call_args.args[0].gained == ("乙",)
+
+    @pytest.mark.parametrize("valid", [True, False])
+    def test_icon_validation(self, valid):
+        self.war.verify_gear_icons = True
+        old, new = (object(),), (object(),)
+        self.war._gear_marks[self.owner.point] = old
+        f = self.screen(gear_icon_marks=lambda *_: new, worn_icons_match=Mock(return_value=valid))
+        assert self.war._worn_matches(f, self.owner, ("甲",)) is valid
+        f.worn_icons_match.assert_called_once_with(self.owner, new, old, ("甲",), dance_active=False)
+        self.war._forget_autonomous_worn(self.owner.point)
+        assert not self.war._worn_matches(f, self.owner, ("甲",))
+
+    @pytest.mark.parametrize("result", ["applied", "unchanged", "refused", "old", "unknown", "late", "bond"])
+    def test_four_emblem_results(self, result):
+        stock = ((self.a, "甲星徽"),)
+        initial = self.screen(stock, equipment_refused=lambda: result == "old", active_bond_count=lambda _: 2)
+        after = self.screen(stock, equipment_refused=lambda: result in ("old", "refused"))
+        if result == "applied":
+            after = self.screen((), 1)
+        if result == "bond":
+            after = self.screen((), 0, active_bond_count=lambda _: 3)
+        if result == "unknown":
+            after = self.screen((), 0)
+        state = self.inputs(initial, after)
+
+        def observe(**kwargs):
+            if self.drags and result == "late" and self.world.now[0] >= 13:
+                state.frame = self.screen((), 1)
+            elif self.drags and result in ("unchanged", "old"):
+                state.frame = self.screen(stock, equipment_refused=lambda: result == "old")
+            self.war.frame = state.frame
+            return state.frame
+        self.patch.setattr(self.war, "_observe", observe)
+        action = model.EquipInventoryItemAction(self.owner, "甲星徽", self.a, emblem=True,
+                                                active_bond="甲" if result == "bond" else None)
+        if result == "unknown":
+            with pytest.raises(task.CurrencyWarsUnavailable, match="未知"):
+                self.war._equip_directed(initial, self.team, action, ())
+        else:
+            self.war._equip_directed(initial, self.team, action, ())
+        expected = dict(unchanged="UNCHANGED", old="UNCHANGED", refused="REFUSED", unknown="UNKNOWN")
+        self.policy.record_emblem_receipt.assert_called_once()
+        receipt = self.policy.record_emblem_receipt.call_args.args[0]
+        assert receipt.result.name == expected.get(result, "APPLIED")
+        assert receipt.target == self.owner and receipt.item == action.item and receipt.stage == self.team.stage
+        assert self.drags == [(self.a, self.owner.point)]
+        assert self.war.preparation_progress == int(receipt.result == model.EmblemResult.APPLIED)
+
+    @pytest.mark.parametrize(("acceptance", "count", "after_count"), (
+        ("CHIP", 3, 3), ("DICE", 0, 3), ("LAST_BASIC", 2, 3), ("UNKNOWN_ITEM", 0, 1), (None, 1, 2),
+    ))
+    def test_equipment_acceptance(self, acceptance, count, after_count):
+        mode = model.EquipAcceptance[acceptance] if acceptance else None
+        name = next(iter(model.BASIC)) if acceptance == "LAST_BASIC" else ("" if acceptance == "UNKNOWN_ITEM" else "甲")
+        owner = replace(self.owner, unit=replace(CORE, equipment=count))
+        initial = self.screen(((self.a, name or None),), count)
+        after = self.screen((), after_count)
+        self.inputs(initial, after)
+        worn = ("原装",) * count
+        action = model.EquipInventoryItemAction(owner, name, self.a, mode, worn)
+        assert self.war._equip_directed(initial, board(owner), action, worn) is after
+        assert len(self.drags) == 1
+        assert self.war.preparation_progress == 1
+
+    @pytest.mark.parametrize("problem", ["unknown", "basic", "extra", "dice", "slot", "wrong_gear"])
+    def test_directed_wear_rejects_missing_authority(self, problem):
+        basic = next(iter(model.BASIC))
+        mode = model.EquipAcceptance.LAST_BASIC
+        owner = replace(self.owner, unit=replace(CORE, equipment=1))
+        cells = ((self.a, basic),)
+        if problem == "unknown":
+            cells = ((self.a, None),)
+            mode = model.EquipAcceptance.UNKNOWN_ITEM
+        elif problem == "extra":
+            cells += ((self.b, basic),)
+        elif problem == "dice":
+            cells = ((self.a, "乙"),)
+            mode = model.EquipAcceptance.DICE
+        elif problem == "basic":
+            mode = None
+        f = self.screen(cells, 1)
+        if problem == "unknown":
+            f.inventory_cells = (replace(f.inventory_cells[0], comparable=False),)
+        action = model.EquipInventoryItemAction(owner, cells[0][1] or "", self.b if problem == "slot" else self.a,
+                                                mode, ("原装",))
+        with pytest.raises(task.CurrencyWarsUnavailable):
+            self.war._equip_directed(f, board(owner), action, ("不同" if problem == "wrong_gear" else "原装",))
+        self.world.auto.drag_mouse.assert_not_called()
+
+    @pytest.mark.parametrize(("remaining", "product", "confirmed", "accepted"), (
+        ((), "丙", False, True), (("甲",), "丙", True, True), (("乙",), "丙", False, False),
+        (("乙",), "替代", True, True), ((), "替代", False, False), (("甲", None), "替代", True, False),
+        (("甲", "乙"), "丙", True, False), (("丁",), "替代", True, False), ((), "丁", True, False),
+    ))
+    def test_actual_product(self, remaining, product, confirmed, accepted):
+        action = model.CraftEquipmentAction(("甲", "乙"), "丙", substitute="替代")
+        receipt = self.war._craft_receipt("1-3", action, task.Counter(action.ingredients),
+                                          task.Counter((*remaining, product)), confirmed)
+        assert bool(receipt) == accepted
+        if accepted:
+            assert receipt.gained == (product,) and len(receipt.consumed) == 2 - len(remaining)
+
+
+    @pytest.mark.parametrize("purpose", ["upgrade", "refit", "transfer", "reclaim"])
+    def test_disassemble_waits_for_all_items(self, purpose):
+        source = slot("bench" if purpose == "reclaim" else "front", 0, replace(CORE, equipment=2))
+        target = (source if purpose == "refit" else None if purpose == "reclaim" else
+                  slot("bench", 1, replace(CORE if purpose == "upgrade" else FILLER, stars=3, equipment=0)))
+        team = board(source, target) if target and target != source else board(source)
+        self.war._remember_autonomous_worn(source, ("甲", "甲"))
+        action = model.DisassembleAction(source, target, target.unit.name if target else None,
+                                         purpose == "refit", ("甲", "甲"), purpose)
+        initial = self.screen(disassembly_tool=lambda: (1700, 163), wrench_charges=lambda t: 2,
+                              card_equipment=lambda s: s.unit.equipment)
+        partial = self.screen(((self.a, "甲"),))
+        complete = self.screen(((self.a, "甲"), (self.b, "甲")))
+        state = self.inputs(initial, partial)
+        def observe(**kw):
+            if self.world.now[0] >= 2:
+                self.policy.record_disassembly.assert_not_called()
+                state.frame = complete
+            self.war.frame = state.frame
+            return state.frame
+        self.patch.setattr(self.war, "_observe", observe)
+        assert self.war._execute_autonomous_prep(initial, team, action) is complete
+        assert len(self.drags) == 1 and self.war.preparation_progress == 1
+        assert self.war._pending_equipment is None
+        if target:
+            self.policy.record_disassembly.assert_called_once_with(target.unit.name, ("甲", "甲"))
+
+    def test_wrench_reserve_and_halo_sale_block(self):
+        self.war.track_equipment_progress = True
+        donor = slot("bench", 0, replace(CORE, equipment=1, has_halo=True))
+        target = slot("front", 0, replace(FILLER, equipment=0))
+        self.war.verify_sale_returns = True
+        self.war._remember_autonomous_worn(donor, ("甲",))
+        action = model.DisassembleAction(donor, target, target.unit.name, expected_worn=("甲",),
+                                         purpose="transfer", min_charges=2)
+        f = self.screen(disassembly_tool=lambda: (1600, 168), wrench_charges=lambda t: 1)
+        with pytest.raises(task.CurrencyWarsUnavailable, match="扳手"):
+            self.war._execute_autonomous_prep(f, board(donor, target), action)
+        with pytest.raises(task.CurrencyWarsUnavailable, match="供体"):
+            self.war._sell_reserve(f, donor, allow_equipped=True, inherit_to=target.unit.name)
+        self.world.auto.click_element_with_pos.assert_not_called()
+
+    def test_wrong_preview_cancel_reverse_once_pending_confirmation(self):
+        self.war.frame_options = model.FrameOptions(synthesis_preview_on_board=True)
+        stock = ((self.a, "甲"), (self.b, "乙"))
+        action = model.CraftEquipmentAction(("甲", "乙"), "丙", (self.a, self.b), True, "替代")
+        initial = self.screen(stock)
+        buttons = ((1500, 560), (1700, 560))
+        wrong = self.screen(stock, synthesis_buttons=buttons, synthesis_materials=("乙", "乙"))
+        right = self.screen(stock, synthesis_buttons=buttons, synthesis_materials=("乙", "甲"))
+        overlay = page(Page.DANCE, stage=self.team.stage)
+        state = self.inputs(initial, wrong, right)
+        def click(point, **kw):
+            state.clicks.append(point)
+            state.frame = initial if point == buttons[0] else overlay
+            return True
+        self.world.auto.click_element_with_pos.side_effect = click
+        assert self.war._board_pair(initial, self.team, action) is overlay
+        assert self.drags == [(self.a, self.b), (self.b, (1723, 248))]
+        assert state.clicks == list(buttons)
+        self.policy.record_equipment_progress.assert_not_called()
+        with pytest.raises(task.CurrencyWarsUnavailable):
+            self.war._board_pair(initial, self.team, action)
+        after = self.screen(((self.b, "替代"), (self.a, "甲")))
+        assert self.war._settle_equipment(after) is after
+        receipt = self.policy.record_equipment_progress.call_args.args[0]
+        assert receipt.consumed == ("乙",) and receipt.gained == ("替代",)
+
+    @pytest.mark.parametrize("authorized", [False, True])
+    def test_icon_furnace_needs_authorization(self, authorized):
+        a, b = sorted(model.BASIC)[:2]
+        tool = (1660, 160)
+        initial = self.screen(((self.a, a),), smelting_furnace=tool, bench_slots=lambda: ())
+        after = self.screen(((self.a, b),))
+        self.inputs(initial, after)
+        action = model.ReforgeItemAction(a, source_cell=self.a, furnace=tool, allow_icon_only=authorized)
+        if not authorized:
+            with pytest.raises(task.CurrencyWarsUnavailable, match="炉位"):
+                self.war._board_pair(initial, self.team, action)
+            assert not self.drags
+        else:
+            assert self.war._board_pair(initial, self.team, action) is after
+            assert self.drags == [(tool, self.a)]
+            assert self.policy.record_equipment_progress.call_args.args[0].gained == (b,)
+
+    @pytest.mark.parametrize("increase", [0, 1, 3])
+    def test_projector_requires_plus_one(self, increase):
+        tool = model.Consumable(model.PROJECTORS[0], self.a, None)
+        action = model.UseConsumableAction(tool.name, self.owner, self.a, True)
+        team = board(self.owner, slot("bench", 0))
+        initial = self.screen(s2_consumables=(tool,), slot_occupied=lambda p: p == self.owner.point)
+        after = self.screen(slot_occupied=lambda p: p == self.owner.point or bool(increase),
+                            card_stars=lambda s, **kw: 2 if s.unit or increase == 3 else 1)
+        self.inputs(initial, after)
+        if increase != 1:
+            with pytest.raises(task.CurrencyWarsUnavailable, match="拖动"):
+                self.war._use_autonomous_consumable(initial, team, action)
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                self.war._use_autonomous_consumable(initial, team, action)
+            self.policy.record_consumable.assert_not_called()
+        else:
+            assert self.war._use_autonomous_consumable(initial, team, action) is after
+            self.policy.record_consumable.assert_called_once_with(action)
+        assert len(self.drags) == 1
+
+    def test_reward_attached_to_consumable_target(self):
+        tool = model.Consumable(model.FORTUNE_TOKEN, self.a, None)
+        action = model.UseConsumableAction(tool.name, self.owner, self.a, True)
+        initial = self.screen(s2_consumables=(tool,))
+        dialog = page(Page.CHOICE, choice=ui.EQUIPMENT_REWARD, stage=None, squad_health=None, gold=4,
+                      s2_consumable_reward_cards=lambda: (Label("甲", self.b),))
+        self.inputs(initial, dialog)
+        assert self.war._use_autonomous_consumable(initial, self.team, action) is dialog
+        self.policy.record_consumable.assert_not_called()
+        state = self.war._autonomous_dialog_snapshot(dialog)
+        assert state.consumable_slot == self.owner and state.consumable_item == tool.name
+        after = self.screen(((self.b, "甲"),))
+        assert self.war._finish_autonomous_consumable_reward(after, "甲") is after
+        self.policy.record_consumable.assert_called_once_with(action)
+
+    @pytest.mark.parametrize("title", ["补给阶段", "投资环境", "遭遇节点", None])
+    def test_hp_precedes_first_decision_once(self, title):
+        self.war.track_battle_health = True
+        self.war.frame = self.screen()
+        self.war._mark_battle_entry()
+        self.war._mark_battle_entry()
+        self.policy.mark_battle.assert_not_called()
+        self.war._observe_battle_progress(page(Page.BATTLE, stage=None))
+        self.war._observe_battle_progress(page(Page.NODE_RESULT, stage="1-4", squad_health=70))
+        self.war._observe_battle_progress(self.screen(stage="1-4", squad_health=None))
+        self.policy.record_battle_health.assert_not_called()
+        def decision(f):
+            self.policy.record_battle_health.assert_called_once_with(model.BattleHealth(1, "1-3", "1-4", 75, 62))
+            return f
+        self.patch.setattr(self.war, "_run_autonomous_prepare", decision)
+        self.patch.setattr(self.war, "_run_autonomous_dialog", decision)
+        if title:
+            self.war._play_step(page(Page.CHOICE, stage="1-4", choice=title, squad_health=62))
+        self.war._play_step(self.screen(stage="1-4", squad_health=62))
+        self.war._play_step(self.screen(stage="1-4", squad_health=60))
+        self.policy.mark_battle.assert_called_once_with("1-3")
+        self.war._reset_board_tracking()
+        assert self.war._battle_sequence == 0 and self.war._pending_health is None
+
+    @pytest.mark.parametrize("kind", ["skip", "reward", "not_sent", "no_hp", "same"])
+    def test_ignore_untrusted_health(self, kind):
+        self.war.track_battle_health = True
+        self.war.frame = self.screen(active_reward_node=kind == "reward",
+                                     squad_health=None if kind == "no_hp" else 75,
+                                     board_advance=Label("跳过战斗" if kind == "skip" else "出战", self.a))
+        if kind != "not_sent":
+            self.war._mark_battle_entry()
+        self.war._observe_battle_progress(self.screen(stage="1-3" if kind == "same" else "1-4", squad_health=60))
+        self.policy.record_battle_health.assert_not_called()
+
+    @pytest.mark.parametrize(("visible", "permission", "confirm"), (
+        ("1-3", True, True), (None, True, True), ("1-7", True, False), (None, False, False),
+    ))
+    def test_fight_confirmation_source_and_cancel(self, visible, permission, confirm):
+        self.war.track_battle_health = self.war.verify_fight = True
+        self.war.frame = self.screen()
+        self.war._mark_battle_entry()
+        if permission:
+            self.war._battle_permit = self.team
+        prompt = page(Page.CONFIRM_FIGHT, ("确认", 960, 676), stage=visible, same_control=lambda *_: True)
+        battle = page(Page.BATTLE, stage=None)
+        state = drive(self.patch, self.world, prompt, lambda s, p: setattr(s, "frame", battle))
+        def cancel(key):
+            state.keys.append(key)
+            state.frame = self.screen()
+        self.world.auto.press_key.side_effect = cancel
+        updated = self.war._play_step(prompt)
+        self.war._observe_battle_progress(updated)
+        if confirm:
+            assert updated is battle and len(state.clicks) == 1 and not state.keys
+            self.policy.mark_battle.assert_called_once_with("1-3")
+        else:
+            assert updated.page == Page.BOARD and state.keys == ["esc"] and not state.clicks
+            assert self.war._battle_entry_stage is self.war._pending_health is None
+            self.policy.mark_battle.assert_not_called()
+            assert self.world.now[0] <= 6
+
+    def test_prep_return_needs_progress_and_budget(self):
+        plan = model.BattlePlan(None, return_to_prep_once=True)
+        self.policy.decide_battle.return_value = plan
+        f = self.screen()
+        assert self.war._advance_autonomous_board(f) is f
+        with pytest.raises(task.CurrencyWarsUnavailable, match="进展"):
+            self.war._advance_autonomous_board(f)
+        self.war.preparation_progress += 1
+        with pytest.raises(task.CurrencyWarsUnavailable, match="耗尽"):
+            self.war._advance_autonomous_board(f)
+        self.world.auto.click_element_with_pos.assert_not_called()
+
+
+    @pytest.mark.parametrize(("allowed", "after", "result"), (
+        (None, "甲乙", "乙"), (frozenset(), "甲乙", None), (frozenset("乙"), "甲乙", "乙"),
+        (frozenset("丁"), "甲乙", None), (frozenset("乙"), "乙", None),
+        (frozenset("乙"), "甲乙乙", None), (frozenset("丁"), "甲丁", None),
+    ))
+    def test_blade_authorized_intersection(self, allowed, after, result):
+        auth = model.BladeAuthorization(True, False, allowed)
+        assert self.war._blade_returned_item(task.Counter("甲"), task.Counter(after), ("甲", "乙", "丙"), auth) == result
+
+    def test_supply_direct_confirm_unknown_icon_and_first_board(self):
+        self.war.track_supply = True
+        self.war._supply_assets = (("乙",), ((self.owner.point, ("原装",)),))
+        stage = self.team.stage
+        f = page(Page.CHOICE, stage=stage, choice="补给阶段", supply_layout=(666, 1032),
+                 supply_selection=lambda: (1, 1), supply_card_selected=lambda x: x == 666,
+                 supply_cards=lambda *a, **k: ((Label("", (666, 566)), "甲", True),),
+                 supply_refresh_remaining=0, squad_health=None, gold=4, same_control=lambda *_: True)
+        after = self.screen()
+        inputs = drive(self.patch, self.world, f, lambda s, _: setattr(s, "frame", after))
+        assert self.war._submit_autonomous_dialog(f) is after
+        assert len(inputs.clicks) == 1
+        state, chosen = self.policy.record_supply_selection.call_args.args
+        assert chosen == (666,) and state.cards[0].title == "角色未辨认"
+        assert state.inventory_items == ("乙",) and state.worn_gear == ((self.owner.point, ("原装",)),)
+        assert not self.war._pending_recruits
+        self.policy.decide_dialog.assert_not_called()
+        self.patch.setattr(task.StrategyRunner, "_read_board", lambda *a, **kw: (after, self.team))
+        self.patch.setattr(self.war, "_verify_board_stars", lambda *a, **kw: (after, self.team))
+        self.war._read_board(after)
+        self.war._read_board(after)
+        self.policy.record_supply_board.assert_called_once_with(state, chosen, self.team)
+
+    @pytest.mark.parametrize("problem", [None, "changed", "used", "missing", "wrong_count", "unlicensed"])
+    def test_refresh_encounter_quota(self, problem):
+        self.war.frame_options = model.FrameOptions(encounter_icons_only=True)
+        def encounter(stars, count):
+            levels = tuple((n, Label(str(n), (x, 455))) for n, x in zip(stars, ui.ENCOUNTER_CENTERS))
+            return page(Page.CHOICE, stage=self.team.stage, choice="遭遇节点", squad_health=None, gold=4,
+                        encounter_icons_only=True, encounter_levels=levels, encounter_refresh_count=count,
+                        same_control=lambda *_: True)
+        f = encounter((2, 3) if problem != "missing" else (2,), 2)
+        state = self.war._autonomous_dialog_snapshot(f)
+        action = model.RefreshEncounterAction(state.stage, state.cards, 2)
+        if problem == "used":
+            self.war._encounter_refreshes.add(state.stage)
+        if problem == "unlicensed":
+            self.war.frame_options = None
+        after = encounter((1, 3), 0 if problem == "wrong_count" else 1)
+        inputs = drive(self.patch, self.world, f, lambda s, _: setattr(s, "frame", after))
+        if problem == "changed":
+            inputs.frame = encounter((3, 2), 2)
+        if problem:
+            with pytest.raises((task.CurrencyWarsUnavailable, task.CurrencyWarsActionUnready,
+                                task.CurrencyWarsReceiptTimeout)):
+                self.war._refresh_encounter(f, state, action)
+            assert len(inputs.clicks) == int(problem == "wrong_count")
+        else:
+            assert self.war._refresh_encounter(f, state, action) is after
+            assert inputs.clicks == [(Page.CHOICE, (671, 900))]
+            assert not self.war._autonomous_dialog_snapshot(after).refresh_available
+
+    def test_investment_raw_evidence_and_confirmation(self):
+        self.war.investment_evidence = True
+        title = next(iter(ui.INVESTMENT_CHOICES))
+        labels = (Label("甲", (510, 340)), Label("乙", (890, 340), raw_text="出售两名角色"), Label("丙", (1300, 340)))
+        f = page(Page.CHOICE, stage=self.team.stage, choice=title, squad_health=None, gold=10,
+                 paired_investment=True, uncollected_investment_columns=frozenset(),
+                 investment_card_title=lambda i: labels[i], investment_card_texts=lambda i: (labels[i],),
+                 investment_card_point=lambda i: labels[i].point, investment_selected_column=lambda: None,
+                 investment_refresh_count=lambda _: 2,
+                 investment_titles=lambda: ("甲", "乙", "丙"), investment_confirm=lambda **_: Label("确认", (972, 877)))
+        state = self.war._autonomous_dialog_snapshot(f)
+        assert state.cards[1].raw_risk_text == "出售两名角色"
+        assert "出售两名角色" in state.cards[2].group_costs and state.cards[1].refresh_remaining == 2
+        def choose(frame, option, confirm, advanced, message, **kwargs):
+            assert option(frame, 0) == labels[1]
+            kwargs["on_select"](frame, labels[1].point)
+            frame.investment_selected_column = lambda: 0
+            assert not confirm(frame)
+            frame.investment_selected_column = lambda: 1
+            frame.investment_refresh_count = lambda p: 1
+            assert not confirm(frame)
+            frame.investment_refresh_count = lambda p: 2
+            assert confirm(frame) == (972, 877)
+            kwargs["on_confirm"](frame)
+            self.policy.record_investment.assert_not_called()
+            after = self.screen()
+            assert advanced(after)
+            return after
+        self.patch.setattr(self.war, "_choose_single", choose)
+        self.war._submit_autonomous_investment(f, state, model.SelectDialogIndicesAction((1, 2)))
+        self.policy.record_investment.assert_called_once_with(state, (1, 2))
+
+    def test_halo_target_first_refresh_reselect_and_no_probe_mutation(self):
+        self.war.halo_target_first = True
+        f = page(Page.HALO, stage=self.team.stage, halo_gold=20, halo_refresh_status=lambda: (2, None),
+                 halo_title=lambda i: ("甲", "乙")[i], halo_effect_texts=lambda: (("说明",), ("效果",)),
+                 halo_skip=lambda: None)
+        self.war.halo_candidate = replace(halo_selection(self.owner), board=self.team, stage=self.team.stage)
+        self.policy.decide_halo_target.return_value = model.SelectHaloTargetAction(self.owner, strict_identity=True)
+        self.policy.decide_halo_option.side_effect = [model.RefreshHaloAction(), model.ReselectHaloTargetAction(self.owner)]
+        def select(frame):
+            self.policy.decide_halo_target.assert_called_once()
+            self.war.halo_candidate = replace(self.war.halo_candidate, selected_face=f.crop(ui.HALO_TARGET_FACE))
+            return frame
+        self.patch.setattr(self.war, "_select_halo_target", select)
+        self.patch.setattr(self.war, "_review_halo", lambda f, s, probe: f if probe(f) else None)
+        self.patch.setattr(self.war, "_refresh_halo", lambda *_: f)
+        self.patch.setattr(self.war, "_return_halo_board", lambda f: self.screen())
+        assert self.war._run_autonomous_halo(f) is f
+        self.policy.decide_halo_option.assert_called_once()
+        state = self.policy.decide_halo_option.call_args.args[0]
+        assert state.target_verified and state.strict_identity and state.target == self.owner
+        assert state.options[0].effect_text == "说明"
+        self.policy.record_halo_refresh.assert_called_once()
+        assert self.war._run_autonomous_halo(f).page == Page.BOARD
+        assert self.policy.decide_halo_option.call_args.args[0].refresh_spent == 2
+        assert self.war.halo_candidate is None and (self.team.stage, self.owner.point) in self.war.halo_excluded
+        assert self.war.autonomous_halo_refreshes[self.team.stage] == 1
+
+    def test_strict_halo_requires_positive_central_evidence(self):
+        self.war.halo_target_first = True
+        f = page(Page.HALO, stage=self.team.stage, halo_target_present=lambda: True,
+                 halo_portrait_scores=lambda points, portrait: (0,) * len(points))
+        self.war.halo_candidate = replace(halo_selection(self.owner), board=self.team, stage=self.team.stage)
+        self.policy.decide_halo_target.return_value = model.SelectHaloTargetAction(self.owner, strict_identity=True)
+        self.patch.setattr(self.war, "_expect", lambda *_: f)
+        self.patch.setattr(self.war, "_inspect_halo_target", lambda *_: (f, None))
+        with pytest.raises(task.CurrencyWarsUnavailable, match="严格"):
+            self.war._run_autonomous_halo(f)
+        self.policy.decide_halo_option.assert_not_called()
+        self.world.auto.click_element_with_pos.assert_not_called()
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_mentor_policy_and_original_order(self, enabled):
+        self.war.decide_mentor = enabled
+        self.war._last_learner = "学习者"
+        cards = (Label("甲", self.a), Label("乙", self.b))
+        mentor = page(Page.HALO_MENTOR, stage=self.team.stage, mentor_candidates=cards)
+        self.policy.decide_dialog.side_effect = (model.SelectDialogIndicesAction((1,)), model.SelectDialogIndicesAction((0,)))
+        def choose(f, option, confirm, advanced, message, **kw):
+            assert option(f, 0) == cards[int(enabled)]
+            if enabled:
+                kw["on_select"](f, self.b)
+            assert option(f, 1) == cards[int(not enabled)]
+            return self.screen()
+        self.patch.setattr(self.war, "_choose_single", choose)
+        assert self.war._halo_mentor(mentor).page == Page.BOARD
+        if enabled:
+            state = self.policy.decide_dialog.call_args.args[0]
+            assert state.learner == "学习者" and state.attempted_indices == {1}
+        else:
+            self.policy.decide_dialog.assert_not_called()
+
+    def test_no_tea_menu_substitution(self):
+        self.war.allow_tea_menu_change = False
+        options = (Label("聊一聊", (1200, 560)), Label("摇一摇", (1200, 660)))
+        def menu(choices):
+            return page(Page.TEA, stage=self.team.stage, tea_button=lambda: choices[0],
+                        tea_menu_actions=choices, same_control=lambda *_: True)
+        first = menu(options)
+        state = drive(self.patch, self.world, first, lambda s, _: setattr(s, "frame", menu(options[1:])))
+        with pytest.raises(task.CurrencyWarsUnavailable, match="未确认转场"):
+            self.war._tea(first)
+        assert state.clicks == [(Page.TEA, options[0].point)]
+        assert self.world.now[0] <= 12.25
+
+
+    @pytest.mark.parametrize(("quantity", "authorized", "drags"), [(1, True, 2), (1, False, 1), (2, True, 1)])
+    def test_retry_only_one_known_item_after_two_stable_frames(self, quantity, authorized, drags):
+        stock = ((self.a, "甲"), (self.b, "甲"))[:quantity]
+        initial = self.screen(stock)
+        after = self.screen((), 1)
+        state = self.inputs(initial, initial, after)
+        def observe(**kw):
+            if len(self.drags) == 1:
+                state.frame = self.screen(stock)
+            self.war.frame = state.frame
+            return state.frame
+        self.patch.setattr(self.war, "_observe", observe)
+        action = model.EquipInventoryItemAction(self.owner, "甲", self.a, allow_retry_once=authorized)
+        if drags == 2:
+            assert self.war._equip_directed(initial, self.team, action, ()) is after
+        else:
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                self.war._equip_directed(initial, self.team, action, ())
+        assert len(self.drags) == drags
+
+    def test_unknown_icon_drift_prevents_dispatch(self):
+        initial = self.screen(((self.a, None),), same_inventory_item=lambda *_: False)
+        self.inputs(initial)
+        action = model.EquipInventoryItemAction(self.owner, "", self.a, model.EquipAcceptance.UNKNOWN_ITEM)
+        with pytest.raises(task.CurrencyWarsActionUnready):
+            self.war._equip_directed(initial, self.team, action, ())
+        assert not self.drags
+
+    def test_directed_action_replans_after_one_physical_change(self):
+        self.war.read_inventory_cells = self.war.track_equipment_progress = True
+        initial = self.screen(((self.a, "甲"),))
+        self.policy.decide_inventory_equip.return_value = model.EquipInventoryItemAction(self.owner, "甲", self.a)
+        after = self.screen((), 1)
+        self.inputs(initial, after)
+        assert self.war._run_autonomous_inventory_equip(initial, self.team) is after
+        self.policy.decide_inventory_equip.assert_called_once()
+        assert self.policy.decide_inventory_equip.call_args.args[0].inventory_cells == initial.inventory_cells
+        self.policy.record_equipment_progress.assert_called_once()
+        assert self.team.stage not in self.war.autonomous_equip_done
+
+    @pytest.mark.parametrize("dual_right", [True, False])
+    def test_wrong_preview_forbids_second_drag_if_original_no_longer_safe(self, dual_right):
+        a = (1844, 248) if dual_right else self.a
+        stock = ((a, "甲"), (self.b, "乙"))
+        request = model.CraftEquipmentAction(("甲", "乙"), "丙", (a, self.b), True)
+        initial = self.screen(stock)
+        preview = self.screen(stock, synthesis_buttons=((1400, 440), (1520, 440)), synthesis_materials=("丙", "甲"))
+        self.inputs(initial, preview)
+        self.patch.setattr(self.war, "_clear_prep_preview",
+                           lambda f, s: initial if dual_right else self.screen(tuple(reversed(stock))))
+        with pytest.raises(task.CurrencyWarsUnavailable, match="换向"):
+            self.war._board_pair(initial, self.team, request)
+        assert len(self.drags) == 1
+
+    def test_dance_dispatches_two_independent_choices_and_one_confirmation(self):
+        self.war.single_dance_input = True
+        cards = ((Label("甲", (525, 350)), 525), (Label("乙", (1130, 350)), 1130))
+        confirm = Label("确认选择", (1492, 599))
+        def dance(selected):
+            return page(Page.DANCE, stage=self.team.stage, dance_cards=cards,
+                        employee_event_card_selected=lambda x: x in selected, dance_overlay=True,
+                        employee_event_confirm=lambda: confirm if len(selected) == 2 else None,
+                        unlabeled_dance_confirm=None, same_control=lambda *_: True)
+        first = dance(())
+        second = dance((1130,))
+        finished = dance((525, 1130))
+        after = self.screen(dance_overlay=False)
+        states = iter((second, finished, after))
+        state = drive(self.patch, self.world, first, lambda s, p: setattr(s, "frame", next(states)))
+        choose = Mock(side_effect=(cards[1], cards[0]))
+        assert self.war._dance(first, select_card=choose) is after
+        assert [p for _, p in state.clicks] == [cards[1][0].point, cards[0][0].point, confirm.point]
+        assert choose.call_args.args[1] == {1130}
+
+    def test_paid_outline_blocks_free_confirmation(self):
+        paid, free = Label("甲", (450, 340)), Label("乙", (1100, 340))
+        f = page(Page.SVAROG_MODIFICATION, choice=None, stage=self.team.stage, squad_health=None, gold=6,
+                 svarog_offers=((paid, 3), (free, 0)), svarog_card_outlined=lambda c: c == paid)
+        self.policy.decide_dialog.return_value = model.SelectDialogIndicesAction((1,))
+        def choose(frame, option, confirm, advanced, message, **kw):
+            selected = option(frame, 0)
+            assert selected == free and not kw["can_confirm"](frame, selected)
+            frame.svarog_card_outlined = lambda c: c == free
+            assert kw["can_confirm"](frame, selected)
+            return self.screen()
+        self.patch.setattr(self.war, "_choose_single", choose)
+        self.war._submit_autonomous_dialog(f)
+
+    def test_treasury_requires_both_exit_and_missing_claim_button(self):
+        claim = Label("领取全部", self.a)
+        f = page(Page.TREASURY, stage=self.team.stage, treasury_claim=claim)
+        def click(frame, locate, after, message, **kwargs):
+            assert not after(self.screen(treasury_claim=claim))
+            assert not after(page(Page.TREASURY, treasury_claim=None))
+            assert after(self.screen(treasury_claim=None))
+            return self.screen()
+        self.patch.setattr(self.war, "_click_to", click)
+        self.war._claim_treasury(f)
+
+    def test_fight_permission_requires_fresh_board_plan(self):
+        self.war.verify_fight = self.war.track_battle_health = True
+        first = self.screen()
+        actual = self.screen()
+        self.patch.setattr(self.war, "_observe", lambda: actual)
+        self.patch.setattr(self.war, "_read_board", Mock(return_value=(actual, self.team)))
+        self.patch.setattr(self.war, "_front_ready", lambda *_: True)
+        self.patch.setattr(self.war, "_deployment_blocks_fight", lambda _: False)
+        self.policy.decide_battle.return_value = model.BattlePlan(None, allow_confirmation=True)
+        self.patch.setattr(self.war, "_advance_board", Mock(return_value=actual))
+        assert self.war._advance_autonomous_board(first) is actual
+        self.war._read_board.assert_called_once_with(actual)
+        assert self.war._battle_permit == self.team
+
+    def test_confirm_refuses_pending_move_without_escape(self):
+        self.war.verify_fight = True
+        self.war._move_dialog_slots = (self.owner,)
+        with pytest.raises(task.CurrencyWarsUnavailable, match="调位"):
+            self.war._play_step(page(Page.CONFIRM_FIGHT, stage=None))
+        self.world.auto.press_key.assert_not_called()
+        self.world.auto.click_element_with_pos.assert_not_called()
+
+
+    def test_halo_back_row_mapping_and_positive_detail(self):
+        owner = slot("back", 0, replace(CORE, front=False, back=True))
+        source = (804, 760)
+        self.war.halo_candidate = replace(halo_selection(owner), stage=self.team.stage, target=owner,
+                                          strict_identity=True, rear_points=(source,))
+        initial = page(Page.HALO, stage=self.team.stage, halo_target_present=lambda: False,
+                       halo_portrait_scores=lambda points, p: tuple(float(q == source) for q in points))
+        placed = page(Page.HALO, stage=self.team.stage, halo_target_present=lambda: True,
+                      halo_portrait_scores=lambda points, p: (0,) * len(points))
+        self.inputs(initial, placed)
+        self.patch.setattr(self.war, "_inspect_halo_target", Mock(return_value=(placed, True)))
+        assert self.war._select_halo_target(initial) is placed
+        self.war._inspect_halo_target.assert_called_once_with(placed, owner.unit.name)
+        assert self.drags == [(source, ui.HALO_TARGET)]
+
+    @pytest.mark.parametrize("correct", [True, False])
+    def test_halo_replacement_only_notified_after_verified_return(self, correct):
+        self.war.halo_target_first = self.war.decide_mentor = True
+        owner = replace(self.owner, unit=replace(CORE, has_halo=True))
+        team = board(owner)
+        f = page(Page.HALO, stage=team.stage, halo_gold=5, halo_refresh_status=lambda: (2, None),
+                 halo_title=lambda i: ("甲", "乙")[i], halo_effect_texts=lambda: ((), ()), halo_skip=lambda: None)
+        self.war.halo_candidate = replace(halo_selection(owner), board=team, stage=team.stage, target=owner,
+                                          selected_face=f.crop(ui.HALO_TARGET_FACE))
+        self.war._previous_halos[team.stage, owner.point] = "原环"
+        self.policy.decide_halo_option.return_value = model.SelectHaloOptionAction(0, owner, "原环")
+        returned = self.screen()
+        self.patch.setattr(self.war, "_review_halo", lambda f, *_: f)
+        self.patch.setattr(self.war, "_apply_halo_option", Mock(return_value=(returned, True)))
+        self.war._run_autonomous_halo(f)
+        self.policy.record_halo_replacement.assert_not_called()
+        self.policy.record_halo_selection.assert_not_called()
+        self.patch.setattr(task.StrategyRunner, "_read_board", lambda *a, **kw: (returned, team))
+        self.patch.setattr(self.war, "_verify_board_stars", lambda *a, **kw: (returned, team))
+        self.patch.setattr(self.war, "_read_worn_halo", lambda *_: (returned, "甲" if correct else "其他"))
+        if correct:
+            self.war._read_board(returned)
+            self.policy.record_halo_replacement.assert_called_once_with(team.stage, owner, "原环", "甲")
+            self.policy.record_halo_selection.assert_called_once_with(team.stage, owner, "甲")
+        else:
+            with pytest.raises(task.CurrencyWarsUnavailable, match="光环替换"):
+                self.war._read_board(returned)
+            self.policy.record_halo_replacement.assert_not_called()
+
+    @pytest.mark.parametrize("was_empty", [True, False])
+    def test_furnace_box_only_from_vacant_seat(self, was_empty):
+        material = next(iter(model.BASIC))
+        tool = (1670, 150)
+        before = slot("bench", 1, occupied=not was_empty)
+        after = replace(before, occupied=True)
+        initial = self.screen(((self.a, material),), smelting_furnace=tool, bench_slots=lambda: (before,))
+        updated = self.screen(bench_slots=lambda: (after,), texts=lambda area: (Label("开启", after.point),))
+        self.inputs(initial, updated)
+        action = model.ReforgeItemAction(material, source_cell=self.a, furnace=tool, allow_icon_only=True)
+        if was_empty:
+            assert self.war._board_pair(initial, self.team, action) is updated
+            assert self.policy.record_equipment_progress.call_args.args[0].new_box
+        else:
+            with pytest.raises(task.CurrencyWarsReceiptTimeout):
+                self.war._board_pair(initial, self.team, action)
+            self.policy.record_equipment_progress.assert_not_called()
+        assert len(self.drags) == 1
