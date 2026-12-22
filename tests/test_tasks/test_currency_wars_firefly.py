@@ -5389,3 +5389,521 @@ def test_live_second_row_pistol_is_a_named_basic_material():
     frame = Frame(image, ())
     assert frame.equipment_icon(1844, 325) == "和平手枪"
     assert frame.equipment_icon(1844, 402) is None
+
+
+# 79d5a7d8 流萤迁移对照。§8.2 标为 E14–15 的银轨在 §3.2 表二为 E38–39，
+# 遭遇为 E37，投资为 E40，E32–35 中的星徽四态归 E35。
+def test_firefly_baseline_prepare_limit(world, monkeypatch):
+    """E08 即使每轮都有资产进展，第 120 轮耗尽也必须保盘。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.pointer_parked_stage = "1-7"
+    ready = page(Page.BOARD, stage="1-7", active_reward_node=False, synthesis_buttons=(),
+                 board_advance=Label("出战", (1800, 750)))
+    team = board(stage="1-7", lineup=war.lineup)
+    state = drive(monkeypatch, world, ready)
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_collect_preparation_rewards", lambda f: (f, True))
+    read = Mock(return_value=(ready, team))
+    assets = Mock(return_value=(ready, True))
+    monkeypatch.setattr(war, "_read_board", read)
+    monkeypatch.setattr(war, "_firefly_assets", assets)
+    for name in ("_finish_preparation", "_advance_board", "_advance_existing_team"):
+        monkeypatch.setattr(war, name, Mock(side_effect=AssertionError(name)))
+
+    with pytest.raises(policy.CurrencyWarsUnavailable, match="1-7 备战达到操作上限，已停止并保留棋盘"):
+        war._prepare(ready)
+    assert read.call_count == assets.call_count == 120
+    assert war.frame is ready and not state.clicks and not state.keys
+
+
+def test_firefly_baseline_rail_entry_once_per_node(world, monkeypatch):
+    """E38 从目录返回后入口仍亮，同节点继续读盘，换节点才可再进。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    monkeypatch.setattr(war, "_settle_board", lambda f: f)
+    monkeypatch.setattr(war, "_collect_preparation_rewards", lambda f: (f, True))
+    read = Mock(side_effect=lambda f: (f, None))
+    monkeypatch.setattr(war, "_read_board", read)
+
+    for stage in ("1-7", "1-8"):
+        war.pointer_parked_stage = stage
+        ready = page(Page.BOARD, ("打开商店", 550, 282), ("×20", 558, 312),
+                     stage=stage, active_reward_node=False, synthesis_buttons=())
+        shop = page(Page.RAIL_SHOP, stage=stage, rail_catalog_ready=lambda: True)
+        state = drive(monkeypatch, world, ready,
+                      lambda s, p: setattr(s, "frame", shop if s.frame is ready else ready))
+        assert war._prepare(ready) is shop
+        assert (stage, "开拓商店查看") in war.deferred_operations
+        assert war._rail_shop(shop) is ready
+        assert war._prepare(ready) is ready
+        assert state.clicks == [(Page.BOARD, (550, 282)), (Page.RAIL_SHOP, (12, 12))]
+    assert read.call_count == 2
+
+
+@pytest.mark.parametrize("power", [40, 41, 39, 60])
+def test_firefly_baseline_rail_delayed_debit(world, monkeypatch, power):
+    """E39 售罄或余额变化均不足以继续兑，须核实开拓力恰好减 20。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    details = tuple(("详情", x, 442) for x in ui.RAIL_COLUMNS)
+
+    def catalog(balance, left, right):
+        return page(Page.RAIL_SHOP, *details, ("累计消耗解锁", 1552, 333), (str(balance), 637, 109),
+                    (left, 498, 382), ("20", 634, 382), (right, 760, 382), ("20", 890, 382), stage="1-7")
+
+    before = catalog(60, "轮滑鞋", "员工投影仪")
+    late = catalog(power, "已售罄", "员工投影仪")
+    sold = catalog(20, "已售罄", "已售罄")
+    ready = page(Page.BOARD, stage="1-7")
+    click_frames = []
+
+    def observe(s):
+        if len(s.clicks) == 1 and world.now[0] >= 6:
+            s.frame = late
+
+    def clicked(s, point):
+        click_frames.append(s.frame)
+        if point == (760, 382):
+            s.frame = sold
+        elif point == (12, 12):
+            s.frame = ready
+
+    state = drive(monkeypatch, world, before, clicked, observe)
+    assert war._rail_shop(before) is ready
+    assert click_frames[0] is before and click_frames[1] is late
+    expected = [(498, 382)] + ([(760, 382)] if power == 40 else []) + [(12, 12)]
+    assert state.clicks == [(Page.RAIL_SHOP, p) for p in expected]
+    # 同一节点再弹出旧目录，不得按旧余额重兑第一件。
+    state.frame = before
+    assert war._rail_shop(before) is ready
+    assert state.clicks[len(expected):] == [(Page.RAIL_SHOP, (12, 12))]
+
+
+def _level_eight_board():
+    names = ("流萤", "大丽花", "乱破", "忘归人", "寒鸦", "白露", "波提欧", "花火")
+    field = tuple(slot("front" if i < 4 else "back", i % 4, replace(CORE, name=name))
+                  for i, name in enumerate(names))
+    return board(*field, stage="3-4", hp=1, used=8, capacity=8, level=8, exp=(70, 72), gold=57,
+                 lineup=policy.LINEUP)
+
+
+def _experience_frame(team, price=4, **changes):
+    current = replace(team, **changes)
+    return page(Page.BOARD, ("购买经验", 296, 866), stage=current.stage, gold=current.gold, level=current.level,
+                capacity=(current.used, current.capacity), experience=current.exp,
+                experience_cost=price, experience_gain=False, shop_open=False)
+
+
+@pytest.mark.parametrize("change", [dict(gold=56), dict(level=9, capacity=9, exp=(2, 96)), dict(price=3)],
+                         ids=["balance", "level", "price"])
+def test_firefly_baseline_exp_recheck_before_key(world, monkeypatch, change):
+    """E16 上一帧预算可用，派发前账面已变，不能按旧计划发 F。"""
+    war = world.war
+    team = _level_eight_board()
+    assert war._can_buy_exp(team, 4)
+    before = _experience_frame(team)
+    state = drive(monkeypatch, world, _experience_frame(team, **change))
+    with pytest.raises(policy.CurrencyWarsActionUnready, match="购买经验后未确认"):
+        war._buy_exp(before, team, 4)
+    assert not state.keys and not state.clicks
+    assert not war.experience_paid_prices and not war.experience_top_ups
+
+
+@pytest.mark.parametrize("ending_exp,price,accepted", [((2, 96), 4, True), ((1, 96), 4, False),
+                                                      ((2, 72), 4, False), ((2, 96), 3, False)])
+def test_firefly_baseline_exp_late_rollover(world, monkeypatch, ending_exp, price, accepted):
+    """E16–17 八升九多扣一金，迟到的结转须与四点经验和原报价都吻合。"""
+    war = world.war
+    team = _level_eight_board()
+    before = _experience_frame(team)
+    after = _experience_frame(team, price, gold=52, level=9, capacity=9, exp=ending_exp)
+
+    def observe(s):
+        if s.keys and world.now[0] >= 11:  # 首轮 10 秒已过，仍在迟到回执窗口。
+            s.frame = after
+
+    state = drive(monkeypatch, world, before, after_capture=observe)
+    if accepted:
+        assert war._buy_exp(before, team, 4) is after
+        assert war.experience_paid_prices == {(team.stage, 4): 5}
+        assert not war._can_buy_exp(replace(team, level=9, capacity=9, gold=52, exp=ending_exp), 4)
+        # 原节点原报价按实扣预留，换节点不能沿用五金单价。
+        short = replace(team, exp=(64, 72), gold=8)
+        with pytest.raises(policy.CurrencyWarsActionUnready, match="未确认本批经验的预算"):
+            war._buy_exp(_experience_frame(short), short, 4)
+        assert war._can_buy_exp(replace(short, stage="3-5"), 4)
+    else:
+        with pytest.raises(policy.CurrencyWarsReceiptTimeout, match="购买经验后未确认"):
+            war._buy_exp(before, team, 4)
+        assert not war.experience_paid_prices and not war.preparation_progress
+    assert state.frame is after and state.keys == [(Page.BOARD, "f")]
+    assert not state.clicks and not war.experience_top_ups
+
+
+@pytest.mark.parametrize("change", [dict(gold=52, exp=(24, 72)), dict(price=3), dict(level=9), {}],
+                         ids=["late-debit", "price", "level", "unchanged"])
+def test_firefly_baseline_exp_last_check_before_top_up(world, monkeypatch, change):
+    """E17 在补点前最后的等待期内才发生变化，也要撤销补点。"""
+    war = world.war
+    team = replace(_level_eight_board(), exp=(20, 72))
+    assert war._can_buy_exp(team, 4)
+    before = _experience_frame(team)
+    late = _experience_frame(team, **change)
+    paid = _experience_frame(team, gold=53, exp=(24, 72))
+    clicked_at = []
+
+    def observe(s):
+        if s.clicks:
+            s.frame = paid
+        elif s.keys and world.now[0] >= 14.7:  # 10 秒操作期和 4 秒回执期之后。
+            s.frame = late
+
+    state = drive(monkeypatch, world, before, lambda s, p: clicked_at.append(world.now[0]), observe)
+    if change:
+        with pytest.raises(policy.CurrencyWarsReceiptTimeout, match="购买经验后未确认"):
+            war._buy_exp(before, team, 4)
+        assert state.frame is late and not state.clicks and not war.experience_top_ups
+        assert not war.preparation_progress and not war.experience_paid_prices
+    else:
+        assert war._buy_exp(before, team, 4) is paid
+        assert state.clicks == [(Page.BOARD, (296, 866))]
+        assert clicked_at[0] >= 15.5  # 10 秒操作、4 秒回执、1.5 秒防迟到。
+        assert war.experience_top_ups == {team.stage}
+    assert state.keys == [(Page.BOARD, "f")]
+
+
+@pytest.mark.parametrize("receipt", ["APPLIED", "REFUSED", "UNCHANGED"])
+def test_firefly_baseline_emblem_stale_refusal(world, monkeypatch, receipt):
+    """E35 寒鸦被拒后，白露只能凭自己的新回执登记结果。换节点实际重试。"""
+    war = world.war
+    first = slot("back", 0, replace(CER, name="寒鸦", equipment=0))
+    second = slot("back", 1, replace(BAILU, equipment=0))
+    team = board(first, second, lineup=policy.LINEUP)
+    item = "击破星徽"
+    origin = (1844, 479)
+    before = emblem_board(team, item)
+    refusal = emblem_board(team, item, refusal=True)
+    cleared = emblem_board(team, item)
+    applied = emblem_board(team, item, consumed=True, breaks=2)
+    later = replace(team, stage="1-4")
+    accepted = emblem_board(later, item, consumed=True, breaks=2)
+    targets = []
+    second_reads = []
+    responses = iter((refusal, cleared, {"APPLIED": applied, "REFUSED": refusal, "UNCHANGED": cleared}[receipt]))
+
+    def drag(src, dst, **kwargs):
+        targets.append((round(dst[0] * 1920), round(dst[1] * 1080)))
+
+    def observe(s):
+        if s.frame.stage == later.stage:
+            if len(targets) == 3:
+                s.frame = accepted
+        elif len(targets) == 1:
+            s.frame = refusal
+        elif len(targets) == 2:
+            # 第二人刚接到拖动时，第一人的拒绝提示仍在。
+            s.frame = next(responses, cleared)
+            second_reads.append(s.frame)
+
+    state = drive(monkeypatch, world, before, after_capture=observe)
+    world.auto.drag_mouse.side_effect = drag
+    result = war._equip_break_emblem(before, team, origin)
+    assert targets == [first.point, second.point]
+    assert second_reads[:2] == [refusal, cleared]
+    plan = war.firefly_emblems
+    conflicts = {("寒鸦", item)}
+    if receipt == "REFUSED":
+        conflicts.add(("白露", item))
+        assert result is refusal
+    elif receipt == "APPLIED":
+        assert result is applied
+    else:
+        assert result is cleared and second_reads[-2:] == [cleared, cleared]
+        assert world.now[0] >= 12
+    assert plan.conflicts == conflicts
+    assert plan.failed == ({(team.stage, "白露", item)} if receipt == "UNCHANGED" else set())
+
+    if receipt != "APPLIED":
+        assert war._equip_break_emblem(result, team, origin) is result
+        assert len(targets) == 2
+        state.frame = emblem_board(later, item)
+        observed = war._equip_break_emblem(state.frame, later, origin)
+        if receipt == "UNCHANGED":
+            assert observed is accepted and targets[2:] == [second.point]
+        else:
+            assert len(targets) == 2 and observed.stage == later.stage
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_firefly_baseline_emblem_unknown_receipt(world, monkeypatch, interrupted):
+    """E35 早期两帧未变，倒数第二帧物品消失，尾帧恢复或读取异常都不能改投。"""
+    war = world.war
+    first = slot("back", 0, replace(CER, name="寒鸦", equipment=0))
+    second = slot("back", 1, replace(BAILU, equipment=0))
+    team = board(first, second, lineup=policy.LINEUP)
+    item = "击破星徽"
+    before = emblem_board(team, item)
+    missing = emblem_board(team, item, consumed=True)
+    last = emblem_board(team, item)
+    frames = iter((before, before, missing, last))
+
+    def observe(s):
+        if world.auto.drag_mouse.called:
+            s.frame = next(frames)
+            if s.frame is last:
+                if interrupted:
+                    raise policy.CurrencyWarsUnavailable("读取战场中断")
+                world.now[0] += 30
+
+    drive(monkeypatch, world, before, after_capture=observe)
+    error, message = ((policy.CurrencyWarsUnavailable, "读取战场中断") if interrupted else
+                      (policy.CurrencyWarsReceiptTimeout, "寒鸦穿戴击破星徽"))
+    with pytest.raises(error, match=message):
+        war._equip_firefly_allies(before, team)
+    assert war.frame is (missing if interrupted else last)
+    assert world.auto.drag_mouse.call_count == 1
+    assert not war.firefly_emblems.failed and not war.firefly_emblems.conflicts
+
+
+@pytest.mark.parametrize("remaining", [2, 3, 1, None])
+def test_firefly_baseline_encounter_refresh_then_tie(world, monkeypatch, remaining):
+    """E37 换卡不代表扣次。余次恰减一才重评，同星按横坐标取左。"""
+    war = world.war
+    left, right = labels(("2星", 667, 390), ("3星", 1252, 390))
+    before = page(Page.CHOICE, choice="遭遇节点", stage="1-7",
+                  encounter_levels=((2, left), (3, right)), encounter_refresh_count=3)
+    tied = page(Page.CHOICE, choice="遭遇节点", stage="1-7",
+                encounter_levels=((3, right), (3, replace(left, text="3星"))), encounter_refresh_count=remaining)
+    ready = page(Page.BOARD, stage="1-7")
+
+    def clicked(s, point):
+        if point == (671, 900):
+            s.frame = tied
+        elif point == (1083, 900):
+            s.frame = ready
+
+    state = drive(monkeypatch, world, before, clicked)
+    if remaining != 2:
+        with pytest.raises(policy.CurrencyWarsReceiptTimeout, match="遭遇刷新未确认扣次"):
+            war._submit_choice(before)
+        assert state.clicks == [(Page.CHOICE, (671, 900))]
+        assert ("1-7", "遭遇刷新") not in war.deferred_operations
+    else:
+        assert war._submit_choice(before) is tied
+        assert state.clicks == [(Page.CHOICE, (671, 900))]
+        assert ("1-7", "遭遇刷新") in war.deferred_operations
+        assert war._submit_choice(tied) is ready
+        assert state.clicks[1:] == [(Page.CHOICE, left.point), (Page.CHOICE, (1083, 900))]
+
+
+def test_firefly_baseline_investment_replaces_costly_preselection(world, monkeypatch):
+    """E40 已高亮的「藏一手」附带出售，须先重选，离页后只登记实际获得项。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.last_board = board(stage="2-1", hp=13, lineup=war.lineup)
+    confirm = Label("确认", (960, 984))
+
+    def catalog(selected):
+        return page(Page.CHOICE, ("好运令牌·彩", 460, 490), ("获得1个好运令牌。", 460, 574),
+                    ("片场解散", 960, 490), ("你的主角们主角光环全部失效。", 960, 574),
+                    ("藏一手", 1460, 490), ("我方小队生命值将降低至0时，免疫这次伤害并将生命值变为40点。", 1460, 574),
+                    ("同时出售一名角色。", 1460, 620), choice="请选择投资策略", stage="2-2",
+                    investment_confirm=lambda **kw: confirm, investment_selected_column=lambda: selected)
+
+    before, selected = catalog(2), catalog(0)
+    ready = page(Page.BOARD, stage="2-2")
+    records = []
+
+    def clicked(s, point):
+        records.append(war.firefly_investments.copy())
+        s.frame = ready if point == confirm.point else selected
+
+    state = drive(monkeypatch, world, before, clicked)
+    assert war._choose_investment(before) is ready
+    assert state.clicks == [(Page.CHOICE, (460, 490)), (Page.CHOICE, confirm.point)]
+    assert records == [set(), set()] and war.firefly_investments == {"好运令牌·彩"}
+
+
+@pytest.mark.parametrize("name,detail_name", [("雪衣", "白露"), ("流萤", None)])
+def test_firefly_baseline_halo_unverified_target(world, monkeypatch, name, detail_name):
+    """E42–43 中央肖像虽与上帧相同，低于阈值且详情未核准时不能选词条。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    holder = slot("front", 0, replace(CORE, name=name, has_halo=name == "流萤"))
+    halo = page(Page.HALO, ("角色详情", 150, 950), ("速度专家", 420, 430), ("确认", 969, 954),
+                stage="2-7", halo_target_present=lambda: True,
+                halo_portrait_scores=lambda *_: (ui.HALO_PORTRAIT_MIN_SCORE - 0.01,))
+    entries = ((detail_name, 960, 200),) if detail_name else ()
+    detail = page(Page.HALO_DETAIL, *entries, stage="2-7", read_local=lambda _: None)
+    monkeypatch.setattr(policy, "choose_halo_effect", Mock(side_effect=AssertionError("未核准角色就评分")))
+    war.halo_candidate = policy.HaloSelection("2-7", ((holder, None),), halo.crop(ui.HALO_TARGET_FACE))
+    state = drive(monkeypatch, world, halo, lambda s, p: setattr(s, "frame", detail if s.frame is halo else halo))
+    with pytest.raises(policy.CurrencyWarsPageBlocked, match=f"无法核准中央角色为{name}"):
+        war._halo(halo)
+    assert state.clicks == [(Page.HALO, (150, 950)), (Page.HALO_DETAIL, (1863, 65))]
+    assert war.frame is halo and not war.halo_excluded and not war.halo_refresh_spending
+    assert war.last_halo_holder is None
+
+
+@pytest.mark.parametrize("cost,spent,limit", [(0, (1, 0), (2, 0)), (1, (0, 0), (0, 1))])
+def test_firefly_baseline_halo_reselection_keeps_budget(world, monkeypatch, cost, spent, limit):
+    """E44 流萤刷新后保留旧环，回棋盘改选寒鸦不重置免费或付费次数。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.firefly_halo = "速度专家"
+    fly = slot("front", 0, replace(CORE, name="流萤", has_halo=True))
+    ally = slot("back", 0, replace(CER, name="寒鸦"))
+    team = board(fly, ally, stage="2-7", level=8, gold=38, exp=(26, 72), capacity=8, lineup=war.lineup)
+    war.last_board = team
+    war.halo_refresh_spending[team.stage] = spent
+    preview = page(Page.BOARD, ("返回主角选择", 1750, 65), stage=team.stage,
+                   assigned_halo=lambda p: p == fly.point)
+    ready = page(Page.BOARD, stage=team.stage, halo_preview=lambda: False)
+
+    def options(right, gold, count):
+        quote = f"{cost or '免费'}刷新还剩{count}次"
+        return page(Page.HALO, ("从师", 420, 430), (right, 1500, 430), ("刷新", 1460, 770),
+                    ("刷新", 468, 770), (quote, 958, 134), ("返回备战界面", 1750, 65),
+                    ("确认", 969, 954), stage=team.stage, halo_gold=gold, halo_portrait_scores=lambda *_: (1.0,),
+                    halo_effect_selected=lambda i: i == 0)
+
+    before = options("闭关", 38, 6)
+    refreshed = options("五冕之王", 38 - cost, 5)
+
+    def clicked(s, point):
+        if s.frame is preview:
+            s.frame = refreshed if war.halo_excluded else before
+        elif point == (1750, 65):
+            s.frame = preview
+        elif point == (969, 954):
+            s.frame = ready
+        else:
+            s.frame = refreshed
+
+    state = drive(monkeypatch, world, preview, clicked)
+    assert war._enter_halo(preview, team) is before
+    assert war.halo_candidate.cards[0][0] == fly
+    assert war._halo(before) is preview
+    assert war.halo_excluded == {(team.stage, fly.point)} and war.halo_candidate is None
+    assert war.halo_refresh_spending == {team.stage: limit}
+    war.last_board = replace(team, gold=refreshed.halo_gold)
+    assert war._enter_halo(preview, war.last_board) is refreshed
+    assert war.halo_candidate.cards[0][0] == ally
+    assert war._halo(refreshed) is ready
+    assert war.last_halo_holder == ally.unit and war.firefly_halo == "速度专家"
+    assert war.halo_refresh_spending == {team.stage: limit}
+    assert state.clicks == [(Page.BOARD, (1750, 65)), (Page.HALO, (1460, 770)), (Page.HALO, (1750, 65)),
+                            (Page.BOARD, (1750, 65)), (Page.HALO, (969, 954))]
+
+
+@pytest.mark.parametrize("learner,expected", [("寒鸦", "瓦尔特"), ("灵砂", "星期日"), ("雪衣", "星期日")])
+def test_firefly_baseline_mentor_uses_last_holder(world, monkeypatch, learner, expected):
+    """E45 排除学习者已有的羁绊。雪衣学星期日、瓦尔特均得两项，同分取前者。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    names = ("白露", "那刻夏", "瓦尔特", "星期日", "灵砂", "寒鸦", "雪衣")
+    field = tuple(slot("front" if i < 4 else "back", i % 4, replace(CORE, name=name))
+                  for i, name in enumerate(names))
+    war.last_board = board(*field, stage="2-7", used=7, capacity=7, lineup=war.lineup)
+    holder = field[names.index(learner)]
+    war.halo_candidate = policy.HaloSelection("2-7", ((holder, None),), chosen_title="从师")
+    cards = labels(("白露", 350, 350), ("星期日", 650, 350), ("瓦尔特", 950, 350))
+    confirm = Label("确认选择", (1500, 530))
+    mentor = page(Page.HALO_MENTOR, stage="2-7", mentor_candidates=cards, mentor_confirm=lambda: None)
+    selected = page(Page.HALO_MENTOR, stage="2-7", mentor_candidates=cards, mentor_confirm=lambda: confirm)
+    ready = page(Page.BOARD, stage="2-7", halo_preview=lambda: False)
+    state = drive(monkeypatch, world, mentor,
+                  lambda s, p: setattr(s, "frame", ready if p == confirm.point else selected))
+    assert war._settle_halo_confirmation(mentor) is mentor
+    assert war.last_halo_holder == holder.unit and war.halo_candidate is None
+    assert war._play_step(mentor) is ready
+    target = next(c.point for c in cards if c.text == expected)
+    assert state.clicks == [(Page.HALO_MENTOR, target), (Page.HALO_MENTOR, confirm.point)]
+
+
+@pytest.mark.parametrize("disappeared", [True, False])
+def test_firefly_baseline_tea_no_substitution(world, monkeypatch, disappeared):
+    """E46 首项消失只能等待转场，仍在则至多按新坐标再点一次。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    other = ("摇一摇", 1534, 837)
+    menu = page(Page.TEA, ("聊一聊", 360, 837), other)
+    changed = page(Page.TEA, other) if disappeared else page(Page.TEA, ("聊一聊", 411, 837), other)
+    state = drive(monkeypatch, world, menu, lambda s, p: setattr(s, "frame", changed))
+    with pytest.raises(policy.CurrencyWarsReceiptTimeout, match="幕后茶歇「聊一聊」未推进"):
+        war._play_step(menu)
+    expected = [(360, 837)] if disappeared else [(360, 837), (411, 837)]
+    assert state.clicks == [(Page.TEA, point) for point in expected]
+    assert war.frame is changed and not state.keys
+
+
+def test_firefly_baseline_repeated_confirm_settles_once_on_board(world, monkeypatch):
+    """E47–49 同场重复确认只记一笔。弹窗先到的提前通知属于阶段 3–4 新时序。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.in_match = True
+    team = board(slot("front", 0, replace(CORE, name="流萤")), slot("back", 0, BAILU),
+                 stage="1-7", hp=75, lineup=war.lineup)
+    fight = Label("出战", (1800, 750))
+    ready = page(Page.BOARD, stage=team.stage, board_advance=fight, active_reward_node=False, squad_health=75)
+    confirm = page(Page.CONFIRM_FIGHT, ("确认", 1000, 760), stage=None)
+    combat = page(Page.BATTLE, stage=team.stage)
+    same = page(Page.BOARD, stage=team.stage, squad_health=68)
+    after = page(Page.BOARD, stage="1-8", squad_health=60)
+    end = home()
+    clicks = []
+    history = []
+
+    def clicked(point, **kwargs):
+        clicks.append((war.frame.page, point, war._battle_entry_stage, war.last_combat_health))
+
+    def prepare(f):
+        if f is ready:
+            war.last_board = team
+            return war._advance_board(f, fight)
+        history.append((f.stage, war.last_combat_health, tuple(war.combat_losses), war.last_board.hp,
+                        war.last_board.recent_loss, war.last_board.consecutive_losses))
+        if f is same:
+            return after
+        return after if len(history) == 2 else end
+
+    # 确认框第一次点击后仍在，第二次才进战斗。保留真实 _observe 对战斗来源的处理。
+    world.auto.click_element_with_pos.side_effect = clicked
+    monkeypatch.setattr(war, "_capture", lambda: (ready, confirm, confirm, combat)[len(clicks)])
+    monkeypatch.setattr(war, "_read_board", lambda f: (f, team))
+    monkeypatch.setattr(war, "_prepare", prepare)
+    monkeypatch.setattr(war, "_watch_battle", lambda f: same)
+    assert war._play(ready) is end
+    assert clicks == [(Page.BOARD, fight.point, "1-7", ("1-7", 75)),
+                      (Page.CONFIRM_FIGHT, (1000, 760), "1-7", ("1-7", 75)),
+                      (Page.CONFIRM_FIGHT, (1000, 760), "1-7", ("1-7", 75))]
+    assert history == [("1-7", ("1-7", 75), (), 75, 0, 0),
+                       ("1-8", None, (15,), 60, 15, 1),
+                       ("1-8", None, (15,), 60, 15, 1)]
+
+
+def test_firefly_baseline_cancel_fight_registration(world, monkeypatch):
+    """E47–49 1-7 生存只在候补，退回同节点时检查出战和战损预登记。"""
+    war = world.war
+    war.lineup = policy.LINEUP
+    war.in_match = True
+    war.last_board = board(slot("front", 0, replace(CORE, name="流萤")), slot("bench", 0, BAILU),
+                           stage="1-7", used=1, hp=75, lineup=war.lineup)
+    war.combat_losses.append(9)
+    ready = page(Page.BOARD, stage="1-7", squad_health=75, active_reward_node=False)
+    confirm = page(Page.CONFIRM_FIGHT, ("确认", 1000, 760), stage="1-7")
+    war.frame = ready
+    war._mark_battle_entry()
+    assert (war._battle_entry_stage, war.last_combat_health) == ("1-7", ("1-7", 75))
+
+    monkeypatch.setattr(war, "_capture", lambda: ready if world.auto.press_key.called else confirm)
+    assert war._play_step(war._observe()) is ready
+    world.auto.press_key.assert_called_once_with("esc")
+    world.auto.click_element_with_pos.assert_not_called()
+    assert war.combat_losses == [9]
+    registration = war._battle_entry_stage, war.last_combat_health
+    # 只标记此基线实测到的残留。错误输入、丢失既有战损或只撤销一项仍应报错。
+    if registration == ("1-7", ("1-7", 75)):
+        pytest.xfail("79d5a7d8 退回同节点后未撤销出战和战损预登记，阶段 3–4 补齐")
+    assert registration == (None, None)
