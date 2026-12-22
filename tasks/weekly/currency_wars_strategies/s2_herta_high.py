@@ -21,7 +21,7 @@ from tasks.weekly.currency_wars_driver import (
     NON_CHARACTERS, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
     RED_DIAMOND, S2_EMBLEM_RECIPES, S2_SUPPLY_COSTS, S2_RECIPES, SPECIAL,
     BOSS_STAGES, BattlePlan, BladeAuthorization, HaloReview, NodeResult,
-    AdvanceBoardAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
+    AdvanceBoardAction, BlockPrepAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
     ClickDialogPointAction, CloseShopAction, CollectRewardsAction, DecisionTrace, DialogAction, DialogCard,
     DialogSnapshot, DisassembleAction, EnterHaloAction, EquipInventoryItemAction,
     HaloOptionAction, HaloOptionCard, HaloSnapshot, HaloTargetAction, HaloTargetSnapshot,
@@ -1306,10 +1306,12 @@ def _field_can_yield(board: Board, victim: Slot, formed: bool, failed_moves) -> 
     return False
 
 
-def _sale_action(board: Board, slot: Slot, *, overflow=False) -> SellUnitAction | OverflowSellAction:
-    successor = _successor(_name(slot.unit.name), _names(board.slots))
+def _sale_action(board: Board, slot: Slot, *, overflow=False, inherit=True) -> SellUnitAction | OverflowSellAction:
+    name = _name(slot.unit.name)
+    successor = _successor(name, _names(board.slots)) if inherit else None
     action = OverflowSellAction if overflow else SellUnitAction
-    return action(slot, allow_equipped=bool(successor or slot.unit.equipment), inherit_to=successor)
+    return action(slot, allow_equipped=bool(successor or slot.unit.equipment), inherit_to=successor,
+                  as_three_star_spare=name == CORE)
 
 
 def disposable_bench(board: Board, *, formed: bool, overflow=False, include_field=False, can_free_slot=False,
@@ -1837,12 +1839,11 @@ def _reforge_excess(state: InventoryEquipSnapshot, trace: _Decision, stock: Coun
         action = ReforgeItemAction(item)
         if item not in (FLOWER, ARMOR) and stock[item] > reserved[item] and action.key not in state.unavailable_actions:
             return trace.choose(action, f"冶炼{item}", "已为合成链预留材料，冶炼一件闲置散件")
-    if state.reforge_charges > 1:
-        for item in raw_stock:
-            action = ReforgeItemAction(item)
-            pending = item in SMELT_ONLY or (item == FINISHER and smelt_finishers)
-            if pending and action.key not in state.unavailable_actions:
-                return trace.choose(action, f"冶炼{item}", "转钻和闲置散件均已处理，保留最后一次冶炼")
+    for item in raw_stock:
+        action = ReforgeItemAction(item, min_charges=2)
+        pending = item in SMELT_ONLY or (item == FINISHER and smelt_finishers)
+        if pending and state.reforge_charges >= action.min_charges and action.key not in state.unavailable_actions:
+            return trace.choose(action, f"冶炼{item}", "转钻和闲置散件均已处理，保留最后一次冶炼")
     return None
 
 
@@ -1935,8 +1936,10 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
 
     # 核对主卡后才放行多余的连击星徽。可以优先拆装时交回备战流程处理。
     core_worn = loadouts.get(CORE, ())
+    can_disassemble_core = state.disassembly_tool_ready and not any(
+        s.unit and s.unit.name == CORE and s.point in state.deferred_disassembly for s in state.board.slots)
     surplus_combo = not core_pending and (COMBO_EMBLEM in core_worn or full and not (
-        state.disassembly_tool_ready and any(item in (*CORE_GEAR, FINISHER) for item in core_worn)))
+        can_disassemble_core and any(item in (*CORE_GEAR, FINISHER) for item in core_worn)))
     for item, quantity in stock.items():
         if quantity and item.endswith("星徽") and (
                 item not in CORE_EMBLEMS or item == COMBO_EMBLEM and surplus_combo):
@@ -3115,8 +3118,10 @@ class HertaAutonomousStrategy:
         trace, self._last_trace = self._last_trace, None
         return trace.freeze() if trace is not None else None
 
-    def _begin(self, stage: str, section: str) -> _Decision:
+    def _begin(self, stage: str, section: str, *, star_conflict=False) -> _Decision:
         self._last_trace = _Decision(stage, section)
+        if star_conflict:
+            self._last_trace.status("大黑塔星级冲突", "大黑塔星级待核对，暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
         return self._last_trace
 
     @staticmethod
@@ -3320,7 +3325,7 @@ class HertaAutonomousStrategy:
 
     def decide_prep(self, state: PrepSnapshot) -> PrepAction:
         self._reforge_charges = state.reforge_charges
-        trace = self._begin(state.stage, "备战")
+        trace = self._begin(state.stage, "备战", star_conflict=state.star_conflict)
         if state.advance_text in NON_COMBAT_ADVANCE and (reason := self.mark_reward_node(state.stage)):
             trace.info.append(reason)
         final_node = "3-5" if state.mode_confirmed and state.mode == "overclock" else state.board.final_node
@@ -3439,7 +3444,7 @@ class HertaAutonomousStrategy:
                                                        remaining=opening_moves[1:]),
                                         _plan_text(opening_moves), "前台无人，清仓前先确保有角色可出战")
             sale = sales[0]
-            return trace.choose(SellUnitAction(sale), f"出售{_slot_text(sale)}", "开局出售阵容外角色，回笼金币")
+            return trace.choose(_sale_action(board, sale, inherit=False), f"出售{_slot_text(sale)}", "开局出售阵容外角色，回笼金币")
         worn = dict(state.worn_gear)
         self._mark_finishers(board, state.inventory_items, worn)
         self._release_badges(board, state.worn_gear)
@@ -3504,7 +3509,8 @@ class HertaAutonomousStrategy:
         else:
             trace.debug.append("部署已延后，保留当前阵容")
         if deploy_for_halo:
-            raise CurrencyWarsUnavailable(f"{board.stage} 大黑塔仍在备战席且未找到安全上场方案，保留现场")
+            reason = f"{board.stage} 大黑塔仍在备战席且未找到安全上场方案，保留现场"
+            return trace.choose(BlockPrepAction(reason), "停止备战", reason)
         if cleanup and state.has_uncollected_rewards:
             return trace.choose(CollectRewardsAction(), "领取奖励", "1-8 已处理可安全清仓的角色，再领取武装箱或晶矿")
         if cleanup and can_merge:
@@ -4195,7 +4201,7 @@ class HertaAutonomousStrategy:
         return trace.choose(SkipHaloAction(), "停止点选", f"{refresh_block}且不可跳过，没有允许授予的词条与角色")
 
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction:
-        trace = self._begin(state.stage, "备战席溢出")
+        trace = self._begin(state.stage, "备战席溢出", star_conflict=state.star_conflict)
         board = replace(state.board, lineup=HERTA_LINEUP)
         # 溢出弹窗有时只能读到备战席，成型状态仍由完整棋盘同步。
         if any(s.zone != "bench" for s in board.slots):
@@ -4285,6 +4291,7 @@ class HertaRunner(AutonomousRunner):
     craft_confirmation_attempts = 1
 
     independent_three_star = CORE
+    three_star_spare_only = frozenset({CORE})
     catalog_halos = True
     track_enemy_affixes = True
     review_names = True

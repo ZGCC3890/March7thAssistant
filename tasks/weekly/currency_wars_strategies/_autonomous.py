@@ -112,16 +112,15 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 self._run_log.count("核心复核未决")
                 if review.rounds == review.limit:
                     log.warning(f"{board.stage} {name}同一持牌结构复核已达{review.limit}轮，"
-                                "保留历史持牌和保护，等节点、卡位、商店或星标变化后再核对")
+                                "等节点、卡位、商店或星标变化后再核对")
                 if self._run_log.once("核心冲突", evidence) or not conflict:
                     log.warning(f"{board.stage} {name}星级待核对，原持牌{check.prior_count}，初读{evidence[2]}，"
-                                f"复核{stars}，本节点商店出现={check.offered}，"
-                                "暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
+                                f"复核{stars}，本节点商店出现={check.offered}")
             slots = tuple(self._set_slot_stars(s, None) if s.point in hidden else s for s in board.slots)
             return replace(board, slots=slots)
         review.reset_attempts()
         if conflict:
-            log.info(f"{board.stage} [限制解除] {name}星级已复核，三星确认={review.confirmed}，"
+            log.info(f"{board.stage} [星级复核] {name}星级已复核，三星确认={review.confirmed}，"
                      f"本节点此前未决{self._run_log.node['核心复核未决']}次")
         return board
 

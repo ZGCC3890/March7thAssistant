@@ -74,7 +74,9 @@ def detail_screen(runner, name="光", **fields):
                   read_local=Mock(return_value=None), **fields)
 
 
-def test_detail_review_keeps_panel_open_until_name_is_confirmed(runner, monkeypatch):
+@pytest.mark.parametrize("catalog_halos", [False, True])
+def test_detail_review_keeps_panel_open_until_name_is_confirmed(runner, monkeypatch, catalog_halos):
+    runner.task.catalog_halos = catalog_halos
     first = detail_screen(runner)
     second = detail_screen(runner, "交光")
     final = detail_screen(runner, "爻光")
@@ -88,6 +90,21 @@ def test_detail_review_keeps_panel_open_until_name_is_confirmed(runner, monkeypa
     final.read_local.assert_not_called()
     open_card.assert_called_once()
     assert runner.reads == [160, 160] and not runner.clicks
+
+
+def test_investment_title_review_keeps_raw_risk_independently_of_halos(runner):
+    task = runner.task
+    task.catalog_halos = False
+    frame = screen(Page.CHOICE, ("立即损失10点生命值", 960, 490), ("获得金币", 960, 560),
+                   frame_type=runner.frame_type, choice="请选择投资策略", read_local=Mock(return_value="孪生素数"))
+    text = task._investment_card_effect(frame, 1)
+    assert "孪生素数" in text and "立即损失10点生命值" in text
+    assert frame.read_local.call_count == 1
+    task.catalog_halos = True
+    disabled = screen(Page.CHOICE, ("立即损失10点生命值", 960, 490), ("获得金币", 960, 560),
+                      frame_type=runner.frame_type, choice="请选择投资策略", review_names=False, read_local=Mock())
+    assert "立即损失10点生命值" in task._investment_card_effect(disabled, 1)
+    disabled.read_local.assert_not_called()
 
 
 def test_detail_review_stops_at_five_rereads_and_leaves_unconfirmed_name_unknown(runner):

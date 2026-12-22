@@ -491,6 +491,7 @@ class InventoryEquipSnapshot:
     before_battle: bool = False
     inventory_columns: tuple[tuple[str, ...], ...] = ()
     disassembly_tool_ready: bool = False
+    deferred_disassembly: frozenset[Point] = frozenset()
 
     @property
     def stage(self) -> str:
@@ -610,6 +611,7 @@ class SellUnitAction:
     minimum_price: int | None = None
     allow_equipped: bool = False
     inherit_to: str | None = None
+    as_three_star_spare: bool = False
 
 
 @dataclass(frozen=True)
@@ -652,9 +654,14 @@ class AdvanceBoardAction:
     pass
 
 
+@dataclass(frozen=True)
+class BlockPrepAction:
+    reason: str
+
+
 PrepAction = (
     CollectRewardsAction | MoveUnitAction | SellUnitAction | DisassembleAction | BuyExpAction
-    | OpenShopAction | RunEquipAction | EnterHaloAction | AdvanceBoardAction | UseConsumableAction
+    | OpenShopAction | RunEquipAction | EnterHaloAction | AdvanceBoardAction | UseConsumableAction | BlockPrepAction
 )
 
 
@@ -700,6 +707,7 @@ class EquipInventoryItemAction:
 @dataclass(frozen=True)
 class ReforgeItemAction:
     item: str
+    min_charges: int = 1
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -784,6 +792,7 @@ class OverflowSellAction:
     identified: bool = True
     allow_equipped: bool = False
     inherit_to: str | None = None
+    as_three_star_spare: bool = False
 
 
 @dataclass(frozen=True)

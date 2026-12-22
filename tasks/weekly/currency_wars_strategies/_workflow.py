@@ -2758,16 +2758,15 @@ class StrategyRunner(io.CurrencyWarsIO):
         return self._sell_for_space(frame, saleable[0])
 
     def _sell_for_space(self, frame, slot, *, identified=False, minimum_price=None,
-                        allow_equipped=False, inherit_to=None):
+                        allow_equipped=False, inherit_to=None, as_three_star_spare=False):
         stage, page = frame.stage, frame.page
         key = stage, slot.point
         previous = self.reserve_sales.get(key)
+        options = {"allow_equipped": True, "inherit_to": inherit_to} if allow_equipped else {}
+        if as_three_star_spare:
+            options["as_three_star_spare"] = True
         try:
-            if allow_equipped:
-                frame, sold = self._sell_reserve(frame, slot, identified=identified, minimum_price=minimum_price,
-                                                 allow_equipped=True, inherit_to=inherit_to)
-            else:
-                frame, sold = self._sell_reserve(frame, slot, identified=identified, minimum_price=minimum_price)
+            frame, sold = self._sell_reserve(frame, slot, identified=identified, minimum_price=minimum_price, **options)
         except CurrencyWarsRecoverable as error:
             if key not in self.reserve_sales:
                 self.default_sale_skips.add(key)
@@ -4260,13 +4259,14 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _reforgeable_items(self):
         return getattr(self.autonomous_strategy, "reforgeable_items", cw.REFORGEABLE)
 
-    def _autonomous_reforge(self, frame, board, target):
+    def _autonomous_reforge(self, frame, board, target, *, min_charges=1):
         label = "自主"
         point, item = target
         inventory = self._inventory_equipment(frame)
         original = Counter(name for _, name in inventory)
         charges = frame.reforge_charges
-        if item not in self._reforgeable_items() or not charges or (item not in cw.REFORGEABLE and charges <= 1):
+        if (item not in self._reforgeable_items() or target not in inventory
+                or charges is None or charges < max(1, min_charges)):
             log.info(f"{board.stage} {label} 冶金炉未核对到可用次数和材料，保留{item}")
             return frame, False
         previous = None
@@ -5665,7 +5665,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _investment_card_effect(self, frame, index):
         text = "".join(label.text for label in frame.investment_card_texts(index))
-        if self.catalog_halos:
+        if frame.review_names and not frame.a820:
             # 原标题也可能是错位的首行说明。补读改名不能抹掉已经读到的禁选或代价信息。
             card = frame.investment_card_title(index)
             if card and card.raw_text:
@@ -8785,7 +8785,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._emit_autonomous_trace(
                 prep=state if isinstance(action, cw.AdvanceBoardAction) and not state.pending_moves else None,
             )
-            if self.held_deployment is not None:
+            if self.held_deployment is not None and not isinstance(action, cw.BlockPrepAction):
                 pending = self.deployment_moves[:1]
                 if not (isinstance(action, cw.MoveUnitAction) and pending
                         and action.source.point == pending[0][0].point
@@ -8807,6 +8807,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame
 
     def _execute_autonomous_prep(self, frame, board, action):
+        if isinstance(action, cw.BlockPrepAction):
+            raise CurrencyWarsUnavailable(action.reason)
         stage = board.stage
         operation = None
         try:
@@ -8823,9 +8825,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             if isinstance(action, cw.MoveUnitAction):
                 return self._deploy_move(frame, board, (action.source, action.target), action=action)
             if isinstance(action, cw.SellUnitAction):
-                options = ({"allow_equipped": True, "inherit_to": action.inherit_to} if action.allow_equipped else {})
                 return self._sell_for_space(frame, action.slot, identified=action.identified,
-                                            minimum_price=action.minimum_price, **options)
+                                            minimum_price=action.minimum_price, allow_equipped=action.allow_equipped,
+                                            inherit_to=action.inherit_to, as_three_star_spare=action.as_three_star_spare)
             if isinstance(action, cw.DisassembleAction):
                 operation = f"拆装:{action.slot.point}"
                 tool = frame.disassembly_tool()
@@ -9419,10 +9421,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                 reforge_charges=(frame.reforge_charges or 0)
                 if (stage, "冶炼") not in self.deferred_operations and not self._reforgeable_items().isdisjoint(inventory) else 0,
                 before_battle=before_battle,
-                disassembly_tool_ready=(self.autonomous_strategy.check_disassembly(available) and bool(frame.disassembly_tool())
-                                        and not any((stage, f"拆装:{s.point}") in self.deferred_operations
-                                                    for s in board.slots if s.unit
-                                                    and s.unit.name in self.autonomous_strategy.cores)),
+                disassembly_tool_ready=self.autonomous_strategy.check_disassembly(available) and bool(frame.disassembly_tool()),
+                deferred_disassembly=frozenset(s.point for s in board.slots if s.unit
+                                               and (stage, f"拆装:{s.point}") in self.deferred_operations),
                 inventory_columns=tuple(tuple(n for (x, _), n in layout if x == col and n)
                                         for col in dict.fromkeys(p[0] for p, _ in layout)),
                 mode_confirmed=self.mode_confirmed,
@@ -9463,8 +9464,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 target = next(((point, item) for point, item in self._inventory_equipment(frame)
                                if item == action.item), None)
                 applied = False
-                if target is not None and frame.reforge_tool() and (frame.reforge_charges or 0) > 0:
-                    frame, applied = self._autonomous_reforge(frame, board, target)
+                if target is not None and frame.reforge_tool():
+                    frame, applied = self._autonomous_reforge(frame, board, target, min_charges=action.min_charges)
                 if not applied:
                     self.deferred_operations.add((stage, "冶炼"))
             else:
@@ -9553,8 +9554,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         if isinstance(action, cw.OverflowSellAction):
             if action.slot.point in protected:
                 raise CurrencyWarsUnavailable(f"{stage} 腾位会出售调位中的角色，保留棋盘")
-            options = ({"allow_equipped": True, "inherit_to": action.inherit_to} if action.allow_equipped else {})
-            return self._sell_for_space(frame, action.slot, identified=action.identified, **options)
+            return self._sell_for_space(frame, action.slot, identified=action.identified,
+                                        allow_equipped=action.allow_equipped, inherit_to=action.inherit_to,
+                                        as_three_star_spare=action.as_three_star_spare)
         if isinstance(action, cw.OverflowAbortAction):
             if state.failed_moves:
                 raise CurrencyWarsUnavailable(f"{stage} 腾位调位未完成，保留棋盘：{action.reason}")
@@ -9592,7 +9594,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame, reading, reads
 
     def _review_employee_detail(self, frame, slot, stage):
-        if (not self.catalog_halos or frame.page != Page.DETAIL or frame.a820 or slot.blocked
+        if (frame.page != Page.DETAIL or frame.a820 or slot.blocked
                 or slot.fixed_partner or not frame.review_names):
             return frame
         zone = {"front": "前台", "back": "后台", "bench": "备战席"}[slot.zone]

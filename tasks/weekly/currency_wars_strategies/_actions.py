@@ -11,6 +11,9 @@ from tasks.weekly.currency_wars_strategies._workflow import CurrencyWarsUnavaila
 class AutonomousActions:
     """复用 StrategyRunner 的输入派发、超时和回执处理。"""
 
+    # 策略可禁止用普通出售动作绕过副本复核，与独立星级识别分别声明。
+    three_star_spare_only: frozenset[str] = frozenset()
+
     def _inspect_worn_halo(self, frame, owner, request):
         frame, actual = self._read_worn_halo(frame, owner, S2_HALOS)
         if request.expected and actual != request.expected:
@@ -61,7 +64,8 @@ class AutonomousActions:
         board = self.last_board
         review = self.star_review
         if (not board or board.stage != frame.stage or not review or not review.confirmed
-                or review.offer_stage == frame.stage
+                or review.conflict or review.offer_stage == frame.stage
+                or not slot.unit or employee_name(slot.unit.name) != review.name
                 or slot.zone != "bench" or slot.unit.has_halo or slot.unit.stars not in (1, 2) or slot.unit.equipment != 0):
             return False
 
@@ -75,16 +79,20 @@ class AutonomousActions:
         )
 
     def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
-                      allow_equipped=False, inherit_to=None):
+                      allow_equipped=False, inherit_to=None, as_three_star_spare=False):
         gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars), ()) if slot.unit else ()
-        core = slot.unit is not None and employee_name(slot.unit.name) == self.independent_three_star
-        if core and (frame.stage, slot.point) not in self.reserve_sales:
+        name = employee_name(slot.unit.name) if slot.unit else None
+        pending = (frame.stage, slot.point) in self.reserve_sales
+        if not pending and name in self.three_star_spare_only and not as_three_star_spare:
+            log.warning(f"{frame.stage} 未获授权将{name}作为三星额外副本出售，取消出售")
+            return frame, False
+        if not pending and as_three_star_spare:
             fresh = self._observe()
             if (fresh.page != frame.page or fresh.stage != frame.stage or fresh.capacity != frame.capacity
                     or not self._core_sale_ready(fresh, slot)):
-                log.warning(f"{frame.stage} 未核实另一张三星{self.independent_three_star}和空装低星副本，取消出售")
+                log.warning(f"{frame.stage} 未核实另一张三星{name}和空装低星副本，取消出售")
                 return fresh, False
             frame = fresh
         return self._force_sell_reserve(frame, slot, excluded_names=NON_CHARACTERS | SPECIAL,
                                         minimum_price=minimum_price, inheritance=(inherit_to, gear),
-                                        require_empty=core)
+                                        require_empty=as_three_star_spare or not allow_equipped)
