@@ -16,6 +16,7 @@ from module.automation.input_base import begin_input_dispatch
 from module.screen.screen import Screen
 from tasks.weekly.currency_wars_strategies import _workflow as task
 from tasks.weekly import currency_wars_catalog as registry
+from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly.currency_wars_catalog import load_strategy
 
 policy = load_strategy("s2_firefly_hanya")
@@ -57,6 +58,8 @@ def slot(zone, index, unit=None, *, occupied=False):
 
 
 CORE = policy.Unit("那刻夏", True, False, 2, equipment=0)
+# 只改变主核，隔离另外一套策略的注册和实现。
+OTHER_LINEUP = replace(policy.LINEUP, cores=(CORE.name,))
 
 
 BAILU = policy.Unit("白露", False, True, 1)
@@ -1362,7 +1365,7 @@ def test_firefly_only_recovers_outsiders_and_replaced_duplicates():
               replace(sunday, blocked=True), lineup=lineup, capacity=2)
     assert policy.retired_gear_holders(b) == (sunday, spare)
     assert not policy.retired_gear_holders(replace(b, used=1))
-    assert not policy.retired_gear_holders(replace(b, lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP))
+    assert not policy.retired_gear_holders(replace(b, lineup=OTHER_LINEUP))
 
 
 @pytest.mark.parametrize(("name", "worn", "retained"), [("星期日", 1, 0), ("赛飞儿", 2, 1)])
@@ -2414,7 +2417,7 @@ def test_retired_carries_sell_only_after_firefly_transition():
     assert policy.retired_firefly_carries(b) == (anaxa, herta)
     assert not policy.retired_firefly_carries(replace(b, used=1))
     assert not policy.retired_firefly_carries(replace(b, slots=(boothill, anaxa)))
-    assert not policy.retired_firefly_carries(replace(b, lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP))
+    assert not policy.retired_firefly_carries(replace(b, lineup=OTHER_LINEUP))
 
 
 def test_firefly_holds_interest_for_seven_until_2_5_or_low_health():
@@ -5077,7 +5080,7 @@ def test_firefly_equipped_equal_star_jade_replaces_bare_copy_once():
     assert policy.stronger_bench_copy(swapped, swapped.slots[0]) is None
     choices = board(slot("bench",2,bare),reserve,lineup=ff.LINEUP)
     assert policy._bench_candidates(choices) == (reserve,)
-    assert policy.stronger_bench_copy(replace(b,lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP),jade) is None
+    assert policy.stronger_bench_copy(replace(b, lineup=OTHER_LINEUP), jade) is None
 
 
 def test_final_fugue_keeps_the_fourth_front_slot_occupied():
@@ -5907,3 +5910,810 @@ def test_firefly_baseline_cancel_fight_registration(world, monkeypatch):
     if registration == ("1-7", ("1-7", 75)):
         pytest.xfail("79d5a7d8 退回同节点后未撤销出战和战损预登记，阶段 3–4 补齐")
     assert registration == (None, None)
+
+
+# 阶段 4 只显式组装候选，不通过注册表切换入口。
+@pytest.fixture
+def phase4(world):
+    runner = policy.FireflyRunner()
+    runner.autonomous_strategy = policy.FireflyAutonomousStrategy()
+    runner.mode, runner.mode_confirmed = "normal", True
+    runner.default_strategy = False
+    runner.last_board = None
+    return runner, runner.autonomous_strategy
+
+
+def _p4_board(*slots, **options):
+    used = sum(s.occupied and s.zone != "bench" for s in slots)
+    defaults = dict(stage="2-3", used=used, capacity=used, level=6, final_node="3-7", lineup=policy.LINEUP)
+    return board(*slots, **(defaults | options))
+
+
+def _p4_prep(b, **options):
+    return cw.PrepSnapshot(b, **(dict(advance_text="出战", deferred_ops=frozenset({"商店", "经验"})) | options))
+
+
+def _p4_bag(b, names=(), gear=(), charges=0, **options):
+    cells = tuple(cw.InventoryCell((1750, 220 + 70*i), True, n, comparable=True) for i, n in enumerate(names))
+    return cw.InventoryEquipSnapshot(b, tuple(n for n in names if n), tuple(gear), inventory_cells=cells,
+                                     disassembly_tool_ready=bool(charges), wrench_charges=charges, **options)
+
+
+def _p4_slot(zone, i, name, **options):
+    return slot(zone, i, replace(CORE, name=name, **(dict(back=True, equipment=0) | options)))
+
+
+def test_phase4_contract_and_entry(phase4):
+    import ast
+    import inspect
+
+    runner, strategy = phase4
+    assert policy.RUNNER is policy.FireflyExecutor
+    assert not hasattr(policy, "AUTONOMOUS_STRATEGY")
+    tree = ast.parse(inspect.getsource(policy.FireflyRunner)).body[0]
+    assert all(isinstance(n, (ast.Assign, ast.AnnAssign)) for n in tree.body)
+    assert isinstance(runner, policy.AutonomousRunner)
+    for name, member in vars(cw.AutonomousStrategy).items():
+        if not name.startswith("_"):
+            assert hasattr(strategy, name)
+    for cls in (type(strategy), policy._FireflyGear, policy._rank_halos, policy._move_plan):
+        tree = ast.parse(inspect.getsource(cls))
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        assert not names & {"Frame", "cv2", "np", "ui", "screen", "time", "log", "FireflyExecutor"}
+        assert not any(isinstance(n, (ast.ImportFrom, ast.Import)) for n in ast.walk(tree))
+        assert not any(isinstance(n, ast.Attribute) and n.attr in ("_capture_frame", "sleep", "_observe", "_tap")
+                       for n in ast.walk(tree))
+    assert not any(isinstance(v, ui.Frame) for v in vars(strategy).values())
+    assert strategy.strategy_id == registry.HIGH_FIREFLY and strategy.cores == ("流萤",)
+    assert strategy.allow_dual_output and "藏一手" not in strategy.investment_whitelist
+    assert runner.same_star_equipped_names == set(policy.LINEUP.preferences) - {"流萤", "雪衣"}
+    assert runner.frame_options == cw.FrameOptions(True, True, True, True, True, policy.BASE_RECIPES)
+    assert runner.independent_three_star is None and not runner.three_star_spare_only
+    assert runner.supply_equipment_icons == ("轮滑鞋",) and runner.tracked_employees == ("大黑塔", "流萤")
+    assert (runner.prep_round_limit, runner.prep_stall_limit, runner.retry_unready) == (120, 16, 2)
+    assert runner.craft_confirmation_attempts == 1 and not runner.allow_partial_shop
+    assert all(getattr(runner, k) for k in (
+        "review_names", "catalog_halos", "track_enemy_affixes", "verify_opening_cards",
+        "include_large_reward_orbs", "expanded_inventory", "strict_rank", "strict_reward_orbs",
+        "track_reward_nodes", "enable_rail_shop", "controlled_overflow", "verify_sale_returns",
+        "track_box_rewards", "verify_gear_icons", "track_equipment_progress", "read_inventory_cells",
+        "controlled_consumables", "track_supply", "investment_evidence", "single_dance_input",
+        "halo_target_first", "decide_mentor", "track_battle_health", "verify_fight"))
+
+
+def test_phase4_reward_natural_shop_persists_after_pickup(phase4):
+    runner, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"), slot("bench", 0), stage="1-1", level=1)
+    state = cw.PrepSnapshot(b, is_reward_node=True, has_uncollected_rewards=True, advance_text="出战")
+    assert isinstance(strategy.decide_prep(state), cw.CollectRewardsAction)
+    state = replace(state, is_reward_node=False, has_uncollected_rewards=False)
+    session = strategy.decide_prep(state).session
+    assert session.purpose == "natural" and not session.allow_refresh
+    shop = cw.ShopSnapshot(b, 0, (), session=session)
+    assert strategy.decide_shop(shop) == cw.CloseShopAction()
+    offer = cw.Offer("灵砂", 1, (1280, 194), 3)
+    action = strategy.decide_shop(replace(shop, offers=(offer,)))
+    assert action.offer == policy.shop_purchase(b, (offer,)) == offer
+    assert action.verify_same_column_restock and action.allow_retry_once
+    done = replace(state, cached_shop=cw.ShopCatalog(b.stage, (), 0, 0))
+    assert isinstance(strategy.decide_prep(done), cw.AdvanceBoardAction)
+    assert runner.track_reward_nodes and not strategy.combat_losses
+
+
+@pytest.mark.parametrize("stage,name,zone,allowed", [
+    ("1-6", "长夜月", "back", True), ("1-7", "长夜月", "back", False),
+    ("1-7", "白露", "bench", False), ("1-7", "白露", "back", True)])
+def test_phase4_battle_sustain_and_blade(phase4, stage, name, zone, allowed):
+    _, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"), _p4_slot(zone, 0, name), stage=stage)
+    plan = strategy.decide_battle(replace(b, lineup=None), frozenset(), can_retry=True)
+    assert plan.allow_confirmation is allowed
+    assert plan.lineup == policy.LINEUP
+    if allowed:
+        assert plan.blade == cw.BladeAuthorization(True, True, frozenset(policy.FIREFLY_GOAL_GEAR))
+    else:
+        assert plan.retry_deployment or plan.return_to_prep_once
+        assert strategy.decide_battle(b, frozenset(), can_retry=False).blocked
+
+
+def test_phase4_cancel_fight_registration_without_xfail(phase4, world, monkeypatch):
+    runner, strategy = phase4
+    world.war = runner
+    runner.last_board = _p4_board(_p4_slot("front", 0, "流萤"), slot("bench", 0, BAILU), stage="1-7")
+    strategy.combat_losses.append(9)
+    ready = page(Page.BOARD, stage="1-7", board_advance=Label("出战", (1800, 750)),
+                 active_reward_node=False, squad_health=75)
+    confirm = page(Page.CONFIRM_FIGHT, ("确认", 1000, 760), stage="1-7")
+    runner.frame = ready
+    runner._mark_battle_entry()
+    assert runner._pending_health == cw.BattleHealth(1, "1-7", hp_before=75)
+    drive(monkeypatch, world, confirm, after_capture=lambda s: setattr(s, "frame", ready) if s.keys else None)
+    assert runner._play_step(confirm) is ready
+    world.auto.press_key.assert_called_once_with("esc")
+    world.auto.click_element_with_pos.assert_not_called()
+    assert runner._battle_entry_stage is runner._pending_health is runner._battle_permit is None
+    assert strategy.combat_losses == [9] and not strategy.settled_battles
+
+
+@pytest.mark.parametrize("title", ["补给阶段", "投资策略", "遭遇节点"])
+def test_phase4_health_precedes_popup_and_is_settled_once(phase4, monkeypatch, title):
+    runner, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"), stage="1-7")
+    runner.last_board = b
+    runner.frame = page(Page.BOARD, stage=b.stage, board_advance=Label("出战", (1800, 750)),
+                        active_reward_node=False, squad_health=75)
+    runner._mark_battle_entry()
+    runner._mark_battle_entry()
+    runner._observe_battle_progress(page(Page.BATTLE, stage=b.stage))
+    assert not strategy.combat_losses
+    seen = []
+    def dialog(f):
+        seen.append((strategy._view(runner.last_board).hp, tuple(strategy.combat_losses)))
+        return f
+    monkeypatch.setattr(runner, "_run_autonomous_dialog", dialog)
+    popup = page(Page.CHOICE, stage="1-8", choice=title, squad_health=60)
+    runner._play_step(popup)
+    assert seen == [(60, (15,))]
+    runner._observe_battle_progress(page(Page.BOARD, stage="1-8", squad_health=55))
+    strategy.record_battle_health(cw.BattleHealth(1, "1-7", "1-8", 75, 60))
+    assert strategy.combat_losses == [15]
+    strategy.mark_reward_node("1-8")
+    strategy.record_battle_health(cw.BattleHealth(2, "1-8", "1-9", 60, 45))
+    assert strategy.combat_losses == [15]
+    strategy.record_battle_health(cw.BattleHealth(3, "1-9", "2-1", 60, 50))
+    assert strategy._view(b).consecutive_losses == 2
+    strategy.record_battle_health(cw.BattleHealth(4, "2-1", "2-2", 50, 60))
+    assert not strategy.combat_losses
+
+
+@pytest.mark.parametrize("halo", [False, True])
+def test_phase4_deployment_matches_executor(phase4, world, halo):
+    runner, strategy = phase4
+    if halo:
+        front = tuple(_p4_slot("front", i, n) for i, n in enumerate(("流萤", "波提欧", "雪衣")))
+        rear = tuple(_p4_slot("back", i, n, has_halo=n == "乱破") for i, n in
+                     enumerate(("乱破", "大丽花", "忘归人", "白露")))
+        b = _p4_board(*front, *rear, _p4_slot("bench", 0, "翡翠"), slot("bench", 1), stage="3-7")
+    else:
+        b = _p4_board(_p4_slot("front", 0, "流萤"), _p4_slot("back", 0, "翡翠"),
+                      _p4_slot("bench", 0, "翡翠", equipment=1), slot("bench", 1), stage="3-7")
+    old = world.war
+    old.lineup = policy.LINEUP
+    action = strategy.decide_prep(_p4_prep(b))
+    assert isinstance(action, cw.MoveUnitAction)
+    assert (action.source, action.target) == old._next_deployment(b)
+    assert action.remaining == old.deployment_moves[1:] and action.hold_step
+    assert action.allow_same_star_equipped is not halo
+    assert runner._authorized_handoff(b, action)
+    if halo:
+        assert action.halo_withdrawal == cw.HaloWithdrawal(b.stage, b.slots, action.remaining[-1][0])
+    assert not runner._authorized_handoff(b, replace(action, remaining=()))
+    next_board = apply_deployment(b, (action.source, action.target), replacing_same_name=True)
+    next_action = strategy.decide_prep(_p4_prep(next_board, pending_moves=action.remaining))
+    assert (next_action.source, next_action.target) == action.remaining[0]
+
+
+@pytest.mark.parametrize("stage,capacity,price", [
+    ("3-7", 1, 4), ("3-7", 1, 3), ("3-7", 1, 5), ("3-6", 1, 4), ("3-7", 2, 4)])
+def test_phase4_special_sale_exact_authorization(phase4, world, monkeypatch, stage, capacity, price):
+    runner, strategy = phase4
+    world.war = runner
+    aha = _p4_slot("bench", 0, "星神★阿哈", stars=1)
+    b = _p4_board(_p4_slot("front", 0, "流萤"), aha, stage=stage, capacity=capacity)
+    action = strategy.decide_prep(_p4_prep(b))
+    assert isinstance(action, cw.SellUnitAction) == policy.final_reserve_aha(b, aha)
+    assert not isinstance(strategy.decide_overflow(cw.OverflowSnapshot(stage, b)), cw.OverflowSellAction)
+    if not isinstance(action, cw.SellUnitAction):
+        return
+    assert action.special_name_once == "星神★阿哈" and action.exact_price == 4
+    before = page(Page.BOARD, stage=stage, gold=b.gold, capacity=(1, 1), shop_open=False,
+                  card_stars=lambda *_a, **_kw: 1, slot_occupied=lambda p: p == aha.point,
+                  card_equipment=lambda s: 0, assigned_halo=lambda p: False, locked_bench_slots=set())
+    detail = page(Page.DETAIL, ("出售", 1780, 915), stage=stage, preparation_banner=False, shop_open=False,
+                  employee_name=lambda **kw: "星神★阿哈", sell_price=price, employee_deployment_locked=lambda: False)
+    after = page(Page.BOARD, stage=stage, shop_open=False, gold=b.gold + price, slot_occupied=lambda p: False)
+    inputs = drive(monkeypatch, world, before, lambda s, p: setattr(s, "frame", detail if p == aha.point else after))
+    if price != 4:
+        with pytest.raises(task.CurrencyWarsUnavailable):
+            runner._execute_autonomous_prep(before, b, action)
+        assert len(inputs.clicks) == 1
+        assert not strategy.sold_transition
+    else:
+        assert runner._execute_autonomous_prep(before, b, action) is after
+        assert strategy.sold_transition == {"星神★阿哈"}
+
+
+@pytest.mark.parametrize("diff,gold,space,allowed", [(7, 3, True, True), (8, 3, True, False),
+                                                    (1, 2, True, False), (1, 5, False, False)])
+def test_phase4_sustain_shop_budget(phase4, diff, gold, space, allowed):
+    _, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"), slot("bench", 0, occupied=not space), gold=gold)
+    session = cw.ShopSession("sustain", b.stage, True, 0, 4, close_after_refresh=True)
+    state = cw.ShopSnapshot(b, 2, (), refreshes_used=4+diff, session=session)
+    assert isinstance(strategy.decide_shop(state), cw.RefreshShopAction) is allowed
+    assert strategy.decide_shop(replace(state, refreshes_used=12, session=replace(session, refreshes_at_open=12))) == cw.CloseShopAction()
+
+
+@pytest.mark.parametrize("gold,stage,allowed", [(6, "3-7", True), (8, "3-7", False), (6, "3-5", False)])
+def test_phase4_final_merge_retry(phase4, gold, stage, allowed):
+    _, strategy = phase4
+    offer = policy.Offer("寒鸦", 4, (1280, 194), 3, back=True)
+    hanya = replace(BAILU, name="寒鸦", cost=4)
+    b = dahlia_team(2, stage=stage, level=9, gold=gold, used=7, capacity=7, empty=1)
+    b = replace(b, slots=(*b.slots, slot("back", 3, hanya), slot("bench", 1, hanya)))
+    assert policy.shop_purchase(b, (offer,)) == offer
+    action = strategy.decide_shop(cw.ShopSnapshot(b, 2, (offer,)))
+    assert action.offer == offer and action.merges and action.pair_stars == 1
+    assert action.allow_retry_once is allowed
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_phase4_experience_rollover_and_retry(phase4, world, monkeypatch, retry):
+    runner, strategy = phase4
+    team = _level_eight_board()
+    assert world.war._can_buy_exp(team, 4)
+    world.war = runner
+    action = strategy.decide_prep(_p4_prep(team, experience_cost=4, deferred_ops=frozenset({"商店", "部署"})))
+    assert action.times == 1 and action.allow_single_extra_gold and action.allow_retry_once
+    first = _experience_frame(team)
+    result = _experience_frame(team, level=9, exp=(2, 96), capacity=9, gold=52)
+    def capture(s):
+        if s.keys and (s.clicks or not retry):
+            s.frame = result
+    inputs = drive(monkeypatch, world, first, after_capture=capture)
+    assert runner._buy_exp(first, team, 4, action=action) is result
+    assert strategy.experience_paid_prices == {4: 5}
+    assert strategy.experience_top_up is retry
+    assert len(inputs.keys) == 1 and len(inputs.clicks) == int(retry)
+    if retry:
+        assert not strategy.authorize_experience_retry(team, action)
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3, 4, 5, 6, 7, None])
+def test_phase4_break_emblem_active_count(phase4, count):
+    _, strategy = phase4
+    fly, hanya = _p4_slot("front", 0, "流萤"), _p4_slot("back", 0, "寒鸦")
+    state = _p4_bag(_p4_board(fly, hanya), ("击破星徽",), active_bonds=(("击破", count),))
+    action = strategy.decide_inventory_equip(state)
+    if count in (1, 3, 5, 7):
+        assert action.emblem and action.slot == hanya and action.active_bond == "击破"
+    else:
+        assert action == cw.SkipEquipAction()
+
+
+@pytest.mark.parametrize("result", tuple(cw.EmblemResult))
+def test_phase4_emblem_scope(phase4, result):
+    _, strategy = phase4
+    hanya = _p4_slot("back", 0, "寒鸦")
+    b = _p4_board(_p4_slot("back", 1, "白露"), hanya)
+    state = _p4_bag(b, ("治疗星徽",))
+    first = strategy.decide_inventory_equip(state)
+    assert first.slot == hanya and first.emblem and not first.allow_retry_once
+    strategy.record_emblem_receipt(cw.EmblemReceipt(result, hanya, first.item, b.stage))
+    if result in (cw.EmblemResult.UNKNOWN, cw.EmblemResult.APPLIED):
+        assert not strategy.equipment_restrictions()
+        if result == cw.EmblemResult.APPLIED:
+            strategy.record_equipment_progress(cw.EquipmentReceipt(b.stage, first, (first.item,)))
+            assert not strategy.inventory
+        return
+    assert strategy.decide_inventory_equip(state) == cw.SkipEquipAction()
+    other = replace(state, board=replace(b, stage="2-4"))
+    assert (strategy.decide_inventory_equip(other) == first) == (result == cw.EmblemResult.UNCHANGED)
+    strategy.reset_match()
+    assert strategy.decide_inventory_equip(state) == first
+
+
+@pytest.mark.parametrize("item,name,count,mode", [
+    ("破解芯片", "银狼LV.999", 3, cw.EquipAcceptance.CHIP),
+    ("随便骰子", "寒鸦", 0, cw.EquipAcceptance.DICE),
+    ("随便骰子", "寒鸦", 1, None)])
+def test_phase4_special_equipment(phase4, item, name, count, mode):
+    runner, strategy = phase4
+    holder = _p4_slot("back", 0, name, equipment=count)
+    gear = ((holder.point, ("行星钻地弹",) * count),)
+    state = _p4_bag(_p4_board(holder), (item,), gear)
+    action = strategy.decide_inventory_equip(state)
+    if not mode:
+        assert action == cw.SkipEquipAction()
+    else:
+        assert action.acceptance == mode and action.slot == holder
+        assert action.source_cell == state.inventory_cells[0].point
+
+
+@pytest.mark.parametrize("hp,stage,count,allowed", [(10, "3-4", 1, True), (11, "3-4", 1, False),
+                                                    (5, "2-4", 1, False), (5, "3-4", 2, False)])
+def test_phase4_last_basic(phase4, hp, stage, count, allowed):
+    _, strategy = phase4
+    fly, ally = _p4_slot("front", 0, "流萤", equipment=3), _p4_slot("back", 0, "寒鸦", equipment=1)
+    b = _p4_board(fly, ally, stage=stage, hp=hp)
+    gear = ((fly.point, ("反重力皮靴", "反重力皮靴", "光速螺旋桨")), (ally.point, ("胜利之旗",)))
+    state = _p4_bag(b, ("光能电池",) * count, gear, before_battle=True)
+    action = strategy.decide_inventory_equip(state)
+    if allowed:
+        assert action.slot == ally and action.acceptance == cw.EquipAcceptance.LAST_BASIC
+        assert action.expected_worn == ("胜利之旗",) and action.source_cell == state.inventory_cells[0].point
+    else:
+        assert action == cw.SkipEquipAction()
+
+
+@pytest.mark.parametrize("result,returned", [("反重力皮靴", True), ("垃圾袋", True), ("垃圾袋", False)])
+def test_phase4_core_craft_actual_receipt(phase4, result, returned):
+    from collections import Counter
+    runner, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"))
+    state = _p4_bag(b, ("轮滑鞋", "以太钻头", "轮滑鞋"))
+    action = strategy.decide_inventory_equip(state)
+    assert action.result == "反重力皮靴" and action.allow_reverse_once
+    assert action.source_cells == (state.inventory_cells[0].point, state.inventory_cells[2].point)
+    after = Counter(("以太钻头", result) + ("轮滑鞋",) * returned)
+    assert runner._craft_receipt(b.stage, action, Counter(state.inventory), after, False) is None
+    receipt = runner._craft_receipt(b.stage, action, Counter(state.inventory), after, True)
+    assert receipt.gained == (result,) and len(receipt.consumed) == 2 - returned
+    strategy.record_equipment_progress(receipt)
+    assert Counter(strategy.inventory) == after
+
+
+@pytest.mark.parametrize("charges,full,expected", [(1, False, False), (2, False, True), (1, True, True)])
+def test_phase4_snow_refit_reserves_core_wrench(phase4, charges, full, expected):
+    _, strategy = phase4
+    fly, snow = _p4_slot("front", 0, "流萤", equipment=3), _p4_slot("front", 1, "雪衣", equipment=3)
+    items = ("反重力皮靴", "光速螺旋桨", "反重力皮靴" if full else "星航履")
+    gear = ((fly.point, items), (snow.point, ("杀红眼",) * 3))
+    state = _p4_bag(_p4_board(fly, snow), ("火力风暴潮",), gear, charges)
+    action = strategy.decide_inventory_equip(state)
+    if expected:
+        assert action.same_owner_refit and action.slot == action.replacement == snow
+        assert action.min_charges == 1 + int(not full)
+        assert action.expected_worn == gear[1][1]
+    else:
+        assert action == cw.SkipEquipAction()
+
+
+@pytest.mark.parametrize("zone", ["front", "back"])
+def test_phase4_snow_transfer_two_storms_and_front_saw(phase4, zone):
+    _, strategy = phase4
+    snow, donor = _p4_slot(zone, 1, "雪衣"), _p4_slot("back", 2, "乱破", equipment=3)
+    items = ("火力风暴潮", "火力风暴潮", "高周波电锯")
+    b = _p4_board(snow, donor)
+    transfer = strategy.decide_inventory_equip(_p4_bag(b, (), ((donor.point, items),), 1))
+    assert transfer.purpose == "transfer" and transfer.slot == donor and transfer.replacement == snow
+    strategy.record_disassembly(transfer.inherit_to, items)
+    strategy.record_equipment_progress(cw.EquipmentReceipt(b.stage, transfer, gained=items))
+    assert strategy.is_inherited_equipment("雪衣", "火力风暴潮")
+    for i, item in enumerate(items):
+        target = replace(snow, unit=replace(snow.unit, equipment=i))
+        b = _p4_board(target)
+        state = _p4_bag(b, items[i:], ((snow.point, items[:i]),))
+        action = strategy.decide_inventory_equip(state)
+        if zone == "back" and i == 2:
+            assert action == cw.SkipEquipAction()
+            break
+        assert action.slot == target and action.item == item
+        strategy.record_equipped("雪衣", item)
+        assert strategy.is_inherited_equipment("雪衣", item) == (i == 0)
+
+
+def test_phase4_reforge_spare_drill_budget(phase4):
+    _, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"))
+    state = _p4_bag(b, ("轮滑鞋", "折叠小刀"), furnace=(1800, 90))
+    action = strategy.decide_inventory_equip(state)
+    assert action == cw.ReforgeItemAction("折叠小刀", 1, state.inventory_cells[1].point, state.furnace, True)
+    assert strategy.decide_inventory_equip(replace(state, unavailable_actions=frozenset({action.key}))) == cw.SkipEquipAction()
+
+
+@pytest.mark.parametrize("remaining", [1, 2, 0])
+def test_phase4_encounter_refresh_and_tie(phase4, world, monkeypatch, remaining):
+    runner, strategy = phase4
+    world.war = runner
+    def encounter(stars, count):
+        levels = tuple((n, Label(str(n), (x, 455))) for n, x in zip(stars, ui.ENCOUNTER_CENTERS))
+        return page(Page.CHOICE, stage="1-7", choice="遭遇节点", squad_health=None, gold=4,
+                    encounter_levels=levels, encounter_refresh_count=count, same_control=lambda *_: True)
+    first, after = encounter((2, 3), 2), encounter((3, 3), remaining)
+    snap = runner._autonomous_dialog_snapshot(first)
+    action = strategy.decide_dialog(snap)
+    assert action == cw.RefreshEncounterAction(snap.stage, snap.cards, 2)
+    inputs = drive(monkeypatch, world, first, lambda s, _: setattr(s, "frame", after))
+    if remaining != 1:
+        with pytest.raises((task.CurrencyWarsUnavailable, task.CurrencyWarsReceiptTimeout)):
+            runner._refresh_encounter(first, snap, action)
+    else:
+        assert runner._refresh_encounter(first, snap, action) is after
+        new = runner._autonomous_dialog_snapshot(after)
+        assert not new.refresh_available
+        chosen = strategy.decide_dialog(replace(new, cards=new.cards[::-1]))
+        assert chosen.indices == (new.cards[0].index,)
+        one = runner._autonomous_dialog_snapshot(encounter((2, 1), 1))
+        assert strategy.decide_dialog(one).indices == (one.cards[1].index,)
+    assert len(inputs.clicks) == 1
+
+
+def test_phase4_rail_entry_and_currency(phase4):
+    _, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"), gold=0)
+    state = _p4_prep(b, rail_entry=(1300, 440))
+    assert strategy.decide_prep(state) == cw.OpenRailShopAction(b.stage, state.rail_entry)
+    assert not isinstance(strategy.decide_prep(state), cw.OpenRailShopAction)
+    names = ("反重力皮靴", "光速螺旋桨", "轮滑鞋", "特权武装箱", "进阶武装箱", "简易武装箱", "员工投影仪", "好运令牌")
+    for i, name in enumerate(names):
+        best = cw.RailOffer(2, name, 2, (620, 360))
+        offers = (replace(best, column=1, price=3), replace(best, column=3), best,
+                  *(cw.RailOffer(j, n, 1, (j*100, 360)) for j, n in enumerate(names[i+1:])))
+        snap = cw.ShopSnapshot(b, None, (), rail_catalog=cw.RailCatalog("开拓力", 3, offers))
+        assert strategy.decide_shop(snap) == cw.ExchangeRailOfferAction(b.stage, best, "开拓力", 3)
+
+
+def test_phase4_restock_actual_slot_and_single_debit(phase4, world, monkeypatch):
+    runner, strategy = phase4
+    world.war = runner
+    empty = slot("bench", 0)
+    team = _p4_board(_p4_slot("front", 0, "流萤"), empty, slot("bench", 1),
+                     gold=11, stage="1-1", level=1)
+    offer = cw.Offer("灵砂", 1, (470, 192), 0)
+    def shop(gold, occupied):
+        return page(Page.SHOP, ("收起", 1624, 983), stage=team.stage, gold=gold, offers=(offer,),
+                    shop_refresh_price=2, active_reward_node=True, shop_auto_refreshing=False,
+                    shop_changed=lambda *_: False, shop_slot_empty=lambda _: False,
+                    slot_occupied=lambda point: occupied and point == empty.point,
+                    slot_portrait_score=lambda *_: 1.0, shop_price_matches=lambda _: True)
+    before, paid = shop(11, False), shop(10, True)
+    after = page(Page.BOARD, stage=team.stage, gold=10, slot_occupied=lambda p: p == empty.point,
+                 card_stars=lambda *_args, **kw: 1)
+    detail = page(Page.DETAIL, stage=team.stage, employee_name=lambda **kw: "灵砂")
+    def click(s, point):
+        s.frame = {offer.point: paid, (1624, 983): after, empty.point: detail, (12, 12): after}[point]
+    inputs = drive(monkeypatch, world, before, click)
+    strategy.mark_reward_node(team.stage)
+    action = strategy.decide_shop(cw.ShopSnapshot(team, 2, (offer,)))
+    assert action.offer == policy.shop_purchase(team, (offer,))
+    result, _, receipt = runner._buy_shop_offer(before, team, offer, (offer,), 0, merge_pair=False, action=action)
+    assert result is after and receipt.same_column_restock and receipt.actual_cost == 1
+    assert strategy.last_purchase == receipt and receipt.received_slot.point == empty.point
+    assert inputs.clicks.count((Page.SHOP, offer.point)) == 1
+
+
+@pytest.mark.parametrize("learner,expected", [("寒鸦", 2), ("灵砂", 1), ("雪衣", 1)])
+def test_phase4_last_learner(phase4, learner, expected):
+    _, strategy = phase4
+    names = ("白露", "那刻夏", "瓦尔特", "星期日", "灵砂", "寒鸦", "雪衣")
+    b = _p4_board(*(_p4_slot("front" if i < 4 else "back", i % 4, n) for i, n in enumerate(names)))
+    cards = tuple(cw.DialogCard(i, n) for i, n in enumerate(("白露", "星期日", "瓦尔特")))
+    strategy.record_halo_selection(b.stage, b.slots[names.index(learner)], "从师")
+    state = cw.DialogSnapshot(Page.HALO_MENTOR, "从师", b.stage, b, mentor_candidates=cards)
+    assert strategy.decide_dialog(state) == cw.SelectDialogIndicesAction((expected,), learner)
+
+
+def _p4_halo(b, target, titles, **options):
+    cards = tuple(cw.HaloOptionCard(i, title) for i, title in enumerate(titles))
+    defaults = dict(target_first=True, target_verified=True, strict_identity=True, candidates=b.field, options=cards)
+    return cw.HaloSnapshot(b.stage, b, b.gold, target, **(defaults | options))
+
+
+@pytest.mark.parametrize("snow", [True, False])
+def test_phase4_halo_target_first_strict(phase4, snow):
+    _, strategy = phase4
+    fly = _p4_slot("front", 0, "流萤", cost=2, has_halo=True)
+    second = _p4_slot("back", 0, "雪衣" if snow else "乱破")
+    b = _p4_board(fly, second, stage="2-7")
+    strategy.record_worn_halo("流萤", "五冕之王")
+    choice = strategy.decide_halo_target(cw.HaloTargetSnapshot(b.stage, b, b.field))
+    assert choice.target_first and choice.strict_identity and choice.slot == (second if snow else fly)
+    state = _p4_halo(b, choice.slot, ("速度专家", "伤痕击破者"))
+    assert strategy.decide_halo_option(replace(state, target_verified=False)) == cw.SkipHaloAction()
+    assert strategy.decide_halo_option(replace(state, strict_identity=False)) == cw.SkipHaloAction()
+    action = strategy.decide_halo_option(state)
+    assert action.target == choice.slot
+    if not snow:
+        assert action.replaces == "五冕之王"
+        assert strategy.allow_halo_replacement(b.stage, fly, action.replaces)
+        assert not strategy.allow_halo_replacement(b.stage, fly, "从师")
+
+
+@pytest.mark.parametrize("gold,cost,allowed", [(14, 1, False), (15, 1, True), (20, 1, False),
+                                               (50, 1, False), (51, 1, True), (36, 2, False), (8, 0, True)])
+def test_phase4_halo_budget_and_reselect(phase4, gold, cost, allowed):
+    _, strategy = phase4
+    fly, ally = _p4_slot("front", 0, "流萤", has_halo=True), _p4_slot("back", 0, "寒鸦")
+    b = _p4_board(fly, ally, stage="2-7", gold=gold, capacity=8, level=8, exp=(26, 72))
+    strategy.record_worn_halo("流萤", "速度专家")
+    strategy.decide_halo_target(cw.HaloTargetSnapshot(b.stage, b, b.field))
+    state = _p4_halo(b, fly, ("从师", "闭关"), refresh_price=cost, refresh_remaining=6)
+    strategy.probe_halo_option(state)
+    assert not strategy.halo_refresh_spending and not strategy.halo_excluded
+    limit = (1 if cost else 2) if allowed else 0
+    for i in range(limit):
+        action = strategy.decide_halo_option(replace(state, attempt_round=i))
+        assert isinstance(action, cw.RefreshHaloAction)
+        strategy.record_halo_refresh(state, action)
+    assert strategy.decide_halo_option(state) == cw.ReselectHaloTargetAction(fly)
+    choice = strategy.decide_halo_target(cw.HaloTargetSnapshot(b.stage, b, b.field))
+    assert choice.slot == ally
+    assert not isinstance(strategy.decide_halo_option(replace(state, target=ally)), cw.RefreshHaloAction)
+    assert sum(strategy.halo_refresh_spending.get(b.stage, ())) == limit
+
+
+@pytest.mark.parametrize("hp,loss,expected", [(80, 0, True), (79, 0, False), (80, 1, False)])
+def test_phase4_halo_safe_break_field(phase4, hp, loss, expected):
+    _, strategy = phase4
+    b = _p4_board(*(_p4_slot("front", i, n, cost=2) for i, n in enumerate(("流萤", "忘归人", "大丽花", "雪衣"))),
+                  stage="1-9", hp=hp)
+    if loss:
+        strategy.record_battle_health(cw.BattleHealth(1, "1-8", "1-9", hp+loss, hp))
+    state = _p4_halo(b, b.field[0], ("双数成阵", "闭关"))
+    assert isinstance(strategy.probe_halo_option(state), cw.SelectHaloOptionAction) == expected
+
+
+def test_phase4_investment_hidden_cost_group_and_cheer(phase4):
+    _, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"), hp=10)
+    save = cw.DialogCard(0, "藏一手", "免疫这次伤害并将生命值变为40点。")
+    safe = cw.DialogCard(1, "应援团", "我方后台强度提高")
+    other = cw.DialogCard(2, "好运令牌·彩", "获得1个好运令牌")
+    state = cw.DialogSnapshot(Page.CHOICE, "投资策略", b.stage, b, (save,), groups=((0,),))
+    assert strategy.decide_dialog(state).indices == (0,)
+    for risky in (replace(save, raw_cost_text="同时出售一名角色。", selected=True),
+                  replace(save, group_costs=("免疫致命伤害", "出售1名角色"))):
+        group = replace(state, cards=(risky, safe, other), groups=((0, 1), (2,)))
+        assert strategy.decide_dialog(group).indices == (2,)
+    assert not strategy.investments
+    strategy.record_investment(replace(state, cards=(save, safe)), (0, 1))
+    assert strategy._view(b).cheer_active
+    weak = tuple(cw.DialogCard(i, n) for i, n in enumerate(("召唤邀请", "反击邀请", "轮岗")))
+    env = replace(state, title="投资环境", stage="1-1", cards=weak, refresh_available=True)
+    assert strategy.decide_dialog(env) == cw.RefreshDialogAction()
+
+
+def test_phase4_supply_unknown_skates_finisher_and_sale(phase4):
+    _, strategy = phase4
+    fly = _p4_slot("front", 0, "流萤", equipment=2)
+    b = _p4_board(fly, _p4_slot("back", 0, "白露"), stage="2-7")
+    state = _p4_prep(b, worn_gear=((fly.point, ("反重力皮靴", "反重力皮靴")),), inventory_items=("轮滑鞋",))
+    strategy.decide_prep(state)
+    cards = (cw.DialogCard(0, "角色未辨认", supply_item="轮滑鞋"), cw.DialogCard(1, "白露"),
+             cw.DialogCard(2, "雪衣"), cw.DialogCard(3, "翡翠"), cw.DialogCard(4, "黑天鹅", supply_item="以太钻头"))
+    dlg = cw.DialogSnapshot(Page.CHOICE, "补给阶段", b.stage, b, cards[:2], refresh_available=True)
+    assert strategy.decide_dialog(dlg).indices[0] == 0
+    full = replace(dlg, cards=cards)
+    assert strategy.decide_dialog(full).indices[:4] == (4, 2, 3, 0)
+    strategy.record_supply_selection(full, range(5))
+    assert strategy.supply_for_sale == {"黑天鹅"}
+    strategy.record_supply_board(full, range(5), b)
+    assert not strategy.supply_for_sale
+
+
+@pytest.mark.parametrize("page_type,expected", [(Page.DANCE, 1), (Page.RANGER, 1),
+                                                (Page.SVAROG_MODIFICATION, 2), (Page.TEA, 0),
+                                                (Page.GARDEN, 2), (Page.HACK, 2)])
+def test_phase4_dialog_authorization(phase4, page_type, expected):
+    runner, strategy = phase4
+    cards = (cw.DialogCard(0, "瓦尔特", "失去3金币", (100, 200), price=5),
+             cw.DialogCard(1, "流萤", "敌人获得攻击力", (300, 200)),
+             cw.DialogCard(2, "白露", "初始能量提升", (500, 200), price=0))
+    state = cw.DialogSnapshot(page_type, page_type.value, "1-1", cards=cards)
+    action = strategy.decide_dialog(state)
+    if page_type == Page.TEA:
+        assert not runner.allow_tea_menu_change and action.allow_menu_change is False
+        assert action.point == cards[expected].point
+    else:
+        assert action.indices == (expected,)
+
+
+def test_phase4_reset_all_state(phase4):
+    _, strategy = phase4
+    fly = _p4_slot("front", 0, "流萤")
+    b = _p4_board(fly)
+    strategy.decide_prep(_p4_prep(b, is_reward_node=True))
+    strategy.record_battle_health(cw.BattleHealth(1, "1-7", "1-8", 75, 60))
+    strategy.record_halo_selection(b.stage, fly, "速度专家")
+    strategy.record_halo_refresh(_p4_halo(b, fly, (), refresh_price=1), cw.RefreshHaloAction())
+    strategy.record_sale("乱破", "雪衣", ("火力风暴潮",))
+    strategy.record_emblem_conflict("白露", "欢愉星徽")
+    strategy.record_experience(cw.ExperienceReceipt(b.stage, 4, 5, 1, retried=True))
+    strategy.record_shop_purchase(cw.ShopPurchaseReceipt(b.stage, cw.Offer("寒鸦", 4, (0, 0), 0), 4))
+    strategy.reset_match()
+    fresh = policy.FireflyAutonomousStrategy()
+    assert vars(strategy.emblems) == vars(fresh.emblems)
+    assert vars(strategy) | {"emblems": None} == vars(fresh) | {"emblems": None}
+
+
+@pytest.mark.parametrize("exp,expected", [((24, 72), 8), ((16, 72), None), ((24, 96), None), (None, None)])
+def test_phase4_full_board_level_and_cost_evidence(phase4, monkeypatch, exp, expected):
+    runner, strategy = phase4
+    fly = _p4_slot("front", 0, "流萤")
+    runner.last_board = _p4_board(fly, level=8, exp=(20, 72))
+    frame = page(Page.BOARD, stage="2-3", gold=76, capacity=(1, 1), experience=exp, level=None, squad_health=93,
+                 card_role=lambda _: (True, False), card_stars=lambda *a, **kw: 2, card_equipment=lambda _: 0,
+                 card_cost=lambda _: 2, assigned_halo=lambda _: False)
+    monkeypatch.setattr(runner, "_board_layout", lambda f, **kw: (f, (slot("front", 0, occupied=True),)))
+    monkeypatch.setattr(runner, "_settle_identities", lambda f, slots, **kw: (f, slots))
+    monkeypatch.setattr(runner, "_purchased_slot", lambda *a: None)
+    monkeypatch.setattr(runner, "_cached_identity", lambda *a: (None, "流萤", True))
+    monkeypatch.setattr(runner, "_verify_board_stars", lambda f, b, **kw: (f, b))
+    _, current = runner._read_board(frame)
+    assert current.level == expected and frame.level is None
+    assert current.field[0].unit.cost == 2
+    assert current.lineup is runner.lineup is None
+    assert strategy.decide_battle(current).lineup == policy.LINEUP
+
+
+@pytest.mark.parametrize("name,allowed", [("真珠", True), ("丹恒·腾荒", True), ("长夜月", False)])
+def test_phase4_sustain_shop_without_external_lineup(phase4, monkeypatch, name, allowed):
+    runner, strategy = phase4
+    before = _p4_board(_p4_slot("front", 0, "流萤"), slot("bench", 0), stage="1-7", gold=60, lineup=None)
+    b = cw.Board(**{key: getattr(before, key) for key in cw.Board.__dataclass_fields__})
+    offer = cw.Offer(name, 1, (1234, 188), 1)
+    session = cw.ShopSession("sustain", b.stage, False, 0, 0, close_after_refresh=True)
+    first = page(Page.BOARD, stage=b.stage, active_reward_node=False, experience_cost=None)
+    opened = page(Page.SHOP, stage=b.stage, gold=b.gold, shop_refresh_price=2, active_reward_node=False)
+    monkeypatch.setattr(runner, "_open_shop", lambda *a, **kw: opened)
+    monkeypatch.setattr(runner, "_settle_shop", lambda f, **kw: f)
+    monkeypatch.setattr(runner, "_read_shop_batch", lambda *a: ((offer,), frozenset(), (), frozenset()))
+    monkeypatch.setattr(runner, "_autonomous_step", lambda *a: None)
+    monkeypatch.setattr(runner, "_close_shop", lambda f: first)
+    buy = Mock(return_value=(first, 0, True))
+    monkeypatch.setattr(runner, "_buy_shop_offer", buy)
+    assert runner._run_autonomous_shop(first, b, session=session) is first
+    assert buy.called is allowed
+    assert runner.sustain_names == policy.FIREFLY_SUSTAIN
+
+
+def test_phase4_after_loss_levels_before_replacing_boothill(phase4):
+    _, strategy = phase4
+    team = late_sparkle_board()
+    strategy.record_battle_health(cw.BattleHealth(2, "3-3", "3-4", 100, 79))
+    action = strategy.decide_prep(cw.PrepSnapshot(replace(team, lineup=None), experience_cost=4,
+                                                 inventory_items=("轮滑鞋",), advance_text="出战"))
+    assert policy._level_nine_after_loss(team)
+    assert isinstance(action, cw.BuyExpAction) and action.quoted_price == 4
+    assert not isinstance(strategy.decide_halo_option(_p4_halo(team, team.field[0], ("从师", "闭关"),
+                                                              refresh_price=1, refresh_remaining=4)),
+                          cw.RefreshHaloAction)
+
+
+@pytest.mark.parametrize("gold", [0, 1, 5, 19, 39, 50, 54, 64])
+@pytest.mark.parametrize("price", [0, 2])
+def test_phase4_shop_matches_purchase_and_refresh(phase4, gold, price):
+    _, strategy = phase4
+    team = _p4_board(_p4_slot("front", 0, "流萤"), _p4_slot("back", 0, "白露"),
+                     slot("bench", 0), gold=gold, level=5)
+    offers = (cw.Offer("花火", 3, (400, 193), 0), cw.Offer("寒鸦", 4, (700, 193), 1))
+    for batch in (offers, ()):
+        ref = policy.shop_purchase(team, batch, experience_price=4)
+        result = strategy.decide_shop(cw.ShopSnapshot(replace(team, lineup=None), price, batch, 1, 4))
+        if ref:
+            assert result.offer == ref
+        else:
+            assert isinstance(result, cw.RefreshShopAction) == policy.should_refresh(team, price, 1, experience_price=4)
+
+
+@pytest.mark.parametrize("halo,blocked,authorized", [(True, False, False), (False, True, False), (False, False, True)])
+def test_phase4_bench_donor_without_wrench(phase4, halo, blocked, authorized):
+    _, strategy = phase4
+    field = tuple(_p4_slot("front", i, n) for i, n in enumerate(("流萤", "雪衣", "大丽花", "忘归人")))
+    donor = _p4_slot("bench", 0, "乱破", equipment=1, has_halo=halo)
+    team = _p4_board(*field, donor, capacity=5)
+    state = _p4_prep(team, worn_gear=((donor.point, ("火力风暴潮",)),),
+                     blocked_sales=frozenset({donor.point}) if blocked else frozenset())
+    assert strategy.decide_prep(state) == cw.RunEquipAction()
+    action = strategy.decide_prep(replace(state, equip_done=True))
+    assert isinstance(action, cw.SellUnitAction) == authorized
+    if authorized:
+        assert action.slot == donor and action.inherit_to == "雪衣" and action.allow_equipped
+
+
+def test_phase4_equipment_reward_nets_once_and_chip_ignores_normal_slots(phase4):
+    _, strategy = phase4
+    holder = _p4_slot("back", 0, "银狼LV.999", equipment=3)
+    b = _p4_board(holder)
+    action = cw.UseConsumableAction("员工投影仪", holder)
+    strategy.record_equipment_progress(cw.EquipmentReceipt(b.stage, action, gained=("破解芯片",)))
+    strategy.record_equipment_reward(("破解芯片",))
+    assert strategy.inventory == ("破解芯片",)
+    assert strategy.decide_inventory_equip(_p4_bag(b, strategy.inventory)).acceptance == cw.EquipAcceptance.CHIP
+
+
+@pytest.mark.parametrize("result", tuple(cw.EmblemResult))
+def test_phase4_active_break_receipt_from_runner(phase4, world, monkeypatch, result):
+    runner, strategy = phase4
+    world.war = runner
+    holder = _p4_slot("back", 0, "寒鸦")
+    team = _p4_board(holder, _p4_slot("front", 0, "流萤"))
+    origin = (1766, 248)
+    cells = (cw.InventoryCell(origin, True, "击破星徽", comparable=True),)
+    initial = page(Page.BOARD, stage=team.stage, capacity=(team.used, team.capacity), inventory_cells=cells,
+                   card_equipment=lambda _: 0, card_stars=lambda s, **_: s.unit.stars, active_bond_count=lambda _: 1,
+                   slot_portrait_matches=lambda *_: True, slot_occupied=lambda _: True, locked_bench_slots=set(),
+                   black_hole_slots=set(), equipment_refused=lambda: False, same_control=lambda *_: True,
+                   disassembly_tool=lambda: None, smelting_furnace=None)
+    inputs = drive(monkeypatch, world, initial)
+    dragged = []
+    def drag(f, start, end, *, before_drag, mark_sent, **kwargs):
+        dragged.append((start, end))
+        mark_sent()
+        before_drag()
+        return True
+
+    def observe(**kwargs):
+        if dragged:
+            consumed = result in (cw.EmblemResult.APPLIED, cw.EmblemResult.UNKNOWN)
+            inputs.frame = page(Page.BOARD, **{k: v for k, v in initial.__dict__.items()
+                                               if k not in ("page", "inventory_cells", "equipment_refused", "active_bond_count")},
+                                inventory_cells=() if consumed else cells,
+                                equipment_refused=lambda: result == cw.EmblemResult.REFUSED,
+                                active_bond_count=lambda _: 2 if result == cw.EmblemResult.APPLIED else 1)
+        runner.frame = inputs.frame
+        return inputs.frame
+
+    monkeypatch.setattr(runner, "_drag", drag)
+    monkeypatch.setattr(runner, "_observe", observe)
+    record = Mock(wraps=strategy.record_emblem_receipt)
+    monkeypatch.setattr(strategy, "record_emblem_receipt", record)
+    if result == cw.EmblemResult.UNKNOWN:
+        with pytest.raises(task.CurrencyWarsUnavailable, match="未知"):
+            runner._run_autonomous_inventory_equip(initial, team)
+    else:
+        runner._run_autonomous_inventory_equip(initial, team)
+    assert dragged == [(origin, holder.point)]
+    assert record.call_count == 1 and record.call_args.args[0].result == result
+    assert bool(strategy.equipment_restrictions()) == (result in (cw.EmblemResult.REFUSED, cw.EmblemResult.UNCHANGED))
+    assert runner.preparation_progress == int(result == cw.EmblemResult.APPLIED)
+
+
+def test_phase4_overflow_move_experience_and_refusal(phase4):
+    _, strategy = phase4
+    source = _p4_slot("bench", 0, "流萤")
+    dest = slot("front", 0)
+    b = _p4_board(dest, source, stage="1-2", capacity=1)
+    state = cw.OverflowSnapshot(b.stage, b)
+    assert strategy.decide_overflow(state) == cw.OverflowMoveAction(source, dest)
+    failed = replace(state, failed_moves=frozenset({(source.point, dest.point)}))
+    assert isinstance(strategy.decide_overflow(failed), cw.OverflowAbortAction)
+    b = _level_eight_board()
+    state = cw.OverflowSnapshot(b.stage, b, experience_cost=4)
+    assert isinstance(strategy.decide_overflow(state), cw.OverflowBuyExpAction)
+    assert isinstance(strategy.decide_overflow(replace(state, optional=True)), cw.OverflowAbortAction)
+
+
+def test_phase4_overflow_never_sells_held_cards_or_specials(phase4):
+    runner, strategy = phase4
+    held = _p4_slot("bench", 0, "瓦尔特", stars=1)
+    successor = _p4_slot("bench", 1, "花火", stars=1)
+    aha = _p4_slot("bench", 2, "星神★阿哈", stars=1)
+    spare = _p4_slot("bench", 3, "阿兰", stars=1)
+    b = _p4_board(_p4_slot("front", 0, "流萤"), held, successor, aha, spare, stage="3-7")
+    protected = frozenset({held.point, successor.point})
+    state = cw.OverflowSnapshot(b.stage, runner._overflow_board(b, protected), blocked_points=protected)
+    assert strategy.decide_overflow(state) == cw.OverflowSellAction(spare)
+    assert isinstance(strategy.decide_overflow(replace(state, blocked_points=protected | {spare.point})),
+                      cw.OverflowAbortAction)
+
+
+def test_phase4_advance_requires_evidence_and_rechecks_gold_once(phase4):
+    _, strategy = phase4
+    b = _p4_board(_p4_slot("front", 0, "流萤"), _p4_slot("back", 0, "白露"), slot("bench", 0))
+    state = _p4_prep(b, deferred_ops=frozenset({"部署", "商店", "经验", "晶矿"}))
+    assert strategy.decide_prep(state) == cw.AdvanceBoardAction(recheck_gold_orbs=True)
+    assert strategy.decide_prep(replace(state, deferred_ops=state.deferred_ops | {"金球复查"})) == cw.AdvanceBoardAction(
+        recheck_gold_orbs=False)
+    for text in (None, "未读清"):
+        assert isinstance(strategy.decide_prep(replace(state, advance_text=text)), cw.BlockPrepAction)
+    assert strategy.decide_prep(replace(state, advance_text="选择主角")) == cw.EnterHaloAction()
+    assert strategy.decide_prep(replace(state, halo_preview=True)) == cw.EnterHaloAction()
+    unresolved = ((slot("bench", 2), slot("front", 2)),)
+    assert isinstance(strategy.decide_prep(replace(state, pending_moves=unresolved)), cw.BlockPrepAction)
+
+
+@pytest.mark.parametrize("previous,score,allow", [
+    ("五冕之王", 64, False), ("五冕之王", 65, True), ("速度专家", 93, False), ("速度专家", 94, True)])
+def test_phase4_halo_upgrade_floor_and_gap(phase4, monkeypatch, previous, score, allow):
+    _, strategy = phase4
+    core = _p4_slot("front", 0, "流萤", has_halo=True)
+    b = _p4_board(core, _p4_slot("back", 0, "寒鸦"), stage="2-7")
+    strategy.record_worn_halo("流萤", previous)
+    state = _p4_halo(b, core, ("伤痕击破者", "闭关"))
+    monkeypatch.setattr(strategy, "_halo_scores", lambda *args: (score, 0, "伤痕击破者"))
+    assert policy.firefly_halo_upgrade(previous, "伤痕击破者", score, core.unit, b) == allow
+    result = strategy.decide_halo_option(state)
+    assert isinstance(result, cw.SelectHaloOptionAction) == allow
+    assert isinstance(result, cw.ReselectHaloTargetAction) != allow

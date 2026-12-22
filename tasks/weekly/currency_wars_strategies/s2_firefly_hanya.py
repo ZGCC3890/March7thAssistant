@@ -11,17 +11,19 @@ import re
 import cv2
 import numpy as np
 import time
+from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly.currency_wars_driver import (
+    DEFENSE, Equipment, EquipmentOption, OPENING, SPEED,
     BACK_LEAD, Board as UpstreamBoard, COMBO_SUPPORT, CORE, COSTS, EVERNIGHT, HEALERS,
     HIGH_HEALERS, HIGH_SUSTAIN, Lineup, Move, Offer, Point, S2_SUPPLY_COSTS as SUPPLY_COST, SPECIAL, SUSTAIN, Slot, Unit,
     PROJECTORS, Zone, _copies_short, _merge_ready, _owned, _progress,
 )
-from tasks.weekly.currency_wars_strategies._formation import _empty, _guards_front
+from tasks.weekly.currency_wars_strategies._facts import empty_slot as _empty
+from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
 from tasks.weekly.currency_wars_strategies._run_log import ShopReceipt, measured
-from tasks.weekly.currency_wars_strategies._equipment import DEFENSE, Equipment, EquipmentOption, OPENING, SPEED
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars_catalog import (
-    DEFAULT_STRATEGY, LEGACY_STRATEGIES, PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES,
+    DEFAULT_STRATEGY, HIGH_FIREFLY, LEGACY_STRATEGIES, PROMOTION_CAP_DIFFICULTY, STRATEGY_NAMES,
     resolve_strategy,
 )
 from tasks.weekly.currency_wars_driver import EQUIPMENT_SPREAD_HP
@@ -51,7 +53,8 @@ from tasks.weekly.currency_wars_strategies._workflow import (
     DANCE_CARD_SECONDS, DANCE_CONFIRM_SECONDS, DANCE_SECONDS, DEFAULT_HALO_REFRESHES,
     DEFAULT_OPENING_RECRUITMENT, EMBLEM_PREFERENCES, EVENT_RISKS, EXPERIENCE_LATE_SECONDS, EXPERIENCE_PER_PURCHASE, HALO_EXIT_PAGES,
     HALO_FOLLOWUP_SECONDS, IDENTITY_PORTRAIT_SCORE, IDENTITY_SETTLE_SECONDS, IDENTITY_STABLE_DIFF,
-    INVESTMENT_RESTRICTIONS, MATCH_UNIDENTIFIED_SECONDS, MAX_AUTO_ATTEMPTS,
+    INVESTMENT_BLACKLIST, INVESTMENT_RESTRICTIONS, INVESTMENT_WHITELIST, investment_text,
+    MATCH_UNIDENTIFIED_SECONDS, MAX_AUTO_ATTEMPTS,
     MAX_CAPTURE_ATTEMPTS, MAX_SETTLEMENT_PAGES, MAX_WEEKLY_MATCHES, MOVE_INTERRUPTS, NEUTRAL_ENVIRONMENTS, PLAY_PAGES,
     POINTER_REST, POINTER_SETTLE_SECONDS, PROMOTION_CAP_ENEMY_RANK, PurchasedCard,
     REWARD_CHOICES, REWARD_PAGES, ReserveSaleAttempt, SAFE_BENEFITS, SHOP_FORCED_REFRESH_SECONDS,
@@ -150,6 +153,10 @@ def _zone_allowed(board: Board, unit: Unit, zone: Zone) -> bool:
     if _can_use_zone(unit, zone, board.core):
         return True
     return zone == "front" and board.lineup is not None and unit.name in board.lineup.guide_front
+
+
+def _guards_front(board: Board) -> bool:
+    return board.lineup is not None and board.core_ready and not _first_plane(board)
 
 
 def _front_competitor(board: Board, unit: Unit) -> bool:
@@ -3399,45 +3406,55 @@ def firefly_supply_cards(frame, centers=None) -> tuple[tuple[Label, str, bool], 
 def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=(0, 1), preferred=(),
                 break_dps=False, firefly_holder=None, one_cost_stacks=None, two_cost_stars=0, safe_break_field=False,
                 halo_board=None):
+    labels = {index: frame.halo_title_label(index) for index in allowed}
+    result = _rank_halos(((i, label.text) for i, label in labels.items() if label), frame.halo_gold,
+                         max_difficulty, allow_support, preferred, break_dps, firefly_holder, one_cost_stacks,
+                         two_cost_stars, safe_break_field, halo_board)
+    if result:
+        score, index, title = result
+        return score, index, replace(labels[index], text=title)
+
+
+def _rank_halos(titles, gold, max_difficulty, allow_support, preferred, break_dps, firefly_holder,
+                one_cost_stacks, two_cost_stars, safe_break_field, halo_board):
     ranked = []
-    for index in allowed:
-        label = frame.halo_title_label(index)
-        entry = resolve_halo(label.text) if label else None
+    for index, raw in titles:
+        entry = resolve_halo(raw)
         if not entry:
             continue
-        title = replace(label, text=entry.name)
+        title = entry.name
         text = re.sub(r"\s|[*＊]", "", f"{entry.name}。{entry.effect}")
         if any(risk in text for risk in HALO_RISKS):
             continue
-        if title.text == "高傲巨人" and (not halo_board or halo_board.used >= halo_board.capacity):
+        if title == "高傲巨人" and (not halo_board or halo_board.used >= halo_board.capacity):
             continue
-        if title.text == "炼金术" and (frame.halo_gold is None or frame.halo_gold < 20):
+        if title == "炼金术" and (gold is None or gold < 20):
             continue
-        if break_dps and title.text in ("共生战衣", "乱披风拳法"):
+        if break_dps and title in ("共生战衣", "乱披风拳法"):
             continue
-        if firefly_holder and title.text == "强化激素" and firefly_holder.name == "波提欧":
+        if firefly_holder and title == "强化激素" and firefly_holder.name == "波提欧":
             # 需要佩戴者主动拉条。队友施放拉条技能不能触发佩戴者的光环。
             continue
         difficulty = entry.difficulty_delta
         limit = max_difficulty
-        if break_dps and safe_break_field and title.text == "双数成阵":
+        if break_dps and safe_break_field and title == "双数成阵":
             limit = max(limit, 3)
         if difficulty > limit:
             continue
         if break_dps and firefly_holder and firefly_holder.name == "流萤":
-            points = firefly_halo_score(title.text, firefly_holder, halo_board,
+            points = firefly_halo_score(title, firefly_holder, halo_board,
                                         two_cost_stars=two_cost_stars, one_cost_stacks=one_cost_stacks)
             if points:
                 ranked.append((points - 3 * difficulty, index, title))
             continue
         if firefly_holder and firefly_holder.name == "雪衣":
-            if title.text in {"双数跃迁", "双数成阵", "一瞬提拔", "四维狂潮", "共生战衣", "枯海行者",
+            if title in {"双数跃迁", "双数成阵", "一瞬提拔", "四维狂潮", "共生战衣", "枯海行者",
                               "乱披风拳法", "替罪羊", "风眼骑士", "意志传承"}:
                 continue
             specialist = {"伤痕击破者": 100, "灵魂打击者": 97, "五冕之王": 90, "心灵激励师": 86,
                           "脆弱杀手": 84, "虚弱猎手": 83, "速度专家": 80, "如履添翼": 80}
-            if title.text in specialist:
-                ranked.append((specialist[title.text] * 10 - difficulty, index, title))
+            if title in specialist:
+                ranked.append((specialist[title] * 10 - difficulty, index, title))
                 continue
         bonuses = ("前台强度", "前/后台强度", "伤害增幅", "施放战技", "暴击", "恢复能量",
                    "速度增幅", "额外伤害", "真实伤害", "幸运一击率", "幸运一击伤害")
@@ -3447,31 +3464,31 @@ def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=
             score += 8 * any(word in text for word in ("击破效率", "削韧", "击破伤害", "超击破", "弱点击破效率"))
             score += 4 * any(word in text for word in ("速度增幅", "额外行动", "行动提前"))
         if firefly_holder:
-            if title.text == "一瞬提拔":
+            if title == "一瞬提拔":
                 if (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 1 or firefly_holder.stars not in (1, 2, 3):
                     continue
                 score = 8
-            if title.text == "三项冠军":
+            if title == "三项冠军":
                 count = sum((firefly_holder.stars == 3, firefly_holder.equipment == 3,
                              (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 3))
                 if not count:
                     continue
                 score = 3 * count * (2 if count == 3 else 1)
-            if title.text == "双数成阵":
+            if title == "双数成阵":
                 two_cost_holder = (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 2
                 score = 5 * two_cost_holder + min(12, 2 * two_cost_stars)
-            if title.text == "五冕之王" and (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 5:
+            if title == "五冕之王" and (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 5:
                 score = 2
-            if title.text == "蚁群效应" and one_cost_stacks is not None:
+            if title == "蚁群效应" and one_cost_stacks is not None:
                 if not one_cost_stacks:
                     continue
                 score = min(16, 3 * one_cost_stacks)
-            if title.text == "从师":
+            if title == "从师":
                 score = max(score, 2)
-            if title.text == "虚弱猎手":
+            if title == "虚弱猎手":
                 # 在场即降低敌方伤害，独立于另需脆弱状态的增伤。
                 score += 5
-            if (title.text == "双数跃迁" and firefly_holder.name == "流萤"
+            if (title == "双数跃迁" and firefly_holder.name == "流萤"
                     and firefly_holder.stars in (1, 2)):
                 score += 11
         score += bool(re.search(r"获得\d*金币", text))
@@ -3481,8 +3498,8 @@ def choose_halo_effect(frame, *, max_difficulty=0, allow_support=False, allowed=
             extending_battle = "倒计时延后" in text and "行动值" in text and "终结技" in text
             score = int(healing or shielding or extending_battle)
         # 策略首选的光环遇到就选，排在其它增益之前。
-        if score or title.text in preferred:
-            ranked.append((score * 10 - difficulty + 1000 * (title.text in preferred), index, title))
+        if score or title in preferred:
+            ranked.append((score * 10 - difficulty + 1000 * (title in preferred), index, title))
     return max(ranked, key=lambda option: option[0], default=None)
 
 
@@ -9546,5 +9563,1373 @@ class FireflyExecutor(SharedExecutor):
             return self._choose_single(frame, option, confirm, advanced, "茶歇点选并确认后未推进")
 
         return self._click_to(frame, same_button, progressed, "幕后茶歇对话未推进", seconds=12, attempts=2)
+
+class FireflyRunner(AutonomousRunner):
+    review_names = True
+    catalog_halos = True
+    track_enemy_affixes = True
+    verify_opening_cards = True
+    allow_partial_shop = False
+    include_large_reward_orbs = True
+    expanded_inventory = True
+    craft_confirmation_attempts = 1
+    independent_three_star = None
+    three_star_spare_only = frozenset()
+    supply_equipment_icons = ("轮滑鞋",)
+    tracked_employees = ("大黑塔", "流萤")
+    frame_options = cw.FrameOptions(
+        preserve_fullwidth_parentheses=True, strict_badge_digits=True, strict_card_cost=True,
+        synthesis_preview_on_board=True, encounter_icons_only=True, equipment_option_recipes=BASE_RECIPES,
+    )
+    strict_rank = True
+    prep_round_limit = 120
+    stop_on_prep_exhaustion = True
+    prep_stall_limit = 16
+    retry_unready = 2
+    strict_reward_orbs = True
+    track_reward_nodes = True
+    enable_rail_shop = True
+    controlled_overflow = True
+    verify_sale_returns = True
+    same_star_equipped_names = frozenset(LINEUP.preferences) - {LINEUP.core, "雪衣"}
+    track_box_rewards = True
+    verify_gear_icons = True
+    track_equipment_progress = True
+    read_inventory_cells = True
+    tracked_bonds = ("击破",)
+    retain_shop_level = True
+    sustain_names = FIREFLY_SUSTAIN
+    controlled_consumables = True
+    track_supply = True
+    investment_evidence = True
+    investment_whitelist = INVESTMENT_WHITELIST - {"藏一手"}
+    single_dance_input = True
+    halo_target_first = True
+    decide_mentor = True
+    decide_tea_menu = True
+    allow_tea_menu_change = False
+    track_battle_health = True
+    verify_fight = True
+
+
+_RAIL_ORDER = ("反重力皮靴", "光速螺旋桨", "轮滑鞋", "特权武装箱", "进阶武装箱",
+               "简易武装箱", "员工投影仪", "好运令牌")
+
+
+def _rail_action(stage, catalog):
+    choices = [o for o in catalog.offers if o.name in _RAIL_ORDER and o.point and o.column is not None
+               and o.price and 0 < o.price <= (catalog.balance or 0)]
+    if catalog.currency != "开拓力" or not choices:
+        return cw.CloseShopAction()
+    best = min(choices, key=lambda o: (_RAIL_ORDER.index(o.name), o.price, o.column))
+    return cw.ExchangeRailOfferAction(stage, best, catalog.currency, catalog.balance)
+
+
+def _move_plan(board, moves, failed):
+    if not moves or any((s.point, t.point) in failed for s, t in moves):
+        return None
+    (source, target), *rest = moves
+    if any(not s.unit or s.unit.move_stars is None for s, _ in rest):
+        return None
+    hold = target.zone == "bench" and bool(rest)
+    same = bool(hold and rest[0][1].point == source.point and rest[0][0] == stronger_bench_copy(board, source))
+    equipped = same and equipped_support_copy(board, source.unit, rest[0][0].unit)
+    grant = None
+    if hold and source.unit.has_halo and not same:
+        successor = rest[-1][0]
+        if source.unit.name != "乱破" or successor.unit.name not in ("雪衣", "翡翠"):
+            return None
+        grant = cw.HaloWithdrawal(board.stage, board.slots, successor)
+    return cw.MoveUnitAction(source, target, replacing_same_name=same, hold_step=hold,
+                             remaining=tuple(rest), allow_same_star_equipped=equipped, halo_withdrawal=grant)
+
+
+def _pending_move(board, moves, failed):
+    slots = {s.point: s for s in board.slots}
+    for i, (old, dest) in enumerate(moves):
+        source, target = slots.get(old.point), slots.get(dest.point)
+
+        def matches(s):
+            return (s.unit and old.unit and s.unit.name == old.unit.name and s.unit.move_stars is not None
+                    and old.unit.move_stars in (None, s.unit.move_stars))
+
+        if not source or not target:
+            break
+        if not source.occupied and matches(target):
+            continue
+        if matches(source) and target.zone != "bench" and can_move(board, source, target):
+            return _move_plan(board, ((source, target), *moves[i + 1:]), failed)
+        break
+    return None
+
+
+def _field_slot(board, name):
+    return next((s for s in board.field if not s.blocked and s.unit and s.unit.name == name), None)
+
+
+def _active_names(board):
+    return {s.unit.name for s in board.field if not s.blocked and s.unit}
+
+
+class FireflyAutonomousStrategy:
+    """只消费本次观察与已核实的回执。棋盘视图不回写公共调度。"""
+
+    strategy_id = HIGH_FIREFLY
+    display_name = DISPLAY_NAME
+    cores = LINEUP.cores
+    allow_dual_output = True
+    reforgeable_items = cw.BASIC - {"轮滑鞋"}
+    investment_whitelist = INVESTMENT_WHITELIST - {"藏一手"}
+
+    def __init__(self):
+        self.reset_match()
+
+    def reset_match(self):
+        self.mode = "normal"
+        self.stage = None
+        self.reward_nodes = set()
+        self.battle_stage = None
+        self.settled_battles = set()
+        self.combat_losses = []
+        self.last_health = None
+        self.last_result = None
+        self.break_formation_established = False
+        self.investments = set()
+        self.supply_for_sale = set()
+        self.supply_finishing_items = frozenset()
+        self.firefly_halo = None
+        self.last_halo_holder = None
+        self.halo_refresh_spending = {}
+        self.emblems = FireflyEmblems()
+        self.inherited = {}
+        self.inventory = ()
+        self.worn = {}
+        self.last_equipment = None
+        self.last_equipment_reward = ()
+        self._reset_node()
+
+    def _reset_node(self):
+        self.sold_transition = set()
+        self.survival_refresh_start = None
+        self.space_checks = 0
+        self.experience_paid_prices = {}
+        self.experience_top_up = False
+        self.experience_probe = False
+        self.last_purchase = None
+        self.pending_merge = None
+        self.consumed = set()
+        self.disassembled = set()
+        self.refitting = set()
+        self.emblems.failed.clear()
+        self.equip_layout = None
+        self.last_material_layout = None
+        self.rail_seen = False
+        self.halo_excluded = set()
+        self.formation_deferred = False
+        self.snow_available = False
+
+    def _node(self, stage):
+        if stage and self.stage != stage:
+            self._reset_node()
+            self.stage = stage
+
+    def _view(self, board, worn=None, *, complete=False):
+        if board is None:
+            return None
+        gear = self.worn if worn is None else dict(worn)
+        field = _active_names(board)
+        if complete and LINEUP.core in field and len(field & FIREFLY_BREAK) >= 4:
+            self.break_formation_established = True
+        fly, snow = _field_slot(board, LINEUP.core), _field_slot(board, "雪衣")
+        def equipment(slot):
+            if not slot or len(gear.get(slot.point, ())) != slot.unit.equipment:
+                return ()
+            return gear.get(slot.point, ())
+        goals = tuple(n for n in equipment(fly) if n in FIREFLY_CORE_GEAR)
+        ready = FIREFLY_CORE_GEAR.issubset(goals)
+        storms = equipment(snow).count(XUEYI_STORM)
+        hp = board.hp
+        if self.last_health and board.stage == self.last_health.source_stage:
+            hp = self.last_health.hp_after
+        values = {k: getattr(board, k) for k in UpstreamBoard.__dataclass_fields__}
+        values.update(lineup=LINEUP, hp=hp)
+        return Board(**values, first_boss=BOSS_STAGES[self.mode][0],
+                     break_formation_established=self.break_formation_established,
+                     recent_loss=self.combat_losses[-1] if self.combat_losses else 0,
+                     consecutive_losses=len(self.combat_losses), cheer_active="应援团" in self.investments,
+                     sold_transition=frozenset(self.sold_transition), firefly_worn_goals=goals,
+                     firefly_core_gear_ready=ready, firefly_full_set=ready and goals.count("反重力皮靴") == 2,
+                     xueyi_has_storm=bool(storms), xueyi_storm_count=storms)
+
+    def mark_reward_node(self, stage):
+        if stage:
+            self.reward_nodes.add(stage)
+
+    def mark_battle(self, stage):
+        if stage and stage not in self.reward_nodes:
+            self.battle_stage = stage
+
+    def record_node_result(self, result):
+        self.last_result = result
+
+    def record_battle_health(self, health: cw.BattleHealth):
+        source = health.source_stage
+        key = health.battle_id, source
+        if (not source or not health.next_stage or source == health.next_stage or source in self.reward_nodes
+                or key in self.settled_battles or health.hp_before is None or health.hp_after is None):
+            return
+        self.settled_battles.add(key)
+        self.last_health = health
+        self.battle_stage = None
+        damage = max(0, health.hp_before - health.hp_after)
+        if damage:
+            self.combat_losses.append(damage)
+        else:
+            self.combat_losses.clear()
+
+    def battle_roster(self, board, worn_gear):
+        return tuple(f"{s.unit.name}{s.unit.stars or '?'}星" for s in board.field if s.unit and not s.blocked)
+
+    def consume_decision_trace(self):
+        return None
+
+    def decide_battle(self, board, failed_moves=frozenset(), *, can_retry=True):
+        board = self._view(board, complete=True)
+        stage = board.stage
+        if board.used > board.capacity or not board.front_count:
+            return cw.BattlePlan(LINEUP, blocked=f"{stage} 前台为空或人口超限，停止出战", allow_confirmation=False)
+        front = tuple(s for s in board.slots if s.zone == "front")
+        rear = tuple(s for s in board.slots if s.zone == "back")
+        vacancy = _front_vacancy_move(board, front, rear)
+        moves = vacancy or (deployment(board) if board.used < board.capacity and failed_moves else ())
+        if moves and (moves[0][0].point, moves[0][1].point) in failed_moves:
+            return cw.BattlePlan(LINEUP, blocked=f"{stage} 补位未完成，停止出战", allow_confirmation=False)
+        active = _active_names(board) & board.sustain
+        best = best_sustain(board)
+        missing = not active and not firefly_sustain_optional(stage)
+        mismatch = best and active != {best.unit.name}
+        if missing or mismatch or vacancy:
+            retry = bool(can_retry and (vacancy or best))
+            back = bool(can_retry and missing and not retry)
+            reason = "" if retry or back else f"{stage} 未完成前台或生存位部署，停止出战"
+            return cw.BattlePlan(LINEUP, retry_deployment=retry, blocked=reason, return_to_prep_once=back,
+                                 allow_confirmation=False)
+        return cw.BattlePlan(LINEUP, allow_confirmation=True, blade=cw.BladeAuthorization(
+            restore_returned=True, allow_unconfirmed=True, allowed_restore_items=frozenset(FIREFLY_GOAL_GEAR)))
+
+    def keep_shop_after_level(self, stage):
+        return True
+
+    def observe_merge(self, board, name, stars):
+        self.pending_merge = (board.stage, name, stars)
+
+    def record_shop_purchase(self, receipt):
+        self._node(receipt.stage)
+        self.last_purchase = receipt
+        if receipt.offer:
+            self.supply_for_sale.discard(receipt.offer.name)
+
+    def record_experience(self, receipt):
+        self._node(receipt.stage)
+        if receipt.quoted_price and receipt.actual_cost == receipt.quoted_price + 1:
+            self.experience_paid_prices[receipt.quoted_price] = receipt.actual_cost
+        self.experience_top_up |= receipt.retried
+
+    def _experience(self, board, price, deferred):
+        if not price or board.gold is None or "经验" in deferred or firefly_holds_level(board):
+            return None
+        probe = board.exp is None
+        if probe and (self.experience_probe or "经验探买" in deferred):
+            return None
+        count = 1 if probe else experience_purchases(board.exp)
+        cost = self.experience_paid_prices.get(price, price)
+        budgeted = replace(board, gold=board.gold - count * (cost - price))
+        if not (should_probe_exp if probe else should_buy_exp)(budgeted, price):
+            return None
+        extra = board.level == 8 and not probe
+        return cw.BuyExpAction(probe=probe, quoted_price=price, budget=board.gold,
+                               allow_single_extra_gold=extra, allow_retry_once=extra and not self.experience_top_up)
+
+    def authorize_experience_retry(self, board, action):
+        if not action.allow_retry_once or self.experience_top_up or board.stage != self.stage:
+            return False
+        return self._experience(self._view(board), action.quoted_price, ()) == action
+
+    def _session(self, board, purpose, refreshes):
+        if purpose == "sustain":
+            if self.survival_refresh_start is None:
+                self.survival_refresh_start = refreshes
+            refreshes = self.survival_refresh_start
+        return cw.ShopSession(purpose, board.stage, purpose != "natural" and board.stage not in self.reward_nodes,
+                              0, refreshes, close_after_refresh=True)
+
+    def decide_shop(self, state: cw.ShopSnapshot) -> cw.ShopAction:
+        self._node(state.stage)
+        if state.rail_catalog is not None:
+            return _rail_action(state.stage, state.rail_catalog)
+        board = self._view(state.board, state.worn_gear)
+        session = state.session or self._session(board, "normal", state.refreshes_used)
+        if session.stage not in (None, state.stage) or board.gold is None:
+            return cw.CloseShopAction()
+        sustain = session.purpose == "sustain"
+        offers = tuple(o for o in state.offers if o.column not in state.unavailable_columns
+                       and (not sustain or o.name in board.sustain))
+        price = state.experience_cost if session.purpose == "normal" else None
+        offer = shop_purchase(board, offers, experience_price=price)
+        floor = session.gold_floor or 0
+        if offer and board.gold >= offer.cost + floor:
+            merge = merge_purchase(board, offer)
+            pair = [s for s in _owned(board, offer.name) if s.unit.stars == offer.stars]
+            retry = (board.stage == board.final_node and len(pair) == 2 and board.gold < 2 * offer.cost
+                     if merge else offer.cost > 0 and board.has_bench_space)
+            return cw.BuyShopOfferAction(offer, merge, verify_same_column_restock=not merge,
+                                         allow_retry_once=retry, pair_stars=offer.stars if merge else None)
+        cost = state.refresh_price
+        if (session.purpose == "natural" or board.stage in self.reward_nodes or not session.allow_refresh
+                or cost is None or cost < 0 or board.gold < cost + floor):
+            return cw.CloseShopAction()
+        if sustain:
+            if self.survival_refresh_start is None:
+                self.survival_refresh_start = (session.refreshes_at_open if session.refreshes_at_open is not None
+                                               else state.refreshes_used)
+            refresh = (0 <= state.refreshes_used - self.survival_refresh_start < 8 and board.has_bench_space
+                       and board.gold >= cost + 1)
+        else:
+            refresh = should_refresh(board, cost, state.refreshes_used, experience_price=price)
+        return cw.RefreshShopAction() if refresh else cw.CloseShopAction()
+
+    def _shop_visit(self, state, board, purpose):
+        if "商店" in state.deferred_ops or board.gold is None:
+            return None
+        catalog = state.cached_shop
+        session = self._session(board, purpose, state.refreshes_used)
+        if catalog and catalog.stage == board.stage and catalog.refreshes == state.refreshes_used:
+            check = cw.ShopSnapshot(board, catalog.refresh_price, catalog.offers, state.refreshes_used,
+                                    state.experience_cost, session=session, worn_gear=state.worn_gear)
+            if isinstance(self.decide_shop(check), cw.CloseShopAction):
+                return None
+        return cw.OpenShopAction(session)
+
+    def _sale(self, state, board, slots, *, reclaim=False):
+        if "备战腾位" in state.deferred_ops:
+            return None
+        for slot in slots:
+            u = slot.unit
+            if (slot.point in state.blocked_sales or slot.blocked or slot.fixed_partner or not u
+                    or slot.zone != "bench" or u.has_halo or u.equipment is None):
+                continue
+            if reclaim and final_reserve_aha(board, slot):
+                return cw.SellUnitAction(slot, exact_price=4, special_name_once="星神★阿哈", stage=board.stage)
+            if u.name in SPECIAL or not u.stars or u.removable_equipment and not reclaim:
+                continue
+            snow = _field_slot(board, "雪衣")
+            transfer = (reclaim and u.name in XUEYI_REPLACEMENTS and u.removable_equipment and snow
+                        and xueyi_handoff_items(board, snow, self.worn.get(snow.point, ()), self.worn.get(slot.point, ())))
+            return cw.SellUnitAction(slot, allow_equipped=bool(u.equipment), inherit_to="雪衣" if transfer else None)
+
+    def _supply_sale(self, board, state):
+        if not self.supply_for_sale:
+            return None
+        if best := best_sustain(board):
+            self.supply_for_sale.discard(best.unit.name)
+        if all(not s.occupied or s.unit or s.blocked for s in board.slots):
+            self.supply_for_sale.intersection_update(s.unit.name for s in board.slots
+                                                    if s.zone == "bench" and s.unit and s.unit.stars == 1)
+        return self._sale(state, board, (s for s in board.slots if s.unit and s.unit.stars == 1
+                                         and s.unit.name in self.supply_for_sale), reclaim=True)
+
+    def _assets(self, state, board, swap):
+        for tool in state.consumables:
+            if (tool.name not in (*PROJECTORS, "好运令牌") or tool.name in self.consumed
+                    or tool.name in state.deferred_ops or tool.charges == 0):
+                continue
+            if target := firefly_tool_target(board, tool.name):
+                return cw.UseConsumableAction(tool.name, target, tool.point, allow_unread_charges=True)
+        if swap or "配装" in state.deferred_ops:
+            return None
+        donor = (_field_slot(board, "雪衣") and any(s.zone == "bench" and s.unit
+                 and s.unit.name in XUEYI_REPLACEMENTS and s.unit.removable_equipment for s in board.slots))
+        if not (state.disassembly_tool_ready or state.inventory_items or donor
+                or any(c.occupied for c in state.inventory_cells)):
+            return None
+        for s in board.slots:
+            if (s.zone == "bench" and s.unit and s.unit.removable_equipment and not s.blocked
+                    and s.point not in self.worn and self.should_read_equipment(s, state.inventory_items)
+                    and f"穿戴核对:{s.point}" not in state.deferred_ops
+                    and (donor and s.unit.name in XUEYI_REPLACEMENTS or state.disassembly_tool_ready)):
+                return cw.RunEquipAction(sync_slot=s)
+        layout = (board.slots, board.used, board.capacity, board.level, board.hp, board.consecutive_losses,
+                  one_loss_from_exit(board) and board.gold is not None and board.gold < 5,
+                  state.inventory_items, state.inventory_cells, state.worn_gear,
+                  state.wrench_charges, state.furnace, self.formation_deferred)
+        if not state.equip_done or self.equip_layout != layout:
+            self.equip_layout = layout
+            return cw.RunEquipAction()
+        if donor and (source := _FireflyGear(self, board, state).sale_donor()):
+            return self._sale(state, board, (source,), reclaim=True)
+
+    def decide_prep(self, state: cw.PrepSnapshot) -> cw.PrepAction:
+        self._node(state.stage)
+        self.mode = state.mode
+        if self.battle_stage and self.battle_stage != state.stage:
+            # 已回到完整棋盘仍没有可信生命，按零损收尾。
+            self.combat_losses.clear()
+            self.battle_stage = None
+        self.observe_inventory(state.inventory_items, state.worn_gear)
+        board = self._view(state.board, complete=True)
+        stage, deferred = board.stage, state.deferred_ops
+        if state.is_reward_node:
+            self.mark_reward_node(stage)
+        reward = stage in self.reward_nodes
+        self.formation_deferred = "部署" in deferred
+        snow = _field_slot(board, "雪衣")
+        self.snow_available = bool(snow and not snow.unit.has_halo and snow.point not in self.halo_excluded)
+        self.supply_finishing_items = self._finishers(board, state.wrench_charges)
+        if state.pending_moves:
+            return (_pending_move(board, state.pending_moves, state.failed_moves)
+                    or cw.BlockPrepAction(f"{stage} 连续调位的来源或落点未核实，停止推进"))
+        if state.halo_preview:
+            return cw.EnterHaloAction()
+        if state.has_uncollected_rewards:
+            return cw.CollectRewardsAction(verify_glow=stage == "1-1" and not board.used)
+        if state.rail_entry and "开拓商店查看" not in deferred and not self.rail_seen:
+            self.rail_seen = True
+            return cw.OpenRailShopAction(stage, state.rail_entry)
+        exp = self._experience(board, state.experience_cost, deferred)
+        if exp and board.exp and _level_nine_after_loss(board):
+            return exp
+        moves = () if self.formation_deferred else deployment(board)
+        swap = (len(moves) >= 2 and moves[0][1].zone == "bench" and moves[1][1].point == moves[0][0].point
+                and moves[1][0] == stronger_bench_copy(board, moves[0][0]))
+        if action := self._assets(state, board, swap) or self._supply_sale(board, state):
+            return action
+        active = _active_names(board) & board.sustain
+        best = best_sustain(board)
+        if (not reward or stage in ("1-1", "1-2") or swap or len(active) != 1
+                or best and best.unit.name not in active
+                or any(s.unit.name in ("花火", "翡翠") for s in _bench_candidates(board))):
+            if action := _move_plan(board, moves, state.failed_moves):
+                return action
+        if action := (self._sale(state, board, retired_firefly_carries(board), reclaim=True)
+                      or self._sale(state, board, surplus_support_copies(board))):
+            return action
+        catalog = state.cached_shop
+        known = catalog and catalog.stage == stage and catalog.refreshes == state.refreshes_used
+        if known and not board.has_bench_space and board.gold and not shop_purchase(board, catalog.offers):
+            for spare in off_roster_bench(board):
+                if spare.unit.name in board.sustain:
+                    continue
+                freed = replace(board, slots=tuple(_empty(s) if s == spare else s for s in board.slots))
+                if shop_purchase(freed, catalog.offers) and (sale := self._sale(state, board, (spare,))):
+                    return sale
+        if reward:
+            if board.gold and (visit := self._shop_visit(state, board, "natural")):
+                return visit
+        else:
+            price = state.experience_cost if "经验" not in deferred else None
+            if sale := self._sale(state, board, off_roster_bench(board, expansion_price=price)):
+                return sale
+            if state.disassembly_tool_ready and board.has_bench_space and "拆装" not in deferred:
+                gear = _FireflyGear(self, board, state)
+                if action := gear.upgrade():
+                    return action
+            merge = has_merge_pair(board)
+            if (self.space_checks < 2 and not board.has_bench_space and not merge and board.gold
+                    and "备战腾位" not in deferred and _spare_to_sell(board)):
+                self.space_checks += 1
+                if action := self._sale(state, board, disposable_bench(board)):
+                    return action
+            if board.has_bench_space or merge or not known:
+                if visit := self._shop_visit(state, board, "normal"):
+                    return visit
+            if exp:
+                self.experience_probe |= exp.probe
+                return exp
+            if (stage.startswith("3-") and stage != board.final_node and one_loss_from_exit(board)
+                    and board.firefly_full_set and sum(n in cw.BASIC for n in state.inventory_items) == 1
+                    and self.last_material_layout != (board.slots, state.inventory_items)):
+                self.last_material_layout = (board.slots, state.inventory_items)
+                return cw.RunEquipAction(before_battle=True)
+        if state.advance_text == "选择主角":
+            return cw.EnterHaloAction()
+        if not state.advance_text or not (state.advance_text == "出战" or state.advance_text.startswith("跳过")
+                                          or state.advance_text in cw.NON_COMBAT_ADVANCE):
+            return cw.BlockPrepAction(f"{stage} 未核实推进按钮，保留棋盘")
+        if state.advance_text == "出战":
+            if not board.front_count or board.used > board.capacity:
+                return cw.BlockPrepAction(f"{stage} 前台为空或人口超限，保留棋盘")
+            if not active and not firefly_sustain_optional(stage) and not best:
+                if not board.has_bench_space:
+                    spare = (s for s in off_roster_bench(board) if s.unit.name not in board.sustain)
+                    if sale := self._sale(state, board, spare):
+                        return sale
+                if board.has_bench_space and (visit := self._shop_visit(state, board, "sustain")):
+                    return visit
+                return cw.BlockPrepAction(f"{stage} 补购后仍无生存角色可上场，停止出战")
+        return cw.AdvanceBoardAction(recheck_gold_orbs="晶矿" in deferred and "金球复查" not in deferred)
+
+    def decide_overflow(self, state: cw.OverflowSnapshot) -> cw.OverflowAction:
+        self._node(state.stage)
+        board = self._view(state.board, state.worn_gear)
+        if len(board.empty_bench) >= state.minimum_free:
+            return cw.OverflowAbortAction("已有足够空席，等待安放")
+        moves = deployment(board, overflow=True)
+        if moves and board.used == len(board.field):
+            src, dst = moves[0]
+            if ((src.point, dst.point) in state.failed_moves or src.point in state.blocked_points
+                    or dst.point in state.blocked_points or len(moves) > 1):
+                return cw.OverflowAbortAction("腾位调位受阻或交接尚未完成")
+            return cw.OverflowMoveAction(src, dst)
+        if not state.optional and (exp := self._experience(board, state.experience_cost, state.deferred_ops)):
+            return cw.OverflowBuyExpAction(exp.times, exp.probe)
+        candidates = disposable_bench(board)
+        if board.stage == board.final_node and board.front_count and board.used == board.capacity:
+            candidates += tuple(s for s in board.slots if s.zone == "bench" and s.unit and s.unit.stars == 1
+                                and s.unit.name not in {board.core, "大丽花", "昔涟", "砂金·戏浪"})
+        if not state.optional:
+            candidates += overflow_reserves(board)
+        for s in candidates:
+            if (s.point not in state.blocked_points and s != best_sustain(board) and not s.fixed_partner
+                    and not s.blocked and not s.unit.has_halo and s.unit.name not in SPECIAL
+                    and s.unit.equipment == 0 and s.unit.name not in self.inherited):
+                return cw.OverflowSellAction(s)
+        return cw.OverflowAbortAction("备战席已满且没有可安全出售的角色")
+
+    def halo_review(self, stage):
+        if stage and stage.startswith("2-") and not (stage == self.stage and self.snow_available):
+            return cw.HaloReview(LINEUP.core)
+
+    def record_worn_halo(self, owner, title):
+        if owner == LINEUP.core:
+            self.firefly_halo = title
+
+    def allow_halo_skip(self, stage):
+        return True
+
+    def allow_halo_replacement(self, stage, target, previous=None):
+        return bool(stage and stage.startswith("2-") and target.unit and target.unit.name == LINEUP.core
+                    and self.firefly_halo in FIREFLY_HALO_POINTS and previous in (None, self.firefly_halo))
+
+    def record_halo_selection(self, stage, target, title):
+        if target.unit:
+            self.last_halo_holder = target.unit.name
+            self.record_worn_halo(target.unit.name, title)
+
+    def record_halo_replacement(self, stage, owner, before, title):
+        self.record_halo_selection(stage, owner, title)
+
+    def record_halo_refresh(self, state, action):
+        free, paid = self.halo_refresh_spending.get(state.stage, (0, 0))
+        self.halo_refresh_spending[state.stage] = (free + (state.refresh_price == 0),
+                                                   paid + (state.refresh_price > 0))
+
+    def decide_halo_target(self, state: cw.HaloTargetSnapshot) -> cw.HaloTargetAction:
+        self._node(state.stage)
+        board = self._view(state.board)
+        second = state.stage.startswith("2-")
+        durable = {"波提欧", "大丽花", "雪衣", "乱破", "忘归人", "花火", "风堇", "寒鸦"}
+        candidates = [s for s in state.candidates if s.unit and not s.blocked and s.occupied
+                      and s.point not in state.excluded | self.halo_excluded
+                      and (s.zone == "front" or s.zone == "back" and s.unit.name in durable)
+                      and (not s.unit.has_halo or self.allow_halo_replacement(state.stage, s))]
+        if second:
+            candidates = [s for s in candidates if s.unit.name not in XUEYI_REPLACEMENTS] or candidates
+        if not candidates:
+            return None
+        target = max(candidates, key=lambda s: (second and s.unit.name == "雪衣", s.unit.name == board.core,
+                                                s.unit.name in durable, s.unit.is_output,
+                                                slot_priority(board, s.unit, s.zone)))
+        strict = second and (target.unit.name == "雪衣" or target.unit.name == board.core
+                             and (target.unit.has_halo or bool(self.firefly_halo)))
+        return cw.SelectHaloTargetAction(target, strict_identity=strict or target.point in state.strict_targets,
+                                         target_first=True)
+
+    def _halo_scores(self, state, board, difficulty=0):
+        target = state.target.unit
+        field = [s.unit for s in board.field if s.unit and not s.blocked]
+        two = sum(u.stars or 0 for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 2)
+        one = sum(1 + (u.stars == 3) for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 1)
+        safe = (board.hp is not None and board.hp >= 80 and not board.recent_loss
+                and len(_active_names(board) & FIREFLY_BREAK) >= 4)
+        titles = [(c.index, c.title) for c in state.options if c.title and c.index in (0, 1)]
+        for support in (False, True):
+            if result := _rank_halos(titles, state.gold, difficulty, support, LINEUP.halos,
+                                     target.name == board.core, target, one, two, safe, board):
+                return result
+
+    def _halo_refresh(self, state, board, effect):
+        free, paid = self.halo_refresh_spending.get(state.stage, (0, 0))
+        cost, gold = state.refresh_price, state.gold
+        attempt = state.attempt_round
+        if (cost is None or cost < 0 or gold is None or (state.refresh_remaining or 0) <= 0
+                or attempt >= state.refresh_limit or not cost and free >= 2):
+            return None
+        titles = {c.index: c.title for c in state.options}
+        index = attempt % 2
+        if effect:
+            score, column, _ = effect
+            index = 1 - column
+            if score >= 80 or attempt >= 2 or cost and attempt or not resolve_halo(titles.get(index, "")):
+                return None
+        else:
+            unknown = [i for i, title in titles.items() if title and not resolve_halo(title)]
+            if len(unknown) == 1:
+                index = unknown[0]
+            elif not titles.get(index):
+                index = 1 - index
+        if not titles.get(index):
+            return None
+        reserve = 2 if (state.target.unit.name == board.core and all(
+            titles.get(i) in ("共生战衣", "乱披风拳法") for i in (0, 1))) else 5
+        if gold >= 50:
+            reserve = 50
+        if cost and (paid or state.refresh_spent or cost > 1 or gold < 15 or gold - cost < reserve
+                     or gold // 10 != (gold - cost) // 10 or should_buy_exp(board, 4)):
+            return None
+        return cw.RefreshHaloAction(index)
+
+    def probe_halo_option(self, state):
+        return self.decide_halo_option(replace(state, probe_only=True))
+
+    def decide_halo_option(self, state: cw.HaloSnapshot) -> cw.HaloOptionAction:
+        target = state.target
+        if (not state.target_verified or not target or not target.unit or not state.board
+                or target.point in state.excluded or target not in state.board.field or target.blocked):
+            return cw.SkipHaloAction()
+        board = self._view(state.board)
+        core = target.unit.name == board.core
+        replacing = core and state.stage.startswith("2-") and (target.unit.has_halo or self.firefly_halo)
+        if state.stage.startswith("2-") and (replacing or target.unit.name == "雪衣") and not state.strict_identity:
+            return cw.SkipHaloAction()
+        effect = self._halo_scores(state, board)
+        if state.probe_only:
+            return (cw.SelectHaloOptionAction(effect[1], target, strict_identity=state.strict_identity)
+                    if effect else cw.SkipHaloAction())
+        if refresh := self._halo_refresh(state, board, effect):
+            return refresh
+        effect = effect or self._halo_scores(state, board, 5)
+        identified = any(resolve_halo(c.title or "") for c in state.options)
+        if (replacing and identified and (not effect or not firefly_halo_upgrade(
+                self.firefly_halo, effect[2], effect[0], target.unit, board))
+                or not effect and identified and not state.can_skip and core and len(state.candidates) > 1):
+            self.halo_excluded.add(target.point)
+            return cw.ReselectHaloTargetAction(target)
+        if not effect:
+            return cw.SkipHaloAction()
+        return cw.SelectHaloOptionAction(effect[1], target, self.firefly_halo if replacing else "",
+                                         strict_identity=state.strict_identity)
+
+    def _finishers(self, board, charges):
+        fly = _field_slot(board, board.core)
+        if not fly or fly.zone != "front" or fly.unit.equipment not in (2, 3) or fly.unit.equipment == 3 and not charges:
+            return frozenset()
+        worn = self.worn.get(fly.point, ())
+        missing = Counter(("反重力皮靴", "反重力皮靴", "光速螺旋桨")) - Counter(worn)
+        if missing.total() != 1 or len(worn) != fly.unit.equipment:
+            return frozenset()
+        goal = next(iter(missing))
+        if goal in available_firefly_goals(tuple(enumerate(self.inventory))):
+            return frozenset()
+        return frozenset({goal} | {n for n in FIREFLY_MATERIALS for other in self.inventory
+                                   if other in FIREFLY_MATERIALS and RECIPES.get(frozenset((n, other))) == goal})
+
+    def _supply(self, state, board, cards):
+        def rank(c):
+            fee = SUPPLY_COST.get(c.title, 0)
+            premium = c.title in ("雪衣", "翡翠") and fee == 5
+            items = c.supply_item.split("、")
+            return (not self.supply_finishing_items.isdisjoint(items), premium, premium and c.title == "雪衣",
+                    "轮滑鞋" in items, firefly_supply_need(board, c.title), fee, -_left(c))
+        names = {c.title for c in cards}
+        keep = (board and _dahlia_count(board) in (2, 8) and "大丽花" in names
+                or board and _first_plane(board) and board.recent_loss and board.core in names
+                and (not _owned(board, board.core) or not board.core_upgraded and _merge_ready(_owned(board, board.core))))
+        if (state.refresh_available and not keep and not state.attempted_indices and not any(c.selected for c in cards)
+                and not any(c.title in {"雪衣", "翡翠"} or "轮滑鞋" in c.supply_item.split("、")
+                            or not self.supply_finishing_items.isdisjoint(c.supply_item.split("、")) for c in cards)):
+            return cw.RefreshDialogAction()
+        eligible = [c for c in cards if not c.selected and c.title not in SPECIAL and (c.title or c.supply_item)]
+        ranked = sorted(eligible, key=rank, reverse=True)
+        return cw.SelectDialogIndicesAction(tuple(c.index for c in ranked))
+
+    def record_supply_selection(self, state, indices):
+        if not state.board:
+            return
+        board = self._view(state.board)
+        owned = {u.name for u in board.units}
+        for c in state.cards:
+            if (c.index in indices and c.title and c.title not in owned | SPECIAL | {"雪衣", "翡翠", "角色未辨认"}
+                    and not firefly_supply_need(board, c.title)):
+                self.supply_for_sale.add(c.title)
+
+    def record_supply_board(self, state, indices, board):
+        if all(s.unit or s.blocked or not s.occupied for s in board.slots):
+            self.supply_for_sale.intersection_update(s.unit.name for s in board.slots
+                                                    if s.zone == "bench" and s.unit and s.unit.stars == 1)
+        if best := best_sustain(self._view(board)):
+            self.supply_for_sale.discard(best.unit.name)
+
+    def record_investment(self, state, group):
+        self.investments.update(c.title for c in state.cards if c.index in group and c.title)
+
+    def _investment(self, state, board):
+        by_index = {c.index: c for c in state.cards}
+        groups = state.groups or tuple((i,) for i in by_index)
+        environment = state.title == "投资环境"
+        refresh = state.refresh_available and not any(c.selected for c in state.cards)
+        if environment and refresh and not state.catalog_first and reroll_opening_environments(
+                tuple(c.title for c in state.cards)):
+            return cw.RefreshDialogAction()
+        choices = []
+        for group in groups:
+            if not group or not all(i in by_index for i in group):
+                continue
+            cards = [by_index[i] for i in group]
+            effects, costs = [], []
+            for c in cards:
+                if not c.title:
+                    break
+                text = c.effect_text if c.title in c.effect_text else c.title + "。" + c.effect_text
+                evidence = "。".join((text, c.raw_risk_text or "", c.raw_cost_text or ""))
+                if any(n in investment_text(evidence) for n in INVESTMENT_BLACKLIST):
+                    break
+                effects.append(text)
+                if environment or investment_text(c.title) not in self.investment_whitelist:
+                    costs.append(investment_cost_text(evidence))
+                for i, raw in enumerate(c.group_costs):
+                    if i >= len(cards) or environment or investment_text(cards[i].title) not in self.investment_whitelist:
+                        owner = cards[i].title if i < len(cards) else ""
+                        costs.append(investment_cost_text(owner + raw))
+            if len(effects) != len(cards):
+                continue
+            effect = "。".join(effects)
+            if _costly("。".join(costs)) or any(word in effect for word in INVESTMENT_RESTRICTIONS):
+                continue
+            score = _event_score(effect, board, state.stage)
+            score += sum(investment_fit(text, state.stage, board, BOSS_STAGES[state.mode])[0] for text in effects)
+            catalog = (state.catalog_first and any(c.uncollected for c in cards)
+                       and not re.search(r"从商店中移除|交换[^。；]{0,24}(?:生命值|金币)|移除[^。；]{0,24}角色", effect))
+            choices.append((catalog, score, group))
+        best = max(choices, key=lambda t: t[:2])[2] if choices else None
+        if refresh and not environment and all(c.title for c in state.cards):
+            compare = not state.catalog_first and groups == ((0,), (1,), (2,))
+            options = tuple(g for g in state.refreshable_groups if not best or compare and g != best)
+            if options:
+                return cw.RefreshDialogAction(options)
+        return cw.SelectDialogIndicesAction(best) if best else cw.SkipDialogAction()
+
+    def decide_tea_menu(self, state):
+        item = next((c for c in state.cards if c.selected), None) or next(iter(state.cards), None)
+        if item and item.point:
+            return cw.ClickDialogPointAction(item.point, item.title, allow_menu_change=False)
+        return cw.SkipDialogAction()
+
+    def decide_dialog(self, state: cw.DialogSnapshot) -> cw.DialogAction:
+        self.mode = state.mode
+        page, title = state.page, state.title
+        board = self._view(state.board, state.worn_gear or None)
+        cards = [c for c in state.mentor_candidates or state.cards if c.index not in state.attempted_indices]
+        if page == Page.TEA:
+            return self.decide_tea_menu(state)
+        if page == Page.TREASURY and state.claim_point:
+            return cw.ClickDialogPointAction(state.claim_point, "领取全部")
+        if title == "补给阶段":
+            return self._supply(state, board, cards)
+        if title in ("投资环境", "投资策略", "请选择投资策略"):
+            return self._investment(state, board)
+        if title == "遭遇节点":
+            known = [c for c in cards if c.encounter_stars and c.encounter_stars > 0]
+            if not any(c.encounter_stars == 1 for c in known):
+                if len(known) != 2:
+                    return cw.SkipDialogAction()
+                if state.refresh_available and (state.refresh_remaining or 0) > 0:
+                    return cw.RefreshEncounterAction(state.stage, state.cards, state.refresh_remaining)
+            return _pick(min(known, key=lambda c: (c.encounter_stars, _left(c))))
+        if not cards:
+            if state.fallback_point and title in ITEM_CHOICES:
+                return cw.ClickDialogPointAction(state.fallback_point, "详情上方的奖励")
+            return cw.SkipDialogAction()
+        if page == Page.HALO_MENTOR:
+            learner = state.learner or self.last_halo_holder
+            field = _active_names(board) if board else set()
+            active = [members for _, minimum, members in OPENING_BONDS
+                      if learner and learner not in members and len(field & members) >= minimum]
+            chosen = max(cards, key=lambda c: sum(c.title in members for members in active))
+            return cw.SelectDialogIndicesAction((chosen.index,), learner=learner)
+        if page == Page.SVAROG_MODIFICATION:
+            return _pick(next((c for c in cards if c.price == 0), None))
+        if page in (Page.GARDEN, Page.HACK):
+            return _pick(min((c for c in cards if c.effect_text), key=_effect_priority, default=None))
+        if page in (Page.DRAGON_CLEANSE, Page.DRAGON_BOND):
+            return _pick(cards[0])
+        if page in (Page.DANCE, Page.RANGER) or title in ("选择主角", "请选择主角"):
+            sequence = (*LINEUP.dancers, *LINEUP.preferences) if page == Page.DANCE else (
+                LINEUP.preferences if page == Page.RANGER else LINEUP.front)
+            return _pick(min((c for c in cards if not c.selected), key=lambda c: (
+                _order(sequence, c.title), _left(c)), default=None))
+        if title in ("员工招募书", "员工聘用书", "专家邀请函") or "费聘用书" in title or "费招募书" in title:
+            best = best_sustain(board) if board else None
+            return _pick(min(cards, key=lambda c: (
+                c.title in SPECIAL, bool(best and c.title in FIREFLY_SUSTAIN and c.title != best.unit.name
+                                         and sustain_priority(c.title) <= sustain_priority(best.unit.name)),
+                _order(LINEUP.preferences, c.title), c.title not in FIREFLY_SUSTAIN,
+                state.pending_recruits.count(c.title), _left(c))))
+        if title == "星徽秘典":
+            order = tuple(n for n in (*LINEUP.emblems, *EMBLEM_PREFERENCES) if n != "连击星徽")
+            return _pick(min((c for c in cards if c.title.endswith("星徽")),
+                             key=lambda c: (_order(order, c.title), _left(c)), default=None))
+        if title in ITEM_CHOICES or state.consumable_item or state.box_source:
+            if board and state.consumable_slot:
+                target = state.consumable_slot
+                worn = dict(state.worn_gear).get(target.point, ())
+                return _pick(max(cards, key=lambda c: equipment_score(
+                    board, EquipmentOption(target, Equipment(c.title), worn))))
+            order = FIREFLY_ITEMS
+            stock = state.inventory_items
+            if state.stage.startswith("2-") and not _has_survival(board, dict(state.worn_gear) or self.worn):
+                missing = "光能电池" if "生命之花" in stock else "生命之花"
+                order = (*SURVIVAL_GEAR, "轮滑鞋", missing, "生命之花", "和平手枪", "量产型装甲", *order)
+            if (board and title in WEAPON_BOXES and "轮滑鞋" in stock and "以太钻头" not in stock
+                    and "光速螺旋桨" not in stock and "反重力皮靴" in board.firefly_worn_goals
+                    and "光速螺旋桨" not in board.firefly_worn_goals):
+                order = ("光速螺旋桨", "以太钻头", *order)
+            items = (*LINEUP.preferences, *order, *SUPPLY_ITEMS)
+            return _pick(min(cards, key=lambda c: (_order(items, c.title.removesuffix("·特权")),
+                                                    c.title.endswith("·特权"), _left(c))))
+        ranked = []
+        for c in cards:
+            effect = c.title + c.effect_text
+            if _costly(effect) or any(word in effect for word in INVESTMENT_RESTRICTIONS):
+                continue
+            if score := _event_score(effect, board, state.stage):
+                ranked.append((score, c))
+        return _pick(max(ranked, key=lambda pair: pair[0])[1] if ranked else None)
+
+    def observe_inventory(self, inventory, worn_gear):
+        self.inventory = tuple(inventory)
+        self.worn = dict(worn_gear)
+        # 继承意图只跟随仍在包中的实物，不能把同名新奖励算成上一次返装。
+        stock = Counter(self.inventory)
+        for name in tuple(self.inherited):
+            self.inherited[name] &= stock
+            stock -= self.inherited[name]
+            if not self.inherited[name]:
+                del self.inherited[name]
+
+    def record_equipment_progress(self, receipt):
+        self._node(receipt.stage)
+        self.last_equipment = receipt
+        self.equip_layout = None
+        if isinstance(receipt.action, cw.DisassembleAction):
+            owner = receipt.action.slot.unit.name
+            self.disassembled.add(owner)
+            if receipt.action.same_owner_refit:
+                self.refitting.add(owner)
+        # 只记净变化。返料不扣，替代产物不记成配方目标。
+        self.inventory = tuple((Counter(self.inventory) - Counter(receipt.consumed) + Counter(receipt.gained)).elements())
+
+    def record_equipment_reward(self, items):
+        # 选装和武装箱可能已通知同一笔实物净增。库存只按实物回执和完整观察更新。
+        self.last_equipment_reward = tuple(items)
+        self.equip_layout = None
+
+    def record_loadout_sync(self, slot):
+        self.worn.pop(slot.point, None)
+        self.equip_layout = None
+
+    def record_reforge(self, item):
+        self.equip_layout = None
+
+    def record_consumable(self, action):
+        if action.item not in PROJECTORS:
+            self.consumed.add(action.item)
+        self.equip_layout = None
+
+    def record_sale(self, name, successor, gear):
+        self.supply_for_sale.discard(name)
+        self.sold_transition.add(name)
+        self.equip_layout = None
+        if successor and gear:
+            self.record_disassembly(successor, gear)
+
+    def record_disassembly(self, successor, items):
+        self.inherited.setdefault(successor, Counter()).update(items)
+
+    def is_inherited_equipment(self, name, item):
+        return self.inherited.get(name, {}).get(item, 0) > 0
+
+    def record_equipped(self, name, item):
+        if self.is_inherited_equipment(name, item):
+            self.inherited[name][item] -= 1
+            if not self.inherited[name].total():
+                del self.inherited[name]
+
+    def record_emblem_conflict(self, name, item):
+        self.emblems.conflicts.add((EMBLEM_WEARER_ALIASES.get(name, name), item))
+
+    def record_emblem_receipt(self, receipt: cw.EmblemReceipt):
+        if receipt.result in (cw.EmblemResult.REFUSED, cw.EmblemResult.UNCHANGED):
+            self.emblems.exclude(receipt.stage, receipt.target, receipt.item, EmblemReceipt[receipt.result.name])
+        # APPLIED 由穿戴与库存回执入账。UNKNOWN 由调度停止，不登记排除。
+
+    def should_read_equipment(self, slot, inventory):
+        return bool(slot.unit and not slot.blocked and slot.unit.name not in SPECIAL
+                    and (inventory or slot.unit.name in LINEUP.preferences or slot.unit.name in FIREFLY_SUSTAIN))
+
+    def check_disassembly(self, inventory):
+        return True
+
+    @property
+    def acquired_basic_counts(self):
+        return ()
+
+    def equipment_restrictions(self):
+        return {f"{name}·{item}": "本局已拒绝" for name, item in self.emblems.conflicts} | {
+            f"{name}·{item}": "本节点未生效" for stage, name, item in self.emblems.failed if stage == self.stage}
+
+    def decide_inventory_equip(self, state: cw.InventoryEquipSnapshot) -> cw.InventoryEquipAction:
+        self._node(state.stage)
+        self.mode = state.mode
+        self.observe_inventory(state.inventory, state.worn_gear)
+        return _FireflyGear(self, self._view(state.board), state).choose()
+
+
+def _left(card):
+    return card.point[0] if card.point else card.index
+
+
+def _order(sequence, name):
+    return sequence.index(name) if name in sequence else len(sequence)
+
+
+def _pick(card):
+    return cw.SelectDialogIndicesAction((card.index,)) if card else cw.SkipDialogAction()
+
+
+def _effect_priority(card):
+    effect = card.effect_text
+    priorities = ("降低敌人属性", "初始能量提升", "免费刷新", "行动提前", "幸运一击率提升",
+                  "幸运一击伤害提升", *SAFE_BENEFITS, "获得更多", "获得额外")
+    risky = any(risk in effect for risk in EVENT_RISKS) or bool(re.search(
+        r"(?:敌人|敌方(?:小队|全体|目标)?)(?:获得|提高|提升|增加)", effect))
+    boost = re.search(r"我方(?:小队|全体|前台|后台)[^，。！？]{1,20}(?:提升|提高|增加)\d", effect)
+    score = next((i for i, word in enumerate(priorities) if word in effect), len(priorities) + int(not boost))
+    return risky, score, _left(card)
+
+
+def _costly(text):
+    text = text.replace("消耗品", "").replace("未损失小队生命值", "")
+    text = re.sub(r"敌人难度降低(?=[1-9])", "", text)
+    return any(word in text for word in EVENT_RISKS)
+
+
+def _event_score(effect, board, stage):
+    pressure = board is not None and board.hp is not None and board.hp <= 65
+    score = sum(word in effect for word in SAFE_BENEFITS)
+    if re.search(r"敌人难度降低[1-9]", effect):
+        score += 13 + 4 * pressure
+    if re.search(r"我方(?:小队|全体|角色|队友)[^。]{0,25}(?:恢复|回复|获得)[^。]{0,22}能量", effect):
+        score += 8
+    if "前台1号位" in effect and any(word in effect for word in ("伤害", "生命", "强度")):
+        score += 5
+    if re.search(r"回复\d+点?小队生命值", effect) and "最终首领战结束时" not in effect:
+        score += 12 if pressure else 6
+    if re.search(r"战斗开始\d+行动值后", effect):
+        score -= 7 if stage.startswith("3-") else 3
+    score += 14 * any(word in effect for word in ("好运来", "轮滑鞋", "反重力皮靴"))
+    score += 8 * any(word in effect for word in ("武装箱", "2费角色", "击破星徽", "击破效率", "削韧"))
+    score += 5 * any(word in effect for word in ("击破星徽", "免费刷新", "初始能量", "小小巨人星徽"))
+    score += 4 * any(word in effect for word in ("武装箱", "进阶装备", "立刻获得", "立即获得"))
+    score += 2 * any(word in effect for word in ("伤害增幅", "恢复能量", "速度增幅提高"))
+    score += 3 * bool(re.search(r"我方(?:小队|全体|角色|队友)(?:均|额外|立即|将)?(?:恢复|回复|获得)[^，。！？；]{0,20}能量", effect))
+    score += bool(re.search(r"获得(?:\d+|[一二两三四五六七八九十]+)(个|件|金币)", effect))
+    return score + 3 * any(name in effect for name in LINEUP.preferences)
+
+
+def _has_survival(board, worn):
+    return bool(board and any(survival_recipient(board, s, n) for s in board.field if not s.blocked
+                              for n in worn.get(s.point, ())))
+
+
+class _FireflyGear:
+    """一次背包或棋盘快照的配装计划。每次只返回一个能核实来源的动作。"""
+
+    def __init__(self, policy, board, state):
+        self.policy = policy
+        self.state = state
+        self.worn = dict(state.worn_gear)
+        self.cells = {c.point: c for c in state.inventory_cells if c.occupied and c.point is not None}
+        self.bag = tuple((p, c.item) for p, c in self.cells.items())
+        self.stock = Counter(n for _, n in self.bag)
+        self.charges = (state.wrench_charges or 0) if state.disassembly_tool_ready else 0
+        self.core = _field_slot(board, board.core)
+        if self.core and self.core.zone != "front":
+            self.core = None
+        self.snow = _field_slot(board, "雪衣")
+        self.final = board.stage == board.final_node
+        self.survival = _has_survival(board, self.worn)
+        self.recipients = tuple(s for s in board.field if s.unit and s.unit.stars and not s.blocked
+                                and s.unit.name not in SPECIAL and s.unit.equipment in (0, 1, 2))
+        due = (not _first_plane(board) or sum(self.stock[n] for n in cw.BASIC) >= 4
+               or any(self.stock[n] for n in SURVIVAL_GEAR))
+        self.reclaim_only = (not due and not firefly_sustain_optional(board.stage) and self.charges >= 2
+                             and any(s.unit.name in board.sustain for s in self.recipients)
+                             and any(s.zone == "bench" and not s.blocked and s.unit and s.unit.name in board.sustain
+                                     and s.unit.removable_equipment for s in board.slots))
+        self.board = replace(board, needs_survival_gear=not self.survival and (due or self.reclaim_only))
+        self.goals = available_firefly_goals(self.bag)
+        self.keep_storm = board.xueyi_storm_count < 2 and any(
+            s.unit and s.unit.name == "雪衣" and not s.blocked for s in board.slots)
+        if self.keep_storm:
+            self.goals.discard(XUEYI_STORM)
+        self.temporary = any(n not in FIREFLY_CORE_GEAR for n in self.gear(self.core))
+        self.spare_skates = None
+        if (board.firefly_core_gear_ready and not self.final and self.core and
+                (self.core.unit.equipment == 2 or self.temporary and self.charges)):
+            self.spare_skates = max(0, self.stock["轮滑鞋"] - 2)
+
+    def gear(self, slot):
+        if slot and slot.unit.equipment and len(self.worn.get(slot.point, ())) == slot.unit.equipment:
+            return self.worn[slot.point]
+        return ()
+
+    def _spare(self, point, item):
+        if item is None:
+            return self.cells[point].advanced
+        return not item.endswith("星徽") and item not in (
+            *cw.BASIC, *DIAMOND_MATERIALS, *SURVIVAL_GEAR, "随便骰子", "财富宝钻", "信心注入器", "行星钻地弹", HACKER_CHIP)
+
+    def _keep_wrench(self):
+        if not self.core:
+            return False
+        return (self.core.unit.equipment == 3 and bool(available_firefly_goals(self.bag))
+                or not self.final and (self.temporary or self.core in self.recipients and any(
+                    n not in FIREFLY_GOAL_GEAR and self._spare(p, n) for p, n in self.bag)))
+
+    def _remove(self, source, target, purpose, minimum=1):
+        unit = source.unit
+        worn = self.gear(source)
+        if (self.charges < minimum or not unit.removable_equipment or not unit.stars or not worn
+                or not all(worn) or unit.name in self.policy.disassembled
+                or source.point in getattr(self.state, "deferred_disassembly", ())
+                or f"已拆装:{unit.name}" in getattr(self.state, "deferred_ops", ())):
+            return None
+        retained = ("翻飞之币",) if unit.name == "赛飞儿" else ()
+        if Counter(retained) - Counter(worn):
+            return None
+        return cw.DisassembleAction(source, target, target.unit.name if target else None, purpose == "refit",
+                                    worn, purpose, retained, minimum)
+
+    def upgrade(self):
+        for source in self.board.field:
+            if not source.unit or not source.unit.removable_equipment:
+                continue
+            target = stronger_bench_copy(self.board, source, preserve_gear=False)
+            if target and target.unit.equipment < source.unit.equipment:
+                minimum = 1 + int(source != self.core and self._keep_wrench())
+                if action := self._remove(source, target, "upgrade", minimum):
+                    return action
+
+    def _craft(self, name, pair):
+        a, b = pair
+        action = cw.CraftEquipmentAction((a[1], b[1]), name, (a[0], b[0]),
+                                         allow_reverse_once=True, substitute="垃圾袋")
+        if a[0] != b[0] and action.key not in self.state.unavailable_actions:
+            return action
+
+    def _equip(self, slot, name, *, origin=None, last=False, directed=True):
+        worn = self.gear(slot)
+        if not slot or not slot.unit.stars or slot.unit.equipment not in (0, 1, 2, 3):
+            return None
+        if name != HACKER_CHIP and len(worn) != slot.unit.equipment:
+            return None
+        if name != HACKER_CHIP and slot not in self.recipients:
+            return None
+        if name in DIAMOND_MATERIALS or (name in cw.BASIC and not last and (not self.final or worn)):
+            return None
+        if self.board.needs_survival_gear and not last and (
+                name in SURVIVAL_PARTS or name in SURVIVAL_GEAR and not survival_recipient(self.board, slot, name)):
+            return None
+        if slot != self.core:
+            if (not self.board.firefly_core_gear_ready and reserved_for_firefly(Equipment(name))
+                    or uses_second_boot_material(Equipment(name), self.spare_skates)):
+                return None
+            if name == XUEYI_STORM and self.keep_storm and slot != self.snow:
+                return None
+        if name == "财富宝钻" and (slot == self.core or slot.unit.name not in FIREFLY_BREAK):
+            return None
+        if name == "随便骰子" and worn or name == "蓄能帆" and name in worn:
+            return None
+        emblem = bool(name and name.endswith("星徽"))
+        if emblem and (slot == self.core or not self.policy.emblems.eligible(self.board.stage, slot, name, worn)):
+            return None
+        if origin is None:
+            origin = next((p for p, n in self.bag if n == name), None)
+        if origin is None or name is None and not self.cells[origin].comparable:
+            return None
+        mode = {HACKER_CHIP: cw.EquipAcceptance.CHIP, "随便骰子": cw.EquipAcceptance.DICE,
+                None: cw.EquipAcceptance.UNKNOWN_ITEM}.get(name)
+        if last:
+            mode = cw.EquipAcceptance.LAST_BASIC
+        action = cw.EquipInventoryItemAction(
+            slot, name or "", origin, mode, worn, same_owner_refit=slot.unit.name in self.policy.refitting,
+            allow_retry_once=directed and not mode and not emblem and self.stock[name] == 1,
+            emblem=emblem, active_bond="击破" if name == "击破星徽" else None)
+        if action.key not in self.state.unavailable_actions:
+            return action
+
+    def _core(self):
+        slot = self.core
+        worn = self.gear(slot)
+        if not slot or len(worn) != slot.unit.equipment:
+            return None
+        goals = self.goals.copy()
+        if len(worn) == 3:
+            if not self.board.firefly_core_gear_ready:
+                goals.discard("星航履")
+            if firefly_refit_improves(worn, goals, temporary=self.temporary):
+                return self._remove(slot, slot, "refit")
+            return None
+        useful = [n for n in goals if firefly_gear_quality((*worn, n)) > firefly_gear_quality(worn)
+                  and not (n == "杀红眼" and not self.charges)
+                  and not (n == "反重力皮靴" and n in worn and len(worn) == 2 and "光速螺旋桨" not in worn)]
+        if useful:
+            goal = max(useful, key=lambda n: firefly_gear_quality((*worn, n)))
+            if self.stock[goal]:
+                return self._equip(slot, goal)
+            for a, b in combinations(self.bag, 2):
+                if RECIPES.get(frozenset((a[1], b[1]))) == goal:
+                    return self._craft(goal, (a, b))
+        if not self.charges:
+            return None
+        pair = spare_drill_pair(self.bag, worn, reserve_grenade=not _first_plane(self.board) and not self.survival)
+        if pair and not self.stock["虫洞掘进钻头"]:
+            return self._craft("虫洞掘进钻头", pair)
+        choices = []
+        for p, n in self.bag:
+            if (not self._spare(p, n) or not self.final and n in (None, "垃圾袋")
+                    or n == XUEYI_STORM and self.keep_storm or n == XUEYI_SAW and self.snow
+                    or len(worn) == 2 and any(firefly_gear_quality((*worn, g)) > firefly_gear_quality((*worn, n))
+                                              for g in goals)):
+                continue
+            score = self._score(slot, n) if n else -len(worn)
+            if not score and (n == "天基轨道炮" or n == XUEYI_SAW and not self.final):
+                continue
+            if action := self._equip(slot, n, origin=p, directed=False):
+                choices.append(((bool(n), score), action))
+        return _top_action(choices)
+
+    def sale_donor(self):
+        # 扳手不足时只允许已组成四人阵容的候补移交。出售仍走备战的原格与返装校验。
+        if {"流萤", "雪衣", "大丽花", "忘归人"} <= _active_names(self.board):
+            return self._snow(sale_only=True)
+
+    def _snow(self, *, sale_only=False):
+        snow, board = self.snow, self.board
+        worn = self.gear(snow)
+        if not snow or len(worn) != snow.unit.equipment:
+            return None
+        missing = Counter((XUEYI_STORM, XUEYI_STORM, XUEYI_SAW)) - Counter(worn)
+        if snow.zone != "front":
+            missing.pop(XUEYI_SAW, None)
+        if not missing:
+            return None
+        full = len(worn) == 3
+        reserve = int(not board.firefly_full_set and self.core is not None and self.core.unit.equipment == 3)
+        minimum = reserve + 1 + int(full)
+        if sale_only and (self.charges >= minimum or full and not self.state.disassembly_tool_ready):
+            return None
+        items = xueyi_handoff_items(board, snow, worn, self.stock)
+        for n in items:
+            if n in missing:
+                if sale_only:
+                    return None
+                if full:
+                    return self._remove(snow, snow, "refit", 1 + reserve)
+                return self._equip(snow, n)
+        donors = []
+        for donor in board.slots:
+            names = self.gear(donor)
+            if (not donor.unit or donor.blocked or not names or not all(names) or not donor.unit.removable_equipment
+                    or donor.unit.name in self.policy.disassembled
+                    or donor.unit.name not in FIREFLY_BREAK - {board.core, "雪衣"}
+                    or donor.zone == "bench" and donor.unit.name not in XUEYI_REPLACEMENTS):
+                continue
+            matches = Counter(names) & missing
+            extras = donor.zone == "bench" and xueyi_handoff_items(board, snow, worn, names)
+            if matches or extras and not full:
+                if donor.zone == "bench" or self.charges >= minimum:
+                    donors.append(((bool(matches), donor.zone == "bench", matches.total(),
+                                    matches[XUEYI_STORM], -donor.index), donor))
+        if sale_only:
+            return _top_action(donors)
+        if donors:
+            return self._remove(_top_action(donors), snow, "transfer", minimum)
+        if items and not full:
+            return self._equip(snow, items[0])
+        if XUEYI_STORM not in worn and XUEYI_STORM in self.gear(self.core):
+            return self._remove(self.core, snow, "transfer")
+
+    def _score(self, slot, item):
+        return equipment_score(self.board, EquipmentOption(slot, Equipment(item), self.gear(slot)))
+
+    def _survival(self):
+        board = self.board
+        if not board.needs_survival_gear:
+            return None
+        if any(self.stock[n] for n in SURVIVAL_GEAR):
+            return _top_action([((self._score(s, n), -s.unit.equipment), action)
+                                for s in self.recipients for _, n in self.bag if n in SURVIVAL_GEAR
+                                and survival_recipient(board, s, n) and (action := self._equip(s, n))])
+        if not self.reclaim_only and (plan := survival_recipe(self.bag, board, self.recipients)):
+            return self._craft(plan[0], plan[1:])
+        choices = []
+        for donor in board.slots:
+            worn = self.gear(donor)
+            if (donor.zone != "bench" or donor.blocked or not worn or donor.unit.has_halo
+                    or donor.unit.name not in board.sustain or donor not in surplus_sustain_bench(board)
+                    and any(n not in SURVIVAL_GEAR for n in worn)):
+                continue
+            for s in self.recipients:
+                rank = min((SURVIVAL_GEAR.index(n) for n in worn if survival_recipient(board, s, n)), default=None)
+                if rank is not None and (action := self._remove(donor, s, "transfer", 2)):
+                    choices.append(((-rank, s.unit.name in board.sustain, -donor.index, -s.index), action))
+        return _top_action(choices)
+
+    def _break_emblem(self):
+        count = dict(self.state.active_bonds).get("击破")
+        if self.stock["击破星徽"] and count in (1, 3, 5, 7):
+            order = ("寒鸦", "花火", "风堇", "白露")
+            for s in sorted(self.recipients, key=lambda s: (_order(order, s.unit.name), s.unit.equipment)):
+                if action := self._equip(s, "击破星徽"):
+                    return action
+
+    def _allies(self):
+        board = self.board
+        if self.stock[HACKER_CHIP] and (holder := hacker_chip_holder(board)):
+            if action := self._equip(holder, HACKER_CHIP):
+                return action
+        spare = ally_inventory(self.bag, board)
+        recipes = [(n, None) for _, n in spare if n and n not in (
+            *cw.BASIC, *DIAMOND_MATERIALS, HACKER_CHIP, "击破星徽")]
+        finished = {n for n, _ in recipes}
+        protection = {"很硬的甲", "痛觉阻断芯片"}
+        armor = (not _first_plane(board) and not self.final and board.firefly_core_gear_ready and self.survival
+                 and any(s.zone == "front" and s.unit and s.unit.name == "波提欧" for s in board.field)
+                 and not any(protection.intersection(self.gear(s)) for s in board.field))
+        for a, b in combinations(spare, 2):
+            parts = frozenset((a[1], b[1]))
+            n = RECIPES.get(parts)
+            if (not n or n in finished or n == "天基轨道炮" and not (one_loss_from_exit(board) or self.final)
+                    or armor and "量产型装甲" in parts and n not in protection
+                    or n == "行星钻地弹" and any(n in self.gear(s) for s in board.field)
+                    or n in ("杀红眼", "斩首行动") and board.needs_survival_gear):
+                continue
+            recipes.append((n, (a, b)))
+        moves = deployment(board) if recipes else ()
+        if moves and _first_plane(board) and not self.policy.formation_deferred:
+            return None
+        leaving = {s.point for s, t in moves if t.zone == "bench"}
+        temporary = (self.charges and self.core in self.recipients and not (
+            board.firefly_core_gear_ready and not board.firefly_full_set and "反重力皮靴" in self.goals))
+        choices = []
+        for s in self.recipients:
+            if s.point in leaving or s == self.core and not temporary:
+                continue
+            for n, pair in recipes:
+                if (s == self.core and n not in (XUEYI_SAW, KINETIC_SWORD)
+                        or n == XUEYI_SAW and temporary and s != self.core
+                        or n in SURVIVAL_GEAR and not survival_recipient(board, s, n)
+                        or n == XUEYI_STORM and self.keep_storm and s != self.snow):
+                    continue
+                score = self._score(s, n)
+                if score < 48 and (score <= 0 or pair and n != "随便骰子"):
+                    continue
+                action = self._craft(n, pair) if pair else self._equip(s, n)
+                if action:
+                    choices.append(((n == XUEYI_STORM and s == self.snow, score, s == self.snow,
+                                     s.unit.name in FIREFLY_BREAK, not pair, -s.unit.equipment), action))
+        return _top_action(choices)
+
+    def _reforge(self):
+        board, state = self.board, self.state
+        if (not state.furnace or _first_plane(board) and not self.policy.formation_deferred and deployment(board)
+                or self.core and self.core.unit.equipment != len(self.gear(self.core))):
+            return None
+        worn = self.gear(self.core)
+        goals = Counter(worn) + self.stock
+        replaceable = len(worn) == 2 or len(worn) == 3 and self.temporary and self.charges
+        second = board.firefly_core_gear_ready and not board.firefly_full_set and not self.final
+        target = 2 if replaceable and board.firefly_core_gear_ready and not self.final else 1
+        needed = 2 * max(0, target - goals["反重力皮靴"]) + (not goals["光速螺旋桨"])
+        drill = bool(not goals["光速螺旋桨"] and goals["轮滑鞋"] and not goals["以太钻头"])
+        if not drill and not board.firefly_full_set and needed <= goals["轮滑鞋"]:
+            return None
+        candidate = surplus_for_reforge(self.bag, needs_survival=not self.survival, seek_drill=drill,
+                                        seek_second_boot=second)
+        if candidate:
+            point, name = candidate
+            action = cw.ReforgeItemAction(name, min_charges=1, source_cell=point, furnace=state.furnace,
+                                          allow_icon_only=True)
+            if action.key not in state.unavailable_actions:
+                return action
+
+    def _reclaim(self):
+        board = self.board
+        if not self.charges:
+            return None
+        holders = [s for s in retired_gear_holders(board) if s not in retired_firefly_carries(board)]
+        if self.charges == float("inf") and _active_names(board) & board.sustain:
+            holders.extend(s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit
+                           and s.unit.name in board.sustain and s.unit.name not in LINEUP.preferences
+                           and s.unit.stars == 1 and not s.unit.has_halo and s.unit.removable_equipment)
+        if self.recipients and (self.final or self.charges >= 2 or self.core in self.recipients):
+            for s in holders:
+                if action := self._remove(s, None, "reclaim", 1 + int(self._keep_wrench())):
+                    return action
+
+    def _last_material(self):
+        board = self.board
+        basics = [n for _, n in self.bag if n in cw.BASIC]
+        if (len(basics) != 1 or not board.firefly_full_set or self.final or not board.stage.startswith("3-")
+                or board.stage in self.policy.reward_nodes or not one_loss_from_exit(board)):
+            return None
+        n = basics[0]
+        energy = ("雪衣", "寒鸦", "翡翠", "花火", "忘归人", "藿藿", "大丽花", "白露")
+        choices = []
+        for s in self.recipients:
+            if s in (self.core, self.snow) or n == "光能电池" and s.unit.name not in energy:
+                continue
+            score = -energy.index(s.unit.name) if n == "光能电池" else equipment_score(
+                board, EquipmentOption(s, Equipment(n), ()))
+            if action := self._equip(s, n, last=True):
+                choices.append(((score, -s.unit.equipment), action))
+        return _top_action(choices)
+
+    def _leftovers(self, *, wealth_only=False):
+        choices = []
+        for s in self.recipients:
+            for p, n in self.bag:
+                if (n in (HACKER_CHIP, "击破星徽") or wealth_only and n != "财富宝钻"
+                        or not n and not self.board.firefly_core_gear_ready and not self.cells[p].advanced):
+                    continue
+                if action := self._equip(s, n, origin=p, directed=False):
+                    score = self._score(s, n) if n else -s.unit.equipment
+                    if not score and n == "天基轨道炮":
+                        continue
+                    choices.append(((bool(n), score, -s.unit.equipment), action))
+        return _top_action(choices)
+
+    def choose(self):
+        if self.state.before_battle:
+            return self._last_material() or cw.SkipEquipAction()
+        return (self._core() or self._snow() or self._survival() or self._break_emblem() or self._allies()
+                or self._reforge() or self._leftovers(wealth_only=True) or self._reclaim()
+                or (self.final and self._leftovers()) or cw.SkipEquipAction())
+
+
+def _top_action(choices):
+    return max(choices, key=lambda pair: pair[0], default=(None, None))[1]
+
 
 RUNNER = FireflyExecutor

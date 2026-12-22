@@ -24,7 +24,9 @@ from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly import currency_wars_catalog as registry
 from tasks.weekly.currency_wars_strategies import _formation as formation
 from tasks.weekly.currency_wars_strategies import _selection as dialog_cards
-from tasks.weekly.currency_wars_strategies._facts import StarReview, SupplyBatch, copy_count, employee_name
+from tasks.weekly.currency_wars_strategies._facts import (
+    StarReview, SupplyBatch, copy_count, employee_name, observed_shop_level,
+)
 from tasks.weekly.currency_wars_strategies._run_log import RunLog, ShopReceipt, measured
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
 from tasks.weekly.currency_wars_catalog import catalog, load_strategy
@@ -450,6 +452,9 @@ class StrategyRunner(io.CurrencyWarsIO):
     verify_gear_icons = False
     track_equipment_progress = False
     read_inventory_cells = False
+    tracked_bonds = ()
+    retain_shop_level = False
+    sustain_names = None
     track_box_rewards = False
     controlled_consumables = False
     track_supply = False
@@ -2404,6 +2409,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if confirmed is not None:
                     equipped = len(confirmed)
             cost = frame.card_cost(slot) if self.lineup and self.lineup.a820 and slot.zone == "bench" else None
+            if self.frame_options and self.frame_options.strict_card_cost and cost is None:
+                cost = frame.card_cost(slot)
             unit = cw.Unit(name, front, back, stars, output, equipment=equipped, cost=cost)
             identified = replace(slot, unit=unit)
             if autonomous is not None:
@@ -2420,9 +2427,12 @@ class StrategyRunner(io.CurrencyWarsIO):
                    if self._halo_field_slot(slot) and slot.unit and frame.assigned_halo(slot.point) else slot
                    for slot in scanned]
         hp = frame.squad_health if named else frame.number(ui.BOARD_HP, 150)
+        level, exp = frame.level, frame.experience
+        if self.retain_shop_level:
+            level = observed_shop_level(level, frame.stage, capacity, exp, self.last_board)
         board = cw.Board(
             frame.stage, frame.gold, hp, occupied, capacity,
-            frame.level, frame.experience, tuple(scanned), self.lineup,
+            level, exp, tuple(scanned), self.lineup,
             BOSS_STAGES[self.mode][-1] if named and (autonomous is None or self.mode_confirmed) else None,
         )
         if a820:
@@ -10124,7 +10134,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             if isinstance(action, cw.BuyShopOfferAction):
                 offer = action.offer
                 if session and (offer not in offers or offer.column in unavailable_columns
-                                or session.purpose == "sustain" and offer.name not in board.sustain
+                                or session.purpose == "sustain" and offer.name not in (
+                                    board.sustain if self.sustain_names is None else self.sustain_names)
                                 or frame.gold is None or frame.gold - offer.cost < session.gold_floor):
                     raise CurrencyWarsUnavailable(f"{stage} 商品或余额与商店授权不符，停止购买")
                 purchase = {"action": action} if session or action.allow_retry_once or action.verify_same_column_restock else {}
@@ -10389,6 +10400,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                                                and (stage, f"拆装:{s.point}") in self.deferred_operations),
                 inventory_columns=tuple(tuple(n for (x, _), n in layout if x == col and n)
                                         for col in dict.fromkeys(p[0] for p, _ in layout)),
+                active_bonds=tuple((bond, frame.active_bond_count(bond)) for bond in self.tracked_bonds
+                                   if any(bond in item for item in available)),
                 **self._equipment_facts(frame),
                 mode_confirmed=self.mode_confirmed,
                 acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),

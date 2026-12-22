@@ -550,6 +550,7 @@ class InventoryEquipSnapshot:
     inventory_cells: tuple[InventoryCell, ...] = ()
     furnace: Point | None = None
     wrench_charges: int | float | None = None
+    active_bonds: tuple[tuple[str, int | None], ...] = ()
 
     @property
     def stage(self) -> str:
