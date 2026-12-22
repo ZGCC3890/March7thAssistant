@@ -132,6 +132,43 @@ def test_herta_strategy_keeps_pure_driver_boundary():
     assert load_strategy(HIGH_HERTA).AUTONOMOUS_STRATEGY().cores == ("大黑塔",)
 
 
+def test_phase2_herta_capture_uses_original_call_and_no_extra_reads(monkeypatch):
+    task = CurrencyWars()
+    image = Image.new("RGB", (960, 540))
+    labels = (([(400, 130)], ("（标题）", 1)), ([(20, 10)], ("[1.2]", .9)))
+    observation = SimpleNamespace(image=image, labels=labels)
+    calls = []
+    original = ui.Frame.from_ocr
+
+    def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("建帧请求了额外的局部读图")
+
+    reads = []
+    monkeypatch.setattr(runtime.io.CurrencyWarsIO, "read_screen", lambda: reads.append(1) or observation)
+    monkeypatch.setattr(runtime.io.CurrencyWarsIO, "read_region_text", unexpected)
+    monkeypatch.setattr(ui.Frame, "crop", unexpected)
+    monkeypatch.setattr(ui.Frame, "from_ocr", capture)
+    monkeypatch.setattr(task, "_run_log", SimpleNamespace(capture=lambda _: None, timing={"帧": 2}))
+    assert task.frame_options is None
+    frame = task._capture()
+    assert reads == [1] and calls == [((image, labels), {})]
+    assert frame.review_names and not frame.a820 and not frame.encounter_icons_only
+    assert not frame.synthesis_preview_on_board and not frame.strict_card_cost and not frame.strict_badge_digits
+    assert frame.labels[0].text == "(标题)" and frame.number(ui.WHOLE, 99, badge=True) == 12
+    task.frame_options = ui.FrameOptions(preserve_fullwidth_parentheses=True, strict_badge_digits=True,
+                                         strict_card_cost=True, synthesis_preview_on_board=True,
+                                         encounter_icons_only=True)
+    other = task._capture()
+    assert reads == [1, 1] and calls[-1] == ((image, labels), {"options": task.frame_options})
+    assert other.labels[0].text == "（标题）" and other.number(ui.WHOLE, 99, badge=True) is None
+    assert other.strict_card_cost and other.synthesis_preview_on_board and other.encounter_icons_only
+    assert not frame.strict_card_cost and CurrencyWars.frame_options is None
+
+
 def test_name_review_and_catalog_halos_are_independent(monkeypatch):
     task = CurrencyWars()
     monkeypatch.setattr(runtime.io, "auto", SimpleNamespace(

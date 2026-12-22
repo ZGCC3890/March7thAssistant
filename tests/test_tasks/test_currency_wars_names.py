@@ -12,6 +12,49 @@ from tasks.weekly.currency_wars_strategies import _selection
 firefly = load_strategy("s2_firefly_hanya")
 
 
+def test_phase2_full_and_local_text_share_per_frame_normalization(monkeypatch):
+    image = Image.new("RGB", (960, 540))
+    raw = "【流 萤】（测•试）／－"
+    results = (([(10, 12), (20, 24)], (raw, .52)), ([(100, 80)], ("[7.1]", .96)),
+               ([(300, 60)], ("无效", .519)), (None, ("无框", 1)))
+    options = ui.FrameOptions(preserve_fullwidth_parentheses=True, strict_badge_digits=True)
+    default = ui.Frame.from_ocr(image, results)
+    strict = ui.Frame.from_ocr(image, results, options=options)
+    assert strict.labels == firefly.Frame.from_ocr(image, results).labels
+    assert len(strict.labels) == len(default.labels) == 2
+    assert strict.labels[0] == ui.Label("流萤（测·试）/-", (30, 36), .52)
+    assert default.labels[0] == ui.Label("流萤(测·试)/-", (30, 36), .52)
+    assert strict.labels[0].raw_text == default.labels[0].raw_text == raw
+    assert strict.number(ui.WHOLE, 99, badge=True) is None
+    assert default.number(ui.WHOLE, 99, badge=True) == 71
+    assert default.number(ui.WHOLE, 99) is None
+    read = Mock(side_effect=(raw, raw, "[7.1]", "[71]", "[71]"))
+    monkeypatch.setattr(ui.CurrencyWarsIO, "read_region_text", read)
+    area = (0, 0, 50, 50)
+    assert strict.read_local(area) == strict.labels[0].text
+    assert default.read_local(area) == default.labels[0].text
+    assert strict.number(area, 99, local=True, badge=True) is None
+    assert strict.number(area, 99, local=True, badge=True) == 71
+    assert strict.number(area, 70, local=True, badge=True) is None
+    assert read.call_count == 5
+
+
+def test_phase2_detailed_supply_keeps_icon_without_inventing_employee(monkeypatch):
+    x = ui.SUPPLY_CENTERS[0]
+    image = Image.new("RGB", (1920, 1080))
+    art = dict(ui.scaled_equipment_templates(ui.EQUIPMENT_BASIC, (40,)))["轮滑鞋"][0]
+    image.paste(Image.fromarray(art), (x - 20, 688))
+    frame = ui.Frame(image, ())
+    frame.review_names = False
+    icon = Mock(wraps=frame._supply_equipment_icon)
+    monkeypatch.setattr(frame, "_supply_equipment_icon", icon)
+    assert not frame.supply_cards((x,)) and not frame.supply_cards((x,), detailed=True)
+    icon.assert_not_called()
+    card, = frame.supply_cards((x,), detailed=True, equipment_icons=("轮滑鞋",))
+    assert card == (ui.Label("", (x, 566)), "轮滑鞋", False)
+    icon.assert_called_once_with(x, "轮滑鞋")
+
+
 @pytest.fixture(params=[ui.Frame, firefly.Frame], ids=["herta", "firefly"])
 def frame(request):
     def make(*rows, reads=(), **properties):

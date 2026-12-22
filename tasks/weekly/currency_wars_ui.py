@@ -18,7 +18,7 @@ from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import (
     FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
     S2_EMBLEM_RECIPES, S2_EMPLOYEE_ALIASES, S2_RECIPES,
-    Consumable, Page, base_equipment_name,
+    Consumable, FrameOptions, InventoryCell, Page, RailCatalog, RailOffer, base_equipment_name,
 )
 from tasks.weekly.currency_wars_strategies._equipment import (
     BLUE_DIAMOND, DREAM_EMBLEM, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
@@ -235,9 +235,12 @@ def point(label: "Label | None") -> Point | None:
     return label.point if label is not None else None
 
 
+def _keep_parentheses(text: str) -> str:
+    return re.sub(r'[\s「」『』【】]', '', text).replace("／", "/").replace("－", "-").replace("•", "·")
+
+
 def normalized(text: str) -> str:
-    return (re.sub(r'[\s「」『』【】]', '', text).replace("／", "/").replace("－", "-")
-            .replace("•", "·").replace("（", "(").replace("）", ")"))
+    return _keep_parentheses(text).replace("（", "(").replace("）", ")")
 
 
 @dataclass(frozen=True)
@@ -636,6 +639,57 @@ def absorber_active_affixes(slots: tuple[str | None, ...]) -> tuple[str | None, 
     return erosion + slots[position:]
 
 
+_ORB_ANGLES = np.linspace(0, 2*np.pi, 24, endpoint=False)
+_ORB_DX, _ORB_DY = np.cos(_ORB_ANGLES), np.sin(_ORB_ANGLES)
+
+
+def orb_glows(gray: np.ndarray, x: float, y: float, radius: float) -> bool:
+    """灰度图中至少一半方向的球缘比外侧亮，排除棋盘斜线交点。"""
+    if radius <= 0 or min(x, y, gray.shape[1] - 1 - x, gray.shape[0] - 1 - y) < radius + 7:
+        return False
+
+    def ring(distance):
+        row = np.rint(y + distance * _ORB_DY).astype(int)
+        col = np.rint(x + distance * _ORB_DX).astype(int)
+        return gray[row, col].astype(np.int16)
+
+    edge = np.maximum.reduce([ring(radius + offset) for offset in (-3, 0, 3)])
+    return np.count_nonzero(edge > ring(radius + 7) + 18) >= 12
+
+
+def same_gear_marks(current, previous, *, occluded=False) -> bool:
+    """普通图标只认均差 ≤3。仅已核实的红框或共舞遮挡可另验局部纹理。"""
+    if not current or len(current) != len(previous):
+        return False
+    for a, b in zip(current, previous):
+        if a.shape != (12, 16, 3) or b.shape != a.shape:
+            return False
+        delta = np.abs(a.astype(np.int16, copy=False) - b.astype(np.int16, copy=False)).mean()
+        if delta <= 3:
+            continue
+        if not occluded or delta > 45:
+            return False
+        # 火焰会盖住上边，中央仍须有可比的图案。
+        center_a = a[3:, 2:-2].astype(np.float32)
+        center_b = b[3:, 2:-2].astype(np.float32)
+        if min(center_a.std(axis=(0, 1)).max(), center_b.std(axis=(0, 1)).max()) < 10:
+            return False
+        score = cv2.matchTemplate(center_a, center_b, cv2.TM_CCOEFF_NORMED)[0, 0]
+        if score >= .87:
+            continue
+        if score < .60:
+            return False
+        for y, x in ((0, 0), (0, 6), (3, 0), (3, 6)):
+            lhs, rhs = center_a[y:y + 6, x:x + 6], center_b[y:y + 6, x:x + 6]
+            if (min(lhs.std(axis=(0, 1)).max(), rhs.std(axis=(0, 1)).max()) >= 20
+                    and np.abs(lhs - rhs).mean() <= 10
+                    and cv2.matchTemplate(lhs, rhs, cv2.TM_CCOEFF_NORMED)[0, 0] >= .95):
+                break
+        else:
+            return False
+    return True
+
+
 class Frame:
     a820 = False
     review_names = True
@@ -644,19 +698,31 @@ class Frame:
     synthesis_preview_on_board = False
     encounter_icons_only = False
     equipment_option_recipes = None
+    strict_badge_digits = False
+    strict_card_cost = False
 
-    def __init__(self, image: Image.Image, labels: tuple[Label, ...]):
+    def __init__(self, image: Image.Image, labels: tuple[Label, ...], *, options: FrameOptions | None = None):
         self.image = image
         self.labels = labels
+        if options is not None:
+            if options.preserve_fullwidth_parentheses:
+                self.normalize_local_text = _keep_parentheses
+            self.strict_badge_digits = options.strict_badge_digits
+            self.strict_card_cost = options.strict_card_cost
+            self.synthesis_preview_on_board = options.synthesis_preview_on_board
+            self.encounter_icons_only = options.encounter_icons_only
+            self.equipment_option_recipes = options.equipment_option_recipes
 
     @classmethod
-    def from_ocr(cls, image: Image.Image, results):
+    def from_ocr(cls, image: Image.Image, results, *, options: FrameOptions | None = None):
         sx, sy = 1920 / image.width, 1080 / image.height
-        return cls(image, tuple(
-            Label(normalized(value), (round(sum(p[0] for p in box) * sx / len(box)),
-                                      round(sum(p[1] for p in box) * sy / len(box))), confidence, value)
+        normalize = _keep_parentheses if options and options.preserve_fullwidth_parentheses else normalized
+        labels = tuple(
+            Label(normalize(value), (round(sum(p[0] for p in box) * sx / len(box)),
+                                     round(sum(p[1] for p in box) * sy / len(box))), confidence, value)
             for box, (value, confidence) in results if box is not None and len(box) and confidence >= 0.52
-        ))
+        )
+        return cls(image, labels) if options is None else cls(image, labels, options=options)
 
     @cached_property
     def pixels(self):
@@ -760,7 +826,8 @@ class Frame:
         pattern = r"\d{1,7}"
         if badge:
             # 徽章装饰可能被读成数字间的小数点，例如 71 → [7.1]。
-            pattern = r"\d(?:\.?\d){0,6}"
+            if not self.strict_badge_digits:
+                pattern = r"\d(?:\.?\d){0,6}"
             pattern = rf"(?:{pattern}|\[{pattern}\])"
         value = self.value(pattern, area)
         if value is None and local:
@@ -1457,6 +1524,22 @@ class Frame:
 
     @cached_property
     def large_gold_orbs(self) -> tuple[Point, ...]:
+        # 保留原来的偏下拾取点，球心与发光复核仅在明确请求时使用。
+        return tuple(point for point, _, _ in self._gold_orb_candidates)
+
+    def gold_orb_centers(self, *, verify_glow=False) -> tuple[Point, ...]:
+        centers = []
+        for _, (x, y), radius in self._gold_orb_candidates:
+            if verify_glow:
+                pad = radius + 8
+                tile = self.crop((x - pad, y - pad, x + pad + 1, y + pad + 1))
+                if not orb_glows(cv2.cvtColor(tile, cv2.COLOR_RGB2GRAY), pad, pad, radius):
+                    continue
+            centers.append((x, y))
+        return tuple(centers)
+
+    @cached_property
+    def _gold_orb_candidates(self) -> tuple[tuple[Point, Point, int], ...]:
         # 顶部金矿直径约 80 像素，常有一部分被路线栏盖住。普通的找圆会漏掉被遮的圆弧，
         # 也会把右侧小道具误当奖励。只在棋盘内识别金色实心球及其可见下半部。
         left, top, right, bottom = 1250, 105, 1640, 482
@@ -1473,7 +1556,8 @@ class Frame:
                 continue
             point = (int(left + x + width // 2), int(top + y + 0.58 * height))
             if self._outside_timed_gift(point):
-                points.append(point)
+                center = point[0], int(top + y + height // 2)
+                points.append((point, center, int(width // 2)))
         return tuple(points)
 
     @cached_property
@@ -1498,17 +1582,9 @@ class Frame:
             points = ((left + int(x), top + int(y)) for x, y, _ in circles[0])
             return tuple(point for point in points if self._outside_timed_gift(point))
 
-        # 发光球边缘比周围棋盘亮。只用找圆时，棋盘上的斜线交点也会被当成银球。
-        angles = np.linspace(0, 2*np.pi, 24, endpoint=False)
-        dx, dy = np.cos(angles), np.sin(angles)
         found = []
         for x, y, radius in circles[0]:
-            def ring(distance):
-                row = np.rint(margin + y + distance * dy).astype(int)
-                col = np.rint(margin + x + distance * dx).astype(int)
-                return gray[row, col].astype(np.int16)
-            edge = np.maximum.reduce([ring(radius + offset) for offset in (-3, 0, 3)])
-            if np.count_nonzero(edge > ring(radius + 7) + 18) < 12:
+            if not orb_glows(gray, margin + x, margin + y, radius):
                 continue
             point = left + int(x), top + int(y)
             if self._outside_timed_gift(point):
@@ -1656,6 +1732,7 @@ class Frame:
     def card_cost(self, slot: Slot) -> int | None:
         # 五档费用沿用灰、绿、蓝、紫、金底边。避开中心星标，左右两侧共同确认同一行。
         x, y = slot.point
+        tolerance = 38 if self.strict_card_cost else 50
         # 上抬、高亮时底边会升高，优先扫描常态底边再找上抬处。
         for top, bottom in ((y + 50, y + 58), (y + 38, y + 50)):
             left = np.median(self.crop((x - 40, top, x - 24, bottom)), axis=1).astype(np.int16)
@@ -1663,7 +1740,7 @@ class Frame:
             left_distance = np.abs(left[:, None] - CARD_COST_PALETTE).sum(axis=2)
             right_distance = np.abs(right[:, None] - CARD_COST_PALETTE).sum(axis=2)
             # 截图中的轻微增亮会让蓝、金费用条超出原先的色差；仍要求左右两端共同命中唯一档位。
-            hits = np.count_nonzero((left_distance <= 50) & (right_distance <= 50), axis=0)
+            hits = np.count_nonzero((left_distance <= tolerance) & (right_distance <= tolerance), axis=0)
             if hits.max() >= 2 and np.count_nonzero(hits == hits.max()) == 1:
                 return int(hits.argmax()) + 1
         return None
@@ -1967,6 +2044,40 @@ class Frame:
             if count and re.fullmatch(r"[1-8]", count):
                 return int(count)
         return None
+
+    def gear_icon_marks(self, slot: Slot, count: int) -> tuple[np.ndarray, ...]:
+        x, y = slot.point
+        center = x + (x - 960) * 0.04
+        marks = []
+        for i in range(count):
+            cx = round(center + (i - (count - 1) / 2) * 41.5)
+            tile = self.crop((cx - 15, y + 67, cx + 15, y + 93))
+            if tile.shape[:2] != (26, 30):
+                return ()
+            marks.append(cv2.resize(tile, (16, 12)).astype(np.int16))
+        return tuple(marks)
+
+    def dance_beam(self, slot: Slot) -> bool:
+        # 只看装备外侧与下方，避开图标本身的紫色纹理。
+        x, y = slot.point
+        red, green, blue = self.crop((x-140, y+55, x+85, y+160)).astype(np.int16).transpose(2, 0, 1)
+        beam = (red > 125) & (blue > 185) & (red-green > 16) & (blue-green > 35)
+        if np.count_nonzero(beam[:, :65].sum(axis=0) >= 3) >= 35:
+            return True
+        below = beam[52:, 55:]
+        return slot.zone == "front" and np.count_nonzero(below.sum(axis=1) >= 2) >= 45
+
+    def worn_icons_match(self, slot: Slot, marks, previous, names, *, dance_active=False) -> bool:
+        if same_gear_marks(marks, previous, occluded=self.blade_empowered(slot)):
+            return True
+        if (not dance_active or not names or not all(names) or len(names) != len(marks)
+                or len(previous) != len(marks) or not self.dance_beam(slot)):
+            return False
+        visible = self.field_equipment(slot)
+        if len(visible) != len(marks):
+            return False
+        return all(name == old if name is not None else same_gear_marks((now,), (prior,), occluded=True)
+                   for name, old, now, prior in zip(visible, names, marks, previous))
 
     def field_equipment(self, slot: Slot) -> tuple[str | None, ...]:
         count = self.card_equipment(slot)
@@ -2480,6 +2591,9 @@ class Frame:
 
     @cached_property
     def _visible_inventory_equipment(self) -> tuple[tuple[Point, str | None], ...]:
+        return self._read_visible_inventory_equipment()
+
+    def _read_visible_inventory_equipment(self, *, retain_unknown=False) -> tuple[tuple[Point, str | None], ...]:
         right = self.inventory_items()
         items = [(point, self.equipment_icon(*point)) for point in right]
         columns = EXPANDED_INVENTORY_COLUMNS
@@ -2502,13 +2616,31 @@ class Frame:
             if column >= 3 and not previous_full:
                 continue
             name = expanded[x, y] or self.equipment_icon(x, y)
-            if name or previous_full and self.advanced_item_tile((x, y)):
+            if name or previous_full and (retain_unknown or self.advanced_item_tile((x, y))):
                 items.append(((x, y), name))
                 by_column[x].add(y)
         tools = (*self.consumable_positions.values(), self.smelting_furnace)
         return tuple((point, name) for point, name in items
                      if all(max(abs(a - b) for a, b in zip(point, tool)) > 32
                             for tool in tools if tool is not None))
+
+    @cached_property
+    def inventory_cells(self) -> tuple[InventoryCell, ...]:
+        """保留有占用证据的格位，包括无文字且图标不可比较的物品。"""
+        return tuple(InventoryCell(point, True, item, self.advanced_item_tile(point),
+                                   self.inventory_item_mark(point) is not None)
+                     for point, item in self._read_visible_inventory_equipment(retain_unknown=True))
+
+    def same_inventory_item(self, point: Point, previous: "Frame") -> bool:
+        """只比较原格。两次均须占用且纹理可辨，已读出的名称不能冲突。"""
+        before = next((cell for cell in previous.inventory_cells if cell.point == point), None)
+        after = next((cell for cell in self.inventory_cells if cell.point == point), None)
+        if before is None or after is None or not all(cell.occupied and cell.comparable for cell in (before, after)):
+            return False
+        if before.item and after.item and before.item != after.item:
+            return False
+        old, current = previous.inventory_item_mark(point), self.inventory_item_mark(point)
+        return old is not None and current is not None and cv2.absdiff(old, current).mean() <= 8
 
     def _inventory_column(self, x: int) -> tuple[Point, ...]:
         # 追踪条会把装备列整体下移约 23 像素。
@@ -3003,6 +3135,15 @@ class Frame:
             cards.append((card, effect))
         return tuple(cards)
 
+    def rail_entry(self) -> Label | None:
+        if self.page != Page.BOARD:
+            return None
+        title = self.find("打开商店", area=(300, 240, 630, 309))
+        if title and (self.has("有商品可购", "品可购买", area=(270, 320, 625, 394), contains=True)
+                      or self.value(r"[×xX][1-9]\d*", (505, 295, 610, 328))):
+            return title
+        return None
+
     def rail_launch(self) -> Label | None:
         label = self.find("星穹列车", area=RAIL_LAUNCH, contains=True)
         if label is None and self.has("详情", area=(975, 409, 1135, 480)):
@@ -3021,6 +3162,21 @@ class Frame:
         # 目录商品会随机变化，只有多列详情按钮和累计消耗栏是共同结构。
         details = self.matching(("详情",), RAIL_DETAILS)
         return sum(any(abs(label.point[0] - x) <= 75 for label in details) for x in RAIL_COLUMNS) >= 3
+
+    @cached_property
+    def rail_catalog(self) -> RailCatalog | None:
+        """保留开拓力零余额、缺价和原列。这里不按购买能力或装备偏好筛选。"""
+        if self.page != Page.RAIL_SHOP or not self.rail_catalog_ready():
+            return None
+        balance = self.number((565, 81, 718, 137), 9999)
+        offers = []
+        for column, x in enumerate(RAIL_COLUMNS):
+            names = self.texts((x - 122, 350, x + 37, 409))
+            if len(names) != 1 or names[0].text == "已售罄":
+                continue
+            price = self.number((x + 38, 350, x + 119, 409), 9999)
+            offers.append(RailOffer(column, names[0].text, price, names[0].point))
+        return RailCatalog("开拓力", balance, tuple(offers))
 
     def supply_selection(self) -> tuple[int, int] | None:
         count = self.value(r"已选择\d/\d", (1510, 882, 1820, 951))

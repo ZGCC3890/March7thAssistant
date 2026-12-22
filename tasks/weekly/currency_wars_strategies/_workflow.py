@@ -416,6 +416,7 @@ class StrategyRunner(io.CurrencyWarsIO):
     independent_three_star = None
     catalog_halos = False
     review_names = False
+    frame_options: cw.FrameOptions | None = None
     verify_opening_cards = False
     tracked_employees = registry.LEGACY_TRACKED_EMPLOYEES
     supply_equipment_icons = ()
@@ -562,7 +563,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             window = tuple(round(v / (scale or 1)) for v in pos[2:4]) if isinstance(pos, (tuple, list)) else "未知"
             log.info(f"[运行环境] 输入后端={type(handler).__name__}，游戏区域={window}，"
                      f"截图={observation.image.size}（宽、高），窗口缩放={scale}")
-        frame = frame_type.from_ocr(observation.image, observation.labels)
+        if frame_type is ui.Frame and self.frame_options is not None:
+            frame = frame_type.from_ocr(observation.image, observation.labels, options=self.frame_options)
+        else:
+            frame = frame_type.from_ocr(observation.image, observation.labels)
         frame.a820 = a820
         # 独立实现的帧类沿用它声明的识别能力。
         if frame_type is ui.Frame:

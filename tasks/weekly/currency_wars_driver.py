@@ -1,7 +1,7 @@
 """货币战争的共享实体、识别快照和原子操作接口。"""
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal, Protocol
@@ -403,12 +403,59 @@ class Page(Enum):
 
 
 @dataclass(frozen=True)
+class FrameOptions:
+    """执行器按需声明。只影响当前公共帧，全屏与局部 OCR 共用同一种文本规则。"""
+    preserve_fullwidth_parentheses: bool = False
+    strict_badge_digits: bool = False
+    strict_card_cost: bool = False
+    synthesis_preview_on_board: bool = False
+    encounter_icons_only: bool = False
+    equipment_option_recipes: Mapping[frozenset[str], str] | None = None
+
+
+@dataclass(frozen=True)
 class ShopCatalog:
     stage: str
     offers: tuple[Offer, ...]
     refresh_price: int | None
     refreshes: int
     unknown_columns: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True)
+class ShopSession:
+    """开店授权与后续货架共用同一节点和刷新起点。None 沿用原商店规则。"""
+    purpose: Literal["natural", "sustain", "normal"] | None = None
+    stage: str | None = None
+    allow_refresh: bool | None = None
+    gold_floor: int | None = None
+    refreshes_at_open: int | None = None
+    catalog: ShopCatalog | None = None
+
+
+@dataclass(frozen=True)
+class RailOffer:
+    column: int | None = None
+    name: str | None = None
+    price: int | None = None
+    point: Point | None = None
+
+
+@dataclass(frozen=True)
+class RailCatalog:
+    currency: Literal["开拓力"] | None = None
+    balance: int | None = None
+    offers: tuple[RailOffer, ...] = ()
+
+
+@dataclass(frozen=True)
+class InventoryCell:
+    """装备格的占用独立于名称。图像留在感知层，不随快照传递。"""
+    point: Point | None = None
+    occupied: bool = False
+    item: str | None = None
+    advanced: bool = False
+    comparable: bool = False
 
 
 @dataclass(frozen=True)
@@ -445,6 +492,8 @@ class PrepSnapshot:
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
     star_conflict: bool = False
     offer_contradicts_stars: bool = False
+    is_reward_node: bool = False
+    rail_entry: Point | None = None
 
     @property
     def stage(self) -> str:
@@ -466,6 +515,8 @@ class ShopSnapshot:
     failed_moves: frozenset[tuple[Point, Point]] = frozenset()
     allow_partial: bool = False
     offer_contradicts_stars: bool = False
+    session: ShopSession | None = None
+    rail_catalog: RailCatalog | None = None
 
     @property
     def stage(self) -> str:
@@ -492,6 +543,7 @@ class InventoryEquipSnapshot:
     inventory_columns: tuple[tuple[str, ...], ...] = ()
     disassembly_tool_ready: bool = False
     deferred_disassembly: frozenset[Point] = frozenset()
+    inventory_cells: tuple[InventoryCell, ...] = ()
 
     @property
     def stage(self) -> str:
@@ -510,6 +562,11 @@ class DialogCard:
     supply_front: bool = False
     selected: bool = False
     price: int | None = None
+    encounter_stars: int | None = None
+    raw_risk_text: str | None = None
+    raw_cost_text: str | None = None
+    group_costs: tuple[str, ...] = ()
+    refresh_remaining: int | None = None
 
 
 @dataclass(frozen=True)
@@ -538,6 +595,9 @@ class DialogSnapshot:
     supply_refresh_free: bool = False
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
     pending_recruits: tuple[str, ...] = ()
+    refresh_remaining: int | None = None
+    mentor_candidates: tuple[DialogCard, ...] = ()
+    learner: str | None = None
 
 
 @dataclass(frozen=True)
@@ -547,6 +607,8 @@ class HaloTargetSnapshot:
     candidates: tuple[Slot, ...]
     fallback_unidentified: tuple[Slot, ...] = ()
     excluded: frozenset[Point] = frozenset()
+    target_first: bool = False
+    strict_targets: frozenset[Point] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -572,6 +634,11 @@ class HaloSnapshot:
     refresh_limit: int = 10
     candidates: tuple[Slot, ...] = ()
     probe_only: bool = False
+    target_first: bool = False
+    target_verified: bool = False
+    strict_identity: bool = False
+    excluded: frozenset[Point] = frozenset()
+    refresh_spent: int | None = None
 
 
 @dataclass(frozen=True)
@@ -595,6 +662,14 @@ class CollectRewardsAction:
 
 
 @dataclass(frozen=True)
+class HaloWithdrawal:
+    """仅供本次换阵首步复核，原格、空席和剩余移动由 MoveUnitAction 指定。"""
+    stage: str | None = None
+    layout: tuple[Slot, ...] = ()
+    successor: Slot | None = None
+
+
+@dataclass(frozen=True)
 class MoveUnitAction:
     source: Slot
     target: Slot
@@ -602,6 +677,8 @@ class MoveUnitAction:
     hold_step: bool = False
     remaining: tuple[Move, ...] = ()
     allow_core_withdrawal: bool = False
+    allow_same_star_equipped: bool = False
+    halo_withdrawal: HaloWithdrawal | None = None
 
 
 @dataclass(frozen=True)
@@ -612,6 +689,10 @@ class SellUnitAction:
     allow_equipped: bool = False
     inherit_to: str | None = None
     as_three_star_spare: bool = False
+    exact_price: int | None = None
+    # 一次性特殊出售仅绑定本动作的原格、节点、身份和精确售价。溢出出售无此许可。
+    special_name_once: str | None = None
+    stage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -619,6 +700,8 @@ class DisassembleAction:
     slot: Slot
     replacement: Slot | None = None
     inherit_to: str | None = None
+    same_owner_refit: bool = False
+    expected_worn: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -631,11 +714,34 @@ class UseConsumableAction:
 class BuyExpAction:
     times: int = 1
     probe: bool = False
+    quoted_price: int | None = None
+    budget: int | None = None
+    allow_single_extra_gold: bool = False
+    allow_retry_once: bool = False
+
+
+@dataclass(frozen=True)
+class ExperienceReceipt:
+    stage: str | None = None
+    quoted_price: int | None = None
+    actual_cost: int | None = None
+    dispatched: int | None = None
+    level: int | None = None
+    used: int | None = None
+    capacity: int | None = None
+    exp: tuple[int, int] | None = None
+    retried: bool = False
 
 
 @dataclass(frozen=True)
 class OpenShopAction:
-    pass
+    session: ShopSession | None = None
+
+
+@dataclass(frozen=True)
+class OpenRailShopAction:
+    stage: str | None = None
+    point: Point | None = None
 
 
 @dataclass(frozen=True)
@@ -662,6 +768,7 @@ class BlockPrepAction:
 PrepAction = (
     CollectRewardsAction | MoveUnitAction | SellUnitAction | DisassembleAction | BuyExpAction
     | OpenShopAction | RunEquipAction | EnterHaloAction | AdvanceBoardAction | UseConsumableAction | BlockPrepAction
+    | OpenRailShopAction
 )
 
 
@@ -669,6 +776,27 @@ PrepAction = (
 class BuyShopOfferAction:
     offer: Offer
     merges: bool = False
+    verify_same_column_restock: bool = False
+    allow_retry_once: bool = False
+    pair_stars: int | None = None
+
+
+@dataclass(frozen=True)
+class ShopPurchaseReceipt:
+    """与计时日志分离。补货时记录实收卡位，不推断该栏售空。"""
+    stage: str | None = None
+    offer: Offer | None = None
+    actual_cost: int | None = None
+    received_slot: Slot | None = None
+    same_column_restock: bool = False
+
+
+@dataclass(frozen=True)
+class ExchangeRailOfferAction:
+    stage: str | None = None
+    offer: RailOffer | None = None
+    currency: Literal["开拓力"] | None = None
+    balance: int | None = None
 
 
 @dataclass(frozen=True)
@@ -681,23 +809,37 @@ class CloseShopAction:
     pass
 
 
-ShopAction = BuyShopOfferAction | RefreshShopAction | CloseShopAction
+ShopAction = BuyShopOfferAction | RefreshShopAction | CloseShopAction | ExchangeRailOfferAction
 
 
 @dataclass(frozen=True)
 class CraftEquipmentAction:
     ingredients: tuple[str, str]
     result: str
+    source_cells: tuple[Point, ...] = ()
+    allow_reverse_once: bool = False
 
     @property
     def key(self) -> tuple[str, ...]:
         return "craft", self.result
 
 
+class EquipAcceptance(Enum):
+    CHIP = "独立芯片槽"
+    DICE = "空装变三件"
+    LAST_BASIC = "限定格末件散件"
+    UNKNOWN_ITEM = "未识别装备原格"
+
+
 @dataclass(frozen=True)
 class EquipInventoryItemAction:
     slot: Slot
     item: str
+    source_cell: Point | None = None
+    acceptance: EquipAcceptance | None = None
+    expected_worn: tuple[str, ...] = ()
+    same_owner_refit: bool = False
+    allow_retry_once: bool = False
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -722,14 +864,39 @@ class SkipEquipAction:
 InventoryEquipAction = CraftEquipmentAction | EquipInventoryItemAction | ReforgeItemAction | SkipEquipAction
 
 
+class EmblemResult(Enum):
+    APPLIED = "已穿戴"
+    REFUSED = "明确拒绝"
+    UNCHANGED = "确认未变化"
+    UNKNOWN = "结果未知"
+
+
+@dataclass(frozen=True)
+class EmblemReceipt:
+    # 未填回执为 None，已派发却无法核实须显式报告 UNKNOWN。
+    result: EmblemResult | None = None
+    target: Slot | None = None
+    item: str | None = None
+    stage: str | None = None
+    evidence: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class SelectDialogIndicesAction:
     indices: tuple[int, ...]
+    learner: str | None = None
 
 
 @dataclass(frozen=True)
 class RefreshDialogAction:
     groups: tuple[tuple[int, ...], ...] = ()
+
+
+@dataclass(frozen=True)
+class RefreshEncounterAction:
+    stage: str | None = None
+    cards: tuple[DialogCard, ...] = ()
+    refresh_remaining: int | None = None
 
 
 @dataclass(frozen=True)
@@ -741,14 +908,18 @@ class SkipDialogAction:
 class ClickDialogPointAction:
     point: Point
     description: str
+    allow_menu_change: bool | None = None
 
 
-DialogAction = SelectDialogIndicesAction | RefreshDialogAction | SkipDialogAction | ClickDialogPointAction
+DialogAction = (SelectDialogIndicesAction | RefreshDialogAction | SkipDialogAction | ClickDialogPointAction
+                | RefreshEncounterAction)
 
 
 @dataclass(frozen=True)
 class SelectHaloTargetAction:
     slot: Slot
+    strict_identity: bool = False
+    target_first: bool = False
 
 
 HaloTargetAction = SelectHaloTargetAction | None
@@ -759,6 +930,7 @@ class SelectHaloOptionAction:
     index: int
     target: Slot | None = None
     replaces: str = ""
+    strict_identity: bool = False
 
 
 @dataclass(frozen=True)
@@ -771,7 +943,13 @@ class SkipHaloAction:
     pass
 
 
-HaloOptionAction = SelectHaloOptionAction | RefreshHaloAction | SkipHaloAction
+@dataclass(frozen=True)
+class ReselectHaloTargetAction:
+    """退回改选时排除原格，沿用本节点已消费的刷新额度。"""
+    previous: Slot | None = None
+
+
+HaloOptionAction = SelectHaloOptionAction | RefreshHaloAction | SkipHaloAction | ReselectHaloTargetAction
 
 
 @dataclass(frozen=True)
@@ -813,10 +991,22 @@ class NodeResult:
 
 
 @dataclass(frozen=True)
+class BattleHealth:
+    """局内战斗序号由调度层分配，确认框沿用同一序号。缺读的生命保留为 None。"""
+    battle_id: int | None = None
+    source_stage: str | None = None
+    next_stage: str | None = None
+    hp_before: int | None = None
+    hp_after: int | None = None
+
+
+@dataclass(frozen=True)
 class BladeAuthorization:
     """只允许补穿已核实从原角色退回的装备。红框超时许可不覆盖回场或装备缺失。"""
     restore_returned: bool
     allow_unconfirmed: bool
+    # None 沿用 restore_returned，空集合禁止任何补穿。
+    allowed_restore_items: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -828,6 +1018,8 @@ class BattlePlan:
     warning: str = ""
     summary: str = ""
     blade: BladeAuthorization | None = None
+    # 仅允许本节点退回一次，重新推进须有可核实的备战进展。
+    return_to_prep_once: bool = False
 
 
 @dataclass(frozen=True)

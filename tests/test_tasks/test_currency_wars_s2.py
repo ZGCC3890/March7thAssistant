@@ -16,6 +16,7 @@ from module.automation.automation import Automation
 from module.automation.input_base import begin_input_dispatch
 from module.screen.screen import Screen
 from tasks.weekly.currency_wars_strategies import _workflow as task
+from tasks.weekly.currency_wars_strategies import _facts as facts
 from tasks.weekly.currency_wars_catalog import HIGH_HERTA
 from tasks.weekly import currency_wars_catalog as registry
 from tasks.weekly import currency_wars_driver as model
@@ -234,6 +235,132 @@ def test_each_strategy_reads_both_live_worn_propellers(strategy, monkeypatch):
     assert runner._capture().equipped_names() == ("光速螺旋桨", "光速螺旋桨")
 
 
+@pytest.mark.parametrize("lift", (0, 12))
+@pytest.mark.parametrize("distance", (38, 39, 50, 51))
+def test_phase2_cost_tolerance_and_raised_card(lift, distance):
+    image = CANVAS.copy()
+    x, y = 745, 405
+    color = (44, 130 + distance, 121)
+    image.paste(color, (x - 40, y + 50 - lift, x + 38, y + 52 - lift))
+    card = model.Slot("front", 0, (x, y), True)
+    default = Frame(image, ())
+    strict = Frame(image, (), options=ui.FrameOptions(strict_card_cost=True))
+    assert default.card_cost(card) == (2 if distance <= 50 else None)
+    assert strict.card_cost(card) == (2 if distance <= 38 else None)
+
+
+@pytest.mark.parametrize("case", ("single", "split", "tie"))
+def test_phase2_card_cost_needs_two_shared_rows_and_a_unique_peak(case):
+    image = CANVAS.copy()
+    x, y = 745, 405
+    green, gold = (44, 130, 121), (209, 170, 79)
+    height = 1 if case == "single" else 2
+    image.paste(green, (x - 40, y + 50, x - 24, y + 50 + height))
+    start = y + (52 if case == "split" else 50)
+    image.paste(green, (x + 23, start, x + 38, start + height))
+    if case == "tie":
+        image.paste(gold, (x - 40, y + 52, x + 38, y + 54))
+    for options in (None, ui.FrameOptions(strict_card_cost=True)):
+        assert Frame(image, (), options=options).card_cost(model.Slot("front", 0, (x, y), True)) is None
+
+
+@pytest.mark.parametrize("background, glowing", ((20, True), (210, False)))
+def test_phase2_large_gold_glow_is_separate_from_default_pickup(monkeypatch, background, glowing):
+    image = Image.new("RGB", (1920, 1080), (background,) * 3)
+    ImageDraw.Draw(image).ellipse((1450, 126, 1538, 214), fill=(249, 187, 43))
+    frame = Frame(image, ())
+    frame._timed_gift_position = None
+    crops = []
+    crop = frame.crop
+    monkeypatch.setattr(frame, "crop", lambda area: crops.append(area) or crop(area))
+    assert not frame.reward_orbs()
+    assert crops == [(1229, 156, 1670, 511)]
+    pickup = ((1494, 177),)
+    assert frame.reward_orbs(include_large=True) == pickup
+    assert frame.gold_orb_centers() == ((1494, 170),)
+    assert frame.gold_orb_centers(verify_glow=True) == (((1494, 170),) if glowing else ())
+    assert frame.large_gold_orbs == pickup
+
+
+@pytest.mark.parametrize("red_frame", (True, False))
+def test_phase2_gear_overlay_requires_matching_texture_and_evidence(red_frame):
+    name, height, origin = (("firefly_blade_gear.png", 64, (655, 451)) if red_frame
+                            else ("firefly_sparkle_gear.png", 105, (600, 460)))
+    card = model.Slot("front", 0, (745, 405), True)
+    frames = []
+    with Image.open(Path(__file__).parent / "fixtures" / name) as strip:
+        for row in range(2):
+            image = CANVAS.copy()
+            image.paste(strip.crop((0, height * row, strip.width, height * (row + 1))), origin)
+            frames.append(Frame(image, ()))
+    before, now = (frame.gear_icon_marks(card, 3) for frame in frames)
+    assert all(mark.shape == (12, 16, 3) for mark in now)
+    assert not ui.same_gear_marks(now, before)
+    worn = ("反重力皮靴", "光速螺旋桨", "反重力皮靴")
+    frame = frames[1]
+    if red_frame:
+        frame.blade_empowered = lambda _: True
+        assert frame.worn_icons_match(card, now, before, worn)
+        assert not frame.worn_icons_match(card, (now[0], now[2], now[1]), before, worn)
+    else:
+        assert frame.dance_beam(card) and not frame.worn_icons_match(card, now, before, worn)
+        assert frame.worn_icons_match(card, now, before, worn, dance_active=True)
+        frame.field_equipment = lambda _: (None, "杀红眼", None)
+        assert not frame.worn_icons_match(card, now, before, worn, dance_active=True)
+
+
+def test_phase2_gear_thresholds_do_not_accept_featureless_occlusion():
+    mark = np.full((12, 16, 3), 80, dtype=np.uint8)
+    assert ui.same_gear_marks((mark,), (mark + 3,))
+    assert not ui.same_gear_marks((mark,), (mark + 4,))
+    assert not ui.same_gear_marks((mark,), (mark + 4,), occluded=True)
+    mark[:6] = 135
+    assert ui.same_gear_marks((mark,), (mark + 45,), occluded=True)
+    assert not ui.same_gear_marks((mark,), (mark + 46,), occluded=True)
+
+
+def test_phase2_synthesis_preview_keeps_board_or_separate_craft():
+    image = CANVAS.copy()
+    draw = ImageDraw.Draw(image)
+    for x, color in ((1600, (240, 75, 75)), (1715, (70, 190, 95))):
+        draw.rectangle((x - 46, 690, x + 46, 730), fill=(240, 240, 240))
+        draw.rectangle((x - 10, 702, x + 10, 718), fill=color)
+    rows = labels(("备战阶段", 402, 48), ("2-7", 401, 83), ("商店", 1620, 977),
+                  ("前台区域", 950, 315), ("后台区域", 950, 578))
+    default = Frame(image, rows)
+    preview = Frame(image, rows, options=ui.FrameOptions(synthesis_preview_on_board=True))
+    assert default.page == Page.INVENTORY_CRAFT and "synthesis_buttons" not in vars(default)
+    assert preview.board_advance is None and preview.page == Page.BOARD
+    assert preview.synthesis_buttons == default.inventory_craft_buttons == ((1600, 710), (1715, 710))
+
+
+def test_phase2_unknown_inventory_cells_keep_occupancy_and_compare_original_icon():
+    x, y = ui.EXPANDED_INVENTORY_COLUMNS[0], 248
+
+    def observed(delta, *, texture=True, present=True):
+        image = CANVAS.copy()
+        if texture:
+            image.paste((140 + delta,) * 3, (x - 19, y - 20, x, y + 14))
+            image.paste((50 + delta,) * 3, (x, y - 20, x + 16, y + 14))
+        for dx in (-27, 27):
+            image.paste((175, 100, 83), (x + dx - 2, y - 28, x + dx + 3, y - 23))
+        frame = Frame(image, ())
+        frame.inventory_items = lambda: ((x, y),) if present else ()
+        frame.spare_inventory_items = lambda: ()
+        frame.equipment_icon = lambda *_: None
+        frame.consumable_positions, frame.smelting_furnace = {}, None
+        return frame
+
+    original = observed(0)
+    assert original.inventory_cells == (model.InventoryCell((x, y), True, None, True, True),)
+    assert observed(8).same_inventory_item((x, y), original)
+    assert not observed(9).same_inventory_item((x, y), original)
+    assert not observed(0, present=False).same_inventory_item((x, y), original)
+    flat = observed(0, texture=False)
+    assert flat.inventory_cells == (model.InventoryCell((x, y), True),)
+    assert not flat.same_inventory_item((x, y), flat)
+
+
 def test_herta_lower_craft_prompt_is_detected_without_the_stage_number():
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)
@@ -301,6 +428,146 @@ EVERNIGHT = model.Unit("长夜月", True, True, 2, output=True, equipment=0)
 def board(*slots, **kwargs):
     defaults = dict(stage="1-3", gold=16, hp=75, used=2, capacity=3, level=3, exp=(0, 4), slots=slots)
     return model.Board(**(defaults | kwargs))
+
+
+@pytest.mark.parametrize("level, stage, capacity, exp, expected", (
+    (4, "1-3", 3, (2, 8), 4),
+    (None, "1-3", 3, (2, 8), 3),
+    (None, "1-3", 3, (6, 8), 3),
+    (None, "1-4", 3, (6, 8), None),
+    (None, "1-3", 4, (6, 8), None),
+    (None, "1-3", 3, None, None),
+    (None, "1-3", 3, (6, 12), None),
+    (None, "1-3", 3, (1, 8), None),
+))
+def test_phase2_observed_shop_level_needs_continuous_evidence(level, stage, capacity, exp, expected):
+    previous = board(exp=(2, 8))
+    assert facts.observed_shop_level(level, stage, capacity, exp, previous) == expected
+    for missing in (None, replace(previous, exp=None), replace(previous, level=None)):
+        assert facts.observed_shop_level(level, stage, capacity, exp, missing) == level
+
+
+@pytest.mark.parametrize("exp, purchases", (
+    (None, 0), ((-1, 4), 0), ((0, 0), 0), ((5, 4), 0), ((4, 4), 0),
+    ((0, 8), 2), ((3, 8), 2), ((4, 8), 1), ((7, 8), 1),
+))
+def test_phase2_experience_purchases_reuses_board_rule(exp, purchases):
+    assert facts.experience_purchases(exp) == board(exp=exp).purchases_to_level == purchases
+
+
+def test_phase2_recipe_multiset_needs_both_items_and_preserves_multiplicity():
+    for parts in model.S2_RECIPES:
+        assert facts.recipe_matches(parts, parts[::-1])
+        assert not facts.recipe_matches(parts, parts[:1])
+        assert not facts.recipe_matches(parts, (*parts, parts[0]))
+        assert not facts.recipe_matches(parts, (parts[0], None))
+    assert not facts.recipe_matches(("轮滑鞋", "轮滑鞋"), ("轮滑鞋", "以太钻头"))
+
+
+@pytest.mark.parametrize("status, expected", (
+    ("有商品可购买", True), ("品可购买", True), ("×20", True), ("X1", True),
+    ("×0", False), ("20", False), ("已售罄", False),
+))
+def test_phase2_rail_entry_requires_board_and_purchase_evidence(status, expected):
+    rows = (("打开商店", 550, 282), (status, 558, 312 if status[-1].isdigit() else 352))
+    assert bool(page(Page.BOARD, *rows).rail_entry()) is expected
+    assert page(Page.SHOP, *rows).rail_entry() is None
+    assert page(Page.BOARD, ("商店", 550, 282), rows[1]).rail_entry() is None
+
+
+@pytest.mark.parametrize("balance", (0, 20, None))
+def test_phase2_rail_catalog_keeps_original_column_currency_and_missing_quotes(balance):
+    details = tuple(("详情", x, 442) for x in ui.RAIL_COLUMNS)
+    rows = (("累计消耗解锁", 1552, 333), ("轮滑鞋", 498, 382), ("20", 634, 382),
+            ("已售罄", 760, 382), ("员工投影仪", 1010, 382), ("60", 1135, 382), ("好运令牌", 1280, 382))
+    if balance is not None:
+        rows += ((str(balance), 637, 109),)
+    assert page(Page.RAIL_SHOP, *rows).rail_catalog is None
+    catalog = page(Page.RAIL_SHOP, *details, *rows).rail_catalog
+    assert catalog == model.RailCatalog("开拓力", balance, (
+        model.RailOffer(0, "轮滑鞋", 20, (498, 382)), model.RailOffer(2, "员工投影仪", 60, (1010, 382)),
+        model.RailOffer(3, "好运令牌", None, (1280, 382)),
+    ))
+    assert page(Page.BOARD, *details, *rows).rail_catalog is None
+
+
+def test_phase2_halo_effects_are_optional_and_do_not_filter_by_gold():
+    frame = page(Page.CHOICE, ("炼金术", 420, 430), ("额外收益", 420, 555),
+                 ("未知词条", 1499, 430), ("占用两个上阵位置", 1499, 555),
+                 ("免费刷新还剩2次", 900, 125))
+    frame.review_names = False
+    frame.read_local = Mock(return_value="0")
+    frame.halo_effect_texts = Mock(wraps=frame.halo_effect_texts)
+    default = facts.halo_options(frame, ui.HALO_OPTION_POINTS)
+    assert not any(c.effect_text or c.uses_extra_capacity for c in default)
+    frame.halo_effect_texts.assert_not_called()
+    full = facts.halo_options(frame, ui.HALO_OPTION_POINTS, include_effects=True)
+    frame.halo_effect_texts.assert_called_once_with()
+    assert full[0].title == "炼金术" and "额外收益" in full[0].effect_text
+    assert full[1].uses_extra_capacity and "占用两个上阵位置" in full[1].effect_text
+    frame.read_local.assert_not_called()
+    assert frame.halo_gold == 0 and frame.halo_refresh_status() == (0, 2)
+
+
+def test_phase2_neutral_contracts_keep_existing_positional_arguments():
+    card = slot("front", 0, FILLER)
+    bench = slot("bench", 1)
+    team = board(card, bench)
+    offer = model.Offer("瓦尔特", 2, (640, 300), 0)
+    assert not model.PrepSnapshot(team, "normal", 4).is_reward_node
+    shop = model.ShopSnapshot(team, 2, (offer,), 3)
+    assert shop.session is shop.rail_catalog is model.OpenShopAction().session is None
+    buy = model.BuyShopOfferAction(offer, True)
+    assert buy.merges and not buy.allow_retry_once and not buy.verify_same_column_restock
+    exp = model.BuyExpAction(2, True)
+    assert exp.probe and exp.times == 2 and exp.quoted_price is exp.budget is None
+    assert not exp.allow_single_extra_gold and not exp.allow_retry_once
+    move = model.MoveUnitAction(card, bench, True, False, (), True)
+    assert move.allow_core_withdrawal and not move.allow_same_star_equipped and move.halo_withdrawal is None
+    sale = model.SellUnitAction(card, True, 1, True, "瓦尔特", True)
+    assert sale.as_three_star_spare and sale.minimum_price == 1
+    assert sale.special_name_once is sale.exact_price is sale.stage is None
+    assert not hasattr(model.OverflowSellAction(card), "special_name_once")
+    assert not model.DisassembleAction(card, bench, "瓦尔特").same_owner_refit
+    equip = model.EquipInventoryItemAction(card, "生命之花")
+    assert equip.acceptance is equip.source_cell is None and not equip.same_owner_refit
+    assert not equip.allow_retry_once and not equip.expected_worn
+    assert model.CraftEquipmentAction(("轮滑鞋", "轮滑鞋"), "反重力皮靴").key == ("craft", "反重力皮靴")
+    option = model.DialogCard(1, "名称", "效果", (1, 1), 2, False, "", False, True, 5)
+    assert option.price == 5 and not option.group_costs and option.encounter_stars is option.raw_cost_text is None
+    dialog = model.DialogSnapshot(Page.CHOICE, "遭遇节点", team.stage, team, (option,))
+    assert not dialog.mentor_candidates and dialog.refresh_remaining is dialog.learner is None
+    assert not model.HaloTargetSnapshot(team.stage, team, (card,)).target_first
+    assert not model.SelectHaloTargetAction(card).strict_identity
+    assert not model.HaloSnapshot(team.stage, team, 5, card).target_verified
+    assert not model.SelectHaloOptionAction(0, card, "旧环").strict_identity
+    blade = model.BladeAuthorization(True, False)
+    plan = model.BattlePlan(model.Lineup(("大黑塔",), (), (), (), frozenset()), True, "", "", "", blade)
+    assert plan.blade.allowed_restore_items is None and not plan.return_to_prep_once
+    assert replace(blade, allowed_restore_items=frozenset()).allowed_restore_items == frozenset()
+
+
+def test_phase2_receipts_and_scoped_actions_preserve_unknowns_and_evidence():
+    card = slot("bench", 1, FILLER)
+    stage = "2-4"
+    session = model.ShopSession("natural", stage, False, 1, 3)
+    assert model.OpenShopAction(session).session == model.ShopSnapshot(board(), 1, (), session=session).session
+    receipt = model.ShopPurchaseReceipt(stage, received_slot=card, same_column_restock=True)
+    assert receipt.same_column_restock and receipt.received_slot == card
+    exp = model.ExperienceReceipt(stage, 4, 5, 1, 8, 8, 8, (4, 12))
+    assert exp.actual_cost - exp.quoted_price == 1 and exp.dispatched == 1
+    assert model.ExperienceReceipt().actual_cost is None
+    assert {state.name for state in model.EmblemResult} == {"APPLIED", "REFUSED", "UNCHANGED", "UNKNOWN"}
+    for result in model.EmblemResult:
+        emblem = model.EmblemReceipt(result, card, "击破星徽", stage, ("原格",))
+        assert emblem.result is result and emblem.target == card and emblem.evidence == ("原格",)
+    assert model.EmblemReceipt().result is None
+    health = model.BattleHealth(3, stage, "2-5", 61, None)
+    assert health.battle_id == 3 and health.hp_after is None
+    assert isinstance(model.OpenRailShopAction(), model.PrepAction)
+    assert isinstance(model.ExchangeRailOfferAction(), model.ShopAction)
+    assert isinstance(model.RefreshEncounterAction(), model.DialogAction)
+    assert isinstance(model.ReselectHaloTargetAction(card), model.HaloOptionAction)
 
 
 @pytest.fixture

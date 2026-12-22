@@ -1,12 +1,29 @@
 """L2 只读游戏事实、单批补给及独立三星证据。取新帧和改变游戏状态由调用方负责。"""
 
+from collections import Counter
 from dataclasses import dataclass, field, replace
 import re
 
 from tasks.weekly.currency_wars_driver import (
     Board, DialogCard, HaloOptionCard, NodeResult, Offer, Point, S2_EMPLOYEE_ALIASES, S2_SUPPLY_COSTS, Slot,
+    experience_purchases as experience_purchases,
 )
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_halo
+
+
+def observed_shop_level(level: int | None, stage: str, capacity: int, exp: tuple[int, int] | None,
+                        previous: Board | None) -> int | None:
+    """只在本节点同容量、经验连续时补全本次缺读，不改写原始盘。"""
+    if (level is None and stage and previous is not None and previous.stage == stage
+            and previous.capacity == capacity and exp is not None and previous.exp is not None
+            and exp[1] == previous.exp[1] and exp[0] >= previous.exp[0]):
+        return previous.level
+    return level
+
+
+def recipe_matches(ingredients: tuple[str, str], observed: tuple[str | None, ...]) -> bool:
+    """预览必须恰好读出两件材料，同名时也不能只验一件。"""
+    return len(ingredients) == len(observed) == 2 and all(observed) and Counter(observed) == Counter(ingredients)
 
 
 def employee_name(name: str) -> str:
@@ -77,13 +94,15 @@ def halo_owner(frame, board, request):
     return next((s for s in owners if s.unit.has_halo or frame.assigned_halo(s.point)), None)
 
 
-def halo_options(frame, points):
+def halo_options(frame, points, *, include_effects=False):
     options = []
+    effects = frame.halo_effect_texts() if include_effects else None
     for i in (0, 1):
         title = frame.halo_title(i) or ""
         entry = resolve_halo(title)
-        options.append(HaloOptionCard(i, entry.name if entry else title,
-                                      uses_extra_capacity=bool(entry and entry.name == "高傲巨人"), point=points[i]))
+        text = "".join(effects[i]) if effects is not None else ""
+        extra = bool(entry and entry.name == "高傲巨人" or text and re.search(HALO_CAPACITY, text))
+        options.append(HaloOptionCard(i, entry.name if entry else title, text, extra, points[i]))
     return tuple(options)
 
 
