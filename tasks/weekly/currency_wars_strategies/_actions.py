@@ -79,7 +79,15 @@ class AutonomousActions:
         )
 
     def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
-                      allow_equipped=False, inherit_to=None, as_three_star_spare=False):
+                      allow_equipped=False, inherit_to=None, as_three_star_spare=False,
+                      sale_action=None, board=None):
+        if sale_action is not None:
+            if (not identified or allow_equipped or inherit_to or as_three_star_spare
+                    or not self._special_sale_authorized(frame, board, slot, sale_action, minimum_price)):
+                raise CurrencyWarsUnavailable(f"{frame.stage} 未核实特殊角色、原格和单次出售授权")
+            return self._force_sell_reserve(frame, slot, excluded_names=NON_CHARACTERS | SPECIAL,
+                                            minimum_price=minimum_price, require_empty=True,
+                                            sale_action=sale_action, board=board)
         gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars), ()) if slot.unit else ()
         name = employee_name(slot.unit.name) if slot.unit else None
         pending = (frame.stage, slot.point) in self.reserve_sales

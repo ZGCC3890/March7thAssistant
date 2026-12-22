@@ -11,18 +11,54 @@ from tasks.weekly.currency_wars_strategies._actions import AutonomousActions
 from tasks.weekly.currency_wars_strategies._facts import after_move, halo_options, halo_owner, node_result, owned
 from tasks.weekly.currency_wars_strategies._workflow import (
     AUTONOMOUS_DIALOGS, MAX_AUTONOMOUS_STEPS, PLAY_PAGES, CurrencyWarsPageBlocked, CurrencyWarsUnavailable,
-    HaloSelection, StrategyRunner,
+    CurrencyWarsMoveUnconfirmed, HaloSelection, StrategyRunner,
 )
 
 
 class AutonomousRunner(AutonomousActions, StrategyRunner):
     tracked_employees = ()
 
+    def _reread_autonomous(self, before, stage):
+        # 保留暂存原位、肖像和未核实的输入。读到新盘前不能继续旧队列。
+        self.slot_cache.clear()
+        self.moved_identities.clear()
+        self.deployment_moves = ()
+        self.deployment_history.clear()
+        self.purchased_card = self.shop_catalog = self.last_board = None
+        self.autonomous_worn_gear.clear()
+        self.autonomous_equip_inventory = None
+        self.autonomous_equip_done.discard(stage)
+        self.equipment_checks.clear()
+        if before.page in (Page.BOARD, Page.BENCH_FULL):
+            self._park_pointer(stage)
+            return self._stable_preparation(stage, "重新识别")
+        return self._observe()
+
+    def _check_pending_move(self, frame, board):
+        previous, move, face = self._pending_move_check
+        slots = {slot.point: slot for slot in board.slots}
+        outcome = self._move_outcome(previous, board, move, slots, interrupted=True, frame=frame, face=face)
+        if outcome is None:
+            raise CurrencyWarsMoveUnconfirmed(f"{board.stage} 尚未核实{move[0].unit.name}的落点")
+        self._pending_move_check = None
+        if outcome == "已落位":
+            if self.held_deployment != move:
+                self._release_move()
+            self.preparation_progress += 1
+        else:
+            self._reject_move(self._deployment_layout(previous), move, outcome)
+            if self.held_deployment == move and outcome == "未移动":
+                self._release_move()
+
     def _reset_board_tracking(self):
         super()._reset_board_tracking()
         self.pending_halo_check: cw.HaloReview | None = None
 
     def _notify_reward(self, stage):
+        if stage and self.track_reward_nodes:
+            if stage in self._reward_nodes:
+                return
+            self._reward_nodes.add(stage)
         if reason := self.autonomous_strategy.mark_reward_node(stage):
             log.info(reason)
 
@@ -57,6 +93,9 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         if tracked:
             unavailable = kwargs.get("unavailable_columns") or ()
             review.purchased(board.stage, (o for o in offers if o != offer and o.column not in unavailable))
+        if isinstance(result[2], cw.ShopPurchaseReceipt):
+            if record := getattr(self.autonomous_strategy, "record_shop_purchase", None):
+                record(result[2])
         return result
 
     def _read_board(self, frame, *, front_only=False, bench_only=False):
@@ -269,8 +308,9 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             if frame.capacity != (board.used, board.capacity):
                 raise CurrencyWarsUnavailable(f"{board.stage} 出战前人口与读盘不符，已保留现场")
             layout = self._deployment_layout(board)
-            can_retry = (not self.held_deployment and layout not in self._failed_layouts
-                         and self.autonomous_steps[board.stage] < MAX_AUTONOMOUS_STEPS)
+            remaining = (self._prep_round < self.prep_round_limit if self.prep_round_limit is not None
+                         else self.autonomous_steps[board.stage] < MAX_AUTONOMOUS_STEPS)
+            can_retry = not self.held_deployment and layout not in self._failed_layouts and remaining
             plan = self.autonomous_strategy.decide_battle(board, self._failed_moves(board), can_retry=can_retry)
             if plan.retry_deployment:
                 if not can_retry:
@@ -293,6 +333,8 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         return super()._advance_autonomous_board(frame)
 
     def _play_step(self, frame):
+        if self._pending_move_check and frame.stage and frame.stage != self._pending_move_check[0].stage:
+            raise CurrencyWarsUnavailable("移动回执未确认时节点变化，保留现场")
         if self.held_deployment and not self._move_dialog_slots and frame.page != Page.BOARD:
             return self._resolve_held_dialogs(frame)
         if self._consumable_reward is not None and not self._consumable_reward.matches(frame):

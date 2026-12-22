@@ -14304,3 +14304,690 @@ def test_default_swap_history_preserves_new_deployments(monkeypatch, world, chan
                      "新角色" if change == "new_card" else "云璃")
     assert state.frame.cards[outgoing] == expected_name
     assert not state.clicks and not state.keys
+
+
+@pytest.mark.parametrize("world", [HIGH_HERTA], indirect=True)
+class TestPhase3A:
+    """通过公共执行器送入明确授权。使用现有假时钟和输入后端，不切换流萤入口。"""
+
+    @pytest.fixture(autouse=True)
+    def runner(self, world):
+        from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
+
+        self.original = world.war
+        self.war = world.war = AutonomousRunner()
+        self.war.mode = "normal"
+        self.policy = self.war.autonomous_strategy = SimpleNamespace(
+            should_read_equipment=lambda s, items: False,
+            cores=(), mark_reward_node=Mock(return_value=None), keep_shop_after_level=lambda _: False,
+            record_shop_purchase=Mock(), record_experience=Mock(), record_sale=Mock(), observe_merge=Mock())
+
+    @pytest.mark.parametrize("difficulty", ("current", "lowest", "highest", registry.PROMOTION_CAP_DIFFICULTY))
+    def test_strict_missing_rank_does_not_start(self, world, monkeypatch, difficulty):
+        self.war.strict_rank = True
+        world.cfg.currencywars_rank_difficulty = difficulty
+        self.war.mode = "overclock" if difficulty == registry.PROMOTION_CAP_DIFFICULTY else "normal"
+        missing = page(Page.RANK, ("开始对局", 1680, 965), rank_mode=self.war.mode, enemy_rank=None)
+        state = drive(monkeypatch, world, missing)
+        with pytest.raises(task.CurrencyWarsUnavailable, match="职级"):
+            self.war._launch(missing, False)
+        assert state.clicks == []
+
+    @pytest.mark.parametrize(("difficulty", "mode", "level", "target"), (
+        ("current", "normal", 12, 12), ("highest", "normal", 10, 32), ("lowest", "normal", 6, 1),
+        (registry.PROMOTION_CAP_DIFFICULTY, "overclock", 30, 28),
+        (registry.PROMOTION_CAP_DIFFICULTY, "overclock", 23, 23),
+    ))
+    def test_rank_controls(self, world, monkeypatch, difficulty, mode, level, target):
+        self.war.strict_rank = True
+        self.war.mode = mode
+        extra = (("返回最高职级", 1380, 960),) if difficulty == "highest" else ()
+        first = page(Page.RANK, *extra, ("开始对局", 1680, 965), rank_mode=mode, enemy_rank=level,
+                     match=lambda *_: (460, 980))
+        last = page(Page.RANK, ("开始对局", 1680, 965), rank_mode=mode, enemy_rank=target)
+        state = drive(monkeypatch, world, first, lambda s, p: setattr(s, "frame", last))
+        assert self.war._select_rank(first, difficulty).enemy_rank == target
+        assert bool(state.clicks) == (level != target)
+
+    @pytest.mark.parametrize("changed", ("mode", "rank", "return"))
+    def test_recheck_before_start(self, world, monkeypatch, changed):
+        self.war.strict_rank = True
+        world.cfg.currencywars_rank_difficulty = "highest"
+        before = rank()
+        now = page(Page.RANK, ("开始对局", 1680, 965), ("返回最高职级" if changed == "return" else "", 1380, 960),
+                   rank_mode="overclock" if changed == "mode" else "normal", enemy_rank=2 if changed == "rank" else 1)
+        state = drive(monkeypatch, world, now)
+        monkeypatch.setattr(self.war, "_select_rank", lambda _: before)
+        with pytest.raises(task.CurrencyWarsActionUnready):
+            self.war._launch(before, False)
+        assert not state.clicks
+
+    def prep(self, monkeypatch, war, team):
+        frame = page(Page.BOARD, stage=team.stage, active_reward_node=False, synthesis_buttons=None,
+                     halo_preview=lambda: False, s2_consumables=(), privilege_card_unlocated=False,
+                     board_advance=None, experience_cost=4, disassembly_tool=lambda: None, reward_orbs=lambda **_: ())
+        war.pointer_parked_stage = team.stage
+        monkeypatch.setattr(war, "_settle_board", lambda f: f)
+        monkeypatch.setattr(war, "_read_board", Mock(side_effect=lambda f: (f, team)))
+        monkeypatch.setattr(war, "_box_button", lambda f: None)
+        monkeypatch.setattr(war, "_inventory_equipment", lambda f: ())
+        monkeypatch.setattr(war, "_advance_autonomous_board", Mock(return_value=frame))
+        war.autonomous_strategy = self.policy
+        self.policy.decide_prep = Mock(return_value=model.OpenShopAction())
+        return frame
+
+    @pytest.mark.parametrize("declared", (False, True))
+    def test_round_limit_and_default_herta_128(self, monkeypatch, declared):
+        war = self.war if declared else self.original
+        team = board()
+        frame = self.prep(monkeypatch, war, team)
+        frame.gold_orb_centers = frame.rail_entry = Mock(side_effect=AssertionError("未声明感知能力"))
+        if declared:
+            war.prep_round_limit, war.stop_on_prep_exhaustion = 120, True
+            monkeypatch.setattr(war, "_execute_autonomous_prep", lambda f, b, a: war._autonomous_step(f) and f)
+            with pytest.raises(task.CurrencyWarsUnavailable, match="120 轮"):
+                war._run_autonomous_prepare(frame)
+            assert war._read_board.call_count == 120 and war.autonomous_steps[team.stage] == 240
+            war._advance_autonomous_board.assert_not_called()
+        else:
+            monkeypatch.setattr(war, "_execute_autonomous_prep", lambda f, b, a: f)
+            assert war._run_autonomous_prepare(frame) is frame
+            assert war._read_board.call_count == war.autonomous_steps[team.stage] == 128
+            war._advance_autonomous_board.assert_called_once_with(frame)
+        frame.rail_entry.assert_not_called()
+
+    def test_stall_and_progress(self, monkeypatch):
+        self.war.prep_stall_limit = 16
+        frame = page(Page.BOARD, stage="1-3")
+        def step(f):
+            if self.war._play_step.call_count == 2:
+                self.war.preparation_progress += 1
+            return f
+        monkeypatch.setattr(self.war, "_play_step", Mock(side_effect=step))
+        with pytest.raises(task.CurrencyWarsUnavailable, match="16 次"):
+            self.war._play(frame, resume_current=True)
+        assert self.war._play_step.call_count == 18
+
+    @pytest.mark.parametrize("fault", (task.CurrencyWarsReadTimeout, task.CurrencyWarsActionUnready,
+                                       task.CurrencyWarsMoveUnconfirmed, task.CurrencyWarsReceiptTimeout, ValueError))
+    def test_recheck_only_read_errors_and_preserve_held(self, monkeypatch, fault):
+        self.war.retry_unready = True
+        first = page(Page.BOARD, stage="1-3")
+        second = page(Page.BOARD, stage="1-4")
+        held = slot("front", 0, CORE), slot("bench", 0)
+        self.war.held_deployment = held
+        self.war.deployment_moves = (held,)
+        self.war.moved_identities["a"] = self.war.slot_cache["a"] = 1
+        self.war.shop_catalog = self.war.purchased_card = self.war.autonomous_equip_inventory = 1
+        monkeypatch.setattr(self.war, "_play_step", Mock(side_effect=fault("识别故障")))
+        monkeypatch.setattr(self.war, "_park_pointer", Mock())
+        monkeypatch.setattr(self.war, "_stable_preparation", Mock(side_effect=[first, second, second, second]))
+        with pytest.raises(task.CurrencyWarsUnavailable, match="识别故障"):
+            self.war._play(first, resume_current=True)
+        if fault in (task.CurrencyWarsReceiptTimeout, ValueError):
+            self.war._stable_preparation.assert_not_called()
+        else:
+            assert self.war._stable_preparation.call_count == 4 and self.war._play_step.call_count == 5
+            assert not self.war.deployment_moves and not self.war.slot_cache and not self.war.moved_identities
+            assert self.war.shop_catalog is self.war.purchased_card is self.war.autonomous_equip_inventory is None
+            assert self.war.held_deployment == held
+
+    @pytest.mark.parametrize("space", ("blocked", "full", "free"))
+    def test_gold_center_recheck(self, monkeypatch, space):
+        self.war.strict_reward_orbs = True
+        bench = replace(slot("bench", 0, CORE if space == "full" else None), blocked=space == "blocked")
+        team = board(bench)
+        frame = page(Page.BOARD, stage=team.stage, board_advance=Label("出战", (10, 10)),
+                     gold_orb_centers=Mock(return_value=((1450, 220),)), bench_slots=lambda: (bench,))
+        self.war.deferred_operations.add((team.stage, "晶矿"))
+        monkeypatch.setattr(self.war, "_gather", Mock(return_value=frame))
+        monkeypatch.setattr(self.war, "_advance_autonomous_board", Mock(return_value=frame))
+        for _ in range(2):
+            self.war._execute_autonomous_prep(frame, team, model.AdvanceBoardAction())
+        assert self.war._gather.call_count == int(space == "free")
+        if space == "free":
+            self.war._gather.assert_called_once_with(frame, verify_glow=True)
+            frame.gold_orb_centers.assert_called_once_with(verify_glow=True)
+
+    def test_strict_opening_glow_and_reward_sticky(self, monkeypatch):
+        frame = self.prep(monkeypatch, self.war, board(stage="1-1"))
+        self.war.track_reward_nodes = self.war.strict_reward_orbs = True
+        frame.active_reward_node = True
+        frame.gold_orb_centers = Mock(return_value=())
+        frame.opening_orbs = Mock(side_effect=[((1300, 250),), ()])
+        exit_page = page(Page.CHOICE)
+        def collect(f, b, action):
+            f.active_reward_node = False
+            return f if self.policy.decide_prep.call_count == 1 else exit_page
+        monkeypatch.setattr(self.war, "_execute_autonomous_prep", collect)
+        assert self.war._run_autonomous_prepare(frame) is exit_page
+        snapshots = [call.args[0] for call in self.policy.decide_prep.call_args_list]
+        assert [(s.is_reward_node, s.has_uncollected_rewards) for s in snapshots] == [(True, True), (True, False)]
+        assert all(c.kwargs == {"verify_glow": True} for c in frame.opening_orbs.call_args_list)
+        self.policy.mark_reward_node.assert_called_once_with("1-1")
+
+    def test_cancel_preview_before_halo(self, monkeypatch, world):
+        frame = self.prep(monkeypatch, self.war, board())
+        self.war.track_reward_nodes = True
+        frame.synthesis_buttons = ((500, 300), (600, 300))
+        frame.halo_preview = lambda: True
+        state = drive(monkeypatch, world, frame, lambda s, p: setattr(frame, "synthesis_buttons", None))
+        monkeypatch.setattr(self.war, "_enter_autonomous_halo", Mock(return_value=page(Page.HALO)))
+        assert self.war._run_autonomous_prepare(frame).page == Page.HALO
+        assert state.clicks == [(Page.BOARD, (500, 300))]
+        self.policy.decide_prep.assert_not_called()
+
+
+    @staticmethod
+    def shop_frame(*offers, gold=7, price=2, occupied=(), reward=False):
+        return page(Page.SHOP, ("收起", 1624, 983), ("刷新" if price else "免费刷新", 1618, 488),
+                    stage="1-3", gold=gold, offers=offers, shop_refresh_price=price,
+                    active_reward_node=reward, shop_auto_refreshing=False, shop_changed=lambda *_: False,
+                    shop_slot_empty=lambda _: False, slot_occupied=lambda point: point in occupied,
+                    slot_portrait_score=lambda *_: 1.0, shop_price_matches=lambda _: True)
+
+    @pytest.mark.parametrize("case", ("natural", "reward", "exhausted", "full", "floor", "denied", "normal", "sustain"))
+    def test_session_limits_and_close_after_refresh(self, monkeypatch, world, case):
+        team = board(slot("bench", 0, CORE if case == "full" else None))
+        stage = team.stage
+        initial = page(Page.BOARD, ("商店", 1624, 983), stage=stage, active_reward_node=False, experience_cost=4)
+        price = 0 if case in ("natural", "reward", "denied") else 2
+        first = self.shop_frame(price=price, reward=case == "reward")
+        refreshed = self.shop_frame(price=price, gold=7-price)
+        refreshed.shop_changed = lambda before, column: before is first
+        request = model.ShopSession(case if case in ("natural", "normal") else "sustain", stage,
+                                    case != "denied", 6 if case == "floor" else 0, close_after_refresh=True)
+        self.war.stage_refreshes[stage] = 3
+        self.war._shop_session(initial, team, request)
+        self.war.stage_refreshes[stage] = 11 if case == "exhausted" else 10
+        self.policy.decide_shop = Mock(return_value=model.RefreshShopAction())
+        monkeypatch.setattr(self.war, "_shop_columns", lambda *_: (frozenset(), (), frozenset()))
+        def click(s, point):
+            if point == (1618, 488):
+                s.frame = refreshed
+            else:
+                s.frame = first if s.frame is initial else initial
+        state = drive(monkeypatch, world, initial, click)
+        result = self.war._execute_autonomous_prep(initial, team, model.OpenShopAction(request))
+        assert result is initial
+        session = self.policy.decide_shop.call_args.args[0].session
+        assert session.catalog.stage == stage and session.catalog.refreshes == (11 if case == "exhausted" else 10)
+        if request.purpose == "sustain":
+            assert session.refreshes_at_open == 3
+        assert state.clicks.count((Page.SHOP, (1618, 488))) == int(case in ("normal", "sustain"))
+        assert self.policy.decide_shop.call_count == 1
+        assert self.war.shop_catalog.refreshes == self.war.stage_refreshes[stage]
+
+    def test_free_refresh_revoked_between_decision_and_click(self, world, monkeypatch):
+        team = board(slot("bench", 0))
+        first = self.shop_frame(price=0)
+        reward = self.shop_frame(price=0, reward=True)
+        closed = page(Page.BOARD, stage=team.stage)
+        state = drive(monkeypatch, world, reward, lambda s, p: setattr(s, "frame", closed))
+        session = model.ShopSession("normal", team.stage, True, 0, 0, model.ShopCatalog(team.stage, (), 0, 0))
+        assert self.war._refresh_shop(first, 0, 0, team.stage, session=session, board=team) == (closed, False)
+        assert state.clicks == [(Page.SHOP, (1624, 983))] and not self.war.stage_refreshes
+        assert not self.war._refresh_allowed(first, session, team, 0, 0)
+
+    @pytest.mark.parametrize("case", ("ok", "name", "portrait", "stars", "two", "wrong_gold", "unauthorized"))
+    def test_same_column_receipt(self, world, monkeypatch, case):
+        a, b = slot("bench", 0), slot("bench", 1)
+        team = board(a, b, gold=7)
+        offer = model.Offer("灵砂", 3, (470, 192), 0)
+        before = self.shop_frame(offer)
+        occupied = [a.point, b.point] if case == "two" else [a.point]
+        paid = self.shop_frame(offer, gold=4, occupied=occupied)
+        after = page(Page.BOARD, stage=team.stage, gold=5 if case == "wrong_gold" else 4,
+                     slot_occupied=lambda p: p in occupied, card_stars=lambda *_args, **kw: 2 if case == "stars" else 1)
+        if case == "portrait":
+            after.slot_mark = lambda p: np.full_like(paid.slot_mark(p), 255)
+        detail = page(Page.DETAIL, stage=team.stage, employee_name=lambda **kw: "白露" if case == "name" else "灵砂")
+        def click(s, point):
+            s.frame = {offer.point: paid, (1624, 983): after, a.point: detail, (12, 12): after}[point]
+        state = drive(monkeypatch, world, before, click)
+        def purchase():
+            return self.war._buy_shop_offer(
+                before, team, offer, (offer,), 0, merge_pair=False,
+                action=model.BuyShopOfferAction(offer, verify_same_column_restock=case != "unauthorized"))
+        if case == "ok":
+            result, _, receipt = purchase()
+            assert result is after and receipt.same_column_restock and receipt.actual_cost == 3
+            assert receipt.received_slot.point == a.point and receipt.received_slot.unit.name == offer.name
+            assert self.war.shop_catalog is self.war.purchased_card is None
+            self.policy.record_shop_purchase.assert_called_once_with(receipt)
+            assert state.clicks.count((Page.BOARD, a.point)) == 1
+        else:
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                purchase()
+            self.policy.record_shop_purchase.assert_not_called()
+        assert state.clicks.count((Page.SHOP, offer.point)) == 1
+
+    @pytest.mark.parametrize("case", ("paid", "pair", "gold", "offers", "seat", "portrait", "late", "rich", "disabled"))
+    def test_shop_retry_tracks_whole_wait(self, world, monkeypatch, case):
+        offer = model.Offer("白露", 3, (470, 192), 0)
+        merge = case in ("pair", "rich", "portrait")
+        gold = 7 if case == "rich" else 5
+        pair = (slot("back", 0, BAILU), slot("bench", 0, BAILU)) if merge else ()
+        occupied = [s.point for s in pair]
+        seat = slot("bench", 1)
+        team = board(*pair, seat, gold=gold, final_node="1-3")
+        before = self.shop_frame(offer, gold=gold, occupied=occupied)
+        changed = self.shop_frame(offer, gold=gold, occupied=occupied)
+        if case == "gold":
+            changed.gold = gold-1
+        if case == "offers":
+            changed.offers += (replace(offer, column=1),)
+        if case == "seat":
+            changed.slot_occupied = lambda p: p == seat.point
+        if case == "portrait":
+            changed.slot_portrait_score = lambda *_: 0.1
+        sold = self.shop_frame(gold=gold-3)
+        sold.shop_changed = lambda *_: True
+        after = page(Page.BOARD, stage=team.stage, gold=gold-3, slot_occupied=lambda p: p in occupied,
+                     card_stars=lambda *a, **kw: 1)
+        monkeypatch.setattr(self.war, "_remember_catalog", Mock())
+        times = []
+        def click(s, point):
+            if point == offer.point:
+                times.append(world.now[0])
+                if len(times) == 2:
+                    s.frame = sold
+            else:
+                s.frame = after
+        def capture(s):
+            if len(times) == 1 and s.frame in (before, changed):
+                elapsed = world.now[0] - times[0]
+                s.frame = changed if 1 < elapsed < 1.5 else sold if case == "late" and elapsed > 3 else before
+        drive(monkeypatch, world, before, click, capture)
+        def buy():
+            action = model.BuyShopOfferAction(offer, merge, allow_retry_once=case != "disabled", pair_stars=1)
+            return self.war._buy_shop_offer(before, team, offer, (offer,), 0, merge_pair=merge, action=action)
+        if case in ("paid", "pair", "late"):
+            assert buy()[2].actual_cost == 3
+            self.policy.record_shop_purchase.assert_called_once()
+            if case == "pair":
+                self.policy.observe_merge.assert_called_once()
+        else:
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                buy()
+            self.policy.record_shop_purchase.assert_not_called()
+        assert len(times) == (2 if case in ("paid", "pair") else 1)
+        if len(times) == 2:
+            assert 4 <= times[1] - times[0] < 8
+
+    @staticmethod
+    def xp(gold=20, exp=(4, 12), level=8, capacity=8, price=4):
+        return page(Page.BOARD, ("购买经验", 298, 864), stage="1-3", gold=gold, level=level,
+                    experience=exp, experience_cost=price, capacity=(8, capacity), shop_open=False)
+
+    @pytest.mark.parametrize("case", ("ok", "carry", "charge", "exp", "quote", "budget", "changed", "unauthorized"))
+    def test_experience_actual_cost(self, world, monkeypatch, case):
+        first = self.xp(exp=(10, 12) if case == "carry" else (4, 12))
+        team = board(level=8, exp=first.experience, used=8, capacity=8, gold=20)
+        result = self.xp(15, (2, 20), 9, 9) if case == "carry" else self.xp(
+            14 if case == "charge" else 15, (7 if case == "exp" else 8, 12), price=5 if case == "changed" else 4)
+        state = drive(monkeypatch, world, first)
+        world.auto.press_key.side_effect = lambda k: (state.keys.append(k), setattr(state, "frame", result))
+        action = model.BuyExpAction(quoted_price=3 if case == "quote" else 4, budget=4 if case == "budget" else 20,
+                                    allow_single_extra_gold=case != "unauthorized")
+        self.war.deferred_operations.add((team.stage, "部署"))
+        if case in ("ok", "carry"):
+            assert self.war._execute_autonomous_prep(first, team, action) is result
+            self.policy.record_experience.assert_called_once_with(model.ExperienceReceipt(
+                team.stage, 4, 5, 1, result.level, *result.capacity, result.experience))
+            assert ((team.stage, "部署") in self.war.deferred_operations) == (case != "carry")
+            assert self.war._experience_prices[team.stage, 4] == 5
+        else:
+            with pytest.raises(task.CurrencyWarsError):
+                self.war._buy_exp(first, team, 4, action=action)
+            self.policy.record_experience.assert_not_called()
+        assert len(state.keys) == int(case not in ("quote", "budget")) and not state.clicks
+
+    @pytest.mark.parametrize("case", ("retry", "spent", "late", "button", "quote", "gold", "level", "denied", "unknown"))
+    def test_xp_retry_unchanged_only(self, world, monkeypatch, case):
+        first = self.xp()
+        team = board(level=8, used=8, capacity=8, exp=first.experience, gold=20)
+        action = model.BuyExpAction(quoted_price=4, budget=20, allow_retry_once=True)
+        result = self.xp(16, (8, 12))
+        changed = self.xp()
+        if case == "spent":
+            self.war.experience_top_ups[team.stage] = 1
+        if case == "button":
+            changed.labels = ()
+        if case == "quote":
+            changed.experience_cost = 5
+        if case == "gold":
+            changed.gold = 16
+        if case == "level":
+            changed.level = 9
+        if case == "denied":
+            self.policy.authorize_experience_retry = lambda b, a: False
+        def capture(s):
+            if not s.clicks and s.keys:
+                now = world.now[0]
+                s.frame = changed if 1 < now < 1.5 else result if case == "late" and now > 14.5 else first
+        def click(s, point):
+            if case != "unknown":
+                s.frame = result
+        state = drive(monkeypatch, world, first, click, capture)
+        if case in ("retry", "late"):
+            assert self.war._buy_exp(first, team, 4, action=action) is result
+            receipt = self.policy.record_experience.call_args.args[0]
+            assert receipt.retried == (case == "retry") and receipt.dispatched == 1 + int(receipt.retried)
+        else:
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                self.war._buy_exp(first, team, 4, action=action)
+            self.policy.record_experience.assert_not_called()
+        assert len(state.keys) == 1
+        assert len(state.clicks) == int(case in ("retry", "unknown"))
+
+
+    @pytest.mark.parametrize("case", ("enough", "optional", "experience", "required", "special"))
+    def test_overflow_limits(self, monkeypatch, world, case):
+        self.war.controlled_overflow = True
+        locked = slot("bench", 0, replace(CORE, name="星神★阿哈", stars=1))
+        team = board(locked, slot("bench", 1))
+        frame = page(Page.BOARD, stage=team.stage, shop_open=False, experience_cost=4)
+        monkeypatch.setattr(self.war, "_read_board", lambda f, **_: (f, team))
+        action = model.OverflowAbortAction("无可用卡位")
+        if case == "experience":
+            action = model.OverflowBuyExpAction()
+        if case == "special":
+            action = model.OverflowSellAction(locked)
+        self.policy.decide_overflow = Mock(return_value=action)
+        if case == "required":
+            with pytest.raises(task.CurrencyWarsUnavailable, match="无可用卡位"):
+                self.war._free_reward_slot(frame, minimum_free=2)
+        else:
+            assert self.war._free_reward_slot(frame, optional=True, minimum_free=1 if case == "enough" else 2) is frame
+        if case == "enough":
+            self.policy.decide_overflow.assert_not_called()
+        else:
+            snap = self.policy.decide_overflow.call_args.args[0]
+            assert snap.minimum_free == 2 and (not snap.optional or snap.experience_cost is None)
+        world.auto.press_key.assert_not_called()
+        world.auto.click_element_with_pos.assert_not_called()
+
+    @pytest.mark.parametrize("case", ("same", "no_list", "swap_back", "stars", "missing", "halo", "no_grant",
+                                       "wrong_slot", "layout", "other", "core", "occupied", "locked"))
+    def test_move_bound_to_first_step(self, monkeypatch, world, case):
+        halo = case not in ("same", "no_list", "swap_back", "stars", "missing")
+        source = slot("front", 0, replace(FILLER, equipment=int(case == "swap_back"), has_halo=halo))
+        target = slot("bench", 0)
+        incoming = slot("bench", 1, replace(BAILU if halo else FILLER, equipment=int(case != "swap_back"),
+                                             stars=2 if case == "stars" else 1))
+        team = board(source, target, incoming, used=1, capacity=1)
+        if case == "core":
+            self.policy.cores = (source.unit.name,)
+        if case != "no_list":
+            self.war.same_star_equipped_names = frozenset({source.unit.name})
+        grant = model.HaloWithdrawal(team.stage, team.slots, incoming) if halo and case != "no_grant" else None
+        if case == "layout":
+            grant = replace(grant, layout=team.slots[:-1])
+        if case == "other":
+            grant = replace(grant, successor=source)
+        landing = slot("front", 1 if case == "wrong_slot" else 0)
+        action = model.MoveUnitAction(source, target, replacing_same_name=not halo, hold_step=True,
+                                      remaining=((incoming, landing),), allow_same_star_equipped=not halo and case != "missing",
+                                      halo_withdrawal=grant)
+        def screen(moved):
+            positions = {incoming.point, target.point if moved else source.point}
+            if case == "occupied":
+                positions.add(target.point)
+            return page(Page.BOARD, stage=team.stage, capacity=(int(not moved), 1),
+                        slot_occupied=lambda p: p in positions, fixed_partner=lambda p: False,
+                        card_stars=lambda s, **_: 1, assigned_halo=lambda p: halo and p == source.point,
+                        card_equipment=lambda s: int(s.point == incoming.point), black_hole_slots=set(),
+                        locked_bench_slots={incoming.point} if case == "locked" else set())
+        before, after = screen(False), screen(True)
+        state = drive(monkeypatch, world, before)
+        world.auto.drag_mouse.side_effect = lambda *_a, **_kw: setattr(state, "frame", after)
+        if case in ("same", "halo"):
+            assert self.war._execute_autonomous_prep(before, team, action) is after
+            assert self.war.held_deployment == (source, target) and self.war.deployment_moves == action.remaining
+            if halo:
+                self.war._release_move()
+                with pytest.raises(task.CurrencyWarsActionUnready):
+                    self.war._execute_autonomous_prep(before, team, action)
+            else:
+                empty_copy = replace(incoming, unit=source.unit)
+                with pytest.raises(task.CurrencyWarsActionUnready):
+                    self.war._execute_autonomous_prep(after, team, model.MoveUnitAction(empty_copy, landing))
+            assert world.auto.drag_mouse.call_count == 1
+        else:
+            with pytest.raises(task.CurrencyWarsActionUnready):
+                self.war._move(before, team, source, target, action=action)
+            world.auto.drag_mouse.assert_not_called()
+
+    @pytest.mark.parametrize("case", ("success", "late", "cheap", "expensive", "alias", "different_stage",
+                                       "missing_name", "equipped", "halo", "plain", "refund", "unmoved",
+                                       "ordinary", "non_character", "fixed", "missing_price", "zero", "negative",
+                                       "minimum", "other", "other_refund", "other_quote"))
+    def test_single_special_sale(self, world, monkeypatch, case):
+        # 非终局、未满编的二星角色也可获单次授权，成交必须按该动作的价格验收。
+        other = case in ("other", "other_refund", "other_quote")
+        name = "白厄" if other else {"ordinary": "白露", "non_character": "佩佩"}.get(case, "星神★阿哈")
+        price = 6 if other else 4
+        unit = replace(CORE, name=name, stars=2 if other else 1, equipment=int(case == "equipped"), has_halo=case == "halo")
+        card = replace(slot("bench", 0, unit), fixed_partner=case == "fixed")
+        team = board(card, used=2 if other else 3, final_node="3-9" if other else "1-3")
+        first = page(Page.BOARD, stage=team.stage, gold=team.gold, capacity=(team.used, team.capacity), shop_open=False,
+                     card_stars=lambda *_a, **_kw: unit.stars, slot_occupied=lambda p: p == card.point,
+                     card_equipment=lambda s: 0, assigned_halo=lambda p: False, locked_bench_slots=set())
+        detail = page(Page.DETAIL, ("出售", 1780, 915), stage=team.stage, preparation_banner=False, shop_open=False,
+                      employee_name=lambda **kw: "星神☆阿哈" if case == "alias" else name,
+                      sell_price={"cheap": 3, "expensive": 5, "other_quote": 4}.get(case, price),
+                      employee_deployment_locked=lambda: False)
+        credit = {"refund": 3, "other_refund": 4}.get(case, price)
+        after = page(Page.BOARD, stage=team.stage, shop_open=False, gold=team.gold + credit,
+                     slot_occupied=lambda p: case == "unmoved")
+        pending = page(Page.BOARD, stage=team.stage, shop_open=False, gold=team.gold, slot_occupied=lambda p: False)
+        def click(s, point):
+            s.frame = detail if point == card.point else pending if case == "late" else after
+        def capture(s):
+            if s.frame is pending and world.now[0] > 9:
+                s.frame = after
+        state = drive(monkeypatch, world, first, click, capture)
+        action = model.SellUnitAction(card, special_name_once=None if case == "missing_name" else name,
+                                      stage="2-2" if case == "different_stage" else team.stage,
+                                      minimum_price=price + 1 if case == "minimum" else None,
+                                      exact_price={"missing_price": None, "zero": 0, "negative": -1}.get(case, price))
+        if case == "plain":
+            self.war._execute_autonomous_prep(first, team, model.SellUnitAction(card, minimum_price=4))
+            assert not state.clicks
+        elif case in ("success", "late", "other"):
+            assert self.war._execute_autonomous_prep(first, team, action) is after
+            self.policy.record_sale.assert_called_once_with(name, None, ())
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                self.war._execute_autonomous_prep(first, team, action)
+        else:
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                self.war._execute_autonomous_prep(first, team, action)
+            self.policy.record_sale.assert_not_called()
+        dispatched = case in ("success", "late", "refund", "unmoved", "other", "other_refund")
+        assert state.clicks.count((Page.DETAIL, (1780, 915))) == int(dispatched)
+        if case in ("ordinary", "non_character", "fixed", "missing_price", "zero", "negative", "minimum"):
+            assert not state.clicks
+
+    @pytest.mark.parametrize("case", ("success", "inserted", "held", "stage", "disabled", "currency", "unknown",
+                                       "price", "column", "balance", "dedup", "limit"))
+    def test_rail_entry_and_independent_exchange(self, monkeypatch, world, case):
+        self.war.enable_rail_shop = case != "disabled"
+        team = board(stage="2-4")
+        point = (480, 276)
+        first = page(Page.BOARD, stage=team.stage, rail_entry=lambda: Label("打开商店", point))
+        launch = Frame(CANVAS, labels(*RAIL_HEADER, ("详情", 1056, 442), ("星穹列车，跃迁！", 1011, 380),
+                                      ("0", 1137, 380), ("0", 637, 109)))
+        inserted = page(Page.CHOICE, stage=team.stage)
+        offer = model.RailOffer(1, "轮滑鞋", 10, (770, 380))
+        def catalog(balance):
+            return page(Page.RAIL_SHOP, stage=team.stage, rail_catalog_ready=lambda: True,
+                        rail_catalog=model.RailCatalog("开拓力", balance, (offer,)))
+        def click(s, p):
+            if p == point:
+                assert (team.stage, "开拓商店查看") in self.war.deferred_operations
+                s.frame = inserted if case == "inserted" else launch
+            elif p == (1011, 380):
+                s.frame = catalog(100)
+            elif p == offer.point:
+                s.frame = catalog(None if case == "unknown" else s.frame.rail_catalog.balance - 10)
+            else:
+                assert p == (12, 12)
+                s.frame = first
+        state = drive(monkeypatch, world, first, click)
+        snapshots = []
+        def choose(s):
+            assert s.gold is None and not s.offers and not s.session and s.rail_catalog.currency == "开拓力"
+            snapshots.append(s.rail_catalog.balance)
+            if case != "limit" and len(snapshots) > 1:
+                return model.CloseShopAction()
+            selected = replace(offer, price=9) if case == "price" else replace(offer, column=2) if case == "column" else offer
+            return model.ExchangeRailOfferAction(team.stage, selected, "金币" if case == "currency" else "开拓力",
+                                                  99 if case == "balance" else s.rail_catalog.balance)
+        self.policy.decide_shop = choose
+        if case == "held":
+            self.war.held_deployment = (slot("front", 0, CORE), slot("bench", 0))
+        if case == "dedup":
+            self.war._rail_attempts.add((team.stage, offer.name, 100))
+        action = model.OpenRailShopAction("2-7" if case == "stage" else team.stage, point)
+        if case in ("held", "stage", "disabled"):
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                self.war._execute_autonomous_prep(first, team, action)
+            assert not state.clicks
+            return
+        opened = self.war._execute_autonomous_prep(first, team, action)
+        with pytest.raises(task.CurrencyWarsUnavailable):
+            self.war._execute_autonomous_prep(first, team, action)
+        if case == "inserted":
+            assert opened is inserted and not snapshots and len(state.clicks) == 1
+            return
+        if case in ("currency", "column", "price", "balance"):
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                self.war._rail_shop(opened)
+        else:
+            assert self.war._rail_shop(opened) is first
+        assert state.clicks.count((Page.RAIL_SHOP, offer.point)) == {"success": 1, "unknown": 1, "limit": 4}.get(case, 0)
+        assert snapshots == {"success": [100, 90], "limit": [100, 90, 80, 70]}.get(case, [100])
+
+
+    @pytest.mark.parametrize("case", ("late", "pending", "bound"))
+    def test_sale_waits_for_return_and_ignores_bound_coin(self, monkeypatch, world, case):
+        self.war.verify_sale_returns = True
+        gear = ("翻飞之币", "光能电池") if case == "bound" else ("光能电池",)
+        name = "赛飞儿" if case == "bound" else "白露"
+        card = slot("bench", 0, replace(BAILU, name=name, equipment=len(gear)))
+        team = board(card)
+        first = page(Page.BOARD, stage=team.stage, gold=team.gold, capacity=(2, 3),
+                     slot_occupied=lambda p: p == card.point, inventory_equipment=lambda: ())
+        detail = page(Page.DETAIL, ("出售", 1780, 915), stage=team.stage, preparation_banner=False, shop_open=False,
+                      employee_name=lambda **kw: name, sell_price=2, employee_deployment_locked=lambda: False,
+                      equipped_names=lambda: gear)
+        pending = page(Page.BOARD, stage=team.stage, shop_open=False, gold=18,
+                       slot_occupied=lambda p: False, inventory_equipment=lambda: ())
+        returned = page(Page.BOARD, stage=team.stage, shop_open=False, gold=18,
+                        slot_occupied=lambda p: False, inventory_equipment=lambda: (((100, 200), "光能电池"),))
+        def capture(s):
+            if s.frame is pending and world.now[0] > 1.8 and case != "pending":
+                s.frame = returned
+        state = drive(monkeypatch, world, first,
+                      lambda s, p: setattr(s, "frame", detail if p == card.point else pending), capture)
+        action = model.SellUnitAction(card, allow_equipped=True, inherit_to="瓦尔特")
+        if case == "pending":
+            with pytest.raises(task.CurrencyWarsUnavailable, match="返装"):
+                self.war._execute_autonomous_prep(first, team, action)
+            assert (team.stage, card.point) in self.war.reserve_sales
+            self.policy.record_sale.assert_not_called()
+        else:
+            assert self.war._execute_autonomous_prep(first, team, action) is returned
+            self.policy.record_sale.assert_called_once_with(name, "瓦尔特", ("光能电池",))
+        assert state.clicks.count((Page.DETAIL, (1780, 915))) == 1
+
+    def test_paid_read_timeout_cannot_trigger_button_retry(self, world, monkeypatch):
+        self.war.retry_unready = True
+        first = self.xp()
+        team = board(level=8, used=8, capacity=8, exp=first.experience, gold=20)
+        def capture(s):
+            if s.keys and world.now[0] > 10:
+                raise task.CurrencyWarsReadTimeout("截图超时")
+        state = drive(monkeypatch, world, first, after_capture=capture)
+        with pytest.raises(task.CurrencyWarsReceiptInterrupted, match="截图超时"):
+            self.war._buy_exp(first, team, 4, action=model.BuyExpAction(quoted_price=4, allow_retry_once=True))
+        assert len(state.keys) == 1 and not state.clicks
+        self.policy.record_experience.assert_not_called()
+
+    @pytest.mark.parametrize("spent", (False, True))
+    def test_partial_experience_uses_same_retry_quota(self, monkeypatch, world, spent):
+        first = self.xp()
+        team = board(level=8, used=8, capacity=8, exp=first.experience, gold=20)
+        partial = self.xp(16, (8, 12))
+        self.war.experience_top_ups[team.stage] = int(spent)
+        state = drive(monkeypatch, world, first)
+        world.auto.press_key.side_effect = lambda k: (state.keys.append(k), setattr(state, "frame", partial))
+        result = self.war._buy_exp(first, team, 4, action=model.BuyExpAction(2, quoted_price=4, budget=8))
+        assert result is partial and len(state.keys) == 2 and not state.clicks
+        assert self.war.experience_top_ups[team.stage] == 1
+        assert ((team.stage, "经验") in self.war.deferred_operations) == spent
+        self.policy.record_experience.assert_called_once_with(model.ExperienceReceipt(
+            team.stage, 4, 4, 2, 8, 8, 8, (8, 12)))
+
+    def test_pending_move_requires_actual_landing_before_decision(self, monkeypatch):
+        self.war.retry_unready = True
+        first, target = slot("bench", 0, CORE), slot("front", 0)
+        before = board(first, target)
+        frame = page(Page.BOARD, stage=before.stage)
+        def move(*args, **kwargs):
+            self.war._mark_move_dispatched()
+            raise task.CurrencyWarsReceiptTimeout("未确认落位")
+        monkeypatch.setattr(self.war, "_move", Mock(side_effect=move))
+        with pytest.raises(task.CurrencyWarsMoveUnconfirmed):
+            self.war._execute_autonomous_prep(frame, before, model.MoveUnitAction(first, target))
+        with pytest.raises(task.CurrencyWarsMoveUnconfirmed):
+            self.war._check_pending_move(frame, replace(before, slots=()))
+        self.war._check_pending_move(frame, facts.after_move(before, first, target))
+        assert self.war._pending_move_check is None and self.war._move.call_count == 1
+        assert self.war.preparation_progress == 1
+
+    def test_blocked_gold_not_swept_until_vacant(self, monkeypatch, world):
+        self.war.strict_reward_orbs = self.war.controlled_overflow = True
+        center = (1410, 230)
+        frame = page(Page.BOARD, stage="1-3", gold_orb_centers=lambda **_: (center,), reward_orbs=lambda: (),
+                     bench_slots=lambda: (slot("bench", 0, CORE),))
+        self.war.blocked_orbs[frame.stage] = [center]
+        monkeypatch.setattr(self.war, "_free_reward_slot", Mock(return_value=frame))
+        assert self.war._gather(frame) is frame
+        self.war._free_reward_slot.assert_called_once_with(frame, optional=True)
+        world.auto.drag_mouse.assert_not_called()
+
+
+    @pytest.mark.parametrize(("difficulty", "mode", "rounds"), (
+        ("lowest", "normal", 3), (registry.PROMOTION_CAP_DIFFICULTY, "overclock", 12),
+    ))
+    def test_rank_adjustment_limit(self, monkeypatch, world, difficulty, mode, rounds):
+        self.war.strict_rank = True
+        self.war.mode = mode
+        def rank_frame(level):
+            return page(Page.RANK, ("开始对局", 1680, 965), rank_mode=mode, enemy_rank=level)
+        frame = rank_frame(60)
+        drive(monkeypatch, world, frame)
+        # 每一轮均有下降，但一直未到指定档，不能以有进展为由突破上限。
+        lower = Mock(side_effect=lambda f, *args, **kw: rank_frame(f.enemy_rank - 1))
+        monkeypatch.setattr(self.war, "_action", lower)
+        with pytest.raises(task.CurrencyWarsReadTimeout, match="上限"):
+            self.war._select_rank(frame, difficulty)
+        assert lower.call_count == rounds
+
+    def test_active_shop_requires_matching_session_before_any_input(self, world):
+        team = board()
+        frame = page(Page.BOARD, stage=team.stage, active_reward_node=False)
+        stale = model.ShopCatalog(team.stage, (), 0, 1)
+        for request in (model.ShopSession("normal", "1-2", True),
+                        model.ShopSession("normal", team.stage, True, catalog=stale)):
+            with pytest.raises(task.CurrencyWarsUnavailable, match="会话"):
+                self.war._execute_autonomous_prep(frame, team, model.OpenShopAction(request))
+        world.auto.click_element_with_pos.assert_not_called()
+
+    def test_special_sale_is_protected_even_at_commit(self, world):
+        special = slot("bench", 0, replace(CORE, name="星神★阿哈", stars=1))
+        frame = page(Page.BOARD, stage="1-3")
+        assert self.war._force_sell_reserve(frame, special, excluded_names=frozenset()) == (frame, False)
+        world.auto.click_element_with_pos.assert_not_called()

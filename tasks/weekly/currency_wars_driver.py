@@ -431,6 +431,7 @@ class ShopSession:
     gold_floor: int | None = None
     refreshes_at_open: int | None = None
     catalog: ShopCatalog | None = None
+    close_after_refresh: bool = False
 
 
 @dataclass(frozen=True)
@@ -654,11 +655,12 @@ class OverflowSnapshot:
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
     star_conflict: bool = False
+    minimum_free: int = 1
 
 
 @dataclass(frozen=True)
 class CollectRewardsAction:
-    pass
+    verify_glow: bool = False
 
 
 @dataclass(frozen=True)
@@ -757,7 +759,7 @@ class EnterHaloAction:
 
 @dataclass(frozen=True)
 class AdvanceBoardAction:
-    pass
+    recheck_gold_orbs: bool = False
 
 
 @dataclass(frozen=True)
