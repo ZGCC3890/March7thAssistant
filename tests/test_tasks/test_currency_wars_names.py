@@ -20,7 +20,7 @@ def test_phase2_full_and_local_text_share_per_frame_normalization(monkeypatch):
     options = ui.FrameOptions(preserve_fullwidth_parentheses=True, strict_badge_digits=True)
     default = ui.Frame.from_ocr(image, results)
     strict = ui.Frame.from_ocr(image, results, options=options)
-    assert strict.labels == firefly.Frame.from_ocr(image, results).labels
+    assert strict.labels == ui.Frame.from_ocr(image, results, options=firefly.FireflyRunner.frame_options).labels
     assert len(strict.labels) == len(default.labels) == 2
     assert strict.labels[0] == ui.Label("流萤（测·试）/-", (30, 36), .52)
     assert default.labels[0] == ui.Label("流萤(测·试)/-", (30, 36), .52)
@@ -55,11 +55,11 @@ def test_phase2_detailed_supply_keeps_icon_without_inventing_employee(monkeypatc
     icon.assert_called_once_with(x, "轮滑鞋")
 
 
-@pytest.fixture(params=[ui.Frame, firefly.Frame], ids=["herta", "firefly"])
+@pytest.fixture(params=[None, firefly.FireflyRunner.frame_options], ids=["herta", "firefly"])
 def frame(request):
     def make(*rows, reads=(), **properties):
         labels = tuple(ui.Label(name, (x, y)) for name, x, y in rows)
-        current = request.param(Image.new("RGB", (1920, 1080)), labels)
+        current = ui.Frame(Image.new("RGB", (1920, 1080)), labels, options=request.param)
         current.__dict__.update(properties)
         current.read_local = Mock(side_effect=reads)
         return current

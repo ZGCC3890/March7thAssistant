@@ -257,7 +257,7 @@ def test_cached_shop_star_evidence_requires_current_batch_and_is_private_to_run(
     (HIGH_HERTA, "normal", False, False), (HIGH_HERTA, "overclock", False, False),
     ("s2_anaxa_a820", "normal", True, True), ("s2_anaxa_a820", "overclock", True, False),
     ("default", "normal", False, False), ("s2_anaxa_high", "normal", True, False),
-    ("s2_firefly_hanya", "normal", True, False), ("s2_serval_hanya", "normal", True, False),
+    ("s2_firefly_hanya", "normal", False, False), ("s2_serval_hanya", "normal", True, False),
 ])
 def test_capture_sets_a820_from_the_active_lineup(strategy_id, mode, has_lineup, a820, monkeypatch):
     task = CurrencyWars()
@@ -271,8 +271,8 @@ def test_capture_sets_a820_from_the_active_lineup(strategy_id, mode, has_lineup,
     assert type(frame) is ui.Frame and frame.a820 is a820
     assert selected == strategy_id
     assert (task.lineup is not None) is has_lineup
-    if strategy_id == HIGH_HERTA:
-        assert task.autonomous_strategy.strategy_id == HIGH_HERTA
+    if strategy_id in (HIGH_HERTA, "s2_firefly_hanya"):
+        assert task.autonomous_strategy.strategy_id == strategy_id
     else:
         assert task.autonomous_strategy is None
 
@@ -6036,14 +6036,14 @@ def test_failed_equipment_does_not_block_an_independent_action(monkeypatch):
     assert len(task.autonomous_equip_failed) == 1
 
 
-@pytest.mark.parametrize("frame_type", [ui.Frame, load_strategy("s2_firefly_hanya").Frame])
+@pytest.mark.parametrize("options", [None, load_strategy("s2_firefly_hanya").FireflyRunner.frame_options])
 @pytest.mark.parametrize("text, border, local, expected", [
     (" 【大？】 ", 2, "错字", ("拼接='大？'", "局部名称='错字'", "直接识别名称='错字'", "底栏费用=2", "图鉴=未匹配")),
     ("花火？6", None, "?x", ("整屏报价=6", "局部价格='?x'", "宽框价格='?x'", "商品实际报价未核实")),
     ("花火", None, "5", ("局部价格='5'", "图鉴费用=2", "图鉴=匹配", "商品实际报价未核实")),
 ])
-def test_shop_failure_logs_existing_ocr_only_once(frame_type, text, border, local, expected, decision_logs):
-    frame = frame_type.from_ocr(Image.new("RGB", (1920, 1080)), (([(960, 308)], (text, .99)),))
+def test_shop_failure_logs_existing_ocr_only_once(options, text, border, local, expected, decision_logs):
+    frame = ui.Frame.from_ocr(Image.new("RGB", (1920, 1080)), (([(960, 308)], (text, .99)),), options=options)
     frame.shop_read_context = "第2次识别，"
     frame.shop_slot_empty = lambda col: col != 2
     frame.offer_border_cost = lambda x: border if x == 905 else None
@@ -6117,12 +6117,12 @@ def test_herta_two_star_purchase_charges_actual_quote_and_adds_three_copies():
     assert task.confirmed_copies["花火"] == 4
 
 
-@pytest.mark.parametrize("frame_type", [ui.Frame, load_strategy("s2_firefly_hanya").Frame])
+@pytest.mark.parametrize("options", [None, load_strategy("s2_firefly_hanya").FireflyRunner.frame_options])
 @pytest.mark.parametrize("reading", ["blank", "price", "text", "before"])
-def test_shop_failure_confirmed_purchase_only_silences_blank_after_input(frame_type, reading, decision_logs):
+def test_shop_failure_confirmed_purchase_only_silences_blank_after_input(options, reading, decision_logs):
     task = CurrencyWars()
     labels = (ui.Label("？", (960, 308)),) if reading == "text" else ()
-    frame = frame_type(Image.new("RGB", (1920, 1080)), labels)
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), labels, options=options)
     frame.shop_slot_empty = lambda col: col != 2
     frame.match = lambda *_: False
     frame.offer_border_cost = lambda x: 4 if reading == "price" and x == 905 else None

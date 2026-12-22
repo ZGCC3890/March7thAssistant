@@ -162,7 +162,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 frame, lambda f: ui.point(f.find("确认", area=(780, 605, 1280, 830))) if permitted(f) else None,
                 lambda f: f.page in PLAY_PAGES - {Page.BOARD, Page.CHOICE}
                 or not sent and f.page == Page.CONFIRM_FIGHT and not permitted(f),
-                "出战确认后未进入战斗", seconds=22, attempts=1, before_click=dispatched,
+                "出战确认后未进入战斗", seconds=22, attempts=2, retry_after=4, before_click=dispatched,
                 same_view=lambda f: f.page == Page.CONFIRM_FIGHT)
             if updated.page != Page.CONFIRM_FIGHT:
                 return updated
@@ -197,7 +197,10 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             if (board.stage, action.item) in self._pending_consumables:
                 raise CurrencyWarsUnavailable("道具已拖动，未确认结果，禁止重发") from error
             if action.allow_unread_charges:
-                self._projector_replans.add((board.stage, action.item))
+                key = board.stage, action.item
+                if key in self._projector_replans:
+                    raise CurrencyWarsUnavailable(f"{board.stage} {action.item}重新规划后仍未确认输入条件") from error
+                self._projector_replans.add(key)
             raise
         if action.source_point is None or action.item in cw.PROJECTORS:
             self.autonomous_strategy.record_consumable(action)
@@ -397,7 +400,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 extra = dict(target=selection.target, target_verified=True, target_first=True,
                              strict_identity=selection.strict_identity, excluded=excluded,
                              refresh_spent=self._halo_spent[stage])
-                options = halo_options(f, ui.HALO_OPTION_POINTS, include_effects=True)
+                options = halo_options(f, ui.HALO_OPTION_POINTS, include_effects=not self.catalog_halos)
             else:
                 options = halo_options(f, ui.HALO_OPTION_POINTS)
             return cw.HaloSnapshot(

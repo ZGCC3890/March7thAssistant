@@ -1,6 +1,7 @@
 """货币战争入画奇航的策略、画面判定与流程模拟。"""
 
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -27,6 +28,11 @@ from tasks.weekly import currency_wars_s2_card_catalog as s2_catalog
 from tasks.weekly.currency_wars_ui import Frame, Label, Page
 from utils.pause import RunStopRequested
 
+def firefly_frame(image, rows):
+    options = registry.load_strategy(registry.HIGH_FIREFLY).FireflyRunner.frame_options
+    return ui.Frame(image, rows, options=options)
+
+
 CANVAS = Image.new("RGB", (1920, 1080), (35, 30, 74))
 
 
@@ -40,7 +46,7 @@ def test_s2_extra_atlas_icons_stay_distinct_in_inventory_crops(scale):
         assert ui.equipment_name(icon[start:start + 48, start:start + 48], extended=True) == name
         image = CANVAS.copy()
         image.paste(Image.fromarray(icon), (1844 - scale // 2, 248 - scale // 2))
-        for frame_type in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
+        for frame_type in (Frame, firefly_frame):
             frame = frame_type(image, ())
             assert frame.equipment_icon(1844, 248) == name
 
@@ -70,7 +76,7 @@ def test_live_inventory_column_names_and_empty_backgrounds():
 @pytest.mark.parametrize("names", (ui.EQUIPMENT_BASIC, ui.EQUIPMENT_ADVANCED, ui.EQUIPMENT_EMBLEM,
                                    ui.EQUIPMENT_PRIVILEGED, ("财富宝钻",)))
 def test_catalog_equipment_in_both_strategy_frames(names):
-    frames = (ui.Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame)
+    frames = (ui.Frame, firefly_frame)
     for name in names:
         art = ui.equipment_art()[name][0]
         point = (1844, 248)
@@ -185,7 +191,7 @@ def test_inventory_extra_icon_offsets_in_both_strategies(name, file, dx, dy):
     icon = ui.template(f"screen/currency_wars/{file}")
     image = CANVAS.copy()
     image.paste(Image.fromarray(icon), (1845 + dx - 24, 632 + dy - 24))
-    for frame_type in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
+    for frame_type in (Frame, firefly_frame):
         frame = frame_type(image, ())
         assert frame._nearby_equipment_art(1845, 632) == name
         assert frame.equipment_icon(1844, 633) == name
@@ -607,11 +613,13 @@ def world(monkeypatch, request):
     module = registry.load_strategy(key)
     if key in (registry.HIGH_SERVAL, registry.HIGH_ANAXA):
         monkeypatch.setattr(module, "cfg", cfg)
-    if key == registry.HIGH_FIREFLY:
-        for name in ("cfg", "get_ui_profile", "time"):
-            monkeypatch.setattr(module, name, getattr(task, name))
     war = module.RUNNER()
     war.mode = "normal"
+    if key == registry.HIGH_FIREFLY:
+        war.configured_strategy = key
+        war._set_strategy_for_mode(war.mode)
+        assert isinstance(war.autonomous_strategy, module.FireflyAutonomousStrategy)
+        assert war.lineup is war.equipment_focus is None
     return SimpleNamespace(war=war, auto=fake_auto, cfg=cfg, now=now)
 
 
@@ -5073,7 +5081,7 @@ def test_enemy_affix_catalog_and_intro_region_require_exact_titles_in_screen_ord
         assert s2_catalog.resolve_affix(name) is entry and entry.effect.strip()
         assert intro_frame(name).intro_affixes == (name,)
     assert s2_catalog.resolve_affix("首领强化效果") is None
-    for cls in (Frame, registry.load_strategy(registry.HIGH_FIREFLY).Frame):
+    for cls in (Frame, firefly_frame):
         frame = intro_frame("首领强化", "入战时紧急止血", "首领强化", "侵蚀 • 随从强化", frame_type=cls)
         noise = labels(("正当防卫", 121, 982), ("战个痛快", 434, 790), ("紧急止血", 1400, 983))
         assert cls(CANVAS, frame.labels + noise).intro_affixes == ("首领强化", "侵蚀·随从强化")
@@ -5083,9 +5091,7 @@ def test_enemy_affix_catalog_and_intro_region_require_exact_titles_in_screen_ord
 @pytest.mark.parametrize("world", (HIGH_HERTA, registry.HIGH_FIREFLY), indirect=True)
 def test_enemy_affixes_follow_final_rank_wait_for_animation_and_reset(monkeypatch, world):
     war = world.war
-    firefly = registry.load_strategy(registry.HIGH_FIREFLY)
-    monkeypatch.setattr(firefly, "cfg", world.cfg)
-    cls = firefly.Frame if isinstance(war, firefly.RUNNER) else Frame
+    cls = partial(ui.Frame, options=war.frame_options)
     rank = cls(CANVAS, labels(("入画奇航", 151, 80), ("标准博弈", 155, 884), ("A8财富造物主", 168, 321),
                               ("89", 544, 964), ("[4]", 674, 965), ("开始对局", 1692, 966)))
     original = page(Page.RANK, rank_mode="normal", rank_affixes=1)
@@ -5245,13 +5251,8 @@ def test_enemy_affixes_preserve_opening_and_only_update_after_investment_receipt
         return board
 
     monkeypatch.setattr(war, "_choose_single", choose)
-    if world.cfg.currencywars_strategy == HIGH_HERTA:
-        state = SimpleNamespace(stage=frame.stage, title=frame.choice)
-        assert war._submit_autonomous_investment(frame, state, model.SelectDialogIndicesAction((0,))) is board
-    else:
-        war.lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
-        monkeypatch.setattr(war, "_refresh_unusable_investments", lambda f: f)
-        assert war._choose_investment(frame) is board
+    state = war._autonomous_dialog_snapshot(frame)
+    assert war._submit_autonomous_investment(frame, state, model.SelectDialogIndicesAction((0,))) is board
     assert war.enemy_affixes == task.EnemyAffixes(4, names, names[1:3])
     war._record_affix_change("敌后破坏")
     assert war.enemy_affixes.opening == names and war.enemy_affixes.active is None
@@ -5327,7 +5328,7 @@ def test_dangerous_affixes_use_current_profile_and_restart_only_on_verified_boar
     war = configure_dangerous_opening(world, profiles={key: [name]} if partial else None)
     assert war._dangerous_affixes == (name,)
     names = ("随强化", "榜激励", "笑面可惩", name) if partial else (name, *OPENING_AFFIXES[1:])
-    cls = registry.load_strategy(key).Frame if key == registry.HIGH_FIREFLY else Frame
+    cls = firefly_frame if key == registry.HIGH_FIREFLY else Frame
     preview = intro_frame(*names, frame_type=cls)
     board = page(Page.BOARD, stage="1-1")
     state = drive(monkeypatch, world, preview, lambda s, p: setattr(s, "frame", board))
@@ -10027,16 +10028,20 @@ def test_anaxa_checks_the_shop_before_frontline_evernight_fallback(monkeypatch, 
 
 
 def test_high_places_main_damage_in_first_front_slot_without_selling():
-    lineup = registry.load_strategy(registry.HIGH_FIREFLY).LINEUP
+    strategy = registry.load_strategy(registry.HIGH_FIREFLY).AUTONOMOUS_STRATEGY()
     firefly = model.Unit("流萤", True, False, 2, True)
     support = model.Unit("星期日", True, True, 2)
     b = board(slot("front", 0, support), slot("front", 1, firefly), slot("back", 0, CER),
-              slot("bench", 0), lineup=lineup, stage="2-4", used=3, capacity=3, final_node="3-7")
-    plan = formation.deployment(b)
-    assert [src.unit.name for src, _ in plan] == ["星期日", "流萤", "星期日"]
-    for move in plan:
-        assert formation.can_move(b, *move)
-        b = apply_deployment(b, move)
+              slot("bench", 0), stage="2-4", used=3, capacity=3, final_node="3-7")
+    pending = ()
+    for name in ("星期日", "流萤", "星期日"):
+        action = strategy.decide_prep(model.PrepSnapshot(b, pending_moves=pending))
+        assert isinstance(action, model.MoveUnitAction) and action.source.unit.name == name
+        assert action.source in b.slots and action.target in b.slots and not action.target.occupied
+        assert action.source.unit.front if action.target.zone == "front" else action.target.zone == "bench"
+        b = facts.after_move(b, action.source, action.target)
+        pending = action.remaining
+    assert not pending
     assert b.slots[0].unit == firefly and b.slots[1].unit == support
 
 
@@ -11038,14 +11043,23 @@ def test_high_star_count_does_not_add_another_color_to_the_same_star_row():
     (registry.HIGH_SERVAL, "希露瓦", 4),
 ])
 def test_high_candidates_use_their_own_core_and_live_catalog_cost(identifier, core, cost):
-    lineup = registry.load_strategy(identifier).LINEUP
+    module = registry.load_strategy(identifier)
+    strategy = module.AUTONOMOUS_STRATEGY() if identifier == registry.HIGH_FIREFLY else None
     b = board(slot("front", 0, CORE), slot("front", 1), slot("bench", 0), slot("bench", 1),
-              lineup=lineup, stage="2-2", used=1, capacity=2, gold=16)
-    assert not b.core_ready
+              lineup=None if strategy else module.LINEUP, stage="2-2", used=1, capacity=2, gold=16)
     candidate = model.Offer(core, cost, (500, 194), 0, True)
-    assert shop_rules.shop_purchase(b, (candidate,)) == candidate
-    assert shop_rules.shop_purchase(b, (replace(candidate, cost=1),)) is None
     actual = replace(b, slots=(replace(b.slots[0], unit=model.Unit(core, True, False, 2, True)), *b.slots[1:]))
+    if strategy:
+        assert not strategy._view(b).core_ready
+        action = strategy.decide_shop(model.ShopSnapshot(b, None, (candidate,)))
+        assert isinstance(action, model.BuyShopOfferAction) and action.offer == candidate
+        refused = strategy.decide_shop(model.ShopSnapshot(b, None, (replace(candidate, cost=1),)))
+        assert isinstance(refused, model.CloseShopAction)
+        actual = strategy._view(actual)
+    else:
+        assert not b.core_ready
+        assert shop_rules.shop_purchase(b, (candidate,)) == candidate
+        assert shop_rules.shop_purchase(b, (replace(candidate, cost=1),)) is None
     assert actual.core_ready
 
 

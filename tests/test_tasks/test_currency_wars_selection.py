@@ -15,8 +15,8 @@ from tasks.weekly.currency_wars_ui import Label, Page
 IMAGE = Image.new("RGB", (1920, 1080))
 
 
-def screen(page, *labels, frame_type=ui.Frame, **fields):
-    frame = frame_type(IMAGE, tuple(Label(name, (x, y)) for name, x, y in labels))
+def screen(page, *labels, options=None, **fields):
+    frame = ui.Frame(IMAGE, tuple(Label(name, (x, y)) for name, x, y in labels), options=options)
     frame.__dict__.update(page=page, stage="1-3", choice=None)
     frame.__dict__.update(fields)
     return frame
@@ -44,7 +44,7 @@ def runner(request, monkeypatch):
     monkeypatch.setattr(workflow, "time", timer)
     monkeypatch.setattr(workflow.io, "time", timer)
     state = SimpleNamespace(task=task, frames=[], reads=[], clicks=[], clock=clock, advance=True,
-                            board=screen(Page.BOARD), frame_type=getattr(module, "Frame", ui.Frame))
+                            board=screen(Page.BOARD, options=task.frame_options), options=task.frame_options)
 
     def observe(*, until=None):
         clock.now += 1
@@ -70,7 +70,7 @@ def runner(request, monkeypatch):
 
 
 def detail_screen(runner, name="光", **fields):
-    return screen(Page.DETAIL, ("后台", 1546, 271), (name, 1522, 231), frame_type=runner.frame_type,
+    return screen(Page.DETAIL, ("后台", 1546, 271), (name, 1522, 231), options=runner.options,
                   read_local=Mock(return_value=None), **fields)
 
 
@@ -96,13 +96,13 @@ def test_investment_title_review_keeps_raw_risk_independently_of_halos(runner):
     task = runner.task
     task.catalog_halos = False
     frame = screen(Page.CHOICE, ("立即损失10点生命值", 960, 490), ("获得金币", 960, 560),
-                   frame_type=runner.frame_type, choice="请选择投资策略", read_local=Mock(return_value="孪生素数"))
+                   options=runner.options, choice="请选择投资策略", read_local=Mock(return_value="孪生素数"))
     text = task._investment_card_effect(frame, 1)
     assert "孪生素数" in text and "立即损失10点生命值" in text
     assert frame.read_local.call_count == 1
     task.catalog_halos = True
     disabled = screen(Page.CHOICE, ("立即损失10点生命值", 960, 490), ("获得金币", 960, 560),
-                      frame_type=runner.frame_type, choice="请选择投资策略", review_names=False, read_local=Mock())
+                      options=runner.options, choice="请选择投资策略", review_names=False, read_local=Mock())
     assert "立即损失10点生命值" in task._investment_card_effect(disabled, 1)
     disabled.read_local.assert_not_called()
 
@@ -318,11 +318,11 @@ def test_phase2_encounter_icon_reading_preserves_columns_and_refresh(stars, coun
 
 
 def test_selection_review_encounter_uses_each_strategy_difficulty_source(runner):
-    if runner.frame_type.encounter_icons_only:
+    if runner.board.encounter_icons_only:
         left = (4, Label("4星", (667, 390)))
         right = (1, Label("1星", (1252, 390)))
-        first = screen(Page.CHOICE, choice="遭遇节点", frame_type=runner.frame_type, encounter_levels=(left,))
-        second = screen(Page.CHOICE, choice="遭遇节点", frame_type=runner.frame_type, encounter_levels=(left, right))
+        first = screen(Page.CHOICE, choice="遭遇节点", options=runner.options, encounter_levels=(left,))
+        second = screen(Page.CHOICE, choice="遭遇节点", options=runner.options, encounter_levels=(left, right))
     else:
         first = screen(Page.CHOICE, ("遭遇其四", 667, 390), choice="遭遇节点")
         second = screen(Page.CHOICE, ("遭遇其四", 667, 390), ("遭遇其一", 1252, 390), choice="遭遇节点")
@@ -334,7 +334,7 @@ def test_selection_review_encounter_uses_each_strategy_difficulty_source(runner)
 
 def test_selection_review_encounter_without_options_never_guesses_left(runner):
     task = runner.task
-    task.frame = screen(Page.CHOICE, choice="遭遇节点", frame_type=runner.frame_type)
+    task.frame = screen(Page.CHOICE, choice="遭遇节点", options=runner.options)
     with pytest.raises(workflow.CurrencyWarsUnavailable, match="没有可安全选择"):
         task._play_step(task.frame)
     assert runner.reads == [160] * 5 and not runner.clicks
@@ -342,9 +342,9 @@ def test_selection_review_encounter_without_options_never_guesses_left(runner):
 
 def test_selection_review_rechecks_the_existing_exit_after_missing_encounters(runner):
     task = runner.task
-    task.frame = prompt = screen(Page.CHOICE, ("离开", 1270, 899), choice="遭遇节点", frame_type=runner.frame_type)
+    task.frame = prompt = screen(Page.CHOICE, ("离开", 1270, 899), choice="遭遇节点", options=runner.options)
     runner.frames.extend([prompt] * 6 + [runner.board])
-    if runner.frame_type.encounter_icons_only:
+    if runner.board.encounter_icons_only:
         with pytest.raises(workflow.CurrencyWarsUnavailable, match="没有可安全选择"):
             task._play_step(prompt)
         assert not runner.clicks

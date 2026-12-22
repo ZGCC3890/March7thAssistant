@@ -35,7 +35,25 @@ def _probe(directory):
         runner.configured_strategy = key
         decisions = []
         for mode in ("overclock", "normal"):
+            runner.mode = mode
             runner._set_strategy_for_mode(mode)
+            if key == registry.HIGH_FIREFLY:
+                assert key not in registry.LEGACY_OPENING_CHECKS
+                assert "AUTONOMOUS_STRATEGY" in installed[key].attributes
+                assert module.RUNNER is module.FireflyRunner
+                assert module.AUTONOMOUS_STRATEGY is module.FireflyAutonomousStrategy
+                assert runner.lineup is runner.equipment_focus is None
+                assert runner.verify_opening_cards
+                runner._reset_match_state()
+                strategy = runner.autonomous_strategy
+                assert type(strategy) is module.FireflyAutonomousStrategy and strategy.strategy_id == key
+                board = model.Board("1-1", 0, 100, 0, 1, 1, None, ())
+                action = strategy.decide_prep(model.PrepSnapshot(board, mode, has_uncollected_rewards=True))
+                assert action == model.CollectRewardsAction(verify_glow=True)
+                assert strategy.mode == mode and strategy.combat_losses == []
+                decisions.append([mode, strategy.cores[0], type(action).__name__])
+                strategy.combat_losses.append(9)
+                continue
             factory = getattr(module, "AUTONOMOUS_STRATEGY", None)
             if factory is not None:
                 assert runner.autonomous_strategy.strategy_id == key
@@ -78,6 +96,13 @@ def test_removing_any_strategy_only_removes_its_choice(tmp_path):
         for key in remaining:
             shutil.copyfile(source / f"{key}.py", directory / f"{key}.py")
         assert _run_probe(directory) == {key: reference[key] for key in remaining}
+
+
+def test_firefly_alone_loads_autonomous_strategy_in_both_modes(tmp_path):
+    key = registry.HIGH_FIREFLY
+    shutil.copyfile(registry.strategy_directory() / f"{key}.py", tmp_path / f"{key}.py")
+    assert _run_probe(tmp_path) == {key: [[mode, "流萤", "CollectRewardsAction"]
+                                         for mode in ("overclock", "normal")]}
 
 
 def test_one_new_strategy_supplies_its_own_decisions(tmp_path):

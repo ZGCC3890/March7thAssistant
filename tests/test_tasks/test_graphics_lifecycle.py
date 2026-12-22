@@ -780,7 +780,6 @@ def test_all_runtime_battle_reads_use_master_gate():
     # 防止之后增加分支时绕过总开关；自动对话的独立配置不属于这里的三项优化。
     paths = ["app/main_window.py", "module/game/cloud.py", "tasks/challenge/__init__.py",
              "tasks/power/instance.py", "tasks/weekly/currency_wars_strategies/_workflow.py",
-             "tasks/weekly/currency_wars_strategies/s2_firefly_hanya.py",
              "tasks/weekly/divergent_universe.py", "tasks/game/__init__.py"]
     for path in paths:
         tree = ast.parse(Path(path).read_text(encoding="utf-8"))
@@ -788,6 +787,22 @@ def test_all_runtime_battle_reads_use_master_gate():
                    and node.func.id == "game_option_enabled" for node in ast.walk(tree)), path
         assert not any(isinstance(node, ast.Attribute) and node.attr == "auto_battle_detect_enable"
                        for node in ast.walk(tree)), path
+
+
+def test_firefly_strategy_does_not_access_configuration_or_devices():
+    path = Path("tasks/weekly/currency_wars_strategies/s2_firefly_hanya.py")
+    forbidden = {"cfg", "config", "auto", "screen", "game_option_enabled", "auto_battle_detect_enable",
+                 "get_ui_profile", "currency_wars_io", "currency_wars_ui", "_capture", "_observe", "_tap"}
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [node.module] if isinstance(node, ast.ImportFrom) else [n.name for n in node.names]
+            assert not any(m and (m == "module" or m.startswith(("module.", "utils.game_options"))) for m in modules)
+            assert not any(set(m.split(".")) & forbidden for m in modules if m)
+            assert not any(n.name in forbidden for n in node.names)
+        if isinstance(node, ast.Name):
+            assert node.id not in forbidden
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in forbidden
 
 
 def test_epic_failure_restores_graphics_without_replaying(startup):

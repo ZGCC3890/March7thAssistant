@@ -446,6 +446,7 @@ class StrategyRunner(io.CurrencyWarsIO):
     retry_unready = False
     strict_reward_orbs = False
     track_reward_nodes = False
+    allow_unread_encounter_exit = True
     enable_rail_shop = False
     controlled_overflow = False
     verify_sale_returns = False
@@ -1667,6 +1668,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._pending_equipment = None
         self._pair_interruptions = set()
         self._pending_consumables = set()
+        self._inventory_frame = None
         self._supply_assets = None
         self._pending_supply = []
         self._encounter_refreshes = set()
@@ -2404,6 +2406,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                     self.autonomous_equip_failed.discard(("sync", frame.stage, str(slot.point), name,
                                                          str(stars), str(equipped)))
                     confirmed = None
+                if self.verify_gear_icons and confirmed is None and equipped and not (detail_gear and all(detail_gear)):
+                    visible = frame.field_equipment(slot)
+                    if len(visible) == equipped and all(visible):
+                        detail_gear = visible
                 if detail_gear and all(detail_gear):
                     confirmed = detail_gear
                 if confirmed is not None:
@@ -7205,6 +7211,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             if not same_popup(frame):
                 if on_selected is not None and sent and advanced(frame):
                     on_selected((x,))
+                    # 单选补给可直接离页，无单独的确认按钮。
+                    if on_confirm is not None and required in (None, 1):
+                        on_confirm()
                 return frame
             current = frame.supply_selection()
             if current is not None and current[1] != required:
@@ -9576,7 +9585,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             worn_gear, unsynced = self._autonomous_loadouts(
                 board, include_bench=True, include_confirmed=True, inventory=inventory,
             )
-            self._observe_autonomous_inventory(stage, inventory, worn_gear)
+            self._observe_autonomous_inventory(stage, inventory, worn_gear, frame=frame)
             if frame.privilege_card_unlocated and (stage, "特权赋予卡定位") not in self.deferred_operations:
                 self.deferred_operations.add((stage, "特权赋予卡定位"))
                 log.warning(f"{stage} 已识别到特权赋予卡文字，但未核对到工具栏位置，需补充道具图标模板")
@@ -9605,6 +9614,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             state = self._review_offer_stars(state)
             if self.track_battle_health:
                 self._observe_battle_progress(frame)
+                # 完整棋盘仍未读出生命时，不能把后续节点的生命变化计入上一场。
+                if self._pending_health and self._pending_health.source_stage != stage:
+                    self._pending_health = None
             action = self.autonomous_strategy.decide_prep(state)
             self._emit_autonomous_trace(
                 prep=state if isinstance(action, cw.AdvanceBoardAction) and not state.pending_moves else None,
@@ -9737,7 +9749,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                         and any(s in board.empty_bench for s in frame.bench_slots() if not s.occupied and not s.blocked)
                         and frame.gold_orb_centers(verify_glow=True)):
                     self.deferred_operations.add((stage, "金球复查"))
-                    return self._gather(frame, verify_glow=True)
+                    updated = self._gather(frame, verify_glow=True)
+                    if (action.recheck_gold_orbs and updated is not frame and updated.page == Page.BOARD
+                            and updated.stage == stage and not updated.gold_orb_centers(verify_glow=True)):
+                        self.deferred_operations.discard((stage, "晶矿"))
+                    return updated
                 return self._advance_autonomous_board(frame)
             raise TypeError(f"未知自主备战动作 {action!r}")
         except CurrencyWarsRecoverable as error:
@@ -10277,7 +10293,13 @@ class StrategyRunner(io.CurrencyWarsIO):
             {key for key in self.autonomous_equip_failed if key[0] == "sync"},
         )
 
-    def _observe_autonomous_inventory(self, stage, inventory, worn_gear):
+    def _observe_autonomous_inventory(self, stage, inventory, worn_gear, *, frame=None):
+        if self.read_inventory_cells and frame is not None:
+            previous_frame, self._inventory_frame = self._inventory_frame, frame
+            if (previous_frame and previous_frame.stage == stage and stage in self.autonomous_equip_done
+                    and any(c.comparable and not frame.same_inventory_item(c.point, previous_frame)
+                            for c in frame.inventory_cells if c.occupied)):
+                self.autonomous_equip_done.discard(stage)
         if observe := getattr(self.autonomous_strategy, "observe_inventory", None):
             observe(inventory, worn_gear)
         stock = Counter(inventory)
@@ -10680,6 +10702,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if reading is None:
                 return frame
             can_leave = (not reading.usable and self.autonomous_strategy is not None
+                         and (title != "遭遇节点" or self.allow_unread_encounter_exit)
                          and title in ("遭遇节点", "星徽秘典", *dialog_cards.STORIES)
                          and frame.find("离开", "跳过", area=(215, 250, 1720, 1005)) is not None)
             if not reading.usable and not can_leave:
@@ -11707,7 +11730,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if confirming:
                 if len(marked) != 1 or marked[0] not in group:
                     return False
-            elif current.cards != state.cards or marked:
+            elif current.cards != state.cards or len(marked) > 1:
                 return False
             return (tuple(replace(c, selected=False) for c in current.cards)
                     == tuple(replace(c, selected=False) for c in state.cards))

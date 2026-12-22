@@ -29,7 +29,7 @@ HIGH_SERVAL = "s2_serval_hanya"
 
 # 尚未迁移到自主决策接口的入口沿用原有观察范围，避免修改旧策略模块。
 LEGACY_TRACKED_EMPLOYEES = ("大黑塔", "流萤")
-LEGACY_OPENING_CHECKS = {HIGH_FIREFLY: True, HIGH_ANAXA: False, HIGH_SERVAL: False, A820_ANAXA: False}
+LEGACY_OPENING_CHECKS = {HIGH_ANAXA: False, HIGH_SERVAL: False, A820_ANAXA: False}
 
 
 def legacy_opening_check(lineup):
