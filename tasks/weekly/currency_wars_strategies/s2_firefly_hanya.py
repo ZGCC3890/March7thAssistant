@@ -1253,17 +1253,20 @@ def firefly_halo_score(title: str, holder: Unit, board: Board | None = None) -> 
     def adjust(delta: int) -> int:
         return min(5, max(1, base + delta))
 
+    def fee(unit: Unit) -> int | None:
+        return unit.cost or cw.s2_board_cost(unit.name)
+
     stars, gear = holder.stars, holder.equipment
     if title == "一瞬提拔":
-        return base if (holder.cost or SUPPLY_COST.get(holder.name)) == 1 and stars in (1, 2, 3) else 0
+        return base if fee(holder) == 1 and stars in (1, 2, 3) else 0
     if title == "双数跃迁":
-        if (holder.cost or SUPPLY_COST.get(holder.name)) != 2 or stars not in (1, 2):
+        if fee(holder) != 2 or stars not in (1, 2):
             return 0
         return base if stars == 1 else adjust(-1)
     if title in ("未来增援", "自我拷贝", "自我拷贝·过载"):
         return base if stars in (1, 2) else 0
     if title == "三项冠军":
-        count = int(stars == 3) + int(gear == 3) + int((holder.cost or SUPPLY_COST.get(holder.name)) == 3)
+        count = int(stars == 3) + int(gear == 3) + int(fee(holder) == 3)
         return adjust(count - 2) if count else 0
     if not board:
         return base
@@ -1275,7 +1278,7 @@ def firefly_halo_score(title: str, holder: Unit, board: Board | None = None) -> 
         return base
     field = [s.unit for s in board.field if s.unit and not s.blocked]
     if title == "双数成阵":
-        total = sum(u.stars or 0 for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 2)
+        total = sum(u.stars or 0 for u in field if fee(u) == 2)
         return adjust(min(total // 2, 3) - 2)
     if title == "速度专家":
         return base if board.firefly_core_gear_ready else adjust(-1)
@@ -1287,7 +1290,7 @@ def firefly_halo_score(title: str, holder: Unit, board: Board | None = None) -> 
         lost = max(0, 100 - board.hp) if board.hp is not None else 0
         return adjust(sum(lost >= threshold for threshold in (20, 30, 50, 60)) - 2)
     if title == "全阶共鸣":
-        return adjust(int({1, 2, 3, 4, 5} <= {u.cost or SUPPLY_COST.get(u.name) for u in field}))
+        return adjust(int({1, 2, 3, 4, 5} <= {fee(u) for u in field}))
     if title in ("囤金勇者", "富翁的梦泡"):
         gold = board.gold or 0
         if title == "囤金勇者":
@@ -1299,7 +1302,7 @@ def firefly_halo_score(title: str, holder: Unit, board: Board | None = None) -> 
         count = len({u.name for u in field} & FIREFLY_BREAK)
         return adjust(0 if count >= 5 else -1 if count >= 3 else -2)
     if title == "蚁群效应":
-        stacks = sum(1 + (u.stars == 3) for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 1)
+        stacks = sum(1 + (u.stars == 3) for u in field if fee(u) == 1)
         return adjust(1 if stacks >= 3 else 0 if stacks == 2 else -1) if stacks else 0
     if title.startswith("战场学者"):
         return base if board.level and board.level < 9 else adjust(-1)
@@ -3520,45 +3523,12 @@ def equipment_order(board: Board, options: tuple[EquipmentOption, ...], **_) -> 
 
 
 class FireflyRunner(AutonomousRunner):
-    review_names = True
-    catalog_halos = True
-    track_enemy_affixes = True
-    verify_opening_cards = True
-    allow_partial_shop = False
-    include_large_reward_orbs = True
-    expanded_inventory = True
-    craft_confirmation_attempts = 1
     independent_three_star = None
     three_star_spare_only = frozenset()
     tracked_employees = ("大黑塔", "流萤")
-    frame_options = cw.FrameOptions(
-        strict_badge_digits=True, strict_card_cost=True,
-        synthesis_preview_on_board=True,
-    )
-    strict_rank = True
-    prep_round_limit = 120
-    stop_on_prep_exhaustion = True
-    prep_stall_limit = 16
-    retry_unready = 2
-    strict_reward_orbs = True
-    track_reward_nodes = True
-    enable_rail_shop = True
-    controlled_overflow = True
-    verify_sale_returns = True
     same_star_equipped_names = frozenset(_LINEUP.preferences) - {_LINEUP.core, "雪衣"}
-    verify_gear_icons = True
-    track_equipment_progress = True
-    read_inventory_cells = True
     tracked_bonds = ("击破",)
-    retain_shop_level = True
     sustain_names = FIREFLY_SUSTAIN
-    controlled_consumables = True
-    track_supply = True
-    decide_mentor = True
-    decide_tea_menu = True
-    allow_tea_menu_change = False
-    track_battle_health = True
-    verify_fight = True
 
 
 _RAIL_ORDER = ("反重力皮靴", "光速螺旋桨", "轮滑鞋", "特权武装箱", "进阶武装箱",
@@ -3744,13 +3714,13 @@ class FireflyAutonomousStrategy:
         board = self._view(board, complete=True)
         stage = board.stage
         if board.used > board.capacity or not board.front_count:
-            return cw.BattlePlan(_LINEUP, blocked=f"{stage} 前台为空或人口超限，停止出战", allow_confirmation=False)
+            return cw.BattlePlan(_LINEUP, blocked=f"{stage} 前台为空或人口超限，停止出战")
         front = tuple(s for s in board.slots if s.zone == "front")
         rear = tuple(s for s in board.slots if s.zone == "back")
         vacancy = _front_vacancy_move(board, front, rear)
         moves = vacancy or (deployment(board) if board.used < board.capacity and failed_moves else ())
         if moves and (moves[0][0].point, moves[0][1].point) in failed_moves:
-            return cw.BattlePlan(_LINEUP, blocked=f"{stage} 补位未完成，停止出战", allow_confirmation=False)
+            return cw.BattlePlan(_LINEUP, blocked=f"{stage} 补位未完成，停止出战")
         active = _active_names(board) & board.sustain
         best = best_sustain(board)
         missing = not active and not firefly_sustain_optional(stage)
@@ -3759,9 +3729,8 @@ class FireflyAutonomousStrategy:
             retry = bool(can_retry and (vacancy or best))
             back = bool(can_retry and missing and not retry)
             reason = "" if retry or back else f"{stage} 未完成前台或生存位部署，停止出战"
-            return cw.BattlePlan(_LINEUP, retry_deployment=retry, blocked=reason, return_to_prep_once=back,
-                                 allow_confirmation=False)
-        return cw.BattlePlan(_LINEUP, allow_confirmation=True, blade=cw.BladeAuthorization(
+            return cw.BattlePlan(_LINEUP, retry_deployment=retry, blocked=reason, return_to_prep_once=back)
+        return cw.BattlePlan(_LINEUP, blade=cw.BladeAuthorization(
             restore_returned=True, allow_unconfirmed=True, allowed_restore_items=frozenset(FIREFLY_GOAL_GEAR)))
 
     def keep_shop_after_level(self, stage):
@@ -3896,7 +3865,8 @@ class FireflyAutonomousStrategy:
                     if tool is token:
                         return cw.UseConsumableAction(tool.name, target)
                     continue
-                return cw.UseConsumableAction(tool.name, target, tool.point, allow_unread_charges=True)
+                if tool.charges and all(t.charges for t in state.consumables if t.name == tool.name):
+                    return cw.UseConsumableAction(tool.name, target)
         if swap or "配装" in state.deferred_ops:
             return None
         donor = (_field_slot(board, "雪衣") and any(s.zone == "bench" and s.unit
@@ -3941,7 +3911,7 @@ class FireflyAutonomousStrategy:
         if state.halo_preview:
             return cw.EnterHaloAction()
         if state.has_uncollected_rewards:
-            return cw.CollectRewardsAction(verify_glow=stage == "1-1" and not board.used)
+            return cw.CollectRewardsAction()
         if state.rail_entry and "开拓商店查看" not in deferred and not self.rail_seen:
             self.rail_seen = True
             return cw.OpenRailShopAction(stage, state.rail_entry)
@@ -4016,12 +3986,12 @@ class FireflyAutonomousStrategy:
                 if board.has_bench_space and (visit := self._shop_visit(state, board, "sustain")):
                     return visit
                 return cw.BlockPrepAction(f"{stage} 补购后仍无生存角色可上场，停止出战")
-        return cw.AdvanceBoardAction(recheck_gold_orbs="晶矿" in deferred and "金球复查" not in deferred)
+        return cw.AdvanceBoardAction()
 
     def decide_overflow(self, state: cw.OverflowSnapshot) -> cw.OverflowAction:
         self._node(state.stage)
         board = self._view(state.board, state.worn_gear)
-        if len(board.empty_bench) >= state.minimum_free:
+        if board.empty_bench:
             return cw.OverflowAbortAction("已有足够空席，等待安放")
         moves = deployment(board, overflow=True)
         if moves and board.used == len(board.field):

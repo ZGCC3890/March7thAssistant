@@ -406,9 +406,7 @@ class Page(Enum):
 class FrameOptions:
     """执行器按需声明。只影响当前公共帧，全屏与局部 OCR 共用同一种文本规则。"""
     preserve_fullwidth_parentheses: bool = False
-    strict_badge_digits: bool = False
     strict_card_cost: bool = False
-    synthesis_preview_on_board: bool = False
     equipment_option_recipes: Mapping[frozenset[str], str] | None = None
 
 
@@ -661,12 +659,11 @@ class OverflowSnapshot:
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
     star_conflict: bool = False
-    minimum_free: int = 1
 
 
 @dataclass(frozen=True)
 class CollectRewardsAction:
-    verify_glow: bool = False
+    pass
 
 
 @dataclass(frozen=True)
@@ -720,7 +717,6 @@ class UseConsumableAction:
     item: str
     slot: Slot
     source_point: Point | None = None
-    allow_unread_charges: bool = False
 
 
 @dataclass(frozen=True)
@@ -770,7 +766,7 @@ class EnterHaloAction:
 
 @dataclass(frozen=True)
 class AdvanceBoardAction:
-    recheck_gold_orbs: bool = False
+    pass
 
 
 @dataclass(frozen=True)
@@ -1050,7 +1046,6 @@ class BattlePlan:
     blade: BladeAuthorization | None = None
     # 仅允许本节点退回一次，重新推进须有可核实的备战进展。
     return_to_prep_once: bool = False
-    allow_confirmation: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1135,6 +1130,24 @@ S2_SUPPLY_COSTS = {name: fee for fee, group in enumerate((
     "星神★阿哈 寒鸦 砂金·戏浪 希露瓦 姬子·启行 千冶·刃 昔涟 藿藿 风堇 砂金 黄泉 刃 缇宝",
     "雪衣 帕姆王 克拉拉 不死途 丹恒·饮月 阿格莱雅 丹恒·腾荒 卡芙卡 白厄 翡翠",
 ), 1) for name in group.split()}
+
+# 图鉴与商店保留原费阶。棋盘上同名的星神阿哈可能是不同费阶，必须读当前卡片。
+S2_DISPLAY_COSTS = {
+    **S2_SUPPLY_COSTS,
+    "三月七": S2_SUPPLY_COSTS["三月七·巡猎"],
+    "开拓者": S2_SUPPLY_COSTS["开拓者·欢愉"],
+    "无名氏": S2_SUPPLY_COSTS["开拓者·欢愉"],
+    "星神☆阿哈": S2_SUPPLY_COSTS["星神★阿哈"],
+}
+
+
+VARIABLE_COST_EMPLOYEES = frozenset(("星神★阿哈", "星神☆阿哈"))
+
+
+def s2_board_cost(name: str) -> int | None:
+    name = S2_EMPLOYEE_ALIASES.get(name, name)
+    return None if name in VARIABLE_COST_EMPLOYEES else S2_DISPLAY_COSTS.get(name)
+
 
 COSTS = {CORE: 1, "刻律德菈": 1, "火花": 1, "瓦尔特": 1, "灵砂": 1,
          "花火": 2, "星期日": 2, "白露": 2, "知更鸟": 2, "飞霄": 3,

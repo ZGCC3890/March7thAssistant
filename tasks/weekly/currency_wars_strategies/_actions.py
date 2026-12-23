@@ -8,9 +8,9 @@ import numpy as np
 from module.logger import log
 from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly import currency_wars_ui as ui
-from tasks.weekly.currency_wars_driver import NON_CHARACTERS, SPECIAL, Page
+from tasks.weekly.currency_wars_driver import Page
 from tasks.weekly.currency_wars_s2_card_catalog import S2_HALOS
-from tasks.weekly.currency_wars_io import CurrencyWarsRecoverable
+from tasks.weekly.currency_wars_io import CurrencyWarsActionUnready, CurrencyWarsRecoverable
 from tasks.weekly.currency_wars_strategies._facts import employee_name, owned, recipe_matches
 from tasks.weekly.currency_wars_strategies._workflow import (
     PREP_OVERLAYS, CurrencyWarsReceiptTimeout, CurrencyWarsUnavailable, synthesis_drop_point,
@@ -146,7 +146,7 @@ class AutonomousActions:
     def _board_pair(self, frame, board, action):
         craft = isinstance(action, cw.CraftEquipmentAction)
         stage = board.stage
-        if self._pending_equipment or not self._equipment_board(frame, board) or frame.synthesis_buttons:
+        if self._pending_equipment or not self._equipment_board(frame, board):
             raise CurrencyWarsUnavailable("背包操作前棋盘、预览或前次回执未核实")
         layout = self._inventory_equipment(frame)
         before = Counter(n for _, n in layout)
@@ -170,12 +170,12 @@ class AutonomousActions:
                     or (charges is None and (not action.allow_icon_only or action.min_charges > 1))
                     or charges is not None and (charges < max(1, action.min_charges)
                                                 or frame.reforge_tool() != start)):
-                raise CurrencyWarsUnavailable("重铸炉位、基础件或最低次数未核实")
+                raise CurrencyWarsActionUnready("重铸炉位、基础件或最低次数未核实")
             boxes = self._box_count(frame)
             seats = {s.point for s in frame.bench_slots() if not s.occupied and not s.blocked}
 
         def verify(f, confirmed=True):
-            if not self._equipment_board(f, board) or f.synthesis_buttons:
+            if not self._equipment_board(f, board):
                 return None
             after = Counter(n for _, n in self._inventory_equipment(f))
             if craft:
@@ -193,7 +193,7 @@ class AutonomousActions:
                     return cw.EquipmentReceipt(stage, action, (action.item,), new_box=True)
 
         def locate(f):
-            if (not sent and self._equipment_board(f, board) and not f.synthesis_buttons
+            if (not sent and self._equipment_board(f, board)
                     and self._inventory_equipment(f) == layout):
                 if craft:
                     return start, synthesis_drop_point(end)
@@ -211,7 +211,8 @@ class AutonomousActions:
                 submitted()
 
         def preview(f):
-            return craft and f.page == Page.BOARD and f.stage == stage and f.synthesis_buttons
+            return (craft and f.page == Page.INVENTORY_CRAFT and f.stage in (None, stage)
+                    and f.inventory_craft_buttons)
 
         def interrupted(f):
             key = stage, action.key, layout
@@ -238,12 +239,12 @@ class AutonomousActions:
                 return updated
             if recipe_matches(action.ingredients, updated.synthesis_materials):
                 updated = self._click_to(
-                    updated, lambda f: f.synthesis_buttons[1] if preview(f)
+                    updated, lambda f: f.inventory_craft_buttons[1] if preview(f)
                     and recipe_matches(action.ingredients, f.synthesis_materials) else None,
                     lambda f: f.page in PREP_OVERLAYS or self._pending_equipment and verify(f),
                     "合成确认后未核实材料和产物", seconds=6, attempts=1, before_click=submitted)
                 return self._settle_equipment(updated) if self._pending_equipment else interrupted(updated)
-            frame = self._clear_prep_preview(updated, stage)
+            frame = self._close_inventory_craft(updated, stage=stage)
             if frame.page in PREP_OVERLAYS:
                 return interrupted(frame)
             if (attempt or not action.allow_reverse_once or start[0] == end[0] == ui.INVENTORY_COLUMNS[0]
@@ -451,16 +452,15 @@ class AutonomousActions:
     def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
                       allow_equipped=False, inherit_to=None, as_three_star_spare=False,
                       sale_action=None, board=None):
-        if self.track_equipment_progress and inherit_to and (
-                not self.verify_sale_returns or not allow_equipped or not slot.unit or slot.unit.has_halo
+        if (frame.stage, slot.point) not in self.reserve_sales and inherit_to and (
+                not allow_equipped or not slot.unit or slot.unit.has_halo
                 or frame.assigned_halo(slot.point)):
             raise CurrencyWarsUnavailable("未获带装移交许可或供体持有光环，停止出售")
         if sale_action is not None:
             if (not identified or allow_equipped or inherit_to or as_three_star_spare
                     or not self._special_sale_authorized(frame, board, slot, sale_action, minimum_price)):
                 raise CurrencyWarsUnavailable(f"{frame.stage} 未核实特殊角色、原格和单次出售授权")
-            return self._force_sell_reserve(frame, slot, excluded_names=NON_CHARACTERS | SPECIAL,
-                                            minimum_price=minimum_price, require_empty=True,
+            return self._force_sell_reserve(frame, slot, minimum_price=minimum_price, require_empty=True,
                                             sale_action=sale_action, board=board)
         gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars), ()) if slot.unit else ()
         name = employee_name(slot.unit.name) if slot.unit else None
@@ -475,6 +475,5 @@ class AutonomousActions:
                 log.warning(f"{frame.stage} 未核实另一张三星{name}和空装低星副本，取消出售")
                 return fresh, False
             frame = fresh
-        return self._force_sell_reserve(frame, slot, excluded_names=NON_CHARACTERS | SPECIAL,
-                                        minimum_price=minimum_price, inheritance=(inherit_to, gear),
+        return self._force_sell_reserve(frame, slot, minimum_price=minimum_price, inheritance=(inherit_to, gear),
                                         require_empty=as_three_star_spare or not allow_equipped)

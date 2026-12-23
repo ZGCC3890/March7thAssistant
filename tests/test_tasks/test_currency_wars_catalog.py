@@ -49,7 +49,7 @@ def _probe(directory):
                 assert type(strategy) is module.FireflyAutonomousStrategy and strategy.strategy_id == key
                 board = model.Board("1-1", 0, 100, 0, 1, 1, None, ())
                 action = strategy.decide_prep(model.PrepSnapshot(board, mode, has_uncollected_rewards=True))
-                assert action == model.CollectRewardsAction(verify_glow=True)
+                assert action == model.CollectRewardsAction()
                 assert strategy.mode == mode and strategy.combat_losses == []
                 decisions.append([mode, strategy.cores[0], type(action).__name__])
                 strategy.combat_losses.append(9)

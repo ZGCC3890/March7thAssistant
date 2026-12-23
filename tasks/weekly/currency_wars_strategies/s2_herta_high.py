@@ -1300,8 +1300,8 @@ def disposable_bench(board: Board, *, formed: bool, overflow=False, include_fiel
         if slot.point in blocked_points or slot.blocked or not unit:
             return None, "卡位锁定、未识别或操作未确认"
         name = _name(unit.name)
-        if name in NON_CHARACTERS or name in SPECIAL or unit.has_halo:
-            return None, "特殊角色、非角色或光环保护"
+        if name in NON_CHARACTERS or unit.has_halo:
+            return None, "非角色或光环保护"
         if unit.stars not in (1, 2, 3) or _known_worn(slot, gear) is None:
             return None, "星级或穿戴明细待核实"
         if early and unit.equipment:
@@ -2981,6 +2981,8 @@ class HertaAutonomousStrategy:
         if not stage or stage in self._reward_stages or stage == self._battle_stage:
             return
         self._reward_stages.add(stage)
+        # 奖励战不会正式登记为战斗。无节点号的结算也不能覆盖上一场有效胜负。
+        self._reward_battle = True
         if self._battle_lost:
             return f"{stage} [连击大黑塔·有效战斗记录] 补给或奖励节点，保留 {self._battle_stage} 战败记录"
 
@@ -3474,6 +3476,8 @@ class HertaAutonomousStrategy:
 
     def decide_shop(self, state: ShopSnapshot) -> ShopAction:
         trace = self._begin(state.stage, "商店")
+        if state.rail_catalog is not None:
+            return trace.choose(CloseShopAction(), "关闭开拓商店", "本策略不兑换开拓商店商品")
         self._last_shop_stage = state.stage
         board = replace(state.board, lineup=HERTA_LINEUP)
         self._sync(board, trace)
@@ -3958,22 +3962,9 @@ class HertaAutonomousStrategy:
 class HertaRunner(AutonomousRunner):
     """只声明本策略启用的公共能力，执行与回执由公共流程负责。"""
 
-    allow_partial_shop = True
-    include_large_reward_orbs = True
-    expanded_inventory = True
-    craft_confirmation_attempts = 1
-
     independent_three_star = CORE
     three_star_spare_only = frozenset({CORE})
-    catalog_halos = True
-    track_enemy_affixes = True
-    review_names = True
-    verify_opening_cards = True
-    track_supply = True
-    verify_gear_icons = True
-    decide_mentor = True
-    decide_tea_menu = True
-    allow_tea_menu_change = False
+    regular_sale_exclusions = NON_CHARACTERS
     # 保留原有两名角色的首次星级观察记录，不影响阵容与追星目标。
     tracked_employees = (*HERTA_LINEUP.cores, "流萤")
 

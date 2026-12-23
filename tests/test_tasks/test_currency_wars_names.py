@@ -17,17 +17,18 @@ def test_phase2_full_and_local_text_share_per_frame_normalization(monkeypatch):
     raw = "【流 萤】（测•试）／－"
     results = (([(10, 12), (20, 24)], (raw, .52)), ([(100, 80)], ("[7.1]", .96)),
                ([(300, 60)], ("无效", .519)), (None, ("无框", 1)))
-    options = ui.FrameOptions(preserve_fullwidth_parentheses=True, strict_badge_digits=True)
+    options = ui.FrameOptions(preserve_fullwidth_parentheses=True)
     default = ui.Frame.from_ocr(image, results)
     strict = ui.Frame.from_ocr(image, results, options=options)
     strategy = ui.Frame.from_ocr(image, results, options=firefly.FireflyRunner.frame_options)
     assert strategy.labels == default.labels
-    assert strategy.number(ui.WHOLE, 99, badge=True) is None
+    assert strategy.number(ui.WHOLE, 99, badge=True) == 71
+    assert strategy.number(ui.WHOLE, 70, badge=True) is None
     assert len(strict.labels) == len(default.labels) == 2
     assert strict.labels[0] == ui.Label("流萤（测·试）/-", (30, 36), .52)
     assert default.labels[0] == ui.Label("流萤(测·试)/-", (30, 36), .52)
     assert strict.labels[0].raw_text == default.labels[0].raw_text == raw
-    assert strict.number(ui.WHOLE, 99, badge=True) is None
+    assert strict.number(ui.WHOLE, 99, badge=True) == 71
     assert default.number(ui.WHOLE, 99, badge=True) == 71
     assert default.number(ui.WHOLE, 99) is None
     read = Mock(side_effect=(raw, raw, raw, "[7.1]", "[71]", "[71]"))
@@ -36,8 +37,8 @@ def test_phase2_full_and_local_text_share_per_frame_normalization(monkeypatch):
     assert strict.read_local(area) == strict.labels[0].text
     assert default.read_local(area) == default.labels[0].text
     assert strategy.read_local(area) == default.labels[0].text
-    assert strict.number(area, 99, local=True, badge=True) is None
     assert strict.number(area, 99, local=True, badge=True) == 71
+    assert strategy.number(area, 99, local=True, badge=True) == 71
     assert strict.number(area, 70, local=True, badge=True) is None
     assert read.call_count == 6
 

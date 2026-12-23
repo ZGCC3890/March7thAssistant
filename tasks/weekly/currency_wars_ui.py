@@ -25,7 +25,8 @@ from tasks.weekly.currency_wars_strategies._equipment import (
     A820_RECIPES, Equipment, ITEMS,
 )
 from tasks.weekly.currency_wars_driver import (
-    A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, S2_SUPPLY_COSTS, Offer, Point, Slot,
+    A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, S2_DISPLAY_COSTS as DISPLAY_COSTS,
+    S2_SUPPLY_COSTS, Offer, Point, Slot,
 )
 
 Area = tuple[int, int, int, int]
@@ -76,6 +77,10 @@ FRONT_X = (745, 888, 1030, 1173)
 BENCH_POINTS = tuple((440 + i * 125, BENCH_Y) for i in range(9))
 CARD_COST_PALETTE = np.array(((128, 131, 148), (44, 130, 121), (89, 112, 226), (143, 109, 248),
                               (209, 170, 79)), dtype=np.int16)
+# 棋盘 7 费卡左紫右红，按两端分别取色。商店单点比色仍只识别原有五档。
+BOARD_CARD_FEES = (1, 2, 3, 4, 5, 7)
+BOARD_COST_LEFT = np.vstack((CARD_COST_PALETTE, np.array((208, 113, 231), dtype=np.int16)))
+BOARD_COST_RIGHT = np.vstack((CARD_COST_PALETTE, np.array((222, 80, 131), dtype=np.int16)))
 SHOP_ROW = (367, 283, 1682, 335)
 SHOP_REFRESH = (1540, 451, 1700, 564)
 SHOP_REFRESH_LABELS = ('刷新', '免费刷新')
@@ -265,16 +270,6 @@ def reward_equipment_label(label: Label, title: str) -> Label:
 
 def _employee_name(text: str) -> str:
     return S2_EMPLOYEE_ALIASES.get(text, text)
-
-
-# 实际卡面也会显示不带命途的名字。保留显示名，只从对应图鉴项取费用。
-DISPLAY_COSTS = {
-    **S2_SUPPLY_COSTS,
-    "三月七": S2_SUPPLY_COSTS["三月七·巡猎"],
-    "开拓者": S2_SUPPLY_COSTS["开拓者·欢愉"],
-    "无名氏": S2_SUPPLY_COSTS["开拓者·欢愉"],
-    "星神☆阿哈": S2_SUPPLY_COSTS["星神★阿哈"],
-}
 
 
 def known_employee(text: str) -> bool:
@@ -695,9 +690,7 @@ class Frame:
     review_names = True
     detail_name_unconfirmed = False
     shop_read_context = ""
-    synthesis_preview_on_board = False
     equipment_option_recipes = None
-    strict_badge_digits = False
     strict_card_cost = False
 
     def __init__(self, image: Image.Image, labels: tuple[Label, ...], *, options: FrameOptions | None = None):
@@ -706,9 +699,7 @@ class Frame:
         if options is not None:
             if options.preserve_fullwidth_parentheses:
                 self.normalize_local_text = _keep_parentheses
-            self.strict_badge_digits = options.strict_badge_digits
             self.strict_card_cost = options.strict_card_cost
-            self.synthesis_preview_on_board = options.synthesis_preview_on_board
             self.equipment_option_recipes = options.equipment_option_recipes
 
     @classmethod
@@ -824,8 +815,7 @@ class Frame:
         pattern = r"\d{1,7}"
         if badge:
             # 徽章装饰可能被读成数字间的小数点，例如 71 → [7.1]。
-            if not self.strict_badge_digits:
-                pattern = r"\d(?:\.?\d){0,6}"
+            pattern = r"\d(?:\.?\d){0,6}"
             pattern = rf"(?:{pattern}|\[{pattern}\])"
         value = self.value(pattern, area)
         if value is None and local:
@@ -1237,7 +1227,7 @@ class Frame:
                 and (self.has("选择奇美拉", area=GARDEN_SUBTITLE, contains=True)
                      or self.has("确认选择", area=BOARD_EFFECT_CONFIRM))):
             return Page.GARDEN
-        if not self.synthesis_preview_on_board and self.collapsed_preparation is not None:
+        if self.collapsed_preparation is not None:
             return Page.PREP_COLLAPSED
         if self.has("请选择一个骇入效果", area=EMPLOYEE_EVENT_SUBTITLE) or (
                 self.has("我来当", area=EMPLOYEE_EVENT_TITLE, contains=True)
@@ -1291,12 +1281,11 @@ class Frame:
                 and self.has("推荐装备", area=(946, 552, 1125, 637))):
             return Page.EQUIPMENT
         preparing = self.find("备战阶段", area=BOARD_STAGE)
-        separate_craft_page = not self.synthesis_preview_on_board
-        if (separate_craft_page and (not preparing or not self.stage)
+        if ((not preparing or not self.stage)
                 and (preparing or self.find("商店", area=BOARD_SHOP) and self.board_advance and self._board_rows_visible())
                 and not self.shop_open and self.inventory_craft_buttons):
             return Page.INVENTORY_CRAFT
-        if preparing and (self.stage or separate_craft_page):
+        if preparing:
             partner_equipment = (self.has("携带装备", area=(1390, 601, 1620, 666))
                                  and self.has("特殊角色携带的装备无法拆除",
                                               area=(1390, 648, 1790, 706), contains=True))
@@ -1318,10 +1307,10 @@ class Frame:
                 return Page.BENCH_FULL
             if self.shop_open:
                 return Page.SHOP
-            if separate_craft_page and self.inventory_craft_buttons:
+            if self.inventory_craft_buttons:
                 return Page.INVENTORY_CRAFT
             if (self.find("商店", area=BOARD_SHOP)
-                    and (self.board_advance or self.synthesis_preview_on_board and self.synthesis_buttons)
+                    and self.board_advance
                     and self._board_rows_visible()):
                 return Page.BOARD
         return Page.UNKNOWN
@@ -1513,27 +1502,8 @@ class Frame:
         lower = self._reward_orbs_in((1275, 202, 1624, 465), verify_glow=True)
         return gold + tuple(p for p in lower if all((p[0] - x)**2 + (p[1] - y)**2 > 54**2 for x, y in gold))
 
-    def top_gold_orbs(self) -> tuple[Point, ...]:
-        return tuple(p for p in self.large_gold_orbs if p[1] < 230)
-
     @cached_property
     def large_gold_orbs(self) -> tuple[Point, ...]:
-        # 保留原来的偏下拾取点，球心与发光复核仅在明确请求时使用。
-        return tuple(point for point, _, _ in self._gold_orb_candidates)
-
-    def gold_orb_centers(self, *, verify_glow=False) -> tuple[Point, ...]:
-        centers = []
-        for _, (x, y), radius in self._gold_orb_candidates:
-            if verify_glow:
-                pad = radius + 8
-                tile = self.crop((x - pad, y - pad, x + pad + 1, y + pad + 1))
-                if not orb_glows(cv2.cvtColor(tile, cv2.COLOR_RGB2GRAY), pad, pad, radius):
-                    continue
-            centers.append((x, y))
-        return tuple(centers)
-
-    @cached_property
-    def _gold_orb_candidates(self) -> tuple[tuple[Point, Point, int], ...]:
         # 顶部金矿直径约 80 像素，常有一部分被路线栏盖住。普通的找圆会漏掉被遮的圆弧，
         # 也会把右侧小道具误当奖励。只在棋盘内识别金色实心球及其可见下半部。
         left, top, right, bottom = 1250, 105, 1640, 482
@@ -1550,8 +1520,7 @@ class Frame:
                 continue
             point = (int(left + x + width // 2), int(top + y + 0.58 * height))
             if self._outside_timed_gift(point):
-                center = point[0], int(top + y + height // 2)
-                points.append((point, center, int(width // 2)))
+                points.append(point)
         return tuple(points)
 
     @cached_property
@@ -1585,8 +1554,8 @@ class Frame:
                 found.append(point)
         return tuple(found)
 
-    def opening_orbs(self, *, verify_glow=False) -> tuple[Point, ...]:
-        return self._reward_orbs_in((1250, 203, 1640, 540), verify_glow=verify_glow)
+    def opening_orbs(self) -> tuple[Point, ...]:
+        return self._reward_orbs_in((1250, 203, 1640, 540))
 
     def slot_mark(self, point: Point) -> np.ndarray:
         x, y = point
@@ -1724,19 +1693,19 @@ class Frame:
         return self._card_role(slot.point, 36 if slot.zone == "bench" else 44)
 
     def card_cost(self, slot: Slot) -> int | None:
-        # 五档费用沿用灰、绿、蓝、紫、金底边。避开中心星标，左右两侧共同确认同一行。
+        # 避开中心星标，左右两侧共同确认同一行，包含星神阿哈的渐变底边。
         x, y = slot.point
         tolerance = 38 if self.strict_card_cost else 50
         # 上抬、高亮时底边会升高，优先扫描常态底边再找上抬处。
         for top, bottom in ((y + 50, y + 58), (y + 38, y + 50)):
             left = np.median(self.crop((x - 40, top, x - 24, bottom)), axis=1).astype(np.int16)
             right = np.median(self.crop((x + 23, top, x + 38, bottom)), axis=1).astype(np.int16)
-            left_distance = np.abs(left[:, None] - CARD_COST_PALETTE).sum(axis=2)
-            right_distance = np.abs(right[:, None] - CARD_COST_PALETTE).sum(axis=2)
+            left_distance = np.abs(left[:, None] - BOARD_COST_LEFT).sum(axis=2)
+            right_distance = np.abs(right[:, None] - BOARD_COST_RIGHT).sum(axis=2)
             # 截图中的轻微增亮会让蓝、金费用条超出原先的色差；仍要求左右两端共同命中唯一档位。
             hits = np.count_nonzero((left_distance <= tolerance) & (right_distance <= tolerance), axis=0)
             if hits.max() >= 2 and np.count_nonzero(hits == hits.max()) == 1:
-                return int(hits.argmax()) + 1
+                return BOARD_CARD_FEES[hits.argmax()]
         return None
 
     def _card_role(self, point: Point, shift: int) -> tuple[bool, bool]:
@@ -2173,33 +2142,10 @@ class Frame:
         return self.number((x + 6, y + 4, x + 41, y + 39), 99, local=True, badge=True)
 
     @cached_property
-    def synthesis_buttons(self) -> tuple[Point, Point] | None:
-        """装备栏合成预览独有的绿勾和红叉并排出现，随材料格上下移动。"""
-        left, top = 1200, 135
-        region = self.crop((left, top, 1887, 832)).astype(np.int16)
-        r, g, b = region.transpose(2, 0, 1)
-        green = (g > 105) & (g < 210) & (g-r > 38) & (g-b > 15) & (r < 160) & (b > 65)
-        _, _, stats, centers = cv2.connectedComponentsWithStats(green.astype(np.uint8))
-        for (_, _, w, h, count), center in zip(stats[1:], centers[1:]):
-            if not (21 <= w <= 38 and 15 <= h <= 30 and 130 < count < 450):
-                continue
-            x, y = round(center[0])+left, round(center[1])+top
-            cancel = (x-115, y)
-            for cx in (x, cancel[0]):
-                panel = self.crop((cx-36, y-11, cx+36, y+12))
-                if np.mean(np.min(panel, axis=2) > 207) < 0.53:
-                    break
-            else:
-                red, gr, bl = self.crop((cancel[0]-19, y-16, cancel[0]+20, y+17)).astype(np.int16).transpose(2,0,1)
-                if np.count_nonzero((red-gr > 52) & (red-bl > 44) & (red > 145)) > 95:
-                    return cancel, (x, y)
-        return None
-
-    @cached_property
     def synthesis_materials(self) -> tuple[str, ...]:
-        if not self.synthesis_buttons:
+        if not self.inventory_craft_buttons:
             return ()
-        x, y = self.synthesis_buttons[1]
+        x, y = self.inventory_craft_buttons[1]
         materials = []
         for dx in (-195, -90):
             tile = self.crop((x+dx-40, y-119, x+dx+40, y-39))

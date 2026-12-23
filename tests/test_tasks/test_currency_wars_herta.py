@@ -148,7 +148,7 @@ def test_shared_scoring_does_not_import_a_strategy_or_executor():
     }
 
 
-def test_phase2_herta_capture_uses_original_call_and_no_extra_reads(monkeypatch):
+def test_phase2_herta_capture_uses_strict_card_cost_and_no_extra_reads(monkeypatch):
     task = CurrencyWars()
     image = Image.new("RGB", (960, 540))
     labels = (([(400, 130)], ("（标题）", 1)), ([(20, 10)], ("[1.2]", .9)))
@@ -169,19 +169,18 @@ def test_phase2_herta_capture_uses_original_call_and_no_extra_reads(monkeypatch)
     monkeypatch.setattr(ui.Frame, "crop", unexpected)
     monkeypatch.setattr(ui.Frame, "from_ocr", capture)
     monkeypatch.setattr(task, "_run_log", SimpleNamespace(capture=lambda _: None, timing={"帧": 2}))
-    assert task.frame_options is None
+    assert task.frame_options == ui.FrameOptions(strict_card_cost=True)
     frame = task._capture()
-    assert reads == [1] and calls == [((image, labels), {})]
+    assert reads == [1] and calls == [((image, labels), {"options": task.frame_options})]
     assert frame.review_names and not frame.a820
-    assert not frame.synthesis_preview_on_board and not frame.strict_card_cost and not frame.strict_badge_digits
+    assert frame.strict_card_cost
     assert frame.labels[0].text == "(标题)" and frame.number(ui.WHOLE, 99, badge=True) == 12
-    task.frame_options = ui.FrameOptions(preserve_fullwidth_parentheses=True, strict_badge_digits=True,
-                                         strict_card_cost=True, synthesis_preview_on_board=True)
+    task.frame_options = ui.FrameOptions(preserve_fullwidth_parentheses=True)
     other = task._capture()
     assert reads == [1, 1] and calls[-1] == ((image, labels), {"options": task.frame_options})
-    assert other.labels[0].text == "（标题）" and other.number(ui.WHOLE, 99, badge=True) is None
-    assert other.strict_card_cost and other.synthesis_preview_on_board
-    assert not frame.strict_card_cost and CurrencyWars.frame_options is None
+    assert other.labels[0].text == "（标题）" and other.number(ui.WHOLE, 99, badge=True) == 12
+    assert not other.strict_card_cost
+    assert frame.strict_card_cost and CurrencyWars.frame_options == ui.FrameOptions(strict_card_cost=True)
 
 
 def test_name_review_and_catalog_halos_are_independent(monkeypatch):
@@ -4175,6 +4174,19 @@ class SimFrame:
     def visible_inventory_equipment(self):
         return self.inventory_equipment()
 
+    smelting_furnace = None
+
+    def rail_entry(self):
+        return None
+
+    def wrench_charges(self, tool):
+        return None
+
+    @property
+    def inventory_cells(self):
+        return tuple(cw.InventoryCell(point, True, name, False, False)
+                     for point, name in self.visible_inventory_equipment())
+
     def gear_icon_marks(self, slot, count):
         return tuple((slot.point, i) for i in range(count))
 
@@ -5906,7 +5918,7 @@ def test_herta_purchased_card_uses_the_board_star_count(monkeypatch):
 
     _, observed_board = CurrencyWars._read_board(task, frame)
 
-    assert observed_board.slots[0].unit == replace(candidate.unit, output=True)
+    assert observed_board.slots[0].unit == replace(candidate.unit, output=True, cost=2)
     assert task.slot_cache[candidate.zone, candidate.index].stars == 1
 
 
@@ -5977,13 +5989,15 @@ def test_forced_sale_rejects_a_different_detail_identity(monkeypatch):
 
 @pytest.mark.parametrize(("name", "sellable"), (
     ("佩佩", False), ("姵姵", False), ("叽米", False),
-    ("砂金·戏浪", True), ("白厄", False), ("丹恒·饮月", False), ("丹恒饮月", False),
-    ("星神★阿哈", False), ("星神☆阿哈", False),
+    ("砂金·戏浪", True), ("白厄", True), ("丹恒·饮月", True), ("丹恒饮月", True),
+    ("星神★阿哈", True), ("星神☆阿哈", True),
 ))
 def test_herta_name_filter_for_overflow_and_forced_sales(name, sellable, monkeypatch):
     task = SimCurrencyWars("normal")
     victim = slot("bench", 0, name, front=False, back=True)
     complete = finalized_board()
+    normal = replace(complete, slots=(*complete.field, victim, slot("bench", 1)))
+    assert (victim in herta.disposable_bench(normal, formed=True)) == sellable
     task.board = replace(complete, slots=(*complete.field, victim))
     monkeypatch.setattr(runtime, "cfg", SimpleNamespace(currencywars_fast_mode=False))
     monkeypatch.setattr(task, "_observe", lambda: SimFrame(task, task.frame.page, detail_slot=task.frame.detail_slot))
@@ -5996,6 +6010,17 @@ def test_herta_name_filter_for_overflow_and_forced_sales(name, sellable, monkeyp
     _, sold = task._sell_reserve(task.screen(cw.Page.BOARD), victim)
     assert sold == sellable
     assert task.events == ([("sale-detail", name), ("sell", name)] if sellable else [])
+
+
+def test_herta_special_sales_still_require_unlocked_slot_and_confirmed_card():
+    complete = finalized_board()
+    aha = slot("bench", 0, "星神★阿哈", front=False, back=True)
+    for protected in (replace(aha, blocked=True), replace(aha, unit=replace(aha.unit, has_halo=True)),
+                      replace(aha, unit=replace(aha.unit, stars=None)),
+                      replace(aha, unit=replace(aha.unit, equipment=None))):
+        for overflow in (False, True):
+            team = replace(complete, slots=(*complete.field, protected, slot("bench", 1)))
+            assert protected not in herta.disposable_bench(team, formed=True, overflow=overflow)
 
 
 def test_herta_equips_from_the_third_inventory_column(monkeypatch):
@@ -7778,6 +7803,10 @@ def test_autonomous_advance_still_gates_combat_and_rejects_unknown_labels(monkey
     fight = ui.Label("出战", (1700, 950))
     skip = ui.Label("跳过(1/2)", fight.point)
     frame = SimpleNamespace(stage="1-8", board_advance=fight)
+    task.last_board = board(stage=frame.stage)
+    frame.capacity = task.last_board.used, task.last_board.capacity
+    task.autonomous_strategy = Mock()
+    task.autonomous_strategy.decide_battle.return_value = cw.BattlePlan(task.lineup)
     monkeypatch.setattr(task, "_advance_board", lambda before, label: label)
     monkeypatch.setattr(task, "_front_ready", lambda before, stage: False)
     with pytest.raises(runtime.CurrencyWarsUnavailable, match="前台仍为空"):
@@ -7899,6 +7928,7 @@ def test_loss_search_reward_battle_and_confirmation_cannot_change_eligible_loss(
     task.last_board = task.board = complete
     task.screen(cw.Page.BOARD)
     task._mark_battle_entry()
+    task._observe_battle_progress(task.screen(cw.Page.BATTLE))
     assert shop(replace(missing, stage="3-1"), policy=policy) == cw.CloseShopAction()
     policy.record_node_result(node_result(None, "挑战结束"))
     assert shop(replace(missing, stage="3-1"), policy=policy) == cw.RefreshShopAction()
@@ -8135,7 +8165,7 @@ def test_halo_board_reads_a_backend_badge_even_with_a_cached_identity(monkeypatc
     monkeypatch.setattr(task, "_board_layout", lambda f, **_: (f, task.board.slots))
     _, observed = CurrencyWars._read_board(task, frame)
     assert observed.field[0].unit.has_halo
-    assert task._force_sell_reserve(frame, support, excluded_names=frozenset()) == (frame, False)
+    assert task._force_sell_reserve(frame, support) == (frame, False)
 
 
 def setup_halo_frame(task, cards, *, price=2, remaining=5, gold=24, can_skip=False):

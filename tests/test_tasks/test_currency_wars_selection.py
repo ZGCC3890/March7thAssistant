@@ -193,10 +193,20 @@ def test_selection_review_replans_from_changed_effect_before_first_dispatch(runn
 def test_selection_review_limits_replans_even_if_cards_keep_changing(runner):
     task = runner.task
     task.frame = effect_page(preferred=0)
-    runner.frames.extend([effect_page(preferred=1), effect_page(preferred=2)])
+    # 调位中途弹窗未输入时可重新读取。每轮允许一次重新决策，连续六轮仍变化就停止。
+    runner.frames.extend(effect_page(preferred=i % 3) for i in range(1, 3 * workflow.MAX_PAGE_FAILURES))
     with pytest.raises(workflow.CurrencyWarsUnavailable, match="仍无法安全点选"):
         task._resolve_move_dialogs(task.frame, "1-3", ("原位",))
-    assert not runner.clicks and len(runner.reads) == 2
+    assert not runner.clicks and len(runner.reads) == 3 * workflow.MAX_PAGE_FAILURES - 1
+    assert not task._move_dialog_slots and task._selection_check is None
+
+
+def test_selection_review_resumes_interrupted_move_when_cards_settle(runner):
+    task = runner.task
+    task.frame = effect_page(preferred=0)
+    runner.frames.extend([effect_page(preferred=1), effect_page(preferred=2)])
+    assert task._resolve_move_dialogs(task.frame, "1-3", ("原位",)) is runner.board
+    assert runner.clicks == [(ui.GARDEN_COLUMNS[2][0] + 50, 403), (1492, 599)]
     assert not task._move_dialog_slots and task._selection_check is None
 
 

@@ -11,16 +11,6 @@ from tasks.weekly.currency_wars_driver import (
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_halo
 
 
-def observed_shop_level(level: int | None, stage: str, capacity: int, exp: tuple[int, int] | None,
-                        previous: Board | None) -> int | None:
-    """只在本节点同容量、经验连续时补全本次缺读，不改写原始盘。"""
-    if (level is None and stage and previous is not None and previous.stage == stage
-            and previous.capacity == capacity and exp is not None and previous.exp is not None
-            and exp[1] == previous.exp[1] and exp[0] >= previous.exp[0]):
-        return previous.level
-    return level
-
-
 def recipe_matches(ingredients: tuple[str, str], observed: tuple[str | None, ...]) -> bool:
     """预览必须恰好读出两件材料，同名时也不能只验一件。"""
     return len(ingredients) == len(observed) == 2 and all(observed) and Counter(observed) == Counter(ingredients)
