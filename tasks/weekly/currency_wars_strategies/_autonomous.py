@@ -203,7 +203,8 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                     raise CurrencyWarsUnavailable(f"{board.stage} {action.item}重新规划后仍未确认输入条件") from error
                 self._projector_replans.add(key)
             raise
-        if action.source_point is None or action.item in cw.PROJECTORS:
+        # 令牌打开的选装页仍需核实实际入包，不能在拖动后提前记为本局已用。
+        if action.item in cw.PROJECTORS or (action.source_point is None and action.item != cw.FORTUNE_TOKEN):
             self.autonomous_strategy.record_consumable(action)
         return updated
 
@@ -273,8 +274,8 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         if self.track_supply and self._pending_supply and all(
                 not s.occupied or s.blocked or s.unit for s in board.slots):
             pending, self._pending_supply = self._pending_supply, []
-            for state, selected in pending:
-                policy.record_supply_board(state, selected, board)
+            for state, card in pending:
+                policy.record_supply_board(state, card, board)
         self._run_log.board(board, self._run_log.board_sources)
         return frame, board
 
@@ -572,7 +573,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
 
     def _advance_autonomous_board(self, frame):
         board = self.last_board
-        if self._pending_equipment or self._pending_box or self._pending_consumables:
+        if self._pending_equipment or self._pending_consumables:
             raise CurrencyWarsUnavailable("出战前仍有未结清的装备或道具，停止推进")
         if self.verify_fight and frame.board_advance and frame.board_advance.text == "出战":
             self._battle_permit = None
@@ -635,6 +636,11 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         if self.held_deployment and not self._move_dialog_slots and frame.page != Page.BOARD:
             return self._resolve_held_dialogs(frame)
         if self._consumable_reward is not None and not self._consumable_reward.matches(frame):
+            source = self._consumable_reward
+            if source.item == cw.FORTUNE_TOKEN:
+                self.deferred_operations.add((source.stage, source.item))
+                self._pending_consumables.discard((source.stage, source.item))
+                log.warning(f"{source.stage} 好运令牌选装回执中断，未核实入包，本节点暂停使用")
             self._consumable_reward = None
         if self.autonomous_strategy is not None:
             page = frame.page
@@ -651,7 +657,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             if page == Page.HALO:
                 return self._run_autonomous_halo(frame)
             if page == Page.CHOICE:
-                # 已选满的补给可能直接确认，不经过 decide_dialog。
+                # 已选中的补给可能直接确认，不经过 decide_dialog。
                 if frame.choice == "补给阶段":
                     self._notify_reward(frame.stage or self.supply_stage or self.last_result_stage)
                 return super()._play_step(frame)

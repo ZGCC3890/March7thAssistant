@@ -19,7 +19,7 @@ from tasks.weekly.currency_wars_driver import (
 from tasks.weekly.currency_wars_strategies._facts import empty_slot as _empty
 from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
 from tasks.weekly.currency_wars_strategies._scored_choices import (
-    ChoiceTrace, decide_halo, decide_investment, decide_tea, dialog_card_text, encounter_rank, halo_candidate, items_text,
+    ChoiceTrace, decide_halo, decide_investment, decide_tea, decide_encounter, dialog_card_text, pick_supply, halo_candidate, items_text,
 )
 
 
@@ -3533,7 +3533,7 @@ class FireflyRunner(AutonomousRunner):
     tracked_employees = ("大黑塔", "流萤")
     frame_options = cw.FrameOptions(
         strict_badge_digits=True, strict_card_cost=True,
-        synthesis_preview_on_board=True, encounter_icons_only=True,
+        synthesis_preview_on_board=True,
     )
     strict_rank = True
     prep_round_limit = 120
@@ -3546,7 +3546,6 @@ class FireflyRunner(AutonomousRunner):
     controlled_overflow = True
     verify_sale_returns = True
     same_star_equipped_names = frozenset(_LINEUP.preferences) - {_LINEUP.core, "雪衣"}
-    track_box_rewards = True
     verify_gear_icons = True
     track_equipment_progress = True
     read_inventory_cells = True
@@ -3887,11 +3886,16 @@ class FireflyAutonomousStrategy:
                                          and s.unit.name in self.supply_for_sale), reclaim=True)
 
     def _assets(self, state, board, swap):
+        token = next((tool for tool in state.consumables if tool.name == cw.FORTUNE_TOKEN), None)
         for tool in state.consumables:
-            if (tool.name not in (*PROJECTORS, "好运令牌") or tool.name in self.consumed
+            if (tool.name not in (*PROJECTORS, cw.FORTUNE_TOKEN) or tool.name in self.consumed
                     or tool.name in state.deferred_ops or tool.charges == 0):
                 continue
             if target := firefly_tool_target(board, tool.name):
+                if tool.name == cw.FORTUNE_TOKEN:
+                    if tool is token:
+                        return cw.UseConsumableAction(tool.name, target)
+                    continue
                 return cw.UseConsumableAction(tool.name, target, tool.point, allow_unread_charges=True)
         if swap or "配装" in state.deferred_ops:
             return None
@@ -4108,24 +4112,15 @@ class FireflyAutonomousStrategy:
         keep = (board and _dahlia_count(board) in (2, 8) and "大丽花" in names
                 or board and _first_plane(board) and board.recent_loss and board.core in names
                 and (not _owned(board, board.core) or not board.core_upgraded and _merge_ready(_owned(board, board.core))))
-        if (state.refresh_available and not keep and not state.attempted_indices and not any(c.selected for c in cards)
+        if (state.refresh_available and state.stage not in RESTRICTED_STAGES and not keep
+                and not any(c.selected for c in cards)
                 and not any(c.title in {"雪衣", "翡翠"} or "轮滑鞋" in c.supply_item.split("、")
                             or not self.supply_finishing_items.isdisjoint(c.supply_item.split("、")) for c in cards)):
             trace.debug.extend(f"{dialog_card_text(c)}，装备={c.supply_item}，刷新前排序键={rank(c)}" for c in cards)
             return trace.choose(cw.RefreshDialogAction(), "刷新补给", "没有需要保留的关键角色、轮滑鞋或成装材料")
-        eligible = [c for c in cards if not c.selected and c.title not in SPECIAL
-                    and (c.title not in ("", "角色未辨认") or "轮滑鞋" in c.supply_item.split("、"))]
-        for c in cards:
-            reason = (f"排序键={rank(c)}" if c in eligible else "排除：已选" if c.selected else
-                      "排除：特殊角色" if c.title in SPECIAL else "排除：角色未辨认且未读到轮滑鞋")
-            trace.debug.append(f"{dialog_card_text(c)}，装备={c.supply_item}，{reason}")
-        ranked = tuple(sorted(eligible, key=rank, reverse=True))
-        # 执行器逐张重读。返回候选顺序，普通日志只记录本次准备点选的目标。
-        return trace.choose(cw.SelectDialogIndicesAction(tuple(c.index for c in ranked)),
-                            dialog_card_text(ranked[0]) if ranked else "暂不点选",
-                            "依次比较成装材料、关键五费、轮滑鞋、阵容需求和费用")
+        return pick_supply(cards, trace, rank, "依次比较成装材料、关键五费、轮滑鞋、阵容需求和费用", reverse=True)
 
-    def record_supply_board(self, state, indices, board):
+    def record_supply_board(self, state, card, board):
         if not all(s.unit or s.blocked or not s.occupied for s in board.slots):
             return
         bench = {s.unit.name for s in board.slots if s.zone == "bench" and s.unit and s.unit.stars == 1}
@@ -4133,10 +4128,9 @@ class FireflyAutonomousStrategy:
         if state.board:
             before = self._view(state.board)
             owned = {u.name for u in before.units}
-            for c in state.cards:
-                if (c.index in indices and c.title in bench and c.title not in owned | SPECIAL | {"雪衣", "翡翠", "角色未辨认"}
-                        and not firefly_supply_need(before, c.title)):
-                    self.supply_for_sale.add(c.title)
+            if (card.title in bench and card.title not in owned | SPECIAL | {"雪衣", "翡翠", "角色未辨认"}
+                    and not firefly_supply_need(before, card.title)):
+                self.supply_for_sale.add(card.title)
         if best := best_sustain(self._view(board)):
             self.supply_for_sale.discard(best.unit.name)
 
@@ -4185,18 +4179,7 @@ class FireflyAutonomousStrategy:
         if title == "补给阶段":
             return self._supply(state, board, cards, trace)
         if title == "遭遇节点":
-            known = [c for c in cards if c.encounter_stars and c.encounter_stars > 0]
-            if not any(c.encounter_stars == 1 for c in known):
-                if len(known) != 2:
-                    if any(encounter_rank(c) < 11 for c in cards):
-                        return select(lambda c: (encounter_rank(c), _left(c)), "难度不全，按可见遭遇标题和位置选择")
-                    return skip("难度不全且没有可用标题")
-                if state.refresh_available and (state.refresh_remaining or 0) > 0:
-                    trace.debug.extend(f"{dialog_card_text(c)}，难度={c.encounter_stars} 星" for c in known)
-                    return trace.choose(cw.RefreshEncounterAction(state.stage, state.cards, state.refresh_remaining),
-                                        "刷新遭遇", "两侧都不是一星，尚有刷新次数")
-            return select(lambda c: (c.encounter_stars, _left(c)), "优先低星，同星取左侧",
-                          exclude=lambda c: "未读到难度" if c not in known else None)
+            return decide_encounter(state, trace)
         if not cards:
             if state.fallback_point and title in ITEM_CHOICES and not state.consumable_item:
                 return trace.choose(cw.ClickDialogPointAction(state.fallback_point, "详情上方的奖励"),
@@ -4239,7 +4222,10 @@ class FireflyAutonomousStrategy:
                 return select(lambda c: equipment_score(board, EquipmentOption(target, Equipment(c.title), worn)),
                               "按使用道具的角色和已穿装备评分", reverse=True)
             order = ITEM_PRIORITIES
-            stock = state.inventory_items
+            pending = state.pending_reward_items if "武装箱" in title or state.box_source else ()
+            stock = (*state.inventory_items, *pending)
+            if pending:
+                trace.info.append("上箱预选，仅供估算缺口 " + items_text(pending))
             if state.stage.startswith("2-") and not _has_survival(board, dict(state.worn_gear) or self.worn):
                 missing = "光能电池" if "生命之花" in stock else "生命之花"
                 order = (*SURVIVAL_GEAR, "轮滑鞋", missing, "生命之花", "和平手枪", "量产型装甲", *order)
@@ -4248,8 +4234,14 @@ class FireflyAutonomousStrategy:
                     and "光速螺旋桨" not in board.firefly_worn_goals):
                 order = ("光速螺旋桨", "以太钻头", *order)
             items = (*_LINEUP.preferences, *order, *SUPPLY_ITEMS)
-            return select(lambda c: (_order(items, c.title.removesuffix("·特权")), c.title.endswith("·特权"), _left(c)),
-                          "按阵容和当前装备缺口选择")
+            def reward_rank(card):
+                name = cw.base_equipment_name(card.title)
+                # 双鞋仍差第二件时可继续拿，其他已预选目标先让给尚缺的物资。
+                required = 2 if name == "反重力皮靴" else 1
+                worn = board.firefly_worn_goals if board else ()
+                reserved = name in pending and stock.count(name) + tuple(worn).count(name) >= required
+                return reserved, _order(items, name), card.title.endswith("·特权"), _left(card)
+            return select(reward_rank, "按阵容和当前装备缺口选择")
         ranked = []
         for c in cards:
             effect = c.title + c.effect_text

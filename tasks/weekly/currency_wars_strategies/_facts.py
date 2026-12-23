@@ -1,11 +1,11 @@
-"""L2 只读游戏事实、单批补给及独立三星证据。取新帧和改变游戏状态由调用方负责。"""
+"""L2 只读游戏事实及独立三星证据。取新帧和改变游戏状态由调用方负责。"""
 
 from collections import Counter
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import re
 
 from tasks.weekly.currency_wars_driver import (
-    Board, DialogCard, HaloOptionCard, NodeResult, Offer, Point, S2_EMPLOYEE_ALIASES, S2_SUPPLY_COSTS, Slot,
+    Board, HaloOptionCard, NodeResult, Offer, Point, S2_EMPLOYEE_ALIASES, S2_SUPPLY_COSTS, Slot,
     experience_purchases as experience_purchases,
 )
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_halo
@@ -115,28 +115,6 @@ def node_result(stage: str | None, heading: str | None, labels=()) -> NodeResult
     kind = next((k for k in ("奖励", "补给", "首领", "遭遇", "战斗") if any(k in t for t in text)), None)
     raw = tuple(label.raw_text or label.text for label in labels)
     return NodeResult(stage, heading, frozenset(stages), kind, raw)
-
-
-@dataclass
-class SupplyBatch:
-    """只在同一批补给中补全被选中标记挡住的已读装备。"""
-
-    items: dict[int, str] = field(default_factory=dict)
-    selected: set[int] = field(default_factory=set)
-
-    def prepare(self, cards, attempted):
-        if not attempted and not self.selected and not any(c.selected for c in cards):
-            self.items.clear()
-
-    def restore(self, cards: tuple[DialogCard, ...]) -> tuple[DialogCard, ...]:
-        return tuple(replace(c, supply_item=self.items[c.index])
-                     if not c.supply_item and c.index in self.items else c for c in cards)
-
-    def remember(self, cards):
-        self.items.update((c.index, c.supply_item) for c in cards if c.supply_item)
-
-    def rewards(self):
-        return tuple(item for x in self.selected for item in self.items.get(x, "").split("、"))
 
 
 def copy_count(values):

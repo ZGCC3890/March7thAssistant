@@ -7,6 +7,7 @@ from dataclasses import fields, replace
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -171,16 +172,15 @@ def test_phase2_herta_capture_uses_original_call_and_no_extra_reads(monkeypatch)
     assert task.frame_options is None
     frame = task._capture()
     assert reads == [1] and calls == [((image, labels), {})]
-    assert frame.review_names and not frame.a820 and not frame.encounter_icons_only
+    assert frame.review_names and not frame.a820
     assert not frame.synthesis_preview_on_board and not frame.strict_card_cost and not frame.strict_badge_digits
     assert frame.labels[0].text == "(标题)" and frame.number(ui.WHOLE, 99, badge=True) == 12
     task.frame_options = ui.FrameOptions(preserve_fullwidth_parentheses=True, strict_badge_digits=True,
-                                         strict_card_cost=True, synthesis_preview_on_board=True,
-                                         encounter_icons_only=True)
+                                         strict_card_cost=True, synthesis_preview_on_board=True)
     other = task._capture()
     assert reads == [1, 1] and calls[-1] == ((image, labels), {"options": task.frame_options})
     assert other.labels[0].text == "（标题）" and other.number(ui.WHOLE, 99, badge=True) is None
-    assert other.strict_card_cost and other.synthesis_preview_on_board and other.encounter_icons_only
+    assert other.strict_card_cost and other.synthesis_preview_on_board
     assert not frame.strict_card_cost and CurrencyWars.frame_options is None
 
 
@@ -432,7 +432,7 @@ def test_s2_toolbar_combines_projector_counts_token_art_and_exact_privilege_ocr(
                           good_fortune_tokens=((1710, 151),), consumable_positions={perfect: (1660, 151)})
     monkeypatch.setattr(frame, "_projector_charges", lambda point: 3 if point == (1660, 151) else None)
     assert {tool.name: tool.charges for tool in frame.s2_consumables} == {
-        intern: 1, staff: 2, perfect: 3, cw.FORTUNE_TOKEN: 1, cw.PRIVILEGE_CARD: 1,
+        intern: 1, staff: 2, perfect: 3, cw.FORTUNE_TOKEN: None, cw.PRIVILEGE_CARD: 1,
     }
     frame.__dict__.pop("s2_consumables")
     frame.labels = (ui.Label(cw.PRIVILEGE_CARD, (1800, 250)),)
@@ -3566,12 +3566,13 @@ def test_idle_boots_are_reserved_for_the_higher_priority_bench_target(policy):
 # 事件、补给与武装箱
 
 def test_encounter_selection_and_fallback(policy):
-    assert policy.decide_dialog(dialog("遭遇节点", cw.DialogCard(0, "遭遇其三"), cw.DialogCard(1, "遭遇其2"),
-                                       cw.DialogCard(2, "普通遇敌"))) == cw.SelectDialogIndicesAction((1,))
-    assert policy.decide_dialog(
-        dialog("遭遇节点", fallback_point=(666, 390), can_skip=False)
-    ) == cw.ClickDialogPointAction((666, 390), "左侧遭遇")
-    assert policy.decide_dialog(dialog("遭遇节点", fallback_point=(666, 390), can_skip=True)) == cw.SkipDialogAction()
+    state = dialog("遭遇节点", cw.DialogCard(0, "遭遇其三"), cw.DialogCard(1, "遭遇其二"))
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
+    assert policy.decide_dialog(replace(state, refresh_remaining=1, refresh_available=True)) == (
+        cw.RefreshEncounterAction(state.stage, state.cards, 1))
+    first = cw.DialogCard(1, "遭遇其一")
+    assert policy.decide_dialog(replace(state, cards=(state.cards[0], first))) == cw.SelectDialogIndicesAction((1,))
+    assert policy.decide_dialog(dialog("遭遇节点", can_skip=True)) == cw.SkipDialogAction()
 
 
 def test_dance_selects_available_partners_in_priority_order(policy):
@@ -3613,38 +3614,36 @@ def test_overflow_protects_core_when_the_only_sale_is_blocked(policy):
                       cw.OverflowAbortAction)
 
 
-def test_supply_keeps_equipment_priority_for_multiple_picks(policy):
+def test_supply_keeps_equipment_priority_for_single_pick(policy):
     supply = dialog("补给阶段",
                     cw.DialogCard(450, "白露", supply_item="痛觉阻断芯片"),
                     cw.DialogCard(950, "大黑塔", supply_item="高周波电锯"),
                     cw.DialogCard(1200, "花火", supply_item="反螺旋舞步"),
-                    cw.DialogCard(1550, "星期日", supply_item="火力风暴潮"), selection_count=2)
-    assert policy.decide_dialog(supply) == cw.SelectDialogIndicesAction((950, 450))
+                    cw.DialogCard(1550, "星期日", supply_item="火力风暴潮"))
+    assert policy.decide_dialog(supply) == cw.SelectDialogIndicesAction((950,))
 
 
-def test_supply_uses_known_parts_and_keeps_middle_fillers_but_blind_picks_start_left(policy):
+def test_supply_uses_known_parts_but_blind_picks_start_left(policy):
     blank = tuple(cw.DialogCard(x) for x in ui.SUPPLY_CENTERS)
-    state = dialog("补给阶段", *blank, stage="1-4", selection_count=2)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((250, 605))
+    state = dialog("补给阶段", *blank, stage="1-4")
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((250,))
     assert policy.decide_dialog(replace(state, refresh_available=True)) == cw.RefreshDialogAction()
     for name in ("", "佩佩"):
         cards = (*blank[:-1], cw.DialogCard(1670, name, supply_item="折叠小刀"))
         assert policy.decide_dialog(replace(state, cards=cards, refresh_available=True)) == (
-            cw.SelectDialogIndicesAction((1670, 960)))
+            cw.SelectDialogIndicesAction((1670,)))
     snow = (*blank[:-1], cw.DialogCard(1670, "雪衣"))
-    assert policy.decide_dialog(replace(state, stage="3-2", cards=snow, selection_count=1,
+    assert policy.decide_dialog(replace(state, stage="3-2", cards=snow,
                                         refresh_available=True)) == cw.SelectDialogIndicesAction((1670,))
-    assert policy.decide_dialog(replace(state, attempted_indices=frozenset({250}), refresh_available=True)) == (
-        cw.SelectDialogIndicesAction((605,)))
 
 
 @pytest.mark.parametrize("stage", ("1-8", "2-6", "3-6"))
-def test_restricted_stage_allows_only_confirmed_free_supply_and_events(stage):
+def test_restricted_stage_never_refreshes_supply_but_allows_free_events(stage):
     policy = herta.HertaAutonomousStrategy()
     supply = dialog("补给阶段", cw.DialogCard(0, "白露", supply_item="生命之花"),
                     refresh_available=True, stage=stage)
     assert policy.decide_dialog(supply) == cw.SelectDialogIndicesAction((0,))
-    assert policy.decide_dialog(replace(supply, supply_refresh_free=True)) == cw.RefreshDialogAction()
+    assert policy.decide_dialog(replace(supply, refresh_remaining=1)) == cw.SelectDialogIndicesAction((0,))
     paid = dialog("改装", cw.DialogCard(0, "付费", price=2), cw.DialogCard(1, "未知"),
                   page=cw.Page.SVAROG_MODIFICATION, stage=stage, can_skip=True)
     assert policy.decide_dialog(paid) == cw.SkipDialogAction()
@@ -3704,11 +3703,11 @@ def test_second_plane_supply_recruits_after_perpetual_and_ignores_level_eight_sn
     cards = tuple(cw.DialogCard(i, n) for i, n in enumerate(names)) + (
         cw.DialogCard(5, "白露", supply_item="轮滑鞋、光能电池"), cw.DialogCard(6, "千冶·刃"))
     state = dialog("补给阶段", *cards, board=board(), inventory_items=("高周波电锯",) * 3 + ("永动机",),
-                   selection_count=4, refresh_available=True)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((4, 2, 0, 5))
+                   refresh_available=True)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((4,))
     owned = board(slot("bench", 0, "千冶·刃", front=False, back=True),
                   slot("front", 0, "昔涟", front=True, back=False))
-    state = replace(state, selection_count=1, board=owned)
+    state = replace(state, board=owned)
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
     assert policy.decide_dialog(replace(state, cards=cards[:5])) == cw.SelectDialogIndicesAction((2,))
     assert policy.decide_dialog(replace(state, inventory_items=("高周波电锯",) * 3)) == cw.SelectDialogIndicesAction((5,))
@@ -3725,12 +3724,11 @@ def test_second_plane_supply_includes_tibao_from_recruits_before_level_eight_wit
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
 
 
-def test_second_plane_supply_rechecks_core_after_first_pick(policy):
+def test_second_plane_supply_prioritizes_core(policy):
     cards = (cw.DialogCard(0, "白露", supply_item="碎星斩舰刀"),
              cw.DialogCard(1, "花火", supply_item="光能电池"), cw.DialogCard(2, "寒鸦"))
-    state = dialog("补给阶段", *cards, board=board(), inventory_items=("永动机",) + ("高周波电锯",) * 2,
-                   selection_count=2)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0, 2))
+    state = dialog("补给阶段", *cards, board=board(), inventory_items=("永动机",) + ("高周波电锯",) * 2)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
 
 
 def test_global_basic_reward_order_and_generic_box_product_priority(policy):
@@ -3787,24 +3785,11 @@ def test_early_reward_counts_unverified_core_slots_and_falls_back_to_decomposed_
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
 
 
-@pytest.mark.parametrize("observed", (False, True))
-def test_multi_supply_balances_provisional_selected_and_attempted_cards_once(observed):
-    policy = herta.HertaAutonomousStrategy()
-    if observed:
-        policy.observe_inventory((), ())
-    first = cw.DialogCard(605, "白露", supply_item="轮滑鞋")
-    same = cw.DialogCard(960, "白露", supply_item="轮滑鞋")
-    other = cw.DialogCard(1315, "白露", supply_item="和平手枪")
-    state = dialog("补给阶段", first, same, other, selection_count=2)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((605, 1315))
-    for chosen, attempted in ((replace(first, selected=True), frozenset()), (first, frozenset({605})),
-                              (replace(first, selected=True), frozenset({605}))):
-        assert policy.decide_dialog(replace(state, cards=(chosen, same, other), attempted_indices=attempted,
-                                           refresh_available=True)) == (
-            cw.SelectDialogIndicesAction((1315,))
-        )
-        info, _ = trace_text(policy)
-        assert "轮滑鞋×0" in info and "预选及待核实奖励 轮滑鞋×1" in info
+def test_supply_selected_card_is_not_reranked(policy):
+    state = dialog("补给阶段", cw.DialogCard(605, "白露", selected=True),
+                   cw.DialogCard(960, "大黑塔"), refresh_available=True)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction(())
+
 
 
 @pytest.mark.parametrize("stage", ["1-4", "2-2", "3-2"])
@@ -3872,10 +3857,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
     original = ("轮滑鞋", "和平手枪", "生命之花", "量产型装甲", "以太钻头")
     fresh = original[:1] + ("折叠小刀",) + original[2:]
     selected = {layout[0]} if scenario == "selected" else set()
-    if scenario in ("selected", "selection-count"):
-        count = (1, 2)
-    else:
-        count = (0, 2 if scenario == "attempted" else 1)
+    already_selected = scenario in ("selected", "selection-count")
     now = [0.0]
     reads = []
     clicks = []
@@ -3894,7 +3876,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
             page=cw.Page.CHOICE, choice="补给阶段", stage=frame_stage, gold=0, squad_health=None,
             supply_layout=layout if known_layout else None,
             supply_cards=supply_cards, choice_confirm=lambda: None, find=lambda *a, **k: None,
-            supply_selection=lambda: count, supply_card_selected=selected.__contains__,
+            supply_selected=lambda: already_selected, supply_card_selected=selected.__contains__,
             supply_refresh_button=controls.supply_refresh_button,
             supply_refresh_remaining=controls.supply_refresh_remaining,
             same_control=lambda point, older, old_point: point == old_point,
@@ -3961,17 +3943,13 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         if before_click is not None:
             before_click()
 
-    def choose_supply(frame, received_count, received_layout, *, select_centers, on_selected, on_confirm):
-        assert received_layout == layout and received_count == count
-        attempted = task.supply_attempted
-        state = task._autonomous_dialog_snapshot(frame, attempted=frozenset(attempted))
-        assert not state.refresh_available or scenario in ("late-equipment", "selected", "attempted")
-        chosen = select_centers(frame, attempted)[0]
-        clicks.append((chosen, 566))
-        on_selected((chosen,))
+    def choose_supply(frame, received_layout, card, *, on_confirm):
+        assert received_layout == layout
+        if scenario in ("selected", "selection-count", "attempted"):
+            assert (card.index if card else None) == (None if scenario == "selection-count" else layout[0])
+        else:
+            clicks.append((card.index, 566))
         on_confirm()
-        if scenario in ("new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read") and len(clicks) == 2:
-            assert task.supply_batch.items == dict(zip(layout, fresh))
         return SimpleNamespace(page=cw.Page.BOARD, choice=None)
 
     initial = {"fifth-read": unknown_button, "no-button": unknown_button, "partial-no-button": partial_no_button,
@@ -3983,9 +3961,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
                "unknown-layout": supply_frame(("", *fresh[1:]), refresh=False, known_layout=False)}
     task.frame = initial.get(scenario, original_frame)
     if scenario == "attempted":
-        task.supply_attempted[layout[0]] = count
-    if scenario in ("new-cards", "button-gone", "debit-before-cards", "same-cards", "fifth-read", "timeout"):
-        task.supply_batch.items[layout[1]] = "光能电池"
+        task.supply_pick = cw.DialogCard(layout[0], supply_item="光能电池")
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
     monkeypatch.setattr(runtime, "input_wait_limit", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(task, "_observe", observe)
@@ -4055,6 +4031,9 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         "new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read", "late-equipment",
         "partial-no-button", "target-no-button", "partial-timeout"
     ) else layout[2]
+    if scenario in ("selected", "selection-count", "attempted"):
+        assert not clicks
+        return
     assert clicks == ([refresh_point] if refreshed else []) + [(expected_center, 566)]
     assert reads.count(False) <= 5
     if scenario == "fifth-read":
@@ -4081,7 +4060,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
 
 
 @pytest.mark.parametrize("layout", (ui.SUPPLY_FOUR_CENTERS, ui.SUPPLY_CENTERS))
-def test_unknown_supply_picks_leftmost_unselected_slots_and_confirms_once(monkeypatch, layout):
+def test_unknown_supply_picks_leftmost_slot_and_confirms_once(monkeypatch, layout):
     task = SimCurrencyWars("normal")
     picked = []
     clicks = []
@@ -4091,14 +4070,14 @@ def test_unknown_supply_picks_leftmost_unselected_slots_and_confirms_once(monkey
         frame = task.screen(cw.Page.CHOICE, choice="补给阶段")
         frame.supply_layout = layout
         frame.supply_cards = lambda *args, **kwargs: ()
-        frame.supply_selection = lambda: (len(picked), 2)
+        frame.supply_selected = lambda: bool(picked)
         frame.supply_card_selected = picked.__contains__
         frame.supply_refresh_remaining = 0
         frame.supply_refresh_button = frame.choice_confirm = lambda: None
         frame.find = lambda *args, **kwargs: None
         return frame
 
-    def observe(*, until):
+    def observe(*, until=None):
         reads.append(until)
         return screen()
 
@@ -4107,7 +4086,7 @@ def test_unknown_supply_picks_leftmost_unselected_slots_and_confirms_once(monkey
         before_click()
         clicks.append(point)
         if point == (1692, 984):
-            assert len(picked) == 2
+            assert len(picked) == 1
             task.screen(cw.Page.BOARD)
         else:
             assert point[0] not in picked
@@ -4117,9 +4096,9 @@ def test_unknown_supply_picks_leftmost_unselected_slots_and_confirms_once(monkey
     monkeypatch.setattr(task, "_observe", observe)
     monkeypatch.setattr(task, "_tap", tap)
     assert task._play_step(screen()).page == cw.Page.BOARD
-    assert clicks == [(layout[0], 566), (layout[1], 566), (1692, 984)]
-    assert len(reads) == 5 and len(set(reads)) == 1
-    assert not task.supply_attempted and not task.supply_batch.items
+    assert clicks == [(layout[0], 566), (1692, 984)]
+    assert len(reads) >= 5 and len(set(reads[:5])) == 1
+    assert task.supply_pick is None
 
 
 # 模拟棋盘与完整备战流程
@@ -4195,6 +4174,12 @@ class SimFrame:
 
     def visible_inventory_equipment(self):
         return self.inventory_equipment()
+
+    def gear_icon_marks(self, slot, count):
+        return tuple((slot.point, i) for i in range(count))
+
+    def worn_icons_match(self, slot, marks, previous):
+        return marks == previous
 
     def card_equipment(self, slot):
         return next(s.unit.equipment for s in self.task.board.slots if s.point == slot.point)
@@ -5855,10 +5840,17 @@ def test_read_board_caches_known_equipment_and_moves_it_with_the_same_unit(monke
     _, b = runtime.StrategyRunner._read_board(task, source)
     assert task._autonomous_loadouts(b) == (((core.point, ("高周波电锯",)),), ())
     monkeypatch.setattr(source, "card_equipment", lambda _: 3)
+    source.field_equipment = Mock(return_value=("高周波电锯", None, None))
+    detail.stage = source.stage
+    open_gear = Mock(return_value=detail)
+    monkeypatch.setattr(task, "_open_equipment", open_gear)
+    monkeypatch.setattr(task, "_wait", lambda ready, _: detail if ready(detail) else None)
     monkeypatch.setattr(task, "_card_stars", lambda *_: 2)
     _, b = runtime.StrategyRunner._read_board(task, source)
     assert b.field[0].unit.stars == 2
     assert b.field[0].unit.equipment == 1
+    source.field_equipment.assert_called_once()
+    open_gear.assert_called_once()
     target = slot("front", 1)
     landed_unit = replace(b.field[0].unit, stars=None)
     task._move_autonomous_worn(b.field[0], target, landed_unit=landed_unit)
@@ -8515,7 +8507,7 @@ def test_investment_trace_includes_groups_scores_and_refresh_choice():
     (cw.Page.CHOICE, "专家邀请函", ("大黑塔", "白露"), "阵容顺位"),
     (cw.Page.CHOICE, "星徽秘典", ("连击星徽", "群攻星徽"), "优先选择大黑塔输出星徽"),
     (cw.Page.CHOICE, "武装箱", ("高周波电锯", "火力风暴潮"), "装备优先级"),
-    (cw.Page.CHOICE, "遭遇节点", ("遭遇其一", "遭遇其三"), "已识别遭遇"),
+    (cw.Page.CHOICE, "遭遇节点", ("遭遇其一", "遭遇其三"), "优先遭遇其一"),
     (cw.Page.DRAGON_BOND, "双龙吟", ("连击", "治疗"), "优先激活连击"),
     (cw.Page.DRAGON_CLEANSE, "苍龙濯世", ("词缀一", "词缀二"), "最靠前的词条"),
     (cw.Page.SVAROG_MODIFICATION, "斯瓦罗改装", ("安全改装", "收费改装"), "明确免费"),
@@ -8632,12 +8624,12 @@ def test_dream_emblem_is_an_ordinary_badge(policy):
         herta._owned(state.board, "花火")[0], cw.DREAM_EMBLEM)
 
 
-def test_emblem_book_prefers_combo_then_fleet_then_follow_up_and_skips_other_badges(policy):
+def test_emblem_book_prefers_combo_then_fleet_then_follow_up_and_takes_other_badges_before_leaving(policy):
     cards = tuple(cw.DialogCard(i, title) for i, title in enumerate(("群攻星徽", cw.DREAM_EMBLEM, *reversed(herta.CORE_EMBLEMS))))
     state = dialog("星徽秘典", *cards, can_skip=True)
     for stock, index in ((cards, 4), (cards[:4], 3), (cards[:3], 2)):
         assert policy.decide_dialog(replace(state, cards=stock)) == cw.SelectDialogIndicesAction((index,))
-    assert policy.decide_dialog(replace(state, cards=cards[:2])) == cw.SkipDialogAction()
+    assert policy.decide_dialog(replace(state, cards=cards[:2])) == cw.SelectDialogIndicesAction((0,))
     assert policy.decide_dialog(replace(state, cards=cards[:1], can_skip=False)) == cw.SelectDialogIndicesAction((0,))
 
 
@@ -8675,15 +8667,15 @@ def test_emblem_material_priority_follows_available_diamonds(title):
                                                               cw.BLUE_DIAMOND))) == cw.SelectDialogIndicesAction((0,))
 
 
-def test_supply_emblem_shortage_beats_recruits_and_recalculates_after_dual_reward():
+def test_supply_emblem_shortage_beats_recruits_on_a_dual_reward():
     state = dialog("补给阶段", cw.DialogCard(0, "千冶·刃"), cw.DialogCard(1, "白露", supply_item="光能电池"),
                    cw.DialogCard(2, "花火", supply_item="轮滑鞋、生命之花"),
                    cw.DialogCard(3, "知更鸟", supply_item="生命之花"),
-                   board=board(), selection_count=2, refresh_available=True,
+                   board=board(), refresh_available=True,
                    inventory_items=("永动机", cw.COMBO_EMBLEM, cw.FLEET_EMBLEM, "碎星斩舰刀", cw.BLUE_DIAMOND))
     policy = herta.HertaAutonomousStrategy()
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2, 0))
-    assert policy.decide_dialog(replace(state, cards=state.cards[2:])) == cw.SelectDialogIndicesAction((2, 3))
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
+    assert policy.decide_dialog(replace(state, cards=state.cards[2:])) == cw.SelectDialogIndicesAction((2,))
     assert policy.decide_dialog(replace(state, cards=state.cards[:2])) == cw.RefreshDialogAction()
 
 
@@ -8791,20 +8783,18 @@ def test_herta_equipment_history_is_private_to_each_match():
     assert policy.inherited_gear == {"千冶·刃": ["追逐星辰"]}
     policy.record_reforge("以太钻头")
     policy.observe_inventory(("轮滑鞋",), ())
-    task.supply_batch.remember((cw.DialogCard(605, supply_item="幸运星"),))
-    task.supply_batch.selected.add(605)
+    task.supply_pick = cw.DialogCard(605, supply_item="幸运星")
     other_policy = other.autonomous_strategy
     assert not other_policy.inherited_gear and not other_policy.basic_acquired and not other_policy.basic_spent
-    assert not other.supply_batch.items and not other.supply_batch.selected
-    policy.record_equipment_reward(task.supply_batch.rewards())
+    assert other.supply_pick is None
+    policy.record_equipment_reward((task.supply_pick.supply_item,))
     task._reset_supply()
     assert policy.basic_acquired == {"以太钻头": 1, "轮滑鞋": 1, "幸运星": 1}
-    assert not task.supply_batch.items and not task.supply_batch.selected
-    task.supply_batch.remember((cw.DialogCard(960, supply_item="光能电池"),))
-    task.supply_batch.selected.add(960)
+    assert task.supply_pick is None
+    task.supply_pick = cw.DialogCard(960, supply_item="光能电池")
     task._reset_match_state()
     assert not policy.inherited_gear and not policy.basic_acquired and not policy.basic_spent
-    assert not task.supply_batch.items and not task.supply_batch.selected
+    assert task.supply_pick is None
 
 
 def test_other_badges_retry_non_sustain_with_free_gear_after_conflict(policy):
@@ -9564,7 +9554,7 @@ def test_equipped_front_one_can_park_and_return(name):
     assert after.slots[1].unit == first.unit
 
 
-def test_spare_emblems_do_not_fill_core_slots_or_repeat_book():
+def test_spare_emblems_do_not_fill_core_slots_and_book_prefers_target_before_leaving():
     policy = herta.HertaAutonomousStrategy()
     loadouts = {"大黑塔": (cw.COMBO_EMBLEM,)}
     stock = Counter({cw.COMBO_EMBLEM: 2})
@@ -9578,7 +9568,7 @@ def test_spare_emblems_do_not_fill_core_slots_or_repeat_book():
                    inventory_items=(cw.FLEET_EMBLEM,), can_skip=True)
     assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((2,))
     full = replace(state, inventory_items=(cw.FLEET_EMBLEM, cw.FOLLOW_UP_EMBLEM, cw.DREAM_EMBLEM))
-    assert policy.decide_dialog(full) == cw.SkipDialogAction()
+    assert policy.decide_dialog(full) == cw.SelectDialogIndicesAction((0,))
     assert policy.decide_dialog(replace(full, can_skip=False)) == cw.SelectDialogIndicesAction((4,))
 
 
@@ -10212,12 +10202,12 @@ def test_supply_keeps_visible_diamond_unless_emblem_shortage_is_unsatisfied(diam
     assert policy.decide_dialog(replace(state, stage="3-2")) == cw.SelectDialogIndicesAction((1,))
 
 
-def test_supply_reallocates_giant_stars_and_counts_selected_items(policy):
+def test_supply_prioritizes_giant_stars(policy):
     full = equip_state((), ("大黑塔", ("高周波电锯",) * 3))
     cards = tuple(cw.DialogCard(i, "白露", supply_item=item)
                   for i, item in enumerate(("红钻", "光能电池", "生命之花", "幸运星")))
-    state = dialog("补给阶段", *cards, selection_count=3, board=full.board, worn_gear=full.worn_gear)
-    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0, 3, 1))
+    state = dialog("补给阶段", *cards, board=full.board, worn_gear=full.worn_gear)
+    assert policy.decide_dialog(state) == cw.SelectDialogIndicesAction((0,))
     box = dialog("简易武装箱", cw.DialogCard(0, "生命之花"), cw.DialogCard(1, "幸运星"),
                  board=full.board, worn_gear=full.worn_gear, inventory_items=("红钻", "永动机"))
     assert policy.decide_dialog(box) == cw.SelectDialogIndicesAction((1,))

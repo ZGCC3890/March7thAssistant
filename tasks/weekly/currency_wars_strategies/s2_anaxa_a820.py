@@ -2226,7 +2226,7 @@ class AnaxaA820Runner(StrategyRunner):
         # Preserve selectable cards whose OCR missed the name, after the ranked cards.
         by_column = {card[0].point[0]: card for card in cards}
         for x in layout:
-            if x in self.supply_attempted or frame.supply_card_selected(x):
+            if frame.supply_card_selected(x):
                 continue
             label, item, front = by_column.get(x, (engine.ui.Label("补给卡片", (x, 566)), "", False))
             score = a820_reward_recruit_score(self.last_board, label.text, front=front)

@@ -7,7 +7,7 @@ from typing import TypeVar
 
 from tasks.weekly.currency_wars_driver import (
     NON_CHARACTERS, SPECIAL, DecisionTrace, DialogAction, DialogCard, DialogSnapshot,
-    HaloOptionAction, HaloOptionCard, HaloSnapshot, RefreshDialogAction, RefreshHaloAction,
+    HaloOptionAction, HaloOptionCard, HaloSnapshot, RefreshEncounterAction, RefreshDialogAction, RefreshHaloAction,
     ClickDialogPointAction, SelectDialogIndicesAction, SelectHaloOptionAction, SkipDialogAction, SkipHaloAction, Slot, Unit,
 )
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment, resolve_halo, resolve_investment
@@ -98,12 +98,40 @@ def dialog_card_text(card: DialogCard) -> str:
     return f"{card.index}:{card.title or '未识别'}{'（未收录）' if card.uncollected else ''}"
 
 
-def encounter_rank(card: DialogCard) -> int:
-    digits = "一二三四五六七八九"
-    if match := re.fullmatch(r"遭遇其([一二三四五六七八九1-9])", card.title):
-        number = match[1]
-        return digits.index(number) + 1 if number in digits else int(number)
-    return 10 if card.title in {"普通遭遇", "普通挑战", "稳妥迎战"} else 11
+def decide_encounter(state: DialogSnapshot, trace: ChoiceTrace) -> DialogAction:
+    cards = tuple(sorted(state.cards, key=lambda c: c.index))
+    trace.info.append(f"遭遇刷新余次 {known_text(state.refresh_remaining)}")
+    trace.debug.extend(f"{dialog_card_text(c)}，排序键={(c.title != '遭遇其一', c.index)}" for c in cards)
+    first = next((c for c in cards if c.title == "遭遇其一"), None)
+    if first:
+        return trace.pick((first,), "优先遭遇其一")
+    if not cards:
+        return trace.choose(SkipDialogAction(), "离开" if state.can_skip else "停止点选", "未读到遭遇标题")
+    if (tuple(c.index for c in cards) == (0, 1) and state.refresh_available
+            and state.refresh_remaining is not None and state.refresh_remaining > 0):
+        return trace.choose(RefreshEncounterAction(state.stage, state.cards, state.refresh_remaining),
+                            "刷新遭遇", "两侧都没有遭遇其一，已确认有刷新次数")
+    return trace.pick(cards[:1], "没有可用刷新，取左侧" if len(cards) == 2 else "仅有一侧标题可辨认")
+
+
+def pick_supply(cards, trace: ChoiceTrace, rank, reason: str, *, reverse=False) -> SelectDialogIndicesAction:
+    """每批只手选一张。角色、装备任一可读就按当前策略评分。"""
+    if any(c.selected for c in cards):
+        return trace.pick((), "已有选中卡，不再点卡")
+    if not cards:
+        return trace.pick((), "没有可核对的卡位")
+    ranked = []
+    for card in cards:
+        if not card.supply_item and card.title in ("", "角色未辨认"):
+            trace.debug.append(f"{dialog_card_text(card)}，角色和装备都未读到")
+            continue
+        key = rank(card)
+        trace.debug.append(f"{dialog_card_text(card)}，装备={card.supply_item}，补给排序键={key}")
+        ranked.append((key, card))
+    if not ranked:
+        return trace.pick((min(cards, key=lambda c: c.index),), "整排补给均未识别，按最左项兜底")
+    best = (max if reverse else min)(ranked, key=lambda pair: pair[0])[1]
+    return trace.pick((best,), reason)
 
 
 def decide_tea(state: DialogSnapshot, trace: ChoiceTrace) -> DialogAction:

@@ -302,17 +302,13 @@ def test_phase2_gear_overlay_requires_matching_texture_and_evidence(red_frame):
     before, now = (frame.gear_icon_marks(card, 3) for frame in frames)
     assert all(mark.shape == (12, 16, 3) for mark in now)
     assert not ui.same_gear_marks(now, before)
-    worn = ("反重力皮靴", "光速螺旋桨", "反重力皮靴")
     frame = frames[1]
     if red_frame:
         frame.blade_empowered = lambda _: True
-        assert frame.worn_icons_match(card, now, before, worn)
-        assert not frame.worn_icons_match(card, (now[0], now[2], now[1]), before, worn)
+        assert frame.worn_icons_match(card, now, before)
+        assert not frame.worn_icons_match(card, (now[0], now[2], now[1]), before)
     else:
-        assert frame.dance_beam(card) and not frame.worn_icons_match(card, now, before, worn)
-        assert frame.worn_icons_match(card, now, before, worn, dance_active=True)
-        frame.field_equipment = lambda _: (None, "杀红眼", None)
-        assert not frame.worn_icons_match(card, now, before, worn, dance_active=True)
+        assert not frame.worn_icons_match(card, now, before)
 
 
 def test_phase2_gear_thresholds_do_not_accept_featureless_occlusion():
@@ -540,7 +536,7 @@ def test_phase2_neutral_contracts_keep_existing_positional_arguments():
     assert not equip.allow_retry_once and not equip.expected_worn
     assert model.CraftEquipmentAction(("轮滑鞋", "轮滑鞋"), "反重力皮靴").key == ("craft", "反重力皮靴")
     option = model.DialogCard(1, "名称", "效果", (1, 1), 2, False, "", False, True, 5)
-    assert option.price == 5 and not option.group_costs and option.encounter_stars is option.raw_cost_text is None
+    assert option.price == 5 and not option.group_costs and option.raw_cost_text is None
     dialog = model.DialogSnapshot(Page.CHOICE, "遭遇节点", team.stage, team, (option,))
     assert not dialog.mentor_candidates and dialog.refresh_remaining is dialog.learner is None
     assert not model.HaloTargetSnapshot(team.stage, team, (card,)).target_first
@@ -840,24 +836,24 @@ def test_autonomous_consecutive_boxes_reserve_choices_until_inventory_receipt(mo
 
 
 @pytest.mark.parametrize("world", [HIGH_HERTA], indirect=True)
-def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypatch, world):
+def test_autonomous_supply_accounts_for_single_card_with_two_items_with_missing_ocr(monkeypatch, world):
     war = world.war
     war.configured_strategy = HIGH_HERTA
     war._set_strategy_for_mode("normal")
     stage = "1-9"
     centers = (605, 960, 1315)
-    options = ((Label("白露", (605, 566)), "轮滑鞋", True), (Label("白露", (960, 566)), "轮滑鞋", True),
+    options = ((Label("白露", (605, 566)), "轮滑鞋、和平手枪", True), (Label("白露", (960, 566)), "轮滑鞋", True),
                (Label("知更鸟", (1315, 566)), "和平手枪", True))
 
     def supply(selected):
-        return page(Page.CHOICE, (f"已选择{len(selected)}/2", 1683, 924), stage=stage, choice="补给阶段",
+        return page(Page.CHOICE, (f"已选择{len(selected)}/1", 1683, 924), stage=stage, choice="补给阶段",
                     supply_layout=centers, supply_card_selected=selected.__contains__,
                     supply_cards=lambda _, **kwargs: tuple(opt for opt in options if opt[0].point[0] not in selected))
 
     war._supply_assets = ((), ())
-    initial, first, both = supply(set()), supply({605}), supply({605, 1315})
+    initial, first = supply(set()), supply({605})
     result = page(Page.BOARD, stage=stage)
-    routes = {(605, 566): first, (1315, 566): both, (1692, 984): result}
+    routes = {(605, 566): first, (1692, 984): result}
     state = drive(monkeypatch, world, initial, lambda s, p: setattr(s, "frame", routes[p]))
     decide = war.autonomous_strategy.decide_dialog
     snapshots = []
@@ -869,10 +865,8 @@ def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypa
     monkeypatch.setattr(war.autonomous_strategy, "decide_dialog", track)
     assert war._run_autonomous_dialog(initial) is result
     assert state.clicks == [(Page.CHOICE, p) for p in routes]
-    # 先评估刷新需求，随后两次选卡都禁用刷新。
-    assert [snapshot.refresh_available for snapshot in snapshots] == [True, False, False]
-    assert snapshots[-1].attempted_indices == frozenset({605})
-    assert next(card for card in snapshots[-1].cards if card.index == 605).supply_item == "轮滑鞋"
+    assert [snapshot.refresh_available for snapshot in snapshots] == [True, False]
+    assert not snapshots[-1].attempted_indices
     assert not war.autonomous_strategy.basic_acquired
     assert war._pending_reward_items == {"轮滑鞋": 1, "和平手枪": 1}
     war._observe_autonomous_inventory(stage, ("轮滑鞋", "和平手枪"), ())
@@ -963,11 +957,10 @@ class TestSharedStrategyPopups:
         war = popup_runner
         stage = "1-5"
         initial = page(Page.CHOICE, choice="补给阶段", stage=stage, supply_layout=(605, 960, 1315),
-                       supply_selection=lambda: (0, 1), supply_card_selected=lambda x: False,
+                       supply_selected=lambda: False, supply_card_selected=lambda x: False,
                        supply_refresh_remaining=0, supply_cards=lambda *a, **k: ((Label("白露", (605, 566)), "轮滑鞋", True),))
         monkeypatch.setattr(war, "_run_supply_refresh", lambda f, *a, **kw: f)
-        def leave(*args, on_selected, on_confirm, **kw):
-            on_selected((605,))
+        def leave(*args, on_confirm, **kw):
             return page(Page.BOARD, stage=stage)
         monkeypatch.setattr(war, "_choose_supply", leave)
         record = Mock()
@@ -1004,11 +997,22 @@ class TestSharedStrategyPopups:
         record.assert_called_once_with(("幸运星",))
         assert not war._pending_reward_items
 
+    def test_takeover_box_without_prior_inventory_only_reserves(self, popup_runner, monkeypatch):
+        war = popup_runner
+        record = Mock()
+        monkeypatch.setattr(war.autonomous_strategy, "record_equipment_reward", record)
+        state = model.DialogSnapshot(Page.CHOICE, "简易武装箱", "2-1")
+        war._expect_reward_items(state, ("轮滑鞋",))
+        other = page(Page.CHOICE, stage="2-1", choice="简易武装箱")
+        assert war._autonomous_dialog_snapshot(other).pending_reward_items == ("轮滑鞋",)
+        war._observe_autonomous_inventory("2-1", ("轮滑鞋",), ())
+        record.assert_not_called()
+        assert not war._pending_reward_items
+
     def test_encounter_title_fallback_and_visible_leave(self, popup_runner, world, monkeypatch):
         war = popup_runner
         def encounter(word):
-            f = page(Page.CHOICE, (word, 1252, 390), stage="1-6", choice="遭遇节点",
-                     encounter_levels=(), encounter_icons_only=bool(war.frame_options and war.frame_options.encounter_icons_only))
+            f = page(Page.CHOICE, (word, 1252, 390), stage="1-6", choice="遭遇节点")
             return f
         f = encounter("遭遇其二")
         state = war._autonomous_dialog_snapshot(f)
@@ -1050,6 +1054,85 @@ class TestSharedStrategyPopups:
         with pytest.raises(task.CurrencyWarsPageBlocked):
             war._escape_blocked_page(failure, war._escaped_pages)
         assert inputs.keys == ["esc"]
+
+    @pytest.mark.parametrize("failure", ["blocked", "unready", "read"])
+    def test_six_consecutive_failures_before_escape(self, popup_runner, monkeypatch, failure):
+        war = popup_runner
+        popup = page(Page.CHOICE, stage="2-3", choice="遭遇节点")
+        errors = {"blocked": task.CurrencyWarsPageBlocked(popup, "无可读标题"),
+                  "unready": task.CurrencyWarsActionUnready("卡位不稳定"),
+                  "read": task.CurrencyWarsReadTimeout("读图失败")}
+        step = Mock(side_effect=errors[failure])
+        escape = Mock(return_value=home())
+        monkeypatch.setattr(war, "_play_step", step)
+        monkeypatch.setattr(war, "_observe", lambda: popup)
+        monkeypatch.setattr(war, "_escape_blocked_page", escape)
+        war.slot_cache["known"] = "已确认"
+        assert war._play(popup, resume_current=True).page == Page.HOME
+        assert war.slot_cache["known"] == "已确认"
+        assert step.call_count == 6
+        escape.assert_called_once()
+
+    @pytest.mark.parametrize("interrupted", (False, True))
+    @pytest.mark.parametrize("arrived", (False, True))
+    def test_late_receipt_never_resends_or_escapes(self, popup_runner, monkeypatch, interrupted, arrived):
+        war = popup_runner
+        popup = page(Page.CHOICE, stage="2-3", choice="补给阶段")
+        next_page = page(Page.CHOICE, stage="2-3", choice="简易武装箱")
+        read = next_page if arrived else popup
+        error = task.CurrencyWarsReceiptInterrupted if interrupted else task.CurrencyWarsReceiptTimeout
+        war._unconfirmed_dialog = popup.action_context
+        step = Mock(side_effect=[error("已发送"), home()])
+        escape = Mock(side_effect=AssertionError)
+        wait = Mock(side_effect=lambda after, seconds: read if after(read) else None)
+        monkeypatch.setattr(war, "_play_step", step)
+        monkeypatch.setattr(war, "_observe", lambda: read)
+        monkeypatch.setattr(war, "_wait", wait)
+        monkeypatch.setattr(war, "_escape_blocked_page", escape)
+        if arrived:
+            assert war._play(popup, resume_current=True).page == Page.HOME
+            assert step.call_args.args == (next_page,) and war._unconfirmed_dialog is None
+        else:
+            with pytest.raises(task.CurrencyWarsUnavailable, match="不重复操作"):
+                war._play(popup, resume_current=True)
+            step.assert_called_once_with(popup)
+            assert war._unconfirmed_dialog == popup.action_context
+        escape.assert_not_called()
+        assert wait.call_count == int(not interrupted)
+        if not interrupted:
+            assert wait.call_args.args[1] == 10
+
+    def test_encounter_five_reads_missing_quota_then_left(self, popup_runner, world, monkeypatch):
+        war = popup_runner
+        popup = page(Page.CHOICE, ("遭遇其四", 667, 390), ("遭遇其二", 1252, 390),
+                     stage="1-7", choice="遭遇节点")
+        after = page(Page.BOARD, stage="1-7")
+        inputs = drive(monkeypatch, world, popup, lambda s, p: setattr(s, "frame", after) if p == (1083, 900) else None)
+        original = war._observe
+        reads = []
+        def observe(**kw):
+            if kw.get("until") is not None:
+                reads.append(kw["until"])
+            return original(**kw)
+        monkeypatch.setattr(war, "_observe", observe)
+        assert war._play_step(popup) is after
+        assert len(reads) == 5
+        assert inputs.clicks == [(Page.CHOICE, (667, 390)), (Page.CHOICE, (1083, 900))]
+
+    @pytest.mark.parametrize("stage", ("1-8", "2-6", "3-6"))
+    def test_supply_cannot_refresh_even_if_free(self, popup_runner, stage):
+        state = model.DialogSnapshot(Page.CHOICE, "补给阶段", stage, refresh_available=True, refresh_remaining=1,
+                                     cards=(model.DialogCard(605), model.DialogCard(960, "白露")))
+        assert popup_runner.autonomous_strategy.decide_dialog(state).indices == (960,)
+        blank = replace(state, cards=(model.DialogCard(1315), model.DialogCard(605)))
+        assert popup_runner.autonomous_strategy.decide_dialog(blank).indices == (605,)
+
+    @pytest.mark.parametrize("value, expected", [("剩余次数", None), ("剩余次数：0", 0), ("剩余次数：1", 1)])
+    def test_environment_refresh_whole_frame_only(self, popup_runner, value, expected):
+        f = page(Page.CHOICE, (value, 775, 984), ("商店刷新20次后，获得30金币", 1481, 431), choice="投资环境")
+        f.read_local = f.number = Mock(side_effect=AssertionError)
+        assert f.environment_refresh_remaining == expected
+        f.read_local.assert_not_called()
 
     def test_halfwidth_and_decision_log(self, popup_runner):
         war = popup_runner
@@ -7829,21 +7912,20 @@ def test_supply_can_choose_and_confirm_without_count_card_text_or_confirm_ocr(mo
     header = ("补给阶段", 961, 162)
     initial = Frame(CANVAS, labels(header, ("3-2", 470, 76)))
     unread = page(Page.UNKNOWN)
-    selected = Frame(CANVAS, labels(header))
+    selected = page(Page.CHOICE, header, enabled_button=lambda button: button)
     after = page(Page.BOARD, stage="3-3")
-    observations = iter((unread, selected, selected, after))
+    observations = iter((unread, selected, selected, selected, selected, selected, selected, after))
     state = drive(monkeypatch, world, initial, after_capture=lambda s: setattr(
         s, "frame", next(observations, after)) if s.clicks else None)
     assert world.war._choose(initial) is after
     assert state.clicks == [(Page.CHOICE, (960, 566)), (Page.CHOICE, (1692, 984))]
 
 
-@pytest.mark.parametrize("first_confirm_lost", (False, True))
-def test_takeover_confirms_already_selected_supply_with_unreadable_count(monkeypatch, world, first_confirm_lost):
+def test_takeover_confirms_already_selected_supply_with_unreadable_count(monkeypatch, world):
     confirm = (1692, 984)
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)
-    for x in ui.SUPPLY_CENTERS:
+    for x in (960,):
         draw.line((x - 129, 778, x + 129, 778), fill="white", width=3)
     draw.rectangle((confirm[0] - 57, 973, confirm[0] + 57, 996), fill="white")
     ready = Frame(image, labels(("补给阶段", 961, 162), ("确认", *confirm), ("3-2", 470, 76)))
@@ -7855,70 +7937,24 @@ def test_takeover_confirms_already_selected_supply_with_unreadable_count(monkeyp
         if state.frame is ready:
             assert point == confirm
             confirm_attempts.append(world.now[0])
-            if first_confirm_lost and len(confirm_attempts) == 1:
-                return False
             state.frame = result
         else:
             assert (state.frame, point) == (result, (960, 899))
             state.frame = lobby
 
-    assert ready.supply_selection() is None
-    assert all(ready.supply_card_selected(x) for x in ui.SUPPLY_CENTERS)
+    assert ready.supply_selected() is None
+    assert ready.supply_card_selected(960)
     monkeypatch.setattr(task, "TASK_SECONDS", 35)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     state = drive(monkeypatch, world, ready, click)
 
     assert world.war.start(resume=True) is True
-    assert state.clicks == [(Page.CHOICE, confirm)] * (1 + first_confirm_lost) + [(Page.MATCH_RESULT, (960, 899))]
-    if first_confirm_lost:
-        assert confirm_attempts[1] - confirm_attempts[0] >= 4
+    assert state.clicks == [(Page.CHOICE, confirm)] + [(Page.MATCH_RESULT, (960, 899))]
+    assert len(confirm_attempts) == 1
 
 
-@pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
-def test_supply_takes_two_distinct_cards_when_only_the_preferred_card_is_readable(monkeypatch, world):
-    supply = Frame(CANVAS, labels(("补给阶段", 961, 162), ("那刻夏", 960, 567), ("增幅装备", 960, 697)))
-    won = page(Page.MATCH_RESULT, ("挑战成功", 960, 233), ("返回货币战争", 960, 899))
-    lobby = home()
-    selected = set()
-    world.cfg.currencywars_strategy = "default"
-    monkeypatch.setattr(task, "TASK_SECONDS", 45)
-    monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
-
-    def click(state, point):
-        if state.frame is won:
-            assert point == (960, 899)
-            state.frame = lobby
-        elif point == (1692, 984):
-            if len(selected) == 2:
-                state.frame = won
-        else:
-            assert point[0] in ui.SUPPLY_CENTERS and point[1] == 566
-            selected.symmetric_difference_update((point[0],))
-
-    assert supply.page == Page.CHOICE and supply.supply_selection() is None
-    state = drive(monkeypatch, world, supply, click)
-
-    assert world.war.start(resume=True) is True
-    assert selected == {960, 605}
-    card_clicks = [point for _, point in state.clicks if point[1] == 566]
-    assert card_clicks == [(960, 566), (605, 566)]
-
-
-def test_supply_selects_the_displayed_number_of_cards(monkeypatch, world):
-    def supply(selected):
-        return Frame(CANVAS, labels(("补给阶段", 961, 162), (f"已选择{selected}/2", 1683, 924)))
-
-    initial, first, both = (supply(count) for count in range(3))
-    result = page(Page.BOARD)
-    routes = {(960, 566): first, (605, 566): both, (1692, 984): result}
-    state = drive(monkeypatch, world, initial, lambda s, p: setattr(s, "frame", routes[p]))
-
-    assert world.war._choose(initial) is result
-    assert state.clicks == [(Page.CHOICE, point) for point in routes]
-
-
-@pytest.mark.parametrize(("required", "late_layout"), ((1, False), (2, False), (2, True)))
-def test_four_card_supply_selects_the_displayed_count_without_card_ocr(monkeypatch, world, required, late_layout):
+@pytest.mark.parametrize("late_layout", (False, True))
+def test_four_card_supply_selects_one_card_without_card_ocr(monkeypatch, world, late_layout):
     centers = (428, 783, 1137, 1492)
     image = CANVAS.copy()
     fill = ImageDraw.Draw(image)
@@ -7930,7 +7966,7 @@ def test_four_card_supply_selects_the_displayed_count_without_card_ocr(monkeypat
         draw = ImageDraw.Draw(current)
         for x in selected:
             draw.line((x - 129, 778, x + 129, 778), fill="white", width=3)
-        return Frame(current, labels(("补给阶段", 961, 162), (f"已选择{len(selected)}/{required}", 1683, 924)))
+        return Frame(current, labels(("补给阶段", 961, 162), (f"已选择{len(selected)}/1", 1683, 924)))
 
     initial = supply()
     result = page(Page.BOARD)
@@ -7938,7 +7974,7 @@ def test_four_card_supply_selects_the_displayed_count_without_card_ocr(monkeypat
 
     def click(state, point):
         x, y = point
-        if point == (1692, 984) and len(selected) == required:
+        if point == (1692, 984) and len(selected) == 1:
             state.frame = result
         elif x in centers and y == 566:
             selected.symmetric_difference_update((x,))
@@ -7951,8 +7987,8 @@ def test_four_card_supply_selects_the_displayed_count_without_card_ocr(monkeypat
         assert world.war._choose(loading) is initial
         assert state.clicks == []
     assert world.war._choose(initial) is result
-    assert len(selected) == required
-    assert len(state.clicks) == required + 1
+    assert len(selected) == 1
+    assert len(state.clicks) == 2
     assert state.clicks[-1] == (Page.CHOICE, (1692, 984))
 
 
@@ -8024,98 +8060,14 @@ def test_supply_refresh_button_rejects_labels_outside_panel_and_partial_matches(
     assert ui.Frame(CANVAS, (header, unrelated_text)).supply_refresh_button() is None
 
 
-def test_supply_with_incomplete_or_temporarily_unreadable_count_waits_to_confirm(monkeypatch, world):
-    header = ("补给阶段", 961, 162)
-    partial = Frame(CANVAS, labels(header, ("已选择1/2", 1683, 924)))
-    unread = Frame(CANVAS, labels(header))
-    complete = Frame(CANVAS, labels(header, ("已选择2/2", 1683, 924)))
-    result = page(Page.BOARD)
-    state = drive(monkeypatch, world, partial)
+@pytest.mark.parametrize("selected", (False, True))
+def test_supply_does_not_retry_unacknowledged_input(monkeypatch, world, selected):
+    initial = Frame(CANVAS, labels(("补给阶段", 961, 162), (f"已选择{int(selected)}/1", 1683, 924)))
+    state = drive(monkeypatch, world, initial)
+    with pytest.raises(task.CurrencyWarsReceiptTimeout):
+        world.war._choose(initial)
+    assert state.clicks == [(Page.CHOICE, (1692, 984) if selected else (960, 566))]
 
-    with pytest.raises(task.CurrencyWarsUnavailable, match="1/2"):
-        world.war._choose(partial)
-    assert state.clicks and (Page.CHOICE, (1692, 984)) not in state.clicks
-    state.clicks.clear()
-    state.frame = unread
-    with pytest.raises(task.CurrencyWarsUnavailable, match="已选张数"):
-        world.war._choose(unread)
-    assert state.clicks == []
-
-    state.frame = complete
-    world.auto.click_element_with_pos.side_effect = lambda *args, **kwargs: setattr(state, "frame", result)
-    assert world.war._choose(complete) is result
-    world.auto.click_element_with_pos.assert_called_with((1692, 984), press_duration=task.CLICK_HOLD)
-
-
-def test_supply_retries_a_card_when_fresh_count_and_selection_are_unchanged(monkeypatch, world):
-    header = ("补给阶段", 961, 162)
-    frames = [Frame(CANVAS, labels(header, (f"已选择{selected}/3", 1683, 924))) for selected in range(4)]
-    result = page(Page.BOARD)
-    retry_count = []
-
-    def click(state, point):
-        if point == (1692, 984):
-            assert state.frame is frames[3]
-            state.frame = result
-        elif point == (960, 566):
-            retry_count.append(world.now[0])
-            if len(retry_count) == 2:
-                state.frame = frames[1]
-        else:
-            state.frame = frames[frames.index(state.frame) + 1]
-
-    state = drive(monkeypatch, world, frames[0], click)
-    assert world.war._choose(frames[0]) is result
-    assert state.clicks == [(Page.CHOICE, point) for point in (
-        (960, 566), (960, 566), (605, 566), (1315, 566), (1692, 984),
-    )]
-    assert retry_count[1] - retry_count[0] >= 4
-
-
-@pytest.mark.parametrize("stopped", (False, True))
-def test_supply_progresses_when_known_multi_select_count_becomes_unreadable(monkeypatch, world, stopped):
-    header = ("补给阶段", 961, 162)
-    cards = (("那刻夏", 960, 566), ("白露", 605, 566))
-    confirm = (1710, 984)
-    initial = Frame(CANVAS, labels(header, *cards, ("已选择0/2", 1683, 924)))
-    result = page(Page.MATCH_RESULT, ("对局胜利", 960, 233), ("返回货币战争", 960, 899))
-    lobby = home()
-    reads = 0
-    selected = set()
-
-    def capture(state):
-        nonlocal reads
-        reads += 1
-        if reads >= 3 and state.frame not in (result, lobby):
-            image = CANVAS.copy()
-            draw = ImageDraw.Draw(image)
-            for x in selected:
-                draw.line((x - 129, 778, x + 129, 778), fill="white", width=3)
-            if len(selected) == 2:
-                draw.rectangle((confirm[0] - 57, 973, confirm[0] + 57, 996), fill="white")
-            state.frame = Frame(image, labels(header, *cards, ("确认", *confirm)))
-
-    def click(state, point):
-        if state.frame is result:
-            state.frame = lobby
-        elif point == confirm and len(selected) == 2:
-            state.frame = result
-        elif point in ((960, 566), (605, 566)):
-            selected.symmetric_difference_update((point[0],))
-            if stopped:
-                task.pause_ctl.checkpoint.side_effect = RunStopRequested()
-
-    monkeypatch.setattr(task, "TASK_SECONDS", 25)
-    monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (100, 18000), False))
-    state = drive(monkeypatch, world, initial, click, capture)
-    if stopped:
-        with pytest.raises(RunStopRequested):
-            world.war.start(resume=True)
-        assert state.clicks == [(Page.CHOICE, (960, 566))]
-    else:
-        assert world.war.start(resume=True) is True
-        assert state.clicks == [(Page.CHOICE, (960, 566)), (Page.CHOICE, (605, 566)),
-                                (Page.CHOICE, confirm), (Page.MATCH_RESULT, (960, 899))]
 
 
 @pytest.mark.parametrize("next_page", (Page.BOARD, Page.BATTLE))
@@ -8125,63 +8077,6 @@ def test_supply_never_confirms_if_selecting_the_card_already_left_the_popup(monk
     state = drive(monkeypatch, world, initial, lambda s, _: setattr(s, "frame", after))
     assert world.war._choose(initial) is after
     assert state.clicks == [(Page.CHOICE, (960, 566))]
-
-
-@pytest.mark.parametrize("receipt", ("stable", "retry_lost", "missing_border", "unreadable"))
-def test_supply_retries_lost_input_only_after_confirming_the_unselected_card(monkeypatch, world, receipt):
-    header = labels(("补给阶段", 961, 162), ("3-2", 470, 76))
-    initial = Frame(CANVAS, header)
-    result = page(Page.MATCH_RESULT, ("对局胜利", 960, 233), ("返回货币战争", 960, 899))
-    lobby = home()
-    card_clicks = []
-    selected = set()
-    views = {}
-
-    def capture(state):
-        if len(card_clicks) < len(ui.SUPPLY_CENTERS) or state.frame in (result, lobby):
-            return
-        key = frozenset(selected)
-        if key not in views:
-            image = CANVAS.copy()
-            draw = ImageDraw.Draw(image)
-            for x in selected:
-                if receipt == "missing_border" and x == 1670:
-                    continue
-                draw.line((x - 129, 778, x + 129, 778), fill="white", width=3)
-            count = () if receipt == "unreadable" else labels((f"已选择{len(selected)}/3", 1683, 924))
-            views[key] = Frame(image, (*header, *count))
-        state.frame = views[key]
-
-    def click(state, point):
-        if state.frame is result:
-            assert point == (960, 899)
-            state.frame = lobby
-        elif point == (1692, 984):
-            if len(selected) == 3:
-                state.frame = result
-        else:
-            x, y = point
-            assert y == 566 and x in ui.SUPPLY_CENTERS
-            card_clicks.append(x)
-            if len(card_clicks) <= 3 or receipt == "retry_lost" and x == 960:
-                return False
-            selected.symmetric_difference_update((x,))
-
-    monkeypatch.setattr(task, "TASK_SECONDS", 120)
-    monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
-    state = drive(monkeypatch, world, initial, click, capture)
-    first_pass = [960, 605, 1315, 250, 1670]
-    if receipt in ("stable", "retry_lost"):
-        assert world.war.start(resume=True) is True
-        retried = [960] if receipt == "stable" else [960, 605]
-        assert card_clicks == [*first_pass, *retried]
-        assert selected == {250, retried[-1], 1670}
-        assert state.clicks[-2:] == [(Page.CHOICE, (1692, 984)), (Page.MATCH_RESULT, (960, 899))]
-    else:
-        with pytest.raises(task.CurrencyWarsUnavailable, match="多次复核补给"):
-            world.war.start(resume=True)
-        assert card_clicks == first_pass
-        assert selected == {250, 1670}
 
 
 def test_investment_confirmation_requires_an_enabled_button():
@@ -14146,46 +14041,23 @@ def recovered_supply_frame(centers, selected=(), *, read_count=True, read_border
     entries = (("补给阶段", 961, 162), ("2-1", 470, 76))
     if read_count:
         count = len(selected) if displayed_count is None else displayed_count
-        entries += ((f"已选择{count}/2", 1683, 924),)
+        entries += ((f"已选择{count}/1", 1683, 924),)
     return Frame(image, labels(*entries))
 
 
-@pytest.mark.parametrize("world", ["configured_strategy"], indirect=True)
-@pytest.mark.parametrize("configured_strategy", (registry.HIGH_ANAXA, registry.A820_ANAXA))
 @pytest.mark.parametrize("centers", (ui.SUPPLY_CENTERS, ui.SUPPLY_FOUR_CENTERS))
-@pytest.mark.parametrize("already_selected", (False, True))
-def test_supply_rechecks_all_columns_after_attempts_with_unreadable_counts(
-        monkeypatch, world, configured_strategy, centers, already_selected):
-    world.war.lineup = registry.load_strategy(configured_strategy).LINEUP
-    world.war.supply_stage = "2-1"
-    world.war.supply_required = 2
-    world.war.supply_layout = centers
-    world.war.supply_attempted = dict.fromkeys(centers)
-    selected = {centers[0]} if already_selected else set()
-    initial = recovered_supply_frame(centers, selected)
-    after = page(Page.BOARD, stage="2-1")
+def test_supply_takeover_confirms_only_one_card(monkeypatch, world, centers):
+    initial = recovered_supply_frame(centers, {centers[-1]})
+    result = page(Page.BOARD, stage="2-1")
+    state = drive(monkeypatch, world, initial, lambda s, _: setattr(s, "frame", result))
+    assert world.war._choose(initial) is result
+    assert state.clicks == [(Page.CHOICE, (1692, 984))]
 
-    def click(state, point):
-        if point == (1692, 984):
-            assert len(selected) == 2
-            state.frame = after
-        else:
-            x, y = point
-            assert y == 566 and x in centers and x not in selected
-            selected.add(x)
-            state.frame = recovered_supply_frame(centers, selected)
-
-    state = drive(monkeypatch, world, initial, click)
-    assert world.war._choose(initial) is after
-    expected = [x for x in sorted(centers, key=lambda x: abs(x - 960))
-                if not already_selected or x != centers[0]][:2 - int(already_selected)]
-    assert state.clicks == [(Page.CHOICE, (x, 566)) for x in expected] + [(Page.CHOICE, (1692, 984))]
-    assert len(selected) == 2
 
 
 @pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
 @pytest.mark.parametrize("entry", ("single", "loop", "takeover", "full_run"))
-@pytest.mark.parametrize("fault", ("stable", "count_late", "border_missed", "receipt_late", "retry_lost", "stop", "deadline"))
+@pytest.mark.parametrize("fault", ("stable", "count_late", "border_missed", "receipt_late", "stop", "deadline"))
 def test_a820_supply_recovery_through_task_entries(monkeypatch, world, entry, fault):
     world.cfg.currencywars_strategy = registry.A820_ANAXA
     world.cfg.currencywars_unfinished_match = "resume"
@@ -14203,11 +14075,6 @@ def test_a820_supply_recovery_through_task_entries(monkeypatch, world, entry, fa
     def recover_step(frame):
         nonlocal seeded
         if not seeded and frame.page == Page.CHOICE:
-            # 注入上一轮漏读计数、输入未生效留下的记录，再走真实选择与输入流程。
-            world.war.supply_stage = "2-1"
-            world.war.supply_required = 2
-            world.war.supply_layout = centers
-            world.war.supply_attempted = dict.fromkeys(centers)
             seeded = True
         return step(frame)
 
@@ -14235,14 +14102,12 @@ def test_a820_supply_recovery_through_task_entries(monkeypatch, world, entry, fa
             assert point == (960, 899)
             state.frame = lobby
         elif point == (1692, 984):
-            assert len(selected) == 2
+            assert len(selected) == 1
             state.frame = result
         else:
             x, y = point
             assert y == 566 and x in centers and x not in selected
             cards.append(x)
-            if fault == "retry_lost" and len(cards) == 1:
-                return False
             pending_count, pending_until = len(selected), world.now[0] + 1.5
             selected.add(x)
             if fault == "stop":
@@ -14265,37 +14130,16 @@ def test_a820_supply_recovery_through_task_entries(monkeypatch, world, entry, fa
     if fault in ("stop", "deadline"):
         with pytest.raises(RunStopRequested if fault == "stop" else task.CurrencyWarsBudgetExceeded):
             run()
-        assert cards == [960] and world.war.result is None
+        assert cards == [centers[0]] and world.war.result is None
         assert (Page.CHOICE, (1692, 984)) not in state.clicks
     else:
         assert run() and world.war.result is True
-        assert cards == ([960, 605, 1315] if fault == "retry_lost" else [960, 605])
-        assert len(selected) == 2 and world.now[0] < 30
+        assert cards == [centers[0]]
+        assert len(selected) == 1 and world.now[0] < 30
         assert state.clicks[-2:] == [(Page.CHOICE, (1692, 984)), (Page.MATCH_RESULT, (960, 899))]
     assert not state.keys
     assert world.war.deadline is None
     world.auto.drag_mouse.assert_not_called()
-
-
-@pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
-@pytest.mark.parametrize("fault", ("known_attempts", "unreadable_count", "inconsistent_selection"))
-def test_a820_supply_recovery_waits_with_a_bound_when_cards_cannot_be_verified(monkeypatch, world, fault):
-    centers = ui.SUPPLY_CENTERS
-    world.war.lineup = registry.load_strategy(registry.A820_ANAXA).LINEUP
-    world.war.supply_stage = "2-1"
-    world.war.supply_required = 2
-    world.war.supply_layout = centers
-    world.war.supply_attempted = dict.fromkeys(centers, (0, 2) if fault == "known_attempts" else None)
-    initial = recovered_supply_frame(
-        centers, (960,) if fault == "inconsistent_selection" else (),
-        read_count=fault != "unreadable_count", read_borders=False,
-    )
-    state = drive(monkeypatch, world, initial)
-
-    with pytest.raises(task.CurrencyWarsPageBlocked, match="多次复核补给后仍无法继续"):
-        world.war._choose(initial)
-    assert not state.clicks and not state.keys
-    assert world.now[0] < 13
 
 
 def default_swap_frame(cards, *, fault="none", changed=False, stage="3-5"):
@@ -15206,7 +15050,7 @@ class TestPhase3B:
             record_disassembly=Mock(return_value=None), record_equipped=Mock(),
             record_consumable=Mock(), record_equipment_reward=Mock(), record_battle_health=Mock(),
             record_node_result=Mock(return_value=None), mark_battle=Mock(), mark_reward_node=Mock(return_value=None),
-            record_supply_selection=Mock(), record_supply_board=Mock(), record_investment=Mock(),
+            record_supply_board=Mock(), record_investment=Mock(),
             should_read_equipment=lambda *_: True, check_disassembly=lambda *_: False,
             decide_inventory_equip=Mock(), decide_dialog=Mock(), decide_battle=Mock(),
             decide_halo_target=Mock(), decide_halo_option=Mock(), record_halo_selection=Mock(),
@@ -15248,7 +15092,7 @@ class TestPhase3B:
 
     def test_neutral_defaults_no_extra_reads(self, world):
         war = self.war
-        assert not any((war.track_box_rewards, war.track_supply, war.verify_gear_icons, war.read_inventory_cells,
+        assert not any((war.track_supply, war.verify_gear_icons, war.read_inventory_cells,
                         war.halo_target_first, war.verify_fight, war.decide_mentor, war.track_battle_health,
                         war.investment_evidence, war.controlled_consumables, war.track_equipment_progress))
         assert war.allow_tea_menu_change and war.frame_options is None
@@ -15259,7 +15103,6 @@ class TestPhase3B:
         assert war._pending_health is None
 
     def test_box_wait_for_real_return_and_reward_source(self):
-        self.war.track_box_rewards = True
         bench = slot("bench", 0, occupied=True)
         box = Label("开启", (bench.point[0], 930))
         initial = self.screen(((self.a, "甲"),), texts=lambda _: (box,), bench_slots=lambda: (bench,))
@@ -15275,11 +15118,9 @@ class TestPhase3B:
         state = self.war._autonomous_dialog_snapshot(dialog)
         assert state.box_source == bench.point and state.inventory_items == ("甲",)
         assert self.war.preparation_progress == 0
-        after = self.screen(((self.a, "甲"), (self.b, "乙")), texts=lambda _: ())
-        self.patch.setattr(self.war, "_wait", lambda check, _: after if check(after) else None)
-        assert self.war._settle_pending_box(initial) is after
-        assert self.war._pending_box is None and self.war.preparation_progress == 1
-        assert self.policy.record_equipment_progress.call_args.args[0].gained == ("乙",)
+        self.war._expect_reward_items(state, ("乙",))
+        self.war._observe_autonomous_inventory(self.team.stage, ("甲", "乙"), ())
+        assert not self.war._pending_reward_items
 
     @pytest.mark.parametrize("valid", [True, False])
     def test_icon_validation(self, valid):
@@ -15288,7 +15129,7 @@ class TestPhase3B:
         self.war._gear_marks[self.owner.point] = old
         f = self.screen(gear_icon_marks=lambda *_: new, worn_icons_match=Mock(return_value=valid))
         assert self.war._worn_matches(f, self.owner, ("甲",)) is valid
-        f.worn_icons_match.assert_called_once_with(self.owner, new, old, ("甲",), dance_active=False)
+        f.worn_icons_match.assert_called_once_with(self.owner, new, old)
         self.war._forget_autonomous_worn(self.owner.point)
         assert not self.war._worn_matches(f, self.owner, ("甲",))
 
@@ -15592,15 +15433,15 @@ class TestPhase3B:
         self.war._supply_assets = (("乙",), ((self.owner.point, ("原装",)),))
         stage = self.team.stage
         f = page(Page.CHOICE, stage=stage, choice="补给阶段", supply_layout=(666, 1032),
-                 supply_selection=lambda: (1, 1), supply_card_selected=lambda x: x == 666,
+                 supply_selected=lambda: True, supply_card_selected=lambda x: x == 666,
                  supply_cards=lambda *a, **k: ((Label("", (666, 566)), "甲", True),),
                  supply_refresh_remaining=0, squad_health=None, gold=4, same_control=lambda *_: True)
         after = self.screen()
         inputs = drive(self.patch, self.world, f, lambda s, _: setattr(s, "frame", after))
         assert self.war._submit_autonomous_dialog(f) is after
         assert len(inputs.clicks) == 1
-        state, chosen = self.policy.record_supply_selection.call_args.args
-        assert chosen == (666,) and state.cards[0].title == "角色未辨认"
+        (state, chosen), = self.war._pending_supply
+        assert chosen.index == 666 and chosen.title == "角色未辨认"
         assert state.inventory_items == ("乙",) and state.worn_gear == ((self.owner.point, ("原装",)),)
         assert not self.war._pending_recruits
         self.policy.decide_dialog.assert_not_called()
@@ -15612,19 +15453,17 @@ class TestPhase3B:
 
     @pytest.mark.parametrize("problem", [None, "changed", "used", "missing", "wrong_count", "unlicensed"])
     def test_refresh_encounter_quota(self, problem):
-        self.war.frame_options = model.FrameOptions(encounter_icons_only=True)
-        def encounter(stars, count):
-            levels = tuple((n, Label(str(n), (x, 455))) for n, x in zip(stars, ui.ENCOUNTER_CENTERS))
-            return page(Page.CHOICE, stage=self.team.stage, choice="遭遇节点", squad_health=None, gold=4,
-                        encounter_icons_only=True, encounter_levels=levels, encounter_refresh_count=count,
-                        same_control=lambda *_: True)
+        def encounter(numbers, count):
+            titles = tuple((f"遭遇其{'一二三四'[n-1]}", x, 390) for n, x in zip(numbers, ui.ENCOUNTER_CENTERS))
+            return page(Page.CHOICE, *titles, stage=self.team.stage, choice="遭遇节点", squad_health=None, gold=4,
+                        encounter_refresh_count=count, same_control=lambda *_: True)
         f = encounter((2, 3) if problem != "missing" else (2,), 2)
         state = self.war._autonomous_dialog_snapshot(f)
         action = model.RefreshEncounterAction(state.stage, state.cards, 2)
         if problem == "used":
-            self.war._encounter_refreshes.add(state.stage)
+            self.war._encounter_refreshes.add((state.stage, 2))
         if problem == "unlicensed":
-            self.war.frame_options = None
+            state = replace(state, refresh_available=False)
         after = encounter((1, 3), 0 if problem == "wrong_count" else 1)
         inputs = drive(self.patch, self.world, f, lambda s, _: setattr(s, "frame", after))
         if problem == "changed":
@@ -15637,7 +15476,7 @@ class TestPhase3B:
         else:
             assert self.war._refresh_encounter(f, state, action) is after
             assert inputs.clicks == [(Page.CHOICE, (671, 900))]
-            assert not self.war._autonomous_dialog_snapshot(after).refresh_available
+            assert self.war._autonomous_dialog_snapshot(after).refresh_remaining == 1
 
     def test_investment_raw_evidence_and_confirmation(self):
         self.war.investment_evidence = True

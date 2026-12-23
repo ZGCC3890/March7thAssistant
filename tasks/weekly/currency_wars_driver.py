@@ -409,7 +409,6 @@ class FrameOptions:
     strict_badge_digits: bool = False
     strict_card_cost: bool = False
     synthesis_preview_on_board: bool = False
-    encounter_icons_only: bool = False
     equipment_option_recipes: Mapping[frozenset[str], str] | None = None
 
 
@@ -569,7 +568,6 @@ class DialogCard:
     supply_front: bool = False
     selected: bool = False
     price: int | None = None
-    encounter_stars: int | None = None
     raw_risk_text: str | None = None
     raw_cost_text: str | None = None
     group_costs: tuple[str, ...] = ()
@@ -599,7 +597,6 @@ class DialogSnapshot:
     consumable_item: str | None = None
     consumable_target: str | None = None
     refreshable_groups: tuple[tuple[int, ...], ...] = ()
-    supply_refresh_free: bool = False
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
     pending_recruits: tuple[str, ...] = ()
     refresh_remaining: int | None = None

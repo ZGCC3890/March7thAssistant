@@ -696,7 +696,6 @@ class Frame:
     detail_name_unconfirmed = False
     shop_read_context = ""
     synthesis_preview_on_board = False
-    encounter_icons_only = False
     equipment_option_recipes = None
     strict_badge_digits = False
     strict_card_cost = False
@@ -710,7 +709,6 @@ class Frame:
             self.strict_badge_digits = options.strict_badge_digits
             self.strict_card_cost = options.strict_card_cost
             self.synthesis_preview_on_board = options.synthesis_preview_on_board
-            self.encounter_icons_only = options.encounter_icons_only
             self.equipment_option_recipes = options.equipment_option_recipes
 
     @classmethod
@@ -863,8 +861,6 @@ class Frame:
 
     @cached_property
     def encounter_levels(self) -> tuple[tuple[int, Label], ...]:
-        if self.encounter_icons_only:
-            return self.encounter_icon_levels
         levels = {label.point[0]: (number, label) for number, label in self.encounter_title_levels}
         if len(levels) < len(ENCOUNTER_CENTERS):
             digits = "一二三四五六七八九"
@@ -887,8 +883,6 @@ class Frame:
     @cached_property
     def encounter_refresh_count(self) -> int | None:
         count = self.value(r"剩余次数[:：]?[0-9]", ENCOUNTER_REFRESH)
-        if count is None:
-            count = self.read_local((700, 875, 854, 927), recognition_only=True)
         match = re.fullmatch(r"剩余次数[:：]?([0-9])", count or "")
         return int(match[1]) if match else None
 
@@ -2060,27 +2054,8 @@ class Frame:
             marks.append(cv2.resize(tile, (16, 12)).astype(np.int16))
         return tuple(marks)
 
-    def dance_beam(self, slot: Slot) -> bool:
-        # 只看装备外侧与下方，避开图标本身的紫色纹理。
-        x, y = slot.point
-        red, green, blue = self.crop((x-140, y+55, x+85, y+160)).astype(np.int16).transpose(2, 0, 1)
-        beam = (red > 125) & (blue > 185) & (red-green > 16) & (blue-green > 35)
-        if np.count_nonzero(beam[:, :65].sum(axis=0) >= 3) >= 35:
-            return True
-        below = beam[52:, 55:]
-        return slot.zone == "front" and np.count_nonzero(below.sum(axis=1) >= 2) >= 45
-
-    def worn_icons_match(self, slot: Slot, marks, previous, names, *, dance_active=False) -> bool:
-        if same_gear_marks(marks, previous, occluded=self.blade_empowered(slot)):
-            return True
-        if (not dance_active or not names or not all(names) or len(names) != len(marks)
-                or len(previous) != len(marks) or not self.dance_beam(slot)):
-            return False
-        visible = self.field_equipment(slot)
-        if len(visible) != len(marks):
-            return False
-        return all(name == old if name is not None else same_gear_marks((now,), (prior,), occluded=True)
-                   for name, old, now, prior in zip(visible, names, marks, previous))
+    def worn_icons_match(self, slot: Slot, marks, previous) -> bool:
+        return same_gear_marks(marks, previous, occluded=self.blade_empowered(slot))
 
     def field_equipment(self, slot: Slot) -> tuple[str | None, ...]:
         count = self.card_equipment(slot)
@@ -2320,7 +2295,7 @@ class Frame:
         tokens = self.good_fortune_tokens
         if not tokens and (point := self.consumable_positions.get(FORTUNE_TOKEN)):
             tokens = (point,)
-        tools.extend(Consumable(FORTUNE_TOKEN, point, self._toolbar_charges(point) or 1) for point in tokens)
+        tools.extend(Consumable(FORTUNE_TOKEN, point, self._toolbar_charges(point)) for point in tokens)
         # 仓库没有赋予卡图标。只接受工具栏内唯一的精确文字匹配，避免把特权装备当成道具。
         cards = self.matching((PRIVILEGE_CARD,), S2_TOOLBAR)
         if len(cards) == 1:
@@ -2364,7 +2339,7 @@ class Frame:
             return 0
         x, y = tool
         badge = (x + 11, y + 7, x + 46, y + 46)
-        number = self.value(r"[1-9]\d?", badge)
+        number = self.value(r"0|[1-9]\d?", badge)
         if number:
             return int(number)
         # 电脑端数量角标较小，常见次数也可通过亮字轮廓复核。
@@ -2910,11 +2885,7 @@ class Frame:
             return None
         area = (685, 958, 861, 1010)
         count = self.value(r"剩余次数[:：]?[0-9]", area)
-        if count:
-            return int(count[-1])
-        if self.has("剩余次数", area=area, contains=True):
-            return self.number((817, 966, 857, 1003), 9, local=True, badge=True)
-        return None
+        return int(count[-1]) if count else None
 
     def investment_refresh_count(self, point: Point) -> int | None:
         x, y = point
@@ -3181,13 +3152,9 @@ class Frame:
             offers.append(RailOffer(column, names[0].text, price, names[0].point))
         return RailCatalog("开拓力", balance, tuple(offers))
 
-    def supply_selection(self) -> tuple[int, int] | None:
-        count = self.value(r"已选择\d/\d", (1510, 882, 1820, 951))
-        if count:
-            selected, required = map(int, count.removeprefix("已选择").split("/"))
-            if 0 < required <= len(SUPPLY_CENTERS) and 0 <= selected <= required:
-                return selected, required
-        return None
+    def supply_selected(self) -> bool | None:
+        value = self.value(r"已选择[01]/1", (1510, 882, 1820, 951))
+        return value == "已选择1/1" if value else None
 
     def supply_card_selected(self, x: int) -> bool:
         border = self.crop((x - 129, 766, x + 129, 795))

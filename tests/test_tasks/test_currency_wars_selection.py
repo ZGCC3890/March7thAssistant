@@ -286,51 +286,31 @@ def test_selection_review_timeout_preserves_last_usable_frame(runner, monkeypatc
     assert runner.clock.now == 160
 
 
-@pytest.mark.parametrize("stars, count, missing, usable", (
-    ((4, 2), 2, "", True),
-    ((2, 2), 0, "", True),
-    ((2, 3), None, "刷新次数不明", True),
-    ((0, 1), None, "难度星标不全", True),
-    ((0, 2), None, "难度星标不全", True),
-    ((0, 0), None, "难度星标不全", True),
+@pytest.mark.parametrize("names, count, missing", (
+    (("遭遇其四", "遭遇其二"), 2, ""),
+    (("遭遇其二", "遭遇其二"), 0, ""),
+    (("遭遇其二", "遭遇其三"), None, "刷新次数不明"),
+    (("", "遭遇其一"), None, ""),
+    (("", "遭遇其二"), None, "遭遇标题不全"),
+    (("", ""), None, "遭遇标题不全"),
 ))
-def test_phase2_encounter_icon_reading_preserves_columns_and_refresh(stars, count, missing, usable):
-    image = IMAGE.copy()
-    for x, n in zip(ui.ENCOUNTER_CENTERS, stars):
-        for i in range(n):
-            left = x - (n * 48 - 8) // 2 + i * 48
-            image.paste((235, 38, 81) if n == 4 else (84, 93, 210), (left, 476, left + 40, 495))
-    labels = (Label("遭遇其一", (667, 390)), Label("遭遇其二", (1252, 390)))
+def test_encounter_preserves_columns_and_reads_only_screen_labels(names, count, missing):
+    labels = tuple(Label(n, (x, 390)) for x, n in zip(ui.ENCOUNTER_CENTERS, names) if n)
     if count is not None:
         labels += (Label(f"剩余次数：{count}", (766, 899)),)
-    default = ui.Frame(image, labels)
-    icons = ui.Frame(image, labels, options=ui.FrameOptions(encounter_icons_only=True))
-    for frame in (default, icons):
-        frame.__dict__.update(page=Page.CHOICE, choice="遭遇节点", read_local=Mock(return_value=None))
-    assert selection.read(default).cards == ("遭遇其一", "遭遇其二")
-    assert "pixels" not in vars(default)
-    default.read_local.assert_not_called()
-    reading = selection.read(icons)
-    assert (reading.missing, reading.usable, reading.refresh_remaining) == (missing, usable, count)
-    use_titles = 0 in stars and 1 not in stars
-    assert [(c.index, c.encounter_stars, c.point) for c in reading.encounter_cards] == [
-        (i, n or None, (ui.ENCOUNTER_CENTERS[i], 390)) for i, n in enumerate(stars) if n or use_titles]
-    if use_titles:
-        assert reading.cards == ("遭遇其一", "遭遇其二")
-        icons.__dict__["labels"] = ()
-        assert not selection.encounter_icons(icons).usable
-    assert icons.read_local.call_count == int(missing == "刷新次数不明")
+    frame = ui.Frame(IMAGE, labels)
+    frame.__dict__.update(page=Page.CHOICE, choice="遭遇节点", read_local=Mock(side_effect=AssertionError))
+    reading = selection.read(frame)
+    assert reading.cards == names and reading.usable == any(names)
+    assert reading.missing == missing and reading.refresh_remaining == count
+    assert [c.index for c in reading.encounter_cards] == [i for i, n in enumerate(names) if n]
+    assert "pixels" not in vars(frame)
+    frame.read_local.assert_not_called()
 
 
-def test_selection_review_encounter_uses_each_strategy_difficulty_source(runner):
-    if runner.board.encounter_icons_only:
-        left = (4, Label("4星", (667, 390)))
-        right = (1, Label("1星", (1252, 390)))
-        first = screen(Page.CHOICE, choice="遭遇节点", options=runner.options, encounter_levels=(left,))
-        second = screen(Page.CHOICE, choice="遭遇节点", options=runner.options, encounter_levels=(left, right))
-    else:
-        first = screen(Page.CHOICE, ("遭遇其四", 667, 390), choice="遭遇节点")
-        second = screen(Page.CHOICE, ("遭遇其四", 667, 390), ("遭遇其一", 1252, 390), choice="遭遇节点")
+def test_selection_review_encounter_uses_same_title_source(runner):
+    first = screen(Page.CHOICE, ("遭遇其四", 667, 390), choice="遭遇节点")
+    second = screen(Page.CHOICE, ("遭遇其四", 667, 390), ("遭遇其一", 1252, 390), choice="遭遇节点")
     runner.task.frame = first
     runner.frames.extend([second, second, runner.board])
     assert runner.task._play_step(first) is runner.board

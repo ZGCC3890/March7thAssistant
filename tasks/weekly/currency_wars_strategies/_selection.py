@@ -32,38 +32,25 @@ class Reading:
         return "、".join(f"{i}栏={text or '未识别'}" for i, text in enumerate(self.cards, 1)) or "无候选"
 
 
-def encounter_labels(frame):
-    return tuple(label for label in frame.texts((215, 250, 1720, 1005)) if re.fullmatch(
-        r"遭遇其[一二三四五六七八九1-9]|普通遭遇|普通挑战|稳妥迎战", label.text))
-
-
-def encounter_icons(frame) -> Reading:
-    """按实际栏位保留星标。缺左栏时右栏仍是 1，不用标题补星。"""
-    levels = frame.encounter_levels if frame.encounter_icons_only else frame.encounter_icon_levels
-    cards = tuple(cw.DialogCard(i, label.text, point=label.point, encounter_stars=stars)
-                  for i, x in enumerate(ui.ENCOUNTER_CENTERS)
-                  for stars, label in levels if label.point[0] == x)
-    both = len({card.index for card in cards}) == len(ui.ENCOUNTER_CENTERS)
-    easiest = any(card.encounter_stars == 1 for card in cards)
-    missing = "" if both else "难度星标不全"
-    if not both and not easiest:
-        # 保持缺读状态，先用完整的重读预算。没有可比的星标时，按已读到的标题选择，不推算星数。
-        labels = encounter_labels(frame)
-        if labels:
-            columns = {c.index: c for c in cards}
-            for label in labels:
-                i = min(range(len(ui.ENCOUNTER_CENTERS)), key=lambda j: abs(label.point[0] - ui.ENCOUNTER_CENTERS[j]))
-                known = columns.get(i)
-                columns[i] = cw.DialogCard(i, label.text, point=label.point,
-                                           encounter_stars=known.encounter_stars if known else None)
-            choices = tuple(columns[i] for i in sorted(columns))
-            return Reading(tuple(c.title for c in choices), missing, True, choices)
-    remaining = None
-    if both and not easiest:
-        remaining = frame.encounter_refresh_count
-        if remaining is None:
+def encounter(frame) -> Reading:
+    """一帧内按真实左右栏记录标题，不把标题编号解释成难度。"""
+    centers = ui.ENCOUNTER_CENTERS
+    columns = [[] for _ in centers]
+    for label in frame.texts((215, 250, 1720, 1005)):
+        if re.fullmatch(r"遭遇其[一二三四]", label.text):
+            i = min(range(len(centers)), key=lambda j: abs(centers[j] - label.point[0]))
+            columns[i].append(label)
+    cards = tuple(cw.DialogCard(i, row[0].text, point=row[0].point)
+                  for i, row in enumerate(columns) if len(row) == 1)
+    names = tuple(row[0].text if len(row) == 1 else "" for row in columns)
+    remaining = frame.encounter_refresh_count
+    missing = ""
+    if "遭遇其一" not in names:
+        if not all(names):
+            missing = "遭遇标题不全"
+        elif remaining is None:
             missing = "刷新次数不明"
-    return Reading(tuple(str(card.encounter_stars) for card in cards), missing, both or easiest, cards, remaining)
+    return Reading(names, missing, bool(cards), cards, remaining)
 
 
 def reward_labels(frame, title):
@@ -132,12 +119,7 @@ def read(frame, *, consumable=False):
 
     title = frame.choice
     if title == "遭遇节点":
-        if frame.encounter_icons_only:
-            return encounter_icons(frame)
-        levels = encounter_labels(frame)
-        sides = {min(ui.ENCOUNTER_CENTERS, key=lambda x: abs(x - label.point[0])) for label in levels}
-        return Reading(tuple(c.text for c in sorted(levels, key=lambda c: c.point)),
-                       "" if len(sides) == len(ui.ENCOUNTER_CENTERS) else "遭遇标题不全", bool(levels))
+        return encounter(frame)
     if title in ui.RECRUIT_CHOICES or re.fullmatch(r"[1-5]费聘用书", title or ""):
         details = frame.matching(("详情", "查看详情"), ui.EMPLOYEE_EVENT_DETAILS)
         return _row(frame.recruitment_cards, details, 2 if title in ui.RECRUIT_CHOICES else 4,

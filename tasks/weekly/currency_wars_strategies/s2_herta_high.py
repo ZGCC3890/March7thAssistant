@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from tasks.weekly.currency_wars_strategies._scored_choices import (
     ChoiceTrace as _Decision, decide_halo, decide_investment, decide_tea, dialog_card_text as _dialog_card_text,
-    encounter_rank as _encounter_rank,
+    decide_encounter, pick_supply,
     halo_candidate as _halo_candidate, items_text as _items, known_text as _known,
     risk_matches as _risk_matches, seat_text as _seat, slot_text as _slot_text,
 )
@@ -1529,7 +1529,8 @@ def _consumable_plan(state: PrepSnapshot, board: Board, *, formed=False,
 
     if charges[PRIVILEGE_CARD] and core:
         return UseConsumableAction(PRIVILEGE_CARD, core)
-    if charges[FORTUNE_TOKEN]:
+    token = next((tool for tool in state.consumables if tool.name == FORTUNE_TOKEN), None)
+    if token and token.charges != 0 and FORTUNE_TOKEN not in state.deferred_ops:
         totals = _equipment_totals(state.inventory_items, state.worn_gear)
         if target := _fortune_target(board, totals, formed=formed):
             return UseConsumableAction(FORTUNE_TOKEN, target)
@@ -3590,29 +3591,27 @@ class HertaAutonomousStrategy:
         board = state.board
         released = self._tribbie_released(board)
         eligible = [c for c in cards if not c.selected and (c.supply_item or c.title)]
-        observed = [c for c in state.cards if c.selected or c.index in state.attempted_indices]
-        supplied_items = tuple(item for c in observed for item in c.supply_item.split("、") if item)
-        acquired, stock = self._reward_counts(state, supplied_items, trace)
+        acquired, stock = self._reward_counts(state, (), trace)
         third_plane = state.stage.startswith("3-")
         owned_names = _names(board.slots) if board else set()
-        owned_names.update(_name(c.title) for c in observed)
         owned_names.update(state.pending_recruits)
         loadouts = _reward_loadouts(state)
         worn = _equipment_totals((), state.worn_gear)
 
-        def supply_priorities():
-            plan = _emblem_plan(stock, worn, self._reforge_charges, full=len(loadouts.get(CORE, ())) == 3)
-            if third_plane:
-                return _supply_gear_order(loadouts, stock, plan), _extra_rewards(loadouts, stock), (), None
-            recruits = ()
-            if state.stage.startswith("2-") and board:
-                recruits = tuple(n for n in FOUR_COST_RECRUITS if n not in owned_names and not (released and n == "缇宝"))
-            return (), set(), recruits, _early_equipment_order(loadouts, stock, acquired, plan, worn)
-
-        gear_order, extras, recruits, early = supply_priorities()
+        plan = _emblem_plan(stock, worn, self._reforge_charges, full=len(loadouts.get(CORE, ())) == 3)
+        recruits = ()
+        if state.stage.startswith("2-") and board:
+            recruits = tuple(n for n in FOUR_COST_RECRUITS if n not in owned_names and not (released and n == "缇宝"))
+        if third_plane:
+            gear_order = _supply_gear_order(loadouts, stock, plan)
+            extras = _extra_rewards(loadouts, stock)
+            early = None
+        else:
+            gear_order = ()
+            early = _early_equipment_order(loadouts, stock, acquired, plan, worn)
         trace.debug.append(f"补给物资顺位={early or gear_order}，缺少四费={_items(recruits)}")
-        if (state.refresh_available and (state.stage not in RESTRICTED_STAGES or state.supply_refresh_free)
-                and not observed and not state.attempted_indices):
+        if (state.refresh_available and state.stage not in RESTRICTED_STAGES
+                and not any(c.selected for c in cards)):
             shown = {base_equipment_name(item) for c in eligible for item in c.supply_item.split("、")}
             names = {_name(c.title) for c in eligible}
             if third_plane:
@@ -3648,32 +3647,7 @@ class HertaAutonomousStrategy:
                     _index(DIALOG_PREFERENCES, name), min(_index(SUPPLY_ITEMS, item) for item in items),
                     not card.supply_front, card.index)
 
-        remaining = max(0, state.selection_count - len(observed))
-        scored = sorted(((supply_rank(card), card) for card in eligible), key=lambda pair: pair[0])
-        trace.debug.extend(f"{_dialog_card_text(card)}，补给排序键={key}" for key, card in scored)
-        ranked = [card for _, card in scored]
-        if remaining > 1:
-            # 首张直接采用已记录的排序，后续每张按上一次预选更新缺口。
-            ranked = ranked[:1]
-            while len(ranked) < min(remaining, len(scored)):
-                chosen = ranked[-1]
-                eligible.remove(chosen)
-                owned_names.add(_name(chosen.title))
-                if chosen.supply_item:
-                    items = chosen.supply_item.split("、")
-                    acquired.update(basic_equipment_counts(items))
-                    stock.update(map(base_equipment_name, items))
-                gear_order, extras, recruits, early = supply_priorities()
-                ranked.append(min(eligible, key=supply_rank))
-        others = [c for c in cards if c not in ranked and not c.selected]
-        if others and remaining and not any(c.title or c.supply_item for c in state.cards):
-            left = sorted(others, key=lambda c: c.index)
-            return trace.pick(tuple(left[:remaining]), "剩余补给均未识别，按最左项兜底")
-        trace.debug.extend(f"{_dialog_card_text(c)}，兜底靠中距离={abs(c.index - 960)}" for c in others)
-        choices = [*ranked, *sorted(others, key=lambda c: (abs(c.index - 960), c.index))]
-        if not choices or not remaining:
-            return trace.pick((), "补给名额已满或没有剩余候选")
-        return trace.pick(tuple(choices[:remaining]), "按当前缺失的物资顺位与阵容角色顺位选择补给")
+        return pick_supply(cards, trace, supply_rank, "按当前缺失的物资顺位与阵容角色顺位选择补给")
 
     def decide_dialog(self, state: DialogSnapshot) -> DialogAction:
         title, page = state.title, state.page
@@ -3769,16 +3743,7 @@ class HertaAutonomousStrategy:
                 trace.info.append(reason)
             return self._decide_supply(state, cards, trace)
         if title == "遭遇节点":
-            matched = tuple(c for c in cards if _encounter_rank(c) < 11) or cards
-            if matched:
-                return select(matched, lambda c: (_encounter_rank(c), c.index),
-                              "优先选序号小的已识别遭遇，其次普通遭遇，再按栏位兜底",
-                              excluded="已有识别更完整的遭遇选项")
-            if state.can_skip:
-                return skip("未读到遭遇候选，使用离开入口")
-            if state.fallback_point is not None:
-                return click(state.fallback_point, "左侧遭遇", "不可跳过且未读到候选，核对左侧默认位置")
-            return skip("未读到遭遇候选或可用的兜底位置")
+            return decide_encounter(state, trace)
         if title == "4费聘用书":
             def four_cost_rank(card: DialogCard) -> tuple:
                 name = _name(card.title)
@@ -3805,7 +3770,10 @@ class HertaAutonomousStrategy:
             if preferred := tuple(c for c in emblems if c.title in CORE_EMBLEMS and not owned[c.title]):
                 return select(preferred, lambda c: (_index(CORE_EMBLEMS, c.title), c.index), "优先选择大黑塔输出星徽")
             if state.can_skip:
-                return skip("当前没有缺少的大黑塔专属输出星徽")
+                if emblems:
+                    return select(emblems, lambda c: (_index(CORE_EMBLEMS, c.title), c.index),
+                                  "没有缺少的目标星徽，按已有顺位取一件，同档取左")
+                return skip("未识别到星徽，使用离开入口")
             if not emblems and state.fallback_point is not None:
                 return click(state.fallback_point, "详情上方的星徽", "未核对到星徽标题，按详情按钮位置兜底")
             return select(emblems or cards, lambda c: (bool(owned[c.title]), c.title in CORE_EMBLEMS, c.index),
@@ -4002,6 +3970,7 @@ class HertaRunner(AutonomousRunner):
     review_names = True
     verify_opening_cards = True
     track_supply = True
+    verify_gear_icons = True
     decide_mentor = True
     decide_tea_menu = True
     allow_tea_menu_change = False

@@ -299,25 +299,20 @@ def test_firefly_opens_many_boxes_before_normal_preparation(monkeypatch, world, 
     lobby = home()
     remaining = {id(f): 10-i if boxes_decrease else 10 for i, f in enumerate(boxes)}
     monkeypatch.setattr(war, "_box_count", lambda f: remaining[id(f)])
+    opened = []
     def step(f):
         if f is choice:
-            return boxes[war.preparation_progress + 1]
-        if war._pending_box:
-            war._settle_pending_box(f)
+            return boxes[len(opened)]
         if f is boxes[-1]:
             return lobby
-        war._pending_box = f.stage, (564, 953), war._box_count(f), ((), ())
+        opened.append(f)
+        war._box_assets = f.stage, (564, 953), ((), ())
         return choice
 
     monkeypatch.setattr(war, "_play_step", step)
     monkeypatch.setattr(war, "_wait", lambda *args: None)
-    if boxes_decrease:
-        assert war._play(boxes[0]) is lobby
-        assert war.preparation_progress == 10
-    else:
-        with pytest.raises(task.CurrencyWarsUnavailable, match="1-3.*未确认箱数减少"):
-            war._play(boxes[0])
-        assert war.preparation_progress == 0
+    assert war._play(boxes[0]) is lobby
+    assert opened == boxes[:-1]
 
 
 def test_firefly_prefers_real_enemy_execute_over_the_weapon_master_buff(world):
@@ -530,12 +525,9 @@ def test_firefly_supply_refresh_uses_latest_cards_and_keeps_strategy_priority(wo
         clicks.append(point)
         return True
 
-    def choose_supply(frame, count, centers, *, select_centers, on_selected, on_confirm):
-        assert centers == layout and count == (0, 1)
-        selected = select_centers(frame, ())[0]
-        card = next(c for c in war._autonomous_dialog_snapshot(frame).cards if c.index == selected)
+    def choose_supply(frame, centers, card, *, on_confirm):
+        assert centers == layout
         picks.append(card.title)
-        on_selected((selected,))
         on_confirm()
         return page(Page.BOARD, stage=stage)
 
@@ -571,10 +563,10 @@ def test_firefly_supply_reads_character_and_equipment_for_each_card(world):
     words = [(name, x, 566) for x, name in zip(xs, names)] + [(item, x, 698) for x, item in zip(xs, items)]
     frame = firefly_frame(CANVAS, labels(*words))
     war.supply_layout = xs
-    assert [label.text for label in ranked_supply(war, frame)] == ["寒鸦", "流萤", "白露"]
+    assert [label.text for label in ranked_supply(war, frame)] == ["寒鸦"]
     war.last_board = board(slot("front", 0, policy.Unit("流萤", True, False, 2)),
                            slot("back", 0, policy.Unit("寒鸦", False, True, 1)), lineup=LINEUP)
-    assert [label.text for label in ranked_supply(war, frame)] == ["寒鸦", "白露", "流萤"]
+    assert [label.text for label in ranked_supply(war, frame)] == ["寒鸦"]
 
 
 @pytest.mark.parametrize("fresh_resume", (True, False))
@@ -1681,12 +1673,12 @@ def test_firefly_projector_replans_only_unsent_drag(monkeypatch, world, outcome)
     assert not war._projector_replans and not war._pending_consumables
 
 
-@pytest.mark.parametrize("receipt", ("merge", "ambiguous", "token", "token_worn"))
+@pytest.mark.parametrize("receipt", ("merge", "ambiguous", "token", "token_worn", "token_missing"))
 def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
     war = world.war
     token = receipt.startswith("token")
     kind = "好运令牌" if token else "员工投影仪"
-    unit = replace(CORE, name="流萤", stars=1, cost=2, equipment=2 if receipt == "token_worn" else 0)
+    unit = replace(CORE, name="流萤", stars=1, cost=2, equipment=2 if receipt in ("token_worn", "token_missing") else 0)
     fly = slot("front", 0, unit)
     b = board(fly, slot("bench", 0, unit), slot("bench", 1), used=1, capacity=1, lineup=LINEUP)
     merged = replace(b, slots=(replace(fly, unit=replace(unit, stars=2)), slot("bench", 0), slot("bench", 1)))
@@ -1695,7 +1687,7 @@ def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
     after = page(Page.BOARD, stage=b.stage, capacity=(1, 1), consumable_positions={})
     inventory_frame(before, bag=())
     reward = (((1844, 248), "反重力皮靴"),)
-    inventory_frame(after, bag=reward if token else ())
+    inventory_frame(after, bag=reward if token and receipt != "token_missing" else ())
     actual = merged if receipt == "merge" else b
     for f, team in ((before, b), (after, actual)):
         f.locked_bench_slots = f.black_hole_slots = set()
@@ -1703,7 +1695,8 @@ def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
         f.slot_portrait_matches = lambda *_: True
         f.card_equipment = lambda _: unit.equipment
         f.card_stars = lambda s, team=team, **kw: next(q.unit.stars for q in team.slots if q.point == s.point)
-    before.s2_consumables = (cw.Consumable(kind, point, 1),)
+    before.s2_consumables = ((cw.Consumable(kind, point, None), cw.Consumable(kind, (1810, 163), None))
+                             if token else (cw.Consumable(kind, point, 1),))
     after.s2_consumables = ()
     choose = page(Page.CHOICE, ("星航履", 593, 325), ("反重力皮靴", 1464, 325), ("光速螺旋桨", 883, 325),
                   ("确认", 960, 980), choice=ui.EQUIPMENT_REWARD)
@@ -1715,7 +1708,7 @@ def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
     if not token:
         war._verify_board_stars(before, b)
     action = war.autonomous_strategy.decide_prep(_p4_prep(b, consumables=before.s2_consumables))
-    assert action == cw.UseConsumableAction(kind, fly, point, True)
+    assert action == (cw.UseConsumableAction(kind, fly) if token else cw.UseConsumableAction(kind, fly, point, True))
     if receipt == "ambiguous":
         with pytest.raises(task.CurrencyWarsUnavailable, match="已拖动"):
             war._use_autonomous_consumable(before, b, action)
@@ -1724,9 +1717,18 @@ def test_firefly_consumable_drag_and_receipt(monkeypatch, world, receipt):
             war._use_autonomous_consumable(before, b, action)
     elif token:
         assert war._use_autonomous_consumable(before, b, action) is choose
+        assert kind not in war.autonomous_strategy.consumed
         assert war._run_autonomous_dialog(choose) is after
+        assert (kind in war.autonomous_strategy.consumed) == (receipt != "token_missing")
         assert (Page.CHOICE, (1464, 325)) in state.clicks
-        assert war.autonomous_strategy.last_equipment_reward == ("反重力皮靴",)
+        if receipt == "token_missing":
+            assert (b.stage, kind) in war.deferred_operations
+            assert not war.autonomous_strategy.last_equipment_reward
+            assert kind not in war._autonomous_deferred("3-8")
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                war._use_autonomous_consumable(before, b, action)
+        else:
+            assert war.autonomous_strategy.last_equipment_reward == ("反重力皮靴",)
     else:
         assert war._use_autonomous_consumable(before, b, action) is after
     assert ((b.stage, kind) in war._pending_consumables) == (receipt == "ambiguous")
@@ -2359,10 +2361,16 @@ def test_firefly_single_supply_tracks_only_the_successful_pick(world, monkeypatc
     supply = page(Page.CHOICE, *((n, x, 566) for x, n in zip(layout, names)),
                   stage="1-5", choice="补给阶段", supply_layout=layout)
     monkeypatch.setattr(war, "_run_supply_refresh", lambda f, *args, **kwargs: f)
-    war.supply_attempted[layout[0]] = None
     receipt = page(Page.BOARD, stage="1-5")
-    clicks = drive(monkeypatch, world, supply, lambda state, _: setattr(state, "frame", receipt))
+    def tapped(state, point):
+        if point == (1692, 984):
+            state.frame = receipt
+        else:
+            state.frame = page(Page.CHOICE, ("已选择1/1", 1683, 924), stage="1-5",
+                               choice="补给阶段", supply_layout=layout)
+    clicks = drive(monkeypatch, world, supply, tapped)
     assert war._run_autonomous_dialog(supply) is receipt
+    assert len(clicks.clicks) == 2
     chosen = clicks.clicks[0][1][0]
     assert chosen != layout[0]
     assert war._pending_recruits == {names[layout.index(chosen)]: 1}
@@ -3183,7 +3191,7 @@ def test_shared_supply_observes_unknown_characters_without_choosing_cards():
     state = cw.DialogSnapshot(Page.CHOICE, "补给阶段", "1-1", None, cards=tuple(
         cw.DialogCard(i, label.text, point=label.point, supply_item=item) for i, (label, item, _) in enumerate(observed)))
     action = policy.AUTONOMOUS_STRATEGY().decide_dialog(state)
-    assert action.indices == (0,) and state.selection_count == 1
+    assert action.indices == (0,)
 
 
 @pytest.mark.parametrize("frame_type", (ui.Frame, firefly_frame))
@@ -3939,7 +3947,7 @@ def test_firefly_encounter_accepts_a_visible_title_and_can_select_the_right_card
     left, right = ui.Label("遭遇其四", (667, 390)), ui.Label("遭遇其一", (1252, 390))
     for seen, expected in (((), None), (((4, left),), left), (((1, right),), right),
                            (((4, left), (1, right)), right)):
-        frame = page(Page.CHOICE, choice=title, encounter_levels=seen)
+        frame = page(Page.CHOICE, *((c.text, *c.point) for _, c in seen), choice=title)
         assert selected_card(war, frame) == expected
 
 
@@ -3951,25 +3959,18 @@ def test_recruitment_prefers_the_best_available_single_sustain(world, names, exp
 
 
 def test_encounter_refresh_requires_a_receipt_before_selecting(world, monkeypatch):
-    cards = ((2, ui.Label("2星", (667, 390))), (3, ui.Label("3星", (1252, 390))))
-    frame = page(Page.CHOICE, choice="遭遇节点", stage="1-7", encounter_levels=cards, encounter_refresh_count=1)
+    frame = page(Page.CHOICE, ("遭遇其二", 667, 390), ("遭遇其三", 1252, 390),
+                 choice="遭遇节点", stage="1-7", encounter_refresh_count=1)
     actions = drive(monkeypatch, world, frame)
     with pytest.raises(task.CurrencyWarsReceiptTimeout, match="遭遇刷新未核实扣减一次"):
         refresh_dialog(world.war, frame)
     assert actions.clicks == [(Page.CHOICE, (671, 900))]
 
 
-def test_encounter_uses_visible_stars_over_card_titles_and_prefers_left_on_a_tie(world, monkeypatch):
+def test_encounter_uses_titles_and_prefers_left_when_exhausted(world, monkeypatch):
     def encounter(left, right, count):
-        shot = CANVAS.copy()
-        draw = ImageDraw.Draw(shot)
-        for x, stars in zip(ui.ENCOUNTER_CENTERS, (left, right)):
-            for i in range(stars):
-                start = x - (stars * 48 - 8) // 2 + i * 48
-                draw.rectangle((start, 476, start + 39, 494), fill=(235, 38, 81) if stars == 4 else (84, 93, 210))
-        f = firefly_frame(shot, labels(("遭遇其一", 667, 390), ("遭遇其二", 1252, 390)))
-        f.__dict__.update(page=Page.CHOICE, choice="遭遇节点", stage="1-7", encounter_refresh_count=count)
-        return f
+        names = tuple((f"遭遇其{'一二三四'[n-1]}", x, 390) for n, x in zip((left, right), ui.ENCOUNTER_CENTERS))
+        return page(Page.CHOICE, *names, choice="遭遇节点", stage="1-7", encounter_refresh_count=count)
     war = world.war
     initial = encounter(3, 2, 2)
     refreshed = encounter(3, 1, 1)
@@ -3979,14 +3980,13 @@ def test_encounter_uses_visible_stars_over_card_titles_and_prefers_left_on_a_tie
     assert refresh_dialog(war, initial) is refreshed
     assert actions.clicks == [(Page.CHOICE, (671, 900))]
     assert selected_card(war, refreshed).point[0] == ui.ENCOUNTER_CENTERS[1]
-    tied = encounter(2, 2, 1)
+    tied = encounter(2, 2, 0)
     assert refresh_dialog(war, tied) is tied
     assert selected_card(war, tied).point[0] == ui.ENCOUNTER_CENTERS[0]
     exhausted = encounter(3, 2, 0)
-    assert selected_card(war, refresh_dialog(war, exhausted)).point[0] == ui.ENCOUNTER_CENTERS[1]
+    assert selected_card(war, refresh_dialog(war, exhausted)).point[0] == ui.ENCOUNTER_CENTERS[0]
     red_four = encounter(4, 2, 0)
-    assert [stars for stars, _ in red_four.encounter_levels] == [4, 2]
-    assert selected_card(war, refresh_dialog(war, red_four)).point[0] == ui.ENCOUNTER_CENTERS[1]
+    assert selected_card(war, refresh_dialog(war, red_four)).point[0] == ui.ENCOUNTER_CENTERS[0]
     assert len(actions.clicks) == 1
 
 
@@ -4519,7 +4519,9 @@ def test_reading_firefly_gear_uses_field_icons_and_checks_identity_on_fallback(w
     monkeypatch.setattr(board_frame, "field_equipment", lambda _: (None,))
     monkeypatch.setattr(detail, "employee_name", lambda **kw: "乱破")
     monkeypatch.setattr(detail, "equipped_names", lambda: ("反重力皮靴",))
-    assert check() is None
+    with pytest.raises(task.CurrencyWarsActionUnready, match="详情未核实装备"):
+        check()
+    assert not world.war.autonomous_worn_gear
     identify.assert_called_once_with(board_frame, fly, keep_full_detail=True)
     monkeypatch.setattr(detail, "employee_name", lambda **kw: "流萤")
     assert check() == ("反重力皮靴",)
@@ -5237,7 +5239,7 @@ def test_unverified_confirmation_returns_to_board(world, monkeypatch):
 
 
 @pytest.mark.parametrize("below", (False, True))
-def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world, monkeypatch, below):
+def test_sparkle_beam_invalidates_cached_firefly_gear_without_blade_flame(world, monkeypatch, below):
     war = world.war
     fly = replace(slot("front", 0, replace(CORE, name="流萤", stars=3, equipment=3)), point=(745, 405))
     war.last_board = board(fly, slot("front", 2, replace(CER, name="花火")), stage="3-7", lineup=LINEUP)
@@ -5251,7 +5253,6 @@ def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world,
             draw = ImageDraw.Draw(canvas)
             draw.rectangle((605, 460, 669, 564), fill=(35, 30, 74))
             draw.rectangle((660, 512, 829, 564), fill=(35, 30, 74))
-            assert not firefly_frame(canvas.copy(), ()).dance_beam(fly)
             draw.line((766, 512, 739, 564), fill=(165, 70, 233), width=4)
         frame = firefly_frame(canvas, ())
         frame.__dict__["stage"] = "3-7"
@@ -5259,10 +5260,9 @@ def test_sparkle_beam_preserves_verified_firefly_gear_without_blade_flame(world,
         frames.append(frame)
     old, now = [frame.gear_icon_marks(fly, 3) for frame in frames]
     worn = ("反重力皮靴", "光速螺旋桨", "反重力皮靴")
-    war._dance_active = True
     loadout(war, frames[0], fly, worn)
     assert not ui.same_gear_marks(now, old)
-    assert war._worn_matches(frames[1], fly, worn)
+    assert not war._worn_matches(frames[1], fly, worn)
     monkeypatch.setattr(frames[1], "field_equipment", lambda _: (None, "杀红眼", None))
     assert not war._worn_matches(frames[1], fly, worn)
     monkeypatch.setattr(frames[1], "field_equipment", lambda _: (None, "光速螺旋桨", None))
@@ -5904,13 +5904,12 @@ def test_firefly_baseline_emblem_unknown_receipt(world, monkeypatch, interrupted
 
 @pytest.mark.parametrize("remaining", [2, 3, 1, None])
 def test_firefly_baseline_encounter_refresh_then_tie(world, monkeypatch, remaining):
-    """E37 换卡不代表扣次。余次恰减一才重评，同星按横坐标取左。"""
+    """只有余次恰减一才重评新标题。"""
     war = world.war
-    left, right = labels(("2星", 667, 390), ("3星", 1252, 390))
-    before = page(Page.CHOICE, choice="遭遇节点", stage="1-7",
-                  encounter_levels=((2, left), (3, right)), encounter_refresh_count=3)
-    tied = page(Page.CHOICE, choice="遭遇节点", stage="1-7",
-                encounter_levels=((3, right), (3, replace(left, text="3星"))), encounter_refresh_count=remaining)
+    before = page(Page.CHOICE, ("遭遇其二", 667, 390), ("遭遇其三", 1252, 390), choice="遭遇节点",
+                  stage="1-7", encounter_refresh_count=3)
+    tied = page(Page.CHOICE, ("遭遇其一", 667, 390), ("遭遇其一", 1252, 390), choice="遭遇节点",
+                stage="1-7", encounter_refresh_count=remaining)
     ready = page(Page.BOARD, stage="1-7")
 
     def clicked(s, point):
@@ -5924,13 +5923,13 @@ def test_firefly_baseline_encounter_refresh_then_tie(world, monkeypatch, remaini
         with pytest.raises(task.CurrencyWarsReceiptTimeout, match="遭遇刷新未核实扣减一次"):
             war._submit_autonomous_dialog(before)
         assert state.clicks == [(Page.CHOICE, (671, 900))]
-        assert "1-7" in war._encounter_refreshes
+        assert ("1-7", 3) in war._encounter_refreshes
     else:
         assert war._submit_autonomous_dialog(before) is tied
         assert state.clicks == [(Page.CHOICE, (671, 900))]
-        assert "1-7" in war._encounter_refreshes
+        assert ("1-7", 3) in war._encounter_refreshes
         assert war._submit_autonomous_dialog(tied) is ready
-        assert state.clicks[1:] == [(Page.CHOICE, left.point), (Page.CHOICE, (1083, 900))]
+        assert state.clicks[1:] == [(Page.CHOICE, (667, 390)), (Page.CHOICE, (1083, 900))]
 
 
 def test_firefly_baseline_investment_replaces_lower_scored_preselection(world, monkeypatch):
@@ -6194,7 +6193,8 @@ def test_phase4_contract_and_entry(phase4):
     assert strategy.strategy_id == registry.HIGH_FIREFLY and strategy.cores == ("流萤",)
     assert strategy.allow_dual_output and policy.FIREFLY_INVESTMENT_SCORES["藏一手"] == 5
     assert runner.same_star_equipped_names == set(LINEUP.preferences) - {"流萤", "雪衣"}
-    assert runner.frame_options == cw.FrameOptions(False, True, True, True, True)
+    assert runner.frame_options == cw.FrameOptions(
+        strict_badge_digits=True, strict_card_cost=True, synthesis_preview_on_board=True)
     assert runner.independent_three_star is None and not runner.three_star_spare_only
     assert runner.supply_equipment_icons == ("折叠小刀", "幸运星", "光能电池", "轮滑鞋", "生命之花", "红钻", "蓝钻")
     assert runner.tracked_employees == ("大黑塔", "流萤")
@@ -6204,7 +6204,7 @@ def test_phase4_contract_and_entry(phase4):
         "review_names", "catalog_halos", "track_enemy_affixes", "verify_opening_cards",
         "include_large_reward_orbs", "expanded_inventory", "strict_rank", "strict_reward_orbs",
         "track_reward_nodes", "enable_rail_shop", "controlled_overflow", "verify_sale_returns",
-        "track_box_rewards", "verify_gear_icons", "track_equipment_progress", "read_inventory_cells",
+        "verify_gear_icons", "track_equipment_progress", "read_inventory_cells",
         "controlled_consumables", "track_supply",
         "decide_mentor", "track_battle_health", "verify_fight"))
     assert not runner.investment_evidence and not runner.halo_target_first
@@ -6530,10 +6530,10 @@ def test_phase4_reforge_spare_drill_budget(phase4):
 @pytest.mark.parametrize("remaining", [1, 2, 0])
 def test_phase4_encounter_refresh_and_tie(phase4, world, monkeypatch, remaining):
     runner, strategy = phase4
-    def encounter(stars, count):
-        levels = tuple((n, Label(str(n), (x, 455))) for n, x in zip(stars, ui.ENCOUNTER_CENTERS))
-        return page(Page.CHOICE, stage="1-7", choice="遭遇节点", squad_health=None, gold=4,
-                    encounter_levels=levels, encounter_refresh_count=count, same_control=lambda *_: True)
+    def encounter(numbers, count):
+        names = tuple((f"遭遇其{'一二三四'[n-1]}", x, 390) for n, x in zip(numbers, ui.ENCOUNTER_CENTERS))
+        return page(Page.CHOICE, *names, stage="1-7", choice="遭遇节点", squad_health=None, gold=4,
+                    encounter_refresh_count=count, same_control=lambda *_: True)
     first, after = encounter((2, 3), 2), encounter((3, 3), remaining)
     snap = runner._autonomous_dialog_snapshot(first)
     action = strategy.decide_dialog(snap)
@@ -6545,8 +6545,8 @@ def test_phase4_encounter_refresh_and_tie(phase4, world, monkeypatch, remaining)
     else:
         assert runner._refresh_encounter(first, snap, action) is after
         new = runner._autonomous_dialog_snapshot(after)
-        assert not new.refresh_available
-        chosen = strategy.decide_dialog(replace(new, cards=new.cards[::-1]))
+        assert new.refresh_available and isinstance(strategy.decide_dialog(new), cw.RefreshEncounterAction)
+        chosen = strategy.decide_dialog(replace(new, cards=new.cards[::-1], refresh_remaining=0))
         assert chosen.indices == (new.cards[0].index,)
         one = runner._autonomous_dialog_snapshot(encounter((2, 1), 1))
         assert strategy.decide_dialog(one).indices == (one.cards[1].index,)
@@ -6674,6 +6674,17 @@ def test_phase4_investment_group_by_title_and_cheer(phase4):
     assert strategy.decide_dialog(env) == cw.RefreshDialogAction()
 
 
+def test_firefly_pending_box_updates_demand_without_credit(phase4):
+    _, strategy = phase4
+    cards = (cw.DialogCard(0, "轮滑鞋"), cw.DialogCard(1, "以太钻头"))
+    state = cw.DialogSnapshot(Page.CHOICE, "简易武装箱", "1-3", cards=cards)
+    first, = strategy.decide_dialog(state).indices
+    pending = replace(state, pending_reward_items=(cards[first].title,))
+    assert strategy.decide_dialog(pending).indices == (1 - first,)
+    assert strategy.decide_dialog(state).indices == (first,)
+    assert not strategy.last_equipment_reward and not pending.inventory_items
+
+
 def test_phase4_supply_unknown_skates_finisher_and_sale(phase4):
     _, strategy = phase4
     fly = _p4_slot("front", 0, "流萤", equipment=2)
@@ -6685,15 +6696,19 @@ def test_phase4_supply_unknown_skates_finisher_and_sale(phase4):
     dlg = cw.DialogSnapshot(Page.CHOICE, "补给阶段", b.stage, b, cards[:2], refresh_available=True)
     assert strategy.decide_dialog(dlg).indices[0] == 0
     full = replace(dlg, cards=cards)
-    assert strategy.decide_dialog(full).indices[:4] == (4, 2, 3, 0)
+    assert strategy.decide_dialog(full).indices == (4,)
+    for name in ("", "白厄", "丹恒·饮月"):
+        with_drill = (*cards[:4], replace(cards[4], title=name))
+        assert strategy.decide_dialog(replace(full, cards=with_drill)).indices == (4,)
+    assert strategy.decide_dialog(full).indices == (4,)
     trace = strategy.consume_decision_trace()
     assert "选择 4:黑天鹅，理由" in trace.info[-1] and "2:雪衣" not in trace.info[-1]
     assert any("2:雪衣" in line and "排序键" in line for line in trace.debug)
     assert not strategy.supply_for_sale
     delivered = replace(b, slots=(*b.slots, _p4_slot("bench", 0, "黑天鹅", stars=1)))
-    strategy.record_supply_board(full, range(5), delivered)
+    strategy.record_supply_board(full, cards[4], delivered)
     assert strategy.supply_for_sale == {"黑天鹅"}
-    strategy.record_supply_board(full, range(5), b)
+    strategy.record_supply_board(full, cards[4], b)
     assert not strategy.supply_for_sale
 
 
