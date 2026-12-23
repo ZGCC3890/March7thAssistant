@@ -803,7 +803,7 @@ def test_autonomous_wear_retries_only_with_unchanged_stock_and_recipient(monkeyp
 
 @pytest.mark.parametrize("world", [HIGH_HERTA], indirect=True)
 @pytest.mark.parametrize("same_title", (False, True))
-def test_autonomous_consecutive_boxes_credit_each_reward_before_the_board_returns(monkeypatch, world, same_title):
+def test_autonomous_consecutive_boxes_reserve_choices_until_inventory_receipt(monkeypatch, world, same_title):
     war = world.war
     war.configured_strategy = HIGH_HERTA
     war._set_strategy_for_mode("normal")
@@ -827,13 +827,16 @@ def test_autonomous_consecutive_boxes_credit_each_reward_before_the_board_return
     snapshot = war._autonomous_dialog_snapshot(second)
     assert snapshot.stage == stage and snapshot.inventory_items == ("暗月之匙",)
     assert snapshot.worn_gear == ((core.point, worn),)
-    assert war.autonomous_strategy.basic_acquired["轮滑鞋"] == 1
+    assert not war.autonomous_strategy.basic_acquired["轮滑鞋"]
+    assert snapshot.pending_reward_items == ("轮滑鞋",)
     assert war._run_autonomous_dialog(second) is restored
     assert state.clicks == [(Page.CHOICE, (590, 336)), (Page.CHOICE, (880, 336))]
-    before = war.autonomous_strategy.basic_acquired.copy()
+    assert not war.autonomous_strategy.basic_acquired[second_item]
     for _ in range(2):
         war._observe_autonomous_inventory(stage, ("轮滑鞋", second_item), ((core.point, worn),))
-        assert war.autonomous_strategy.basic_acquired == before
+        assert war.autonomous_strategy.basic_acquired["轮滑鞋"] == 1
+        assert war.autonomous_strategy.basic_acquired[second_item] == 1
+        assert not war._pending_reward_items
 
 
 @pytest.mark.parametrize("world", [HIGH_HERTA], indirect=True)
@@ -851,6 +854,7 @@ def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypa
                     supply_layout=centers, supply_card_selected=selected.__contains__,
                     supply_cards=lambda _, **kwargs: tuple(opt for opt in options if opt[0].point[0] not in selected))
 
+    war._supply_assets = ((), ())
     initial, first, both = supply(set()), supply({605}), supply({605, 1315})
     result = page(Page.BOARD, stage=stage)
     routes = {(605, 566): first, (1315, 566): both, (1692, 984): result}
@@ -869,11 +873,194 @@ def test_autonomous_supply_accounts_for_selected_cards_with_missing_ocr(monkeypa
     assert [snapshot.refresh_available for snapshot in snapshots] == [True, False, False]
     assert snapshots[-1].attempted_indices == frozenset({605})
     assert next(card for card in snapshots[-1].cards if card.index == 605).supply_item == "轮滑鞋"
+    assert not war.autonomous_strategy.basic_acquired
+    assert war._pending_reward_items == {"轮滑鞋": 1, "和平手枪": 1}
+    war._observe_autonomous_inventory(stage, ("轮滑鞋", "和平手枪"), ())
     acquired = war.autonomous_strategy.basic_acquired.copy()
     assert acquired["轮滑鞋"] == acquired["和平手枪"] == 1
     war._observe_autonomous_inventory(stage, (), ())
     war._observe_autonomous_inventory(stage, ("电磁弹射器",), ())
     assert war.autonomous_strategy.basic_acquired == acquired
+
+
+
+@pytest.fixture
+def popup_runner(world):
+    runner = world.war
+    runner.configured_strategy = world.cfg.currencywars_strategy
+    runner._set_strategy_for_mode("normal")
+    return runner
+
+
+@pytest.mark.parametrize("world", [HIGH_HERTA, registry.HIGH_FIREFLY], indirect=True)
+class TestSharedStrategyPopups:
+    def test_dance_uses_policy_again_after_shift_and_lost_first_marker(self, monkeypatch, world, popup_runner):
+        war = popup_runner
+        confirm = Label("确认选择", (1492, 599))
+        first_name = "大黑塔" if war.configured_strategy == HIGH_HERTA else "流萤"
+        other = "花火" if first_name == "大黑塔" else "波提欧"
+
+        def dance(shift, selected):
+            entries = tuple((Label(n, (x + shift, 350)), x + shift) for n, x in
+                            (("白露", 450), (other, 940), (first_name, 1390)))
+            return page(Page.DANCE, stage="1-6", dance_cards=entries, dance_overlay=True,
+                        employee_event_details=(), employee_event_card_selected=lambda x: x - shift in selected,
+                        employee_event_confirm=lambda: confirm if len(selected) == 2 else None,
+                        dance_needs_pair=not selected, unlabeled_dance_confirm=None, same_control=lambda *_: True)
+
+        before, shifted = dance(0, ()), dance(9, ())
+        selected, both = dance(8, (1390,)), dance(-4, (1390, 940))
+        after = page(Page.BOARD, stage="1-6", dance_overlay=False)
+        times = []
+        def clicked(state, point):
+            times.append(world.now[0])
+            state.frame = (shifted, shifted, selected, both, after)[len(times) - 1]
+
+        controls = drive(monkeypatch, world, before, clicked)
+        decide = Mock(wraps=war.autonomous_strategy.decide_dialog)
+        monkeypatch.setattr(war.autonomous_strategy, "decide_dialog", decide)
+        assert war._play_step(before) is after
+        assert [p for _, p in controls.clicks] == [(1390, 350), (1399, 350), (1399, 350), (948, 350), confirm.point]
+        assert all(b - a >= 4 for a, b in zip(times, times[1:3]))
+        assert decide.call_count == 2
+        assert decide.call_args.args[0].attempted_indices == {1398}
+        assert not war._unconfirmed_dialog
+
+    def test_mentor_relocates_chosen_name_in_original_order(self, monkeypatch, popup_runner):
+        war = popup_runner
+        names = ("白露", "寒鸦")
+        def screen(order, dx):
+            return page(Page.HALO_MENTOR, stage="2-7", mentor_candidates=tuple(
+                Label(name, (300 + i * 250 + dx, 375)) for i, name in enumerate(order)))
+        first = screen(names, 0)
+        war._last_learner = "雪衣"
+        decide = Mock(wraps=war.autonomous_strategy.decide_dialog)
+        monkeypatch.setattr(war.autonomous_strategy, "decide_dialog", decide)
+        def choose(frame, option, confirm, advanced, message, **kw):
+            origin = option(frame, 0)
+            assert origin in frame.mentor_candidates
+            assert option(screen(names[::-1], 0), 0) is None
+            moved = option(screen(names, 12), 0)
+            assert moved.text == origin.text and moved.point[0] == origin.point[0] + 12
+            return page(Page.BOARD, stage="2-7")
+        monkeypatch.setattr(war, "_choose_single", choose)
+        assert war._play_step(first).page == Page.BOARD
+        assert decide.call_count == 1 and decide.call_args.args[0].learner == "雪衣"
+
+    def test_tea_dispatches_only_the_strategy_choice(self, monkeypatch, popup_runner):
+        war = popup_runner
+        menu = page(Page.TEA, ("聊一聊", 360, 837), ("摇一摇", 1534, 837), stage="1-3")
+        chosen = menu.tea_menu_actions[1]
+        decide = Mock(return_value=model.ClickDialogPointAction(chosen.point, chosen.text, allow_menu_change=False))
+        monkeypatch.setattr(war.autonomous_strategy, "decide_dialog", decide)
+        open_menu = Mock(return_value=page(Page.BOARD))
+        monkeypatch.setattr(war, "_open_tea_dialogue", open_menu)
+        war._play_step(menu)
+        assert decide.call_args.args[0].page == Page.TEA
+        open_menu.assert_called_once_with(menu, chosen, allow_menu_change=False)
+
+    def test_supply_transition_alone_is_not_a_receipt(self, world, popup_runner, monkeypatch):
+        war = popup_runner
+        stage = "1-5"
+        initial = page(Page.CHOICE, choice="补给阶段", stage=stage, supply_layout=(605, 960, 1315),
+                       supply_selection=lambda: (0, 1), supply_card_selected=lambda x: False,
+                       supply_refresh_remaining=0, supply_cards=lambda *a, **k: ((Label("白露", (605, 566)), "轮滑鞋", True),))
+        monkeypatch.setattr(war, "_run_supply_refresh", lambda f, *a, **kw: f)
+        def leave(*args, on_selected, on_confirm, **kw):
+            on_selected((605,))
+            return page(Page.BOARD, stage=stage)
+        monkeypatch.setattr(war, "_choose_supply", leave)
+        record = Mock()
+        monkeypatch.setattr(war.autonomous_strategy, "record_equipment_reward", record)
+        assert war._submit_autonomous_dialog(initial).page == Page.BOARD
+        assert "待核实" in war._run_log.selections[-1]
+        assert not war._pending_supply and not war.confirmed_copies
+        record.assert_not_called()
+
+    def test_investment_without_confirm_does_not_activate_cheer(self, monkeypatch, popup_runner):
+        war = popup_runner
+        initial = page(Page.CHOICE, ("应援团", 460, 490), ("片场解散", 960, 490),
+                       ("回收计划", 1460, 490), stage="3-2", choice="投资策略")
+        state = war._autonomous_dialog_snapshot(initial)
+        def transition(f, option, confirm, advanced, message, **kw):
+            assert option(f, 0).text == "应援团"
+            kw["on_select"](f, (460, 490))
+            assert option(f, 1) is None
+            return page(Page.BOARD, stage="3-2")
+        monkeypatch.setattr(war, "_choose_single", transition)
+        war._submit_autonomous_investment(initial, state, model.SelectDialogIndicesAction((0,)))
+        assert "待核实" in war._run_log.selections[-1]
+        assert "应援团" not in getattr(war.autonomous_strategy, "investments", ())
+
+    def test_rewards_use_inventory_delta_once(self, popup_runner, monkeypatch):
+        war = popup_runner
+        record = Mock()
+        monkeypatch.setattr(war.autonomous_strategy, "record_equipment_reward", record)
+        state = model.DialogSnapshot(Page.CHOICE, "简易武装箱", "2-1", inventory_items=("轮滑鞋",))
+        war._expect_reward_items(state, ("轮滑鞋", "幸运星", "幸运星"))
+        record.assert_not_called()
+        for _ in range(2):
+            war._observe_autonomous_inventory("2-1", ("轮滑鞋", "幸运星"), ())
+        record.assert_called_once_with(("幸运星",))
+        assert not war._pending_reward_items
+
+    def test_encounter_title_fallback_and_visible_leave(self, popup_runner, world, monkeypatch):
+        war = popup_runner
+        def encounter(word):
+            f = page(Page.CHOICE, (word, 1252, 390), stage="1-6", choice="遭遇节点",
+                     encounter_levels=(), encounter_icons_only=bool(war.frame_options and war.frame_options.encounter_icons_only))
+            return f
+        f = encounter("遭遇其二")
+        state = war._autonomous_dialog_snapshot(f)
+        assert state.cards[0].title == "遭遇其二" and state.cards[0].point == (1252, 390)
+        assert war.autonomous_strategy.decide_dialog(state).indices == (state.cards[0].index,)
+        leave = encounter("离开")
+        after = page(Page.BOARD, stage="1-6")
+        clicks = drive(monkeypatch, world, leave, lambda s, p: setattr(s, "frame", after))
+        assert war._play_step(leave) is after
+        assert clicks.clicks == [(Page.CHOICE, (1252, 390))]
+
+    def test_no_escape_after_dispatch_or_on_protected_pages(self, popup_runner, monkeypatch):
+        war = popup_runner
+        send = Mock()
+        monkeypatch.setattr(war, "_send_recovery_escape", send)
+        for kind, title in [(Page.CHOICE, "投资策略"), (Page.CHOICE, "补给阶段"), (Page.CHOICE, "投资环境"),
+                            (Page.DANCE, None), (Page.HALO_MENTOR, None), (Page.CHOICE, model.FORTUNE_TOKEN),
+                            (Page.CHOICE, "遭遇节点")]:
+            frame = page(kind, stage="2-3", choice=title)
+            if title == "遭遇节点":
+                war._unconfirmed_dialog = frame.action_context
+            with pytest.raises(task.CurrencyWarsUnavailable):
+                war._escape_blocked_page(task.CurrencyWarsPageBlocked(frame, "候选不全"), war._escaped_pages)
+        send.assert_not_called()
+
+    def test_escape_only_once_per_node_and_type(self, world, popup_runner, monkeypatch):
+        war = popup_runner
+        initial = page(Page.CHOICE, stage="2-3", choice="遭遇节点")
+        ready = page(Page.BOARD, stage="2-3", capacity=(1, 3))
+        ready.field_slots = lambda: (slot("front", 0, CORE), slot("back", 0))
+        inputs = drive(monkeypatch, world, initial)
+        def press(key):
+            inputs.keys.append(key)
+            inputs.frame = ready
+            return True
+        world.auto.press_key.side_effect = press
+        failure = task.CurrencyWarsPageBlocked(initial, "无可读选项")
+        assert war._escape_blocked_page(failure, war._escaped_pages) is ready
+        with pytest.raises(task.CurrencyWarsPageBlocked):
+            war._escape_blocked_page(failure, war._escaped_pages)
+        assert inputs.keys == ["esc"]
+
+    def test_halfwidth_and_decision_log(self, popup_runner):
+        war = popup_runner
+        frame = Frame.from_ocr(CANVAS, [([(400, 130)], ("装备（免费）", 1))], options=war.frame_options)
+        assert frame.labels[0].text == "装备(免费)"
+        cards = (model.DialogCard(0, "白露"), model.DialogCard(1, "流萤"))
+        war.autonomous_strategy.decide_dialog(model.DialogSnapshot(Page.RANGER, "任命", "1-6", cards=cards))
+        trace = war.autonomous_strategy.consume_decision_trace()
+        assert any("候选" in line for line in trace.info)
+        assert any("选择" in line and "理由" in line for line in trace.info)
+        assert len([line for line in trace.debug if "排序键" in line]) >= 2
 
 
 @pytest.mark.parametrize("count", (6, 7, 8, 9))
@@ -15614,7 +15801,6 @@ class TestPhase3B:
         assert len(self.drags) == 1
 
     def test_dance_dispatches_two_independent_choices_and_one_confirmation(self):
-        self.war.single_dance_input = True
         cards = ((Label("甲", (525, 350)), 525), (Label("乙", (1130, 350)), 1130))
         confirm = Label("确认选择", (1492, 599))
         def dance(selected):

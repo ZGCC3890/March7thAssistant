@@ -29,13 +29,15 @@ def firefly_frame(image, rows):
     return ui.Frame(image, rows, options=policy.FireflyRunner.frame_options)
 
 
-def rank_halos(frame, *, allowed=(0, 1), max_difficulty=0, allow_support=False, preferred=(),
-               break_dps=False, firefly_holder=None, one_cost_stacks=None, two_cost_stars=0,
-               safe_break_field=False, halo_board=None):
-    cards = _facts.halo_options(frame, ui.HALO_OPTION_POINTS)
-    return policy._rank_halos(((c.index, c.title) for c in cards if c.index in allowed),
-                              frame.halo_gold, max_difficulty, allow_support, preferred, break_dps,
-                              firefly_holder, one_cost_stacks, two_cost_stars, safe_break_field, halo_board)
+def probe_halos(frame, holder):
+    target = slot("front", 0, holder)
+    team = board(target, stage="1-9" if holder.name == "流萤" else "2-7", lineup=LINEUP)
+    state = cw.HaloSnapshot(team.stage, team, team.gold, candidates=(target,), probe_only=True,
+                            options=_facts.halo_options(frame, ui.HALO_OPTION_POINTS))
+    action = policy.FireflyAutonomousStrategy().decide_halo_option(state)
+    if isinstance(action, cw.SelectHaloOptionAction):
+        assert action.target == target
+        return state.options[action.index].title
 
 
 CANVAS = Image.new("RGB", (1920, 1080), (35, 30, 74))
@@ -386,7 +388,7 @@ def test_four_to_five_after_a_loss_requires_an_immediate_fifth_member():
 def test_firefly_refreshes_other_columns_and_protects_the_new_best_card(monkeypatch, world):
     war = world.war
     money = ("长期主义+", "立刻获得9金币，接下来3个节点再获得9金币。")
-    gear = ("梦境交织星徽套组", "获得反重力皮靴和光速螺旋桨。")
+    gear = ("击破星徽套组", "获得反重力皮靴和光速螺旋桨。")
     weak = ("绕口令", "前后台第一名角色各获得属性。")
     luck = ("超额幸运", "获得幸运一击率。")
     def catalog(cards, quotas):
@@ -424,17 +426,12 @@ def test_firefly_white_silver_investment_reads_three_free_redraws_and_stops_on_u
         return page(Page.CHOICE, *common, (name, 460, 490), (effect, 460, 535),
                     (f"刷新次数{quota}", 477, 856), choice="请选择投资策略")
     before = catalog(3, "先亏后盈", "损失10点小队生命值。")
-    second = catalog(2, "长线空头", "获得金币。")
-    # 即使补读给出图鉴内的名称，原先的限制词也必须继续生效。
-    second.read_local = Mock(side_effect=lambda area, **kw: (
-        "长线空头" if second.read_local.call_count == 1 else "无害垃圾"))
-    second.investment_titles()
+    second = catalog(2, "回收计划", "获得金币。")
     third = catalog(1, "正能量", "我方小队恢复能量。")
     following = iter((second, third))
     state = drive(monkeypatch, world, before, lambda s, _: setattr(s, "frame", next(following)))
     assert refresh_dialog(world.war, before) is second
     assert refresh_dialog(world.war, second) is third
-    assert second.investment_titles()[0] == "无害垃圾" and second.read_local.call_count >= 2
     assert selected_card(world.war, third).text == "正能量"
     assert state.clicks == [(Page.CHOICE, (389, 856))] * 2
 
@@ -618,7 +615,7 @@ def test_firefly_secures_own_boots_and_propeller_slot_before_hanya():
     assert equipment_order(replace(state, firefly_core_gear_ready=True), (full_boots, choices[1])) == (choices[1],)
     frame = firefly_frame(CANVAS, labels(("前台专家", 420, 430), ("击破效率提高", 420, 520),
                                   ("伤痕击破者", 1500, 430), ("前台强度提高", 1500, 520)))
-    assert rank_halos(frame)[1] == 0 and rank_halos(frame, break_dps=True)[1] == 1
+    assert probe_halos(frame, firefly.unit) == "伤痕击破者"
 
 
 def test_firefly_spends_on_a_playable_level_before_paid_searches():
@@ -905,12 +902,14 @@ def test_firefly_full_team_fills_front_with_dual_role_fugue():
     assert policy.deployment(state) == ((fugue, state.slots[1]),)
 
 
-def test_firefly_free_market_precedes_generic_equipment_environment(world):
+def test_firefly_uses_environment_catalog_only(world):
     world.war.default_strategy = False
     frame = page(Page.CHOICE, ("火药味", 460, 393), ("获得简易武装箱", 460, 483),
                  ("自由市场", 960, 393), ("获得简易装备时转换为集装箱", 960, 483),
                  ("连击概念股", 1460, 393), ("获得连击角色", 1460, 483), choice="投资环境")
-    assert selected_card(world.war, frame).text == "自由市场"
+    assert policy.FIREFLY_INVESTMENT_SCORES["自由市场"] == 5
+    assert "自由市场" not in policy.FIREFLY_ENVIRONMENT_SCORES
+    assert selected_card(world.war, frame).text == "火药味"
 
 
 def test_firefly_compares_a_known_opening_with_a_random_environment(world):
@@ -1022,25 +1021,25 @@ def test_one_cost_promotion_uses_the_holder_of_the_observed_halo():
     frame = firefly_frame(CANVAS, labels(("一瞬提拔", 420, 430), ("1费角色进入战斗前升1星", 420, 520)))
     boothill = policy.Unit("波提欧", True, False, 1)
     for stars in (1, 2, 3):
-        choice = rank_halos(frame, firefly_holder=replace(boothill, stars=stars))
-        assert choice[2] == "一瞬提拔"
+        choice = probe_halos(frame, replace(boothill, stars=stars))
+        assert choice == "一瞬提拔"
     for holder in (replace(boothill, stars=4), replace(boothill, name="流萤")):
-        assert rank_halos(frame, firefly_holder=holder) is None
+        assert probe_halos(frame, holder) is None
 
 
 def test_firefly_halo_checks_which_employee_can_trigger_action_advance():
     frame = firefly_frame(CANVAS, labels(("强化激素", 420, 430), ("该角色使我方角色行动提前后获得40%伤害增幅", 420, 520),
                                  ("虚弱猎手", 1500, 430), ("该角色在场时敌人造成的伤害降低", 1500, 520)))
     boothill = policy.Unit("波提欧", True, False, 2)
-    assert rank_halos(frame, firefly_holder=boothill)[2] == "虚弱猎手"
+    assert probe_halos(frame, boothill) == "虚弱猎手"
     only_stimulant = firefly_frame(CANVAS, labels(("强化激素", 420, 430), ("该角色使我方角色行动提前后获得40%伤害增幅", 420, 520)))
-    assert rank_halos(only_stimulant, firefly_holder=boothill) is None
-    assert rank_halos(only_stimulant, firefly_holder=replace(boothill, name="花火"))[2] == "强化激素"
+    assert probe_halos(only_stimulant, boothill) is None
+    assert probe_halos(only_stimulant, replace(boothill, name="花火")) == "强化激素"
     fly = replace(boothill, name="流萤")
     stars = firefly_frame(CANVAS, labels(("双数跃迁", 420, 430), ("2费角色进入战斗前临时升至3星", 420, 520),
                                  ("前台专家", 1500, 430), ("获得40%前台强度", 1500, 520)))
-    assert rank_halos(stars, firefly_holder=fly, break_dps=True)[2] == "双数跃迁"
-    assert rank_halos(stars, firefly_holder=replace(fly, stars=3), break_dps=True)[2] == "前台专家"
+    assert probe_halos(stars, fly) == "双数跃迁"
+    assert probe_halos(stars, replace(fly, stars=3)) == "前台专家"
 
 
 @pytest.mark.parametrize("failure", [task.CurrencyWarsReadTimeout, task.CurrencyWarsReceiptTimeout])
@@ -2666,7 +2665,7 @@ def test_only_the_deployed_fireflys_own_two_items_unlock_teammate_recipes(world,
     assert checked.firefly_core_gear_ready == ready
 
 
-def test_firefly_investment_replays_actual_3_2_and_checks_threshold(world, monkeypatch):
+def test_firefly_investment_replays_actual_3_2_and_confirms_cheer(world, monkeypatch):
     war = world.war
     field = tuple(slot("back", i, replace(FILLER, name=n)) for i,n in
                   enumerate(("乱破", "大丽花", "千冶·刃", "藿藿", "灵砂")))
@@ -2678,7 +2677,7 @@ def test_firefly_investment_replays_actual_3_2_and_checks_threshold(world, monke
     war.last_board = b
     assert selected_card(war, f).text == "应援团"
     war.last_board = replace(b, slots=field[:2])
-    assert selected_card(war, f).text == "返利+"
+    assert selected_card(war, f).text == "应援团"
     war.last_board = b
     f = page(Page.CHOICE, choice=f.choice, stage=f.stage, labels=f.labels)
     f.image = f.image.copy()
@@ -2709,18 +2708,18 @@ def test_firefly_investment_replays_actual_3_2_and_checks_threshold(world, monke
 def test_firefly_neutral_investment_beats_harm_and_does_not_pick_an_empty_column(world):
     war = world.war
     f = page(Page.CHOICE, ("片场解散", 460, 490), ("你的主角光环全部失效。", 460, 574),
-             ("其他投资", 1460, 490), ("改变本次开拓的背景音乐。", 1460, 574), choice="请选择投资策略")
-    assert selected_card(war, f).text == "其他投资"
+             ("返利", 1460, 490), ("改变本次开拓的背景音乐。", 1460, 574), choice="请选择投资策略")
+    assert selected_card(war, f).text == "返利"
 
 
 def test_firefly_joint_investments_score_and_confirm_both_effects(world, monkeypatch):
     war = world.war
     f = page(Page.CHOICE, ("选择一个", 515, 248), ("两个都带走", 1220, 248), choice="请选择投资策略")
     x, y, z = [f.investment_card_point(i)[0] for i in range(3)]
-    f.labels += labels(("其他投资", x, 568), ("改变当前背景。", x, 622),
+    f.labels += labels(("返利", x, 568), ("改变当前背景。", x, 622),
                        ("小复制", y, 568), ("获得员工投影仪", y, 622),
                        ("片场解散", z, 568), ("主角光环全部失效", z, 622))
-    assert selected_card(war, f).text == "其他投资"
+    assert selected_card(war, f).text == "返利"
     # 标题复核已读取首帧像素，选中后的画面是新的一帧。
     f = firefly_frame(f.image.copy(), f.labels)
     f.__dict__.update(page=Page.CHOICE, choice="请选择投资策略")
@@ -2729,6 +2728,9 @@ def test_firefly_joint_investments_score_and_confirm_both_effects(world, monkeyp
     assert f.investment_selected_column() in (1, 2)
     monkeypatch.setattr(f, "investment_confirm", lambda **_: task.ui.Label("确认", (960, 984)))
     def confirm_group(frame, option, confirm, advanced, message, **kw):
+        assert not kw["ready_confirm"](frame)
+        assert option(frame, 0).text == "小复制"
+        kw["on_select"](frame, None)
         assert kw["ready_confirm"](frame)
         kw["on_confirm"](frame)
         return page(Page.BOARD)
@@ -2737,18 +2739,52 @@ def test_firefly_joint_investments_score_and_confirm_both_effects(world, monkeyp
     assert {"小复制", "片场解散"} <= war.autonomous_strategy.investments
 
 
-def test_firefly_requires_readable_investment_before_confirming_prefilled_card(monkeypatch, world):
+def test_firefly_opening_environment_recheck_tolerates_effect_drift_only(monkeypatch, world):
+    war = world.war
+    def screen(effect, right="劳务派遣合同"):
+        return page(Page.CHOICE, ("尾彩", 440, 394), (effect, 440, 481),
+                    ("反击邀请", 960, 394), (right, 1460, 394), ("剩余次数：1", 770, 984),
+                    choice="投资环境", stage="1-1")
+
+    original = screen("右侧为棱彩品质")
+    snapshot = war._autonomous_dialog_snapshot(original)
+    assert war.autonomous_strategy.decide_dialog(snapshot) == cw.RefreshDialogAction()
+    after_refresh = replace(snapshot, refresh_available=False)
+    action = war.autonomous_strategy.decide_dialog(after_refresh)
+    assert action.indices == (0,)
+
+    def verify(frame, option, confirm, advanced, message, **kw):
+        current = screen("右侧为棱采品质")
+        assert war._autonomous_dialog_snapshot(current).cards != snapshot.cards
+        assert option(current, 0).text == "尾彩"
+        assert option(screen("右侧为棱彩品质", right="进化算法"), 0) is None
+        return current
+
+    monkeypatch.setattr(war, "_choose_single", verify)
+    war._submit_autonomous_investment(original, after_refresh, action)
+    assert not war.autonomous_strategy.investments
+
+
+def test_firefly_empty_investment_selects_left_without_crediting_unknown_card(monkeypatch, world):
     war = world.war
     f = enable_investment_confirm(page(Page.CHOICE, choice="投资环境"))
     state = war._autonomous_dialog_snapshot(f)
-    assert isinstance(war.autonomous_strategy.decide_dialog(state), cw.SkipDialogAction)
-    drive(monkeypatch, world, f)
-    with pytest.raises(task.CurrencyWarsUnavailable):
-        war._run_autonomous_dialog(f)
-    world.auto.click_element_with_pos.assert_not_called()
+    assert all(not card.title for card in state.cards)
+    action = war.autonomous_strategy.decide_dialog(state)
+    assert action.indices == (0,)
+    def verify(frame, option, confirm, advanced, message, **kw):
+        assert not kw["ready_confirm"](frame)
+        assert option(frame, 0).point == f.investment_card_point(0)
+        kw["on_select"](frame, None)
+        assert kw["ready_confirm"](frame)
+        kw["on_confirm"](frame)
+        return page(Page.BOARD)
+    monkeypatch.setattr(war, "_choose_single", verify)
+    assert war._submit_autonomous_investment(f, state, action).page == Page.BOARD
+    assert not war.autonomous_strategy.investments
 
 
-def test_firefly_investment_three_threes_counts_fielded_stars_cost_and_worn_gear(world):
+def test_firefly_investment_three_threes_uses_same_score_after_board_changes(world):
     war = world.war
     core = replace(CORE, name="流萤", stars=3, equipment=3, cost=2)
     field = (slot("front", 0, core), slot("back", 0, replace(FILLER, name="乱破", cost=3, stars=2, equipment=0)),
@@ -2759,11 +2795,9 @@ def test_firefly_investment_three_threes_counts_fielded_stars_cost_and_worn_gear
              ("三三三", 1460, 490), ("3星/3费/穿戴3件装备的角色，获得10%速度增幅和25%前/后台强度。", 1460, 574),
              choice="请选择投资策略", stage="3-2")
     assert selected_card(war, f).text == "三三三"
-    assert "流萤可吃 2 层" in policy.investment_fit("三三三", "3-2", war.last_board, cw.BOSS_STAGES[war.mode])[1]
     war.last_board = replace(war.last_board, slots=(slot("bench", 0, core),
                              slot("front", 0, replace(core, stars=None, equipment=None)), field[2]))
-    assert selected_card(war, f).text == "四费晋升"
-    assert "流萤可吃 0 层" in policy.investment_fit("三三三", "3-2", war.last_board, cw.BOSS_STAGES[war.mode])[1]
+    assert selected_card(war, f).text == "三三三"
 
 
 def late_sparkle_board():
@@ -2879,9 +2913,9 @@ def test_firefly_prices_growing_team_speed_over_backline_blessing_in_first_plane
              ("公司军火更新·金", 1460, 490), ("每次进入新节点时，物品栏里的装备变为同品质的其他装备。", 1460, 578),
              choice="请选择投资策略", stage="1-3")
     assert selected_card(war, f).text == "打通上下游·金"
-    assert policy.investment_fit("打通上下游·金", "1-3", war.last_board, cw.BOSS_STAGES[war.mode])[0] > policy.investment_fit("打通上下游·金", "3-7", war.last_board, cw.BOSS_STAGES[war.mode])[0]
-    war.last_board = replace(war.last_board, hp=35)
-    assert policy.investment_fit("健康充值", "3-2", war.last_board, cw.BOSS_STAGES[war.mode])[0] > policy.investment_fit("和平手枪祝福", "3-2", war.last_board, cw.BOSS_STAGES[war.mode])[0]
+    scores = policy.FIREFLY_INVESTMENT_SCORES
+    assert scores["打通上下游·金"] > scores["和平手枪祝福"] > scores["公司军火更新·金"]
+    assert scores["健康充值"] > scores["和平手枪祝福"]
 
 
 def test_firefly_healthy_plane_two_encounter_buys_and_fields_one_sustain_before_damage():
@@ -3252,19 +3286,16 @@ def test_synthesis_preview_can_cover_board_advance(buttons, expected):
 
 
 def test_firefly_halo_counts_actual_star_fee_gear_and_one_cost_teammates():
-    fly = policy.Unit("流萤",True,False,2,equipment=1,cost=2)
-    frame = firefly_frame(CANVAS,labels(("三项冠军",420,430),("每满足一项获得伤害增幅和幸运一击伤害",420,520),
-                                ("从师",1500,430),("受益于师父的非独立羁绊效果",1500,520)))
-    assert rank_halos(frame, firefly_holder=fly,break_dps=True)[2]=="从师"
-    equipped = replace(fly, equipment=3, stars=3)
-    assert rank_halos(frame, firefly_holder=equipped, break_dps=True)[2] == "从师"
-    # 3 点难度扣 9 分，满足两项的三项冠军得 35 分，仍低于从师的 36 分。
-    choices = dict(firefly_holder=equipped, break_dps=True, max_difficulty=3)
-    assert rank_halos(frame, **choices)[2] == "从师"
-    assert rank_halos(frame, allowed=(0,), **choices)[:2] == (35, 0)
-    ants=firefly_frame(CANVAS,labels(("蚁群效应",420,430),("每位1费提高前/后台强度",420,520)))
-    assert rank_halos(ants, firefly_holder=fly,one_cost_stacks=0) is None
-    assert rank_halos(ants, firefly_holder=fly,one_cost_stacks=2)[2]=="蚁群效应"
+    score = policy.firefly_halo_score
+    fly = replace(CORE, name="流萤", stars=2, equipment=1, cost=2)
+    assert score("三项冠军", fly) == 0
+    assert score("三项冠军", replace(fly, equipment=3)) == 1
+    assert score("三项冠军", replace(fly, equipment=3, stars=3)) == 2
+    assert score("三项冠军", replace(fly, equipment=3, stars=3, cost=3)) == 3
+    ally = _p4_slot("back", 0, "波提欧", stars=3, cost=1)
+    team = _p4_board(slot("front", 0, fly))
+    assert score("蚁群效应", fly, team) == 0
+    assert score("蚁群效应", fly, replace(team, slots=(*team.slots, ally))) == 2
 
 
 @pytest.mark.parametrize("shift", (0,1,2))
@@ -3278,7 +3309,7 @@ def test_firefly_evolution_beats_off_team_stock_in_each_environment_column(world
            for value,y in ((title,400),(desc,485))]
     f=page(Page.CHOICE,*words,choice="投资环境",stage="1-1")
     assert selected_card(war, f).text=="进化算法"
-    assert "场上角色" in policy.investment_fit("进化算法","1-1", war.last_board, cw.BOSS_STAGES[war.mode])[1]
+    assert policy.FIREFLY_ENVIRONMENT_SCORES["进化算法"] == 5
 
 
 @pytest.mark.parametrize(("count","slots","stage","surplus"), ((1,2,"2-7",0),(2,2,"2-7",0),
@@ -3481,26 +3512,21 @@ def test_interrupted_firefly_stash_replans_once_only_after_confirming_both_ends(
         assert world.war.held_deployment is None
 
 
-def test_firefly_preserves_matching_two_cost_halo_only_when_extra_difficulty_is_affordable():
+def test_firefly_assigns_two_cost_halo_to_core_and_five_crowns_to_snow():
     fly = replace(CORE, name="流萤", cost=2, stars=1)
     f = page(Page.HALO, ("双数成阵", 410, 430), ("获得30%伤害增幅", 410, 550),
              ("敌人难度+3", 410, 640), ("五冕之王", 1530, 430), ("获得30%幸运一击率", 1530, 550))
-    circumstances = dict(break_dps=True, firefly_holder=fly, two_cost_stars=4)
-    assert rank_halos(f, **circumstances, safe_break_field=True)[2] == "双数成阵"
-    assert rank_halos(f, **circumstances)[2] == "五冕之王"
+    assert probe_halos(f, fly) == "双数成阵"
+    assert probe_halos(f, replace(fly, name="雪衣")) == "五冕之王"
 
 
-def test_firefly_soul_striker_uses_catalog_difficulty_even_if_body_is_missing():
+def test_firefly_soul_striker_uses_catalog_score_even_if_body_is_missing():
     fly = replace(CORE, name="流萤", cost=2, stars=2)
     cards = (("普攻精英", 420, 430), ("该角色获得30%伤害增幅和50%普攻伤害增幅", 420, 520),
              ("灵魂打击者", 1500, 430), ("额外造成1次等同于原伤害50%的真实伤害", 1500, 520))
-    options = dict(break_dps=True, firefly_holder=fly, safe_break_field=True, allow_support=True)
-    normal = page(Page.HALO, *cards)
-    penalized = page(Page.HALO, *cards, ("敌人难度+5", 1500, 640))
-    assert rank_halos(normal, **options)[2] == "普攻精英"
-    assert rank_halos(normal, max_difficulty=5, **options)[2] == "灵魂打击者"
-    assert rank_halos(penalized, **options)[2] == "普攻精英"
-    assert rank_halos(penalized, allowed=(1,), **options) is None
+    for frame in (page(Page.HALO, *cards), page(Page.HALO, *cards, ("敌人难度+5", 1500, 640))):
+        assert probe_halos(frame, fly) == "灵魂打击者"
+        assert probe_halos(frame, replace(fly, name="寒鸦")) == "普攻精英"
 
 
 def test_firefly_injector_goes_to_an_ally_targeting_support():
@@ -3747,18 +3773,15 @@ def test_firefly_halo_catalog_and_current_board_thresholds():
     lineup = LINEUP
     fly = replace(CORE, name="流萤", stars=2, cost=2, equipment=3)
     state = board(slot("front", 0, fly), stage="2-7", lineup=lineup, level=8, gold=28, hp=68)
-    assert len(policy.FIREFLY_HALO_POINTS) == 82
-    assert policy.firefly_halo_score("双数跃迁", fly, state) == 92
-    assert policy.firefly_halo_score("双数跃迁", replace(fly, stars=3), state) == 0
-    assert policy.firefly_halo_score("速度专家", fly, replace(state, firefly_core_gear_ready=True)) == 94
-    assert policy.firefly_halo_score("蚁群效应", fly, state) == 0
-    assert policy.firefly_halo_score("双数成阵", fly, state) == 68
-    assert policy.firefly_halo_score("与死神赛跑", fly, state) == 65
-    assert policy.firefly_halo_score("战场学者·精英", fly, state) == 86
-    assert policy.firefly_halo_upgrade("五冕之王", "伤痕击破者", 98, fly, state)
-    assert not policy.firefly_halo_upgrade("双数跃迁", "伤痕击破者", 98, fly, state)
-    assert not policy.firefly_halo_upgrade(None, "伤痕击破者", 98, fly, state)
-    assert not policy.firefly_halo_upgrade("五冕之王", "未识别", 98, fly, state)
+    score = policy.firefly_halo_score
+    assert [score("双数跃迁", replace(fly, stars=n), state) for n in (1, 2, 3)] == [5, 4, 0]
+    assert [score("速度专家", fly, replace(state, firefly_core_gear_ready=v)) for v in (False, True)] == [4, 5]
+    assert score("蚁群效应", fly, state) == 0
+    assert score("双数成阵", fly, state) == 3
+    assert score("战场学者·精英", fly, state) == 4
+    assert score("未识别", fly, state) is None
+    assert [score("与死神赛跑", fly, replace(state, hp=h)) for h in
+            (None, 100, 81, 80, 71, 70, 51, 50, 41, 40, 1)] == [1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
 
 
 @pytest.mark.parametrize("snow", (False, True))
@@ -3775,11 +3798,11 @@ def test_plane_two_firefly_or_snow_gets_first_consideration(monkeypatch, world, 
     drive(monkeypatch, world, before, lambda s, p: setattr(s, "frame", entered))
     assert war._enter_autonomous_halo(before, state) is entered
     choice = war.autonomous_strategy.decide_halo_target(cw.HaloTargetSnapshot(
-        state.stage, state, tuple(s for s, _ in war.halo_candidate.cards), target_first=True))
-    assert choice.slot == (second if snow else fly) and choice.strict_identity
+        state.stage, state, tuple(s for s, _ in war.halo_candidate.cards), target_first=False))
+    assert choice.slot == second and not choice.target_first
 
 
-def test_firefly_fast_nine_investment_values_actual_payouts_and_lethal_condition(world):
+def test_firefly_investment_ranks_titles_independently_of_stage_and_life(world):
     war = world.war
     war.last_board = board(stage="3-2", hp=46, gold=49, level=8, exp=(18,72), lineup=LINEUP)
     gold = "长期主义+现在及接下来3次进入新节点时，每次获得9金币。"
@@ -3788,11 +3811,10 @@ def test_firefly_fast_nine_investment_values_actual_payouts_and_lethal_condition
     frame = page(Page.CHOICE, ("长期主义+",460,490),(gold,460,555),("幸运星祝福",960,490),(lucky,960,555),
                  ("创伤小组",1460,490),(harm,1460,555),stage="3-2",choice="请选择投资策略")
     assert selected_card(war, frame).text == "长期主义+"
-    score, reason = policy.investment_fit(gold, "3-2", war.last_board, cw.BOSS_STAGES[war.mode])
-    assert "36 金" in reason and "56 金" in reason
-    assert policy.investment_fit(gold, "3-7", war.last_board, cw.BOSS_STAGES[war.mode])[0] < score
-    war.last_board = replace(war.last_board,hp=20,gold=12)
-    assert selected_card(war, frame).text == "幸运星祝福"
+    scores = policy.FIREFLY_INVESTMENT_SCORES
+    assert scores["长期主义+"] > scores["幸运星祝福"] > scores["创伤小组"]
+    war.last_board = replace(war.last_board, hp=20, gold=12)
+    assert selected_card(war, frame).text == "长期主义+"
 
 
 @pytest.mark.parametrize("name, cost", [("千冶·刃", 4), ("寒鸦", 4), ("翡翠", 5), ("白厄", 5), ("缇宝", 4)])
@@ -3911,11 +3933,11 @@ def test_experience_animation_preserves_only_a_verified_shop_level(stage, capaci
     assert _facts.observed_shop_level(8, stage, capacity, exp, previous) == 8
 
 
-def test_firefly_encounter_waits_for_a_comparison_and_can_select_the_right_card(world):
+def test_firefly_encounter_accepts_a_visible_title_and_can_select_the_right_card(world):
     war = world.war
     title = "遭遇节点"
     left, right = ui.Label("遭遇其四", (667, 390)), ui.Label("遭遇其一", (1252, 390))
-    for seen, expected in (((), None), (((4, left),), None), (((1, right),), right),
+    for seen, expected in (((), None), (((4, left),), left), (((1, right),), right),
                            (((4, left), (1, right)), right)):
         frame = page(Page.CHOICE, choice=title, encounter_levels=seen)
         assert selected_card(war, frame) == expected
@@ -4310,8 +4332,8 @@ def test_unknown_old_halo_is_read_before_comparing_in_plane_two(world, monkeypat
     drive(monkeypatch,world,before,lambda s,p:setattr(s,"frame",entered))
     assert war._enter_autonomous_halo(before,state) is entered
     choice = war.autonomous_strategy.decide_halo_target(cw.HaloTargetSnapshot(
-        state.stage, state, tuple(s for s, _ in war.halo_candidate.cards), target_first=True))
-    assert choice.slot == fly and read.call_count == 1
+        state.stage, state, tuple(s for s, _ in war.halo_candidate.cards), target_first=False))
+    assert choice.slot == ally and read.call_count == 1
     assert war.autonomous_strategy.firefly_halo == "五冕之王"
 
 
@@ -4517,7 +4539,7 @@ def test_opening_environment_rerolls_weak_catalog_once_with_new_titles_and_lower
     assert frame.environment_refresh_remaining == 1 and exhausted.environment_refresh_remaining == 0
     assert selected_card(war, exhausted).text == "联席决策"
     assert refresh_dialog(war, exhausted) is exhausted
-    assert refresh_dialog(war, unknown) is unknown
+    assert isinstance(war.autonomous_strategy.decide_dialog(war._autonomous_dialog_snapshot(unknown)), cw.RefreshDialogAction)
     def click(current, locate, received, message, **options):
         assert current is frame and locate(frame) == (672, 984) and not locate(exhausted)
         options["before_click"]()
@@ -4634,13 +4656,11 @@ def test_firefly_chooses_lethal_insurance_over_real_2_2_gear_and_tokens(world):
               ("藏一手", 1460, 490), ("我方小队生命值将降低至0时，免疫这次伤害并将生命值变为40点，并获得30点经验和80金币。", 1460, 574))
     f = page(Page.CHOICE, *labels, choice="请选择投资策略", stage="2-2")
     assert selected_card(war, f).text == "藏一手"
-    assert "1 名上阵" in policy.investment_fit("入职礼包", "2-2", war.last_board, cw.BOSS_STAGES[war.mode])[1]
-    assert "4 个" in policy.investment_fit("好运令牌·彩", "2-2", war.last_board, cw.BOSS_STAGES[war.mode])[1]
     costly = page(Page.CHOICE, *labels, ("同时出售一名角色。", 1460, 620), choice="请选择投资策略", stage="2-2")
-    assert selected_card(war, costly).text == "好运令牌·彩"
+    assert selected_card(war, costly).text == "藏一手"
     war.last_board = replace(war.last_board, hp=100, slots=tuple(
         replace(s, unit=replace(s.unit, equipment=2)) for s in field))
-    assert selected_card(war, f).text == "入职礼包"
+    assert selected_card(war, f).text == "藏一手"
 
 
 def test_firefly_compares_opening_four_cost_rainbow_and_lone_counter_emblem(world):
@@ -4651,11 +4671,10 @@ def test_firefly_compares_opening_four_cost_rainbow_and_lone_counter_emblem(worl
               ("人才引进", 1460, 391), ("开局拥有1个随机4费角色。", 1460, 450))
     f = page(Page.CHOICE, *actual, choice="投资环境")
     assert selected_card(war, f).text == "人才引进"
-    assert not firefly.reroll_opening_environments(f.investment_titles())
-    assert firefly.reroll_opening_environments(("反击邀请", "联席决策", "轮岗"))
-    ranks = ["战力飙升", "人才引进", "击破邀请获得一个击破星徽", "彩虹时代", "反击邀请获得一个反击星徽"]
-    scores = [policy.investment_fit(title, "1-1", war.last_board, cw.BOSS_STAGES[war.mode])[0] for title in ranks]
-    assert scores == sorted(scores, reverse=True) and len(set(scores)) == len(scores)
+    scores = firefly.FIREFLY_ENVIRONMENT_SCORES
+    assert scores["击破邀请"] > scores["战力飙升"] > scores["人才引进"] > scores["彩虹时代"] > scores["反击邀请"]
+    assert not isinstance(war.autonomous_strategy.decide_dialog(
+        replace(war._autonomous_dialog_snapshot(f), refresh_available=True)), cw.RefreshDialogAction)
 
 
 @pytest.mark.parametrize("zone,slots,receipt", [
@@ -5914,8 +5933,8 @@ def test_firefly_baseline_encounter_refresh_then_tie(world, monkeypatch, remaini
         assert state.clicks[1:] == [(Page.CHOICE, left.point), (Page.CHOICE, (1083, 900))]
 
 
-def test_firefly_baseline_investment_replaces_costly_preselection(world, monkeypatch):
-    """E40 已高亮的「藏一手」附带出售，须先重选，离页后只登记实际获得项。"""
+def test_firefly_baseline_investment_replaces_lower_scored_preselection(world, monkeypatch):
+    """已高亮的低分投资须先重选，离页后只登记实际获得项。"""
     war = world.war
     war.last_board = board(stage="2-1", hp=13, lineup=LINEUP)
     confirm = Label("确认", (960, 984))
@@ -5927,7 +5946,7 @@ def test_firefly_baseline_investment_replaces_costly_preselection(world, monkeyp
                     ("同时出售一名角色。", 1460, 620), choice="请选择投资策略", stage="2-2",
                     investment_confirm=lambda **kw: confirm, investment_selected_column=lambda: selected)
 
-    before, selected = catalog(2), catalog(0)
+    before, selected = catalog(0), catalog(2)
     ready = page(Page.BOARD, stage="2-2")
     records = []
 
@@ -5937,42 +5956,41 @@ def test_firefly_baseline_investment_replaces_costly_preselection(world, monkeyp
 
     state = drive(monkeypatch, world, before, clicked)
     assert war._submit_autonomous_dialog(before) is ready
-    assert state.clicks == [(Page.CHOICE, (460, 490)), (Page.CHOICE, confirm.point)]
-    assert records == [set(), set()] and war.autonomous_strategy.investments == {"好运令牌·彩"}
+    assert state.clicks == [(Page.CHOICE, (1460, 490)), (Page.CHOICE, confirm.point)]
+    assert records == [set(), set()] and war.autonomous_strategy.investments == {"藏一手"}
 
 
 @pytest.mark.parametrize("name,detail_name", [("雪衣", "白露"), ("流萤", None)])
 def test_firefly_baseline_halo_unverified_target(world, monkeypatch, name, detail_name):
     """E42–43 中央肖像虽与上帧相同，低于阈值且详情未核准时不能选词条。"""
     war = world.war
-    war.autonomous_strategy.firefly_halo = "五冕之王"
+    war.autonomous_strategy.firefly_halo = "从师"
     holder = slot("front", 0, replace(CORE, name=name, has_halo=name == "流萤"))
     halo = page(Page.HALO, ("角色详情", 150, 950), ("速度专家", 420, 430), ("确认", 969, 954),
                 stage="2-7", halo_target_present=lambda: True,
                 halo_portrait_scores=lambda *_: (ui.HALO_PORTRAIT_MIN_SCORE - 0.01,))
     entries = ((detail_name, 960, 200),) if detail_name else ()
     detail = page(Page.HALO_DETAIL, *entries, stage="2-7", read_local=lambda _: None)
-    monkeypatch.setattr(war.autonomous_strategy, "decide_halo_option", Mock(side_effect=AssertionError("未核准角色就评分")))
+    monkeypatch.setattr(war, "_choose_catalog_halo", Mock(side_effect=AssertionError("未核准角色就点击词条")))
     war.halo_candidate = task.HaloSelection("2-7", ((holder, halo.slot_mark(holder.point)),),
                                              board=board(holder, stage="2-7"))
     state = drive(monkeypatch, world, halo, lambda s, p: setattr(s, "frame", detail if s.frame is halo else halo))
-    with pytest.raises(task.CurrencyWarsUnavailable, match="未严格核实光环目标"):
+    with pytest.raises(task.CurrencyWarsPageBlocked, match="已暂停授予光环"):
         war._run_autonomous_halo(halo)
     assert state.clicks == [(Page.HALO, (150, 950)), (Page.HALO_DETAIL, (1863, 65))]
-    assert war.frame is halo and not war.halo_excluded and not war.autonomous_strategy.halo_refresh_spending
+    assert war.frame is halo and not war.halo_excluded
     assert war.autonomous_strategy.last_halo_holder is None
 
 
-@pytest.mark.parametrize("cost,spent,limit", [(0, (1, 0), (2, 0)), (1, (0, 0), (0, 1))])
-def test_firefly_baseline_halo_reselection_keeps_budget(world, monkeypatch, cost, spent, limit):
-    """E44 流萤刷新后保留旧环，回棋盘改选寒鸦不重置免费或付费次数。"""
+@pytest.mark.parametrize("cost", (0, 1))
+def test_firefly_baseline_halo_refresh_then_grant_to_ally(world, monkeypatch, cost):
+    """二位面保留流萤的旧环，刷新后直接给寒鸦授予适合的光环。"""
     war = world.war
     war.autonomous_strategy.firefly_halo = "速度专家"
     fly = slot("front", 0, replace(CORE, name="流萤", has_halo=True))
     ally = slot("back", 0, replace(CER, name="寒鸦"))
     team = board(fly, ally, stage="2-7", level=8, gold=38, exp=(26, 72), capacity=8, lineup=LINEUP)
     war.last_board = team
-    war.autonomous_strategy.halo_refresh_spending[team.stage] = spent
     preview = page(Page.BOARD, ("返回主角选择", 1750, 65), stage=team.stage,
                    assigned_halo=lambda p: p == fly.point)
     ready = page(Page.BOARD, stage=team.stage, halo_preview=lambda: False)
@@ -5982,38 +6000,29 @@ def test_firefly_baseline_halo_reselection_keeps_budget(world, monkeypatch, cost
         return page(Page.HALO, ("从师", 420, 430), (right, 1500, 430), ("刷新", 1460, 770),
                     ("刷新", 468, 770), (quote, 958, 134), ("返回备战界面", 1750, 65),
                     ("确认", 969, 954), stage=team.stage, halo_gold=gold, halo_portrait_scores=lambda *_: (1.0,),
-                    halo_effect_selected=lambda i: i == 0)
+                    halo_effect_selected=lambda i: i == 1)
 
     before = options("闭关", 38, 6)
-    refreshed = options("五冕之王", 38 - cost, 5)
+    refreshed = options("强化激素", 38 - cost, 5)
 
     def clicked(s, point):
         if s.frame is preview:
-            s.frame = refreshed if war.halo_excluded else before
-        elif point == (1750, 65):
-            s.frame = preview
+            s.frame = before
         elif point == (969, 954):
             s.frame = ready
         else:
             s.frame = refreshed
 
-    monkeypatch.setattr(war, "_inspect_worn_halo", lambda f, *a: (f, "速度专家"))
     state = drive(monkeypatch, world, preview, clicked)
     assert war._enter_autonomous_halo(preview, team) is before
-    assert war.halo_candidate.cards[0][0] == fly
     assert war._run_autonomous_halo(before) is refreshed
-    assert war.halo_candidate.target == fly
-    assert war._run_autonomous_halo(refreshed) is preview
-    assert war.halo_excluded == {(team.stage, fly.point)} and war.halo_candidate is None
-    assert war.autonomous_strategy.halo_refresh_spending == {team.stage: limit}
-    war.last_board = replace(team, gold=refreshed.halo_gold)
-    assert war._enter_autonomous_halo(preview, war.last_board) is refreshed
-    assert war.halo_candidate.cards[0][0] == ally
+    assert war.autonomous_halo_refreshes[team.stage] == 1
+    assert war.halo_candidate.target is None
     assert war._run_autonomous_halo(refreshed) is ready
-    assert war.autonomous_strategy.last_halo_holder == ally.unit.name and war.autonomous_strategy.firefly_halo == "速度专家"
-    assert war.autonomous_strategy.halo_refresh_spending == {team.stage: limit}
-    assert state.clicks == [(Page.BOARD, (1750, 65)), (Page.HALO, (1460, 770)), (Page.HALO, (1750, 65)),
-                            (Page.BOARD, (1750, 65)), (Page.HALO, (969, 954))]
+    assert war.autonomous_strategy.last_halo_holder == "寒鸦"
+    assert war.autonomous_strategy.firefly_halo == "速度专家"
+    assert team.stage not in war.autonomous_halo_refreshes
+    assert state.clicks == [(Page.BOARD, (1750, 65)), (Page.HALO, (1460, 770)), (Page.HALO, (969, 954))]
 
 
 @pytest.mark.parametrize("learner,expected", [("寒鸦", "瓦尔特"), ("灵砂", "星期日"), ("雪衣", "星期日")])
@@ -6174,7 +6183,7 @@ def test_phase4_contract_and_entry(phase4):
     for name, member in vars(cw.AutonomousStrategy).items():
         if not name.startswith("_"):
             assert hasattr(strategy, name)
-    for cls in (type(strategy), policy._FireflyGear, policy._rank_halos, policy._move_plan):
+    for cls in (type(strategy), policy._FireflyGear, policy.firefly_halo_score, policy.decide_halo, policy._move_plan):
         tree = ast.parse(inspect.getsource(cls))
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
         assert not names & {"Frame", "cv2", "np", "ui", "screen", "time", "log"}
@@ -6183,11 +6192,12 @@ def test_phase4_contract_and_entry(phase4):
                        for n in ast.walk(tree))
     assert not any(isinstance(v, ui.Frame) for v in vars(strategy).values())
     assert strategy.strategy_id == registry.HIGH_FIREFLY and strategy.cores == ("流萤",)
-    assert strategy.allow_dual_output and "藏一手" not in strategy.investment_whitelist
+    assert strategy.allow_dual_output and policy.FIREFLY_INVESTMENT_SCORES["藏一手"] == 5
     assert runner.same_star_equipped_names == set(LINEUP.preferences) - {"流萤", "雪衣"}
-    assert runner.frame_options == cw.FrameOptions(True, True, True, True, True)
+    assert runner.frame_options == cw.FrameOptions(False, True, True, True, True)
     assert runner.independent_three_star is None and not runner.three_star_spare_only
-    assert runner.supply_equipment_icons == ("轮滑鞋",) and runner.tracked_employees == ("大黑塔", "流萤")
+    assert runner.supply_equipment_icons == ("折叠小刀", "幸运星", "光能电池", "轮滑鞋", "生命之花", "红钻", "蓝钻")
+    assert runner.tracked_employees == ("大黑塔", "流萤")
     assert (runner.prep_round_limit, runner.prep_stall_limit, runner.retry_unready) == (120, 16, 2)
     assert runner.craft_confirmation_attempts == 1 and not runner.allow_partial_shop
     assert all(getattr(runner, k) for k in (
@@ -6195,8 +6205,9 @@ def test_phase4_contract_and_entry(phase4):
         "include_large_reward_orbs", "expanded_inventory", "strict_rank", "strict_reward_orbs",
         "track_reward_nodes", "enable_rail_shop", "controlled_overflow", "verify_sale_returns",
         "track_box_rewards", "verify_gear_icons", "track_equipment_progress", "read_inventory_cells",
-        "controlled_consumables", "track_supply", "investment_evidence", "single_dance_input",
-        "halo_target_first", "decide_mentor", "track_battle_health", "verify_fight"))
+        "controlled_consumables", "track_supply",
+        "decide_mentor", "track_battle_health", "verify_fight"))
+    assert not runner.investment_evidence and not runner.halo_target_first
 
 
 def test_phase4_reward_natural_shop_persists_after_pickup(phase4):
@@ -6598,65 +6609,50 @@ def test_phase4_last_learner(phase4, learner, expected):
 
 def _p4_halo(b, target, titles, **options):
     cards = tuple(cw.HaloOptionCard(i, title) for i, title in enumerate(titles))
-    defaults = dict(target_first=True, target_verified=True, strict_identity=True, candidates=b.field, options=cards)
+    defaults = dict(candidates=b.field, options=cards)
     return cw.HaloSnapshot(b.stage, b, b.gold, target, **(defaults | options))
 
 
 @pytest.mark.parametrize("snow", [True, False])
-def test_phase4_halo_target_first_strict(phase4, snow):
+def test_phase4_halo_second_plane_prioritizes_listed_allies(phase4, snow):
     _, strategy = phase4
     fly = _p4_slot("front", 0, "流萤", cost=2, has_halo=True)
     second = _p4_slot("back", 0, "雪衣" if snow else "乱破")
     b = _p4_board(fly, second, stage="2-7")
-    strategy.record_worn_halo("流萤", "五冕之王")
-    choice = strategy.decide_halo_target(cw.HaloTargetSnapshot(b.stage, b, b.field))
-    assert choice.target_first and choice.strict_identity and choice.slot == (second if snow else fly)
-    state = _p4_halo(b, choice.slot, ("速度专家", "伤痕击破者"))
-    assert strategy.decide_halo_option(replace(state, target_verified=False)) == cw.SkipHaloAction()
-    assert strategy.decide_halo_option(replace(state, strict_identity=False)) == cw.SkipHaloAction()
+    strategy.record_worn_halo("流萤", "从师")
+    state = _p4_halo(b, None, ("五冕之王", "伤痕击破者"))
     action = strategy.decide_halo_option(state)
-    assert action.target == choice.slot
-    if not snow:
-        assert action.replaces == "五冕之王"
-        assert strategy.allow_halo_replacement(b.stage, fly, action.replaces)
-        assert not strategy.allow_halo_replacement(b.stage, fly, "从师")
+    assert action == cw.SelectHaloOptionAction(0 if snow else 1, second)
+    assert not action.replaces and not strategy.allow_halo_replacement(b.stage, second)
+    assert strategy.allow_halo_replacement(b.stage, fly, "从师")
+    assert not strategy.allow_halo_replacement(b.stage, fly, "速度专家")
 
 
-@pytest.mark.parametrize("gold,cost,allowed", [(14, 1, False), (15, 1, True), (20, 1, False),
-                                               (50, 1, False), (51, 1, True), (36, 2, False), (8, 0, True)])
-def test_phase4_halo_budget_and_reselect(phase4, gold, cost, allowed):
+@pytest.mark.parametrize("stage,gold,cost,remaining,attempt,allowed", [
+    ("2-7", 1, 1, 1, 9, True), ("2-7", 0, 1, 1, 0, False), ("2-7", 8, 2, 0, 0, False),
+    ("2-7", 8, 0, 1, 10, False), ("2-7", 8, None, 1, 0, False), ("2-6", 8, 1, 1, 0, False),
+    ("2-6", 0, 0, 1, 0, True), ("1-8", 8, 1, 1, 0, False), ("3-6", 8, 1, 1, 0, False)])
+def test_phase4_halo_refresh_quote_and_round_limit(phase4, stage, gold, cost, remaining, attempt, allowed):
     _, strategy = phase4
-    fly, ally = _p4_slot("front", 0, "流萤", has_halo=True), _p4_slot("back", 0, "寒鸦")
-    b = _p4_board(fly, ally, stage="2-7", gold=gold, capacity=8, level=8, exp=(26, 72))
-    strategy.record_worn_halo("流萤", "速度专家")
-    strategy.decide_halo_target(cw.HaloTargetSnapshot(b.stage, b, b.field))
-    state = _p4_halo(b, fly, ("从师", "闭关"), refresh_price=cost, refresh_remaining=6)
-    strategy.probe_halo_option(state)
-    assert not strategy.halo_refresh_spending and not strategy.halo_excluded
-    limit = (1 if cost else 2) if allowed else 0
-    for i in range(limit):
-        action = strategy.decide_halo_option(replace(state, attempt_round=i))
-        assert isinstance(action, cw.RefreshHaloAction)
-        strategy.record_halo_refresh(state, action)
-    assert strategy.decide_halo_option(state) == cw.ReselectHaloTargetAction(fly)
-    choice = strategy.decide_halo_target(cw.HaloTargetSnapshot(b.stage, b, b.field))
-    assert choice.slot == ally
-    assert not isinstance(strategy.decide_halo_option(replace(state, target=ally)), cw.RefreshHaloAction)
-    assert sum(strategy.halo_refresh_spending.get(b.stage, ())) == limit
+    b = _p4_board(_p4_slot("front", 0, "流萤", has_halo=True), stage=stage, gold=gold)
+    state = _p4_halo(b, None, ("闭关", "风眼骑士"), refresh_price=cost, refresh_remaining=remaining,
+                     attempt_round=attempt)
+    assert strategy.decide_halo_option(replace(state, probe_only=True)) == cw.SkipHaloAction()
+    assert isinstance(strategy.decide_halo_option(state), cw.RefreshHaloAction) == allowed
 
 
-@pytest.mark.parametrize("hp,loss,expected", [(80, 0, True), (79, 0, False), (80, 1, False)])
-def test_phase4_halo_safe_break_field(phase4, hp, loss, expected):
+@pytest.mark.parametrize("hp,expected", [(81, 1), (80, 2), (70, 3), (50, 4), (40, 5)])
+def test_phase4_halo_uses_latest_battle_health(phase4, hp, expected):
     _, strategy = phase4
-    b = _p4_board(*(_p4_slot("front", i, n, cost=2) for i, n in enumerate(("流萤", "忘归人", "大丽花", "雪衣"))),
-                  stage="1-9", hp=hp)
-    if loss:
-        strategy.record_battle_health(cw.BattleHealth(1, "1-8", "1-9", hp+loss, hp))
-    state = _p4_halo(b, b.field[0], ("双数成阵", "闭关"))
-    assert isinstance(strategy.probe_halo_option(state), cw.SelectHaloOptionAction) == expected
+    b = _p4_board(_p4_slot("front", 0, "流萤", cost=2), stage="1-8", hp=100)
+    strategy.record_battle_health(cw.BattleHealth(1, "1-8", "1-9", 100, hp))
+    state = _p4_halo(b, None, ("与死神赛跑", "前台专家"))
+    action = strategy.decide_halo_option(state)
+    assert action == cw.SelectHaloOptionAction(0 if expected >= 3 else 1, b.field[0])
+    assert any(f"策略评分={expected}" in line and "与死神赛跑" in line for line in strategy._last_trace.debug)
 
 
-def test_phase4_investment_hidden_cost_group_and_cheer(phase4):
+def test_phase4_investment_group_by_title_and_cheer(phase4):
     _, strategy = phase4
     b = _p4_board(_p4_slot("front", 0, "流萤"), hp=10)
     save = cw.DialogCard(0, "藏一手", "免疫这次伤害并将生命值变为40点。")
@@ -6667,7 +6663,9 @@ def test_phase4_investment_hidden_cost_group_and_cheer(phase4):
     for risky in (replace(save, raw_cost_text="同时出售一名角色。", selected=True),
                   replace(save, group_costs=("免疫致命伤害", "出售1名角色"))):
         group = replace(state, cards=(risky, safe, other), groups=((0, 1), (2,)))
-        assert strategy.decide_dialog(group).indices == (2,)
+        assert strategy.decide_dialog(group).indices == (0, 1)
+        forbidden = replace(group, cards=(replace(risky, title="回收计划"), safe, other))
+        assert strategy.decide_dialog(forbidden).indices == (2,)
     assert not strategy.investments
     strategy.record_investment(replace(state, cards=(save, safe)), (0, 1))
     assert strategy._view(b).cheer_active
@@ -6688,7 +6686,12 @@ def test_phase4_supply_unknown_skates_finisher_and_sale(phase4):
     assert strategy.decide_dialog(dlg).indices[0] == 0
     full = replace(dlg, cards=cards)
     assert strategy.decide_dialog(full).indices[:4] == (4, 2, 3, 0)
-    strategy.record_supply_selection(full, range(5))
+    trace = strategy.consume_decision_trace()
+    assert "选择 4:黑天鹅，理由" in trace.info[-1] and "2:雪衣" not in trace.info[-1]
+    assert any("2:雪衣" in line and "排序键" in line for line in trace.debug)
+    assert not strategy.supply_for_sale
+    delivered = replace(b, slots=(*b.slots, _p4_slot("bench", 0, "黑天鹅", stars=1)))
+    strategy.record_supply_board(full, range(5), delivered)
     assert strategy.supply_for_sale == {"黑天鹅"}
     strategy.record_supply_board(full, range(5), b)
     assert not strategy.supply_for_sale
@@ -6718,7 +6721,8 @@ def test_phase4_reset_all_state(phase4):
     strategy.decide_prep(_p4_prep(b, is_reward_node=True))
     strategy.record_battle_health(cw.BattleHealth(1, "1-7", "1-8", 75, 60))
     strategy.record_halo_selection(b.stage, fly, "速度专家")
-    strategy.record_halo_refresh(_p4_halo(b, fly, (), refresh_price=1), cw.RefreshHaloAction())
+    strategy.decide_halo_option(_p4_halo(b, None, ("从师", "闭关")))
+    strategy.record_investment(cw.DialogSnapshot(Page.CHOICE, "投资策略", b.stage, b, (cw.DialogCard(0, "应援团"),)), (0,))
     strategy.record_sale("乱破", "雪衣", ("火力风暴潮",))
     strategy.record_emblem_conflict("白露", "欢愉星徽")
     strategy.record_experience(cw.ExperienceReceipt(b.stage, 4, 5, 1, retried=True))
@@ -6915,16 +6919,60 @@ def test_phase4_advance_requires_evidence_and_rechecks_gold_once(phase4):
     assert isinstance(strategy.decide_prep(replace(state, pending_moves=unresolved)), cw.BlockPrepAction)
 
 
-@pytest.mark.parametrize("previous,score,allow", [
-    ("五冕之王", 64, False), ("五冕之王", 65, True), ("速度专家", 93, False), ("速度专家", 94, True)])
-def test_phase4_halo_upgrade_floor_and_gap(phase4, monkeypatch, previous, score, allow):
+@pytest.mark.parametrize("previous,stars,allow", [
+    ("双数跃迁", 1, False), ("双数跃迁", 2, True), ("双数跃迁", 3, True),
+    ("五冕之王", 2, False), ("未识别", 2, False), (None, 2, False)])
+def test_phase4_halo_upgrade_only_for_strictly_higher_current_grade(phase4, previous, stars, allow):
     _, strategy = phase4
-    core = _p4_slot("front", 0, "流萤", has_halo=True)
+    core = _p4_slot("front", 0, "流萤", has_halo=True, stars=stars, cost=2)
     b = _p4_board(core, _p4_slot("back", 0, "寒鸦"), stage="2-7")
     strategy.record_worn_halo("流萤", previous)
-    state = _p4_halo(b, core, ("伤痕击破者", "闭关"))
-    monkeypatch.setattr(strategy, "_halo_scores", lambda *args: (score, 0, "伤痕击破者"))
-    assert policy.firefly_halo_upgrade(previous, "伤痕击破者", score, core.unit, b) == allow
+    state = _p4_halo(b, None, ("伤痕击破者", "闭关"))
     result = strategy.decide_halo_option(state)
-    assert isinstance(result, cw.SelectHaloOptionAction) == allow
-    assert isinstance(result, cw.ReselectHaloTargetAction) != allow
+    assert result.target == (core if allow else b.field[1])
+    assert result.replaces == (previous if allow else "")
+
+
+def test_firefly_scoring_catalog_is_complete_and_independent():
+    from tasks.weekly.currency_wars_s2_card_catalog import S2_ENVIRONMENTS, S2_INVESTMENTS, S2_HALOS
+    for scores, catalog in ((policy.FIREFLY_ENVIRONMENT_SCORES, S2_ENVIRONMENTS),
+                            (policy.FIREFLY_INVESTMENT_SCORES, S2_INVESTMENTS),
+                            (policy.FIREFLY_HALO_SCORES, S2_HALOS)):
+        assert scores.keys() == catalog.keys()
+        assert all(type(score) is int and -1 <= score <= 5 for score in scores.values())
+    assert {title for title, score in policy.FIREFLY_HALO_SCORES.items() if score > 0} == policy.FIREFLY_HALO_ROLES.keys()
+    assert all(roles and len(set(roles)) == len(roles) for roles in policy.FIREFLY_HALO_ROLES.values())
+
+
+def test_firefly_halo_gear_changes_choice_and_ties_are_leftmost(phase4):
+    _, strategy = phase4
+    core = _p4_slot("front", 0, "流萤", equipment=2)
+    b = _p4_board(core, stage="1-9")
+    state = _p4_halo(b, None, ("速度专家", "伤痕击破者"))
+    assert strategy.decide_halo_option(state) == cw.SelectHaloOptionAction(1, core)
+    strategy.worn[core.point] = ("反重力皮靴", "光速螺旋桨")
+    assert strategy.decide_halo_option(state) == cw.SelectHaloOptionAction(0, core)
+    reversed_cards = _p4_halo(b, None, ("伤痕击破者", "速度专家"))
+    assert strategy.decide_halo_option(reversed_cards) == cw.SelectHaloOptionAction(0, core)
+
+
+def test_firefly_halo_zero_for_first_holder_considers_next_role(phase4):
+    _, strategy = phase4
+    snow = _p4_slot("front", 0, "雪衣", stars=3)
+    ally = _p4_slot("back", 0, "大丽花", stars=1)
+    b = _p4_board(snow, ally, stage="2-7", capacity=8)
+    state = _p4_halo(b, None, ("自我拷贝", "闭关"), refresh_price=0, refresh_remaining=1)
+    assert strategy.decide_halo_option(state) == cw.SelectHaloOptionAction(0, ally)
+    assert isinstance(strategy.decide_halo_option(replace(state, excluded=frozenset({ally.point}))),
+                      cw.RefreshHaloAction)
+
+
+def test_firefly_nonpositive_halo_grade_cannot_be_raised_by_low_health(phase4, monkeypatch):
+    _, strategy = phase4
+    core = _p4_slot("front", 0, "流萤")
+    b = _p4_board(core, stage="1-9", hp=1)
+    state = _p4_halo(b, None, ("与死神赛跑", "前台专家"))
+    for grade in (0, -1):
+        monkeypatch.setitem(policy.FIREFLY_HALO_SCORES, "与死神赛跑", grade)
+        assert policy.firefly_halo_score("与死神赛跑", core.unit, b) == grade
+        assert strategy.decide_halo_option(state) == cw.SelectHaloOptionAction(1, core)

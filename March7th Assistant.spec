@@ -23,6 +23,7 @@ a = Analysis(
     hiddenimports=[
         'tasks.weekly.currency_wars_strategies._workflow',
         'tasks.weekly.currency_wars_strategies._autonomous',
+        'tasks.weekly.currency_wars_strategies._scored_choices',
         'selenium.webdriver.chrome.webdriver',
         'selenium.webdriver.chrome.service',
         'selenium.webdriver.chrome.options',

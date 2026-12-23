@@ -607,6 +607,7 @@ class DialogSnapshot:
     learner: str | None = None
     box_source: Point | None = None
     consumable_slot: Slot | None = None
+    pending_reward_items: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

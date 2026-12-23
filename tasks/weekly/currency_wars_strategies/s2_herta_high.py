@@ -7,13 +7,18 @@ from heapq import heappop, heappush
 from itertools import combinations, count
 import random
 import re
-from typing import NamedTuple, TypeVar
+from typing import NamedTuple
 
-from tasks.weekly.currency_wars_s2_card_catalog import resolve_environment, resolve_investment, resolve_halo
+from tasks.weekly.currency_wars_strategies._scored_choices import (
+    ChoiceTrace as _Decision, decide_halo, decide_investment, decide_tea, dialog_card_text as _dialog_card_text,
+    encounter_rank as _encounter_rank,
+    halo_candidate as _halo_candidate, items_text as _items, known_text as _known,
+    risk_matches as _risk_matches, seat_text as _seat, slot_text as _slot_text,
+)
 from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
 from tasks.weekly.currency_wars_strategies._facts import (
     after_move as _after_move, employee_name as _name, empty_slot as _empty, field_names as _names,
-    halo_capacity_available as _halo_capacity_available, identified as _identified, known_worn as _known_worn,
+    identified as _identified, known_worn as _known_worn,
     owned as _owned, owned_by_name as _owned_by_name, progress as _progress,
 )
 from tasks.weekly.currency_wars_driver import (
@@ -24,13 +29,13 @@ from tasks.weekly.currency_wars_driver import (
     AdvanceBoardAction, BlockPrepAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
     ClickDialogPointAction, CloseShopAction, CollectRewardsAction, DecisionTrace, DialogAction, DialogCard,
     DialogSnapshot, DisassembleAction, EnterHaloAction, EquipInventoryItemAction,
-    HaloOptionAction, HaloOptionCard, HaloSnapshot, HaloTargetAction, HaloTargetSnapshot,
+    HaloOptionAction, HaloSnapshot, HaloTargetAction, HaloTargetSnapshot,
     InventoryEquipAction, InventoryEquipSnapshot, Lineup,
     Move, MoveUnitAction, Offer, OpenShopAction, OverflowAbortAction, OverflowAction,
     OverflowBuyExpAction, OverflowMoveAction, OverflowSellAction, OverflowSnapshot, Page, Point,
-    PrepAction, PrepSnapshot, ReforgeItemAction, RefreshDialogAction, RefreshHaloAction, RefreshShopAction, RunEquipAction,
-    SelectDialogIndicesAction, SelectHaloOptionAction, SelectHaloTargetAction, SellUnitAction,
-    ShopAction, ShopSnapshot, SkipDialogAction, SkipEquipAction, SkipHaloAction, Slot, Unit, Zone,
+    PrepAction, PrepSnapshot, ReforgeItemAction, RefreshDialogAction, RefreshShopAction, RunEquipAction,
+    SelectHaloTargetAction, SellUnitAction,
+    ShopAction, ShopSnapshot, SkipDialogAction, SkipEquipAction, Slot, Unit, Zone,
     UseConsumableAction, base_equipment_name, basic_equipment_counts,
 )
 
@@ -111,54 +116,6 @@ HERTA_LINEUP = Lineup(
 DIALOG_PREFERENCES = (CORE, "花火", "知更鸟", "雪衣", BACK_LEAD, "千冶·刃", "白露", "寒鸦",
                       "星期日", "缇宝", *RETAINED_RESERVES)
 HALO_FRONT = (CORE, "花火", "雪衣", "知更鸟", "缇宝", "星期日")
-ZONE_NAMES = {"front": "前台", "back": "后台", "bench": "备战席"}
-ActionT = TypeVar("ActionT")
-
-
-class _Decision:
-    def __init__(self, stage: str, section: str) -> None:
-        self.prefix = f"{stage} [连击大黑塔·{section}]"
-        self.info: list[str] = []
-        self.debug: list[str] = []
-        self.stage = stage
-        self.once: list[tuple[int, str, str]] = []
-        self.milestones: list[str] = []
-
-    def status(self, key: str, message: str) -> None:
-        self.once.append((len(self.info), key, message))
-        self.info.append(message)
-
-    def choose(self, action: ActionT, choice: str, reason: str) -> ActionT:
-        self.info.append(f"选择 {choice}，理由：{reason}")
-        return action
-
-    def pick(self, chosen: tuple[DialogCard, ...], reason: str) -> SelectDialogIndicesAction:
-        return self.choose(SelectDialogIndicesAction(tuple(c.index for c in chosen)),
-                           _items(map(_dialog_card_text, chosen)) if chosen else "暂不点选", reason)
-
-    def freeze(self) -> DecisionTrace:
-        return DecisionTrace(
-            tuple(f"{self.prefix} {line}" for line in self.info),
-            tuple(f"{self.prefix} {line}" for line in self.debug),
-            self.stage, tuple(self.once), tuple(self.milestones),
-        )
-
-
-def _items(values) -> str:
-    return "、".join(map(str, values)) or "无"
-
-
-def _known(value) -> str:
-    return str(value) if value is not None else "未识别"
-
-
-def _seat(slot: Slot) -> str:
-    return f"{ZONE_NAMES[slot.zone]}{slot.index + 1}"
-
-
-def _slot_text(slot: Slot) -> str:
-    name = slot.unit.name if slot.unit else "未识别角色" if slot.occupied else "空位"
-    return f"{_seat(slot)} {name}"
 
 
 def _roster_text(slots, *, worn_gear: dict[Point, tuple[str, ...]] | None = None) -> str:
@@ -1456,7 +1413,6 @@ MATERIAL_CHAINS = {
     for material in dict.fromkeys(part for parts in GEAR_RECIPES.values() for part in parts)
 }
 BASIC_EQUIPMENT_ORDER = ("光能电池", "轮滑鞋", "和平手枪", "生命之花", "量产型装甲", "幸运星", "折叠小刀", "以太钻头")
-SUPPLY_EQUIPMENT_ICONS = ("折叠小刀", "幸运星", "光能电池", "轮滑鞋", FLOWER, RED_DIAMOND, BLUE_DIAMOND)
 SUPPLY_ITEMS = tuple(dict.fromkeys((*(item for _, item in GEAR_ORDER), FLAG, *BASIC_EQUIPMENT_ORDER)))
 REWARD_ITEMS = (
     "火力风暴潮", "高周波电锯", "反螺旋舞步", "痛觉阻断芯片", "永动机", "电磁弹射器",
@@ -2793,24 +2749,6 @@ SAFE_BENEFITS = ("免费刷新", "额外金币", "获得金币", "简易装备",
 EVENT_PRIORITIES = ("降低敌人属性", "初始能量提升", "免费刷新", "行动提前", "幸运一击率提升",
                     "幸运一击伤害提升", *SAFE_BENEFITS, "获得更多", "获得额外")
 SIMPLE_ITEM_CHOICES = ("简易武装箱", "阿哈·简易武装箱", "为阿哈选择1件简易装备")
-HALO_RISKS = (
-    "熄火", "只能造成1", "变为", "无法", "献祭", "离场", "乱披风拳法", "优先施放普攻", "优先施放普通攻击",
-    "自伤", "退回备战席", "同名角色不可上阵", "消耗自身生命", "损失生命", "失去生命",
-    "扣除生命", "受到伤害提高", "受到伤害增加", "强度降低", "伤害分摊", "替罪羊", "薪火相传", "救世主", "闭关", "炼金术",
-    "枯海行者", "风眼骑士", "共生战衣", "意志传承",
-)
-HALO_RISK_PATTERN = (
-    r"(?:强制|只能|优先)(?:施放|使用)?(?:普通攻击|普攻)|"
-    r"自身[^。；]{0,12}(?:扣除|消耗|流失)[^。；]{0,8}生命|"
-    r"(?<!受到)(?<!承受)(?:伤害|暴击率|速度)(?:降低|下降|减少)"
-)
-HALO_DAMAGE = ("前台强度", "前/后台强度", "前后台强度", "伤害增幅", "施放战技", "暴击", "恢复能量",
-               "速度增幅", "额外伤害", "真实伤害", "幸运一击", "商店刷2星", "商店内概率刷出2星",
-               "自身复制", "自身的一个复制", "任一羁绊相同", "金币")
-HALO_SUPPORT = ("治疗", "护盾", "回复生命", "延后倒计时", "倒计时延后", "减伤")
-HALO_OUTPUT_HAZARDS = ("薪火相传", "共生战衣", "熄火", "卸下所有装备")
-
-
 def _index(order: tuple[str, ...], value: str) -> int:
     return order.index(value) if value in order else len(order)
 
@@ -2819,20 +2757,8 @@ def _event_risky(text: str) -> bool:
     return any(term in text for term in EVENT_RISKS) or bool(re.search(EVENT_RISK_PATTERN, text))
 
 
-def _risk_matches(text: str, words: tuple[str, ...], pattern: str) -> list[str]:
-    matches = [f"风险词「{word}」" for word in words if word in text]
-    if match := re.search(pattern, text):
-        matches.append(f"风险正则「{match[0]}」")
-    return matches
-
-
 def _halo_output(slot: Slot) -> bool:
     return slot.unit.is_output or _name(slot.unit.name) in OUTPUTS
-
-
-def _halo_candidate(slot: Slot) -> bool:
-    return (slot.zone in ("front", "back") and slot.occupied and not slot.blocked
-            and (slot.unit is None or not slot.unit.has_halo and _name(slot.unit.name) not in SPECIAL))
 
 
 def _event_score(text: str, hp: int | None, *, exclusions: list[str]) -> int | None:
@@ -2859,88 +2785,6 @@ def _event_score(text: str, hp: int | None, *, exclusions: list[str]) -> int | N
     score += 3 * any(name in text for name in HERTA_LINEUP.preferences)
     score += bool(re.search(r"获得(?:\d+|[一二两三四五六七八九十]+)(个|件|金币)", text))
     return score
-
-
-def _dialog_card_text(card: DialogCard) -> str:
-    return f"{card.index}:{card.title or '未识别'}{'（未收录）' if card.uncollected else ''}"
-
-
-def _decide_investment(state: DialogSnapshot, trace: _Decision) -> DialogAction:
-    cards = {card.index: card for card in state.cards}
-    groups = state.groups or tuple((index,) for index in sorted(cards))
-    trace.info.append("投资分组 " + _items(
-        f"组{group[0]}［{_items(_dialog_card_text(cards[i]) if i in cards else f'{i}:未识别' for i in group)}］"
-        for group in groups
-    ) + f"；收录优先={'是' if state.catalog_first else '否'}，可刷新={'是' if state.refresh_available else '否'}，"
-        f"可跳过={'是' if state.can_skip else '否'}")
-    is_environment = state.title == "投资环境"
-    resolve = resolve_environment if is_environment else resolve_investment
-    score_table = HERTA_ENVIRONMENT_SCORES if is_environment else HERTA_INVESTMENT_SCORES
-    readable = {i: card for i, card in cards.items() if card.title.strip()}
-    scores = {i: score_table[entry.name] for i, card in readable.items()
-              if (entry := resolve(card.title)) is not None and entry.name in score_table}
-    unmatched = readable.keys() - scores.keys()
-    if is_environment:
-        scores.update(dict.fromkeys(unmatched, -0.5))
-
-    def score_text(index: int) -> str:
-        if index not in readable:
-            return f"{index}:未完整识别"
-        if index in unmatched:
-            value = "图鉴未匹配，按 -0.5 分" if is_environment else "图鉴未匹配"
-        else:
-            value = f"{scores[index]} 分"
-        return f"{_dialog_card_text(cards[index])}={value}"
-
-    indices = cards.keys() | {index for group in groups for index in group}
-    trace.info.append("单卡评分 " + _items(map(score_text, sorted(indices))))
-    ranked = []
-    unsafe = set()
-    for group in groups:
-        if not all(index in scores for index in group):
-            unsafe.add(group)
-            trace.debug.append(f"投资组 {group}，组内卡名未全部确认")
-            if len(group) > 1:
-                trace.info.append(f"投资组 {group}，组评分=未完整识别")
-            continue
-        values = tuple(scores[index] for index in group)
-        score = min(values) if min(values) < 0 else sum(values)
-        if len(group) > 1:
-            trace.info.append(f"投资组 {group}，组评分={score} 分")
-        trace.debug.append(f"投资组 {group} {_items(cards[i].title for i in group)}，单卡评分={values}，组评分={score}")
-        if score == -1:
-            unsafe.add(group)
-            continue
-        ranked.append((score, -min(group), group))
-
-    best = max(ranked, default=None)
-    if state.refresh_available:
-        if is_environment and (best is None or best[0] <= 1):
-            reason = "没有安全环境" if best is None else f"当前最高分为 {best[0]} 分"
-            return trace.choose(RefreshDialogAction(), "免费重选投资环境", reason)
-        if not is_environment:
-            available = (g for g in (state.refreshable_groups or groups) if best is None or g != best[2])
-            refresh = tuple(sorted(available, key=lambda g: g not in unsafe))
-            if refresh:
-                reason = "没有安全投资组" if best is None else f"保留当前最高分组 {best[2]}（{best[0]} 分）"
-                return trace.choose(RefreshDialogAction(refresh), f"刷新投资组 {_items(refresh)}", reason)
-    if best is None:
-        if not groups:
-            return trace.choose(SkipDialogAction(), "停止投资点选", "未确认投资卡位")
-        left = min(groups, key=min)
-        return trace.choose(SelectDialogIndicesAction(left), f"选择最左组 {left}", "无安全候选且无法刷新，按最左项兜底")
-    score, _, group = best
-    return trace.choose(SelectDialogIndicesAction(group),
-                        f"投资组 {_items(_dialog_card_text(cards[i]) for i in group)}",
-                        f"查表最高分 {score} 分，同分取最左组")
-
-
-def _encounter_rank(card: DialogCard) -> int:
-    digits = "一二三四五六七八九"
-    if match := re.fullmatch(r"遭遇其([一二三四五六七八九1-9])", card.title):
-        number = match[1]
-        return digits.index(number) + 1 if number in digits else int(number)
-    return 10 if card.title in {"普通遭遇", "普通挑战", "稳妥迎战"} else 11
 
 
 class HertaAutonomousStrategy:
@@ -3119,7 +2963,7 @@ class HertaAutonomousStrategy:
         return trace.freeze() if trace is not None else None
 
     def _begin(self, stage: str, section: str, *, star_conflict=False) -> _Decision:
-        self._last_trace = _Decision(stage, section)
+        self._last_trace = _Decision(stage, section, DISPLAY_NAME)
         if star_conflict:
             self._last_trace.status("大黑塔星级冲突", "大黑塔星级待核对，暂停主动追星刷新、投影、高星替换与出售副本，商店照常购买")
         return self._last_trace
@@ -3549,7 +3393,7 @@ class HertaAutonomousStrategy:
                 unavailable_actions=state.unavailable_equip_actions, reforge_charges=state.reforge_charges,
                 mode_confirmed=state.mode_confirmed, acquired_basic_counts=state.acquired_basic_counts,
             )
-            equipment_trace = _Decision(state.stage, "背包配装")
+            equipment_trace = _Decision(state.stage, "背包配装", DISPLAY_NAME)
             planned = self._plan_equipment(equipment, equipment_trace, preview=True)
             trace.debug.extend(equipment_trace.debug)
             if not isinstance(planned, SkipEquipAction) and (
@@ -3616,7 +3460,7 @@ class HertaAutonomousStrategy:
             return trace.choose(EnterHaloAction(), "进入主角光环", "棋盘的推进入口要求先选择主角")
         if state.advance_text == "出战" or (state.advance_text or "").startswith("跳过"):
             if _final(board) and "配装" not in deferred:
-                final_trace = _Decision(state.stage, "终局配装")
+                final_trace = _Decision(state.stage, "终局配装", DISPLAY_NAME)
                 action = self._plan_equipment(replace(equipment, before_battle=True), final_trace, preview=True)
                 trace.info.extend(final_trace.info)
                 if not isinstance(action, SkipEquipAction):
@@ -3729,8 +3573,13 @@ class HertaAutonomousStrategy:
     def _reward_counts(self, state: DialogSnapshot, selected: tuple[str, ...],
                        trace: _Decision) -> tuple[Counter, Counter]:
         acquired = self._acquired_counts(state)
-        acquired.update(basic_equipment_counts(selected))
         trace.status("本局简易获取", _acquired_text(acquired))
+        # 连续开箱用待核实的选择预留缺口，不提前修改本局已获得记录。
+        selected = (*state.pending_reward_items, *selected)
+        if selected:
+            amounts = _items(f"{item}×{count}" for item, count in Counter(selected).items())
+            trace.info.append(f"本轮预选及待核实奖励 {amounts}，仅参与缺口估算")
+        acquired.update(basic_equipment_counts(selected))
         stock = _equipment_totals(state.inventory_items, ())
         stock[FINISHER] = max(0, stock[FINISHER] - self._pending_finishers)
         stock[GRENADE] += _equipment_totals((), state.worn_gear)[GRENADE]
@@ -3832,9 +3681,10 @@ class HertaAutonomousStrategy:
         if (title in ("投资环境", "投资策略", "请选择投资策略")
                 and page not in (Page.TREASURY, Page.DANCE, Page.RANGER, Page.DRAGON_BOND,
                                  Page.DRAGON_CLEANSE, Page.SVAROG_MODIFICATION, Page.GARDEN, Page.HACK)):
-            return _decide_investment(state, trace)
+            return decide_investment(state, trace, environments=HERTA_ENVIRONMENT_SCORES,
+                                     investments=HERTA_INVESTMENT_SCORES)
         restricted = state.stage in RESTRICTED_STAGES
-        cards = tuple(c for c in state.cards if c.index not in state.attempted_indices
+        cards = tuple(c for c in (state.mentor_candidates or state.cards) if c.index not in state.attempted_indices
                       and (not restricted or c.price == 0 or c.price is None and page != Page.SVAROG_MODIFICATION))
         dialog_board = state.board
         order = DIALOG_PREFERENCES
@@ -3871,6 +3721,11 @@ class HertaAutonomousStrategy:
 
         if restricted and not cards and any(c.index not in state.attempted_indices for c in state.cards):
             return skip("限消费节点没有确认免费的候选")
+        if page == Page.HALO_MENTOR:
+            # 接管从师时按当前可见顺序选择，不依赖候选的绝对像素坐标。
+            return select(cards, lambda c: c.index, "按可见顺序选择尚未尝试的师父")
+        if page == Page.TEA:
+            return decide_tea(state, trace)
         if page == Page.TREASURY:
             if state.claim_point is not None:
                 return click(state.claim_point, "领取珠珠鱼宝库", "已确认宝库领取按钮")
@@ -4044,161 +3899,11 @@ class HertaAutonomousStrategy:
         return trace.choose(None, "暂不授予光环", "未核对到尚可授予光环的在场角色")
 
     def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction:
-        trace = self._begin(state.stage, "光环词条")
-        required = True if state.stage.startswith("1-") else False if state.stage.startswith("2-") else None
-        provided = state.candidates or ((state.target,) if state.target else ())
-        candidates = tuple(s for s in provided if _halo_candidate(s))
-        outputs = {s for s in candidates if s.unit and _halo_output(s)}
-        roles = "任选" if required is None else "主 C" if required else "辅助"
-
-        def title(card: HaloOptionCard) -> str:
-            return f"{card.index + 1}:{card.title or '未识别'}"
-
-        def select(card, target, reason):
-            return trace.choose(SelectHaloOptionAction(card.index, target), f"{title(card)} → {_slot_text(target)}", reason)
-
-        trace.info.append("光环卡 " + _items(
-            f"{title(c)}（{'占额外人口' if c.uses_extra_capacity else '不占额外人口'}）" for c in state.options
-        ) + f"；刷新报价 {_known(state.refresh_price)}，余次 {_known(state.refresh_remaining)}，"
-            f"光环金币 {_known(state.gold)}，可跳过={'是' if state.can_skip else '否'}，本位面要求 {roles}")
-        trace.debug.append(f"授予对象候选 {_items(_slot_text(s) for s in candidates)}")
-
-        ranked = []
-        refreshable = []
-        forced_cards = []
-        other_cards = []
-        for card in state.options:
-            entry = resolve_halo(card.title)
-            if entry is None:
-                trace.debug.append(f"{title(card)}，未匹配图鉴，禁止授予")
-                if card.title.strip():
-                    refreshable.append(((), card))
-                continue
-            name = entry.name
-            score = HERTA_HALO_SCORES[name]
-            if score < 0:
-                trace.debug.append(f"{title(card)}，排除理由=策略禁用（{score} 分）")
-                refreshable.append(((False,), card))
-                continue
-
-            allowed_names = HERTA_HALO_ROLES.get(name, ())
-            plane_ok = not allowed_names or required is None or (allowed_names == (CORE,)) == required
-            effect = re.sub(r"\s|[*＊]", "", entry.effect)
-            text = f"{name}。{effect}"
-            has_space = _halo_capacity_available(card, state.board, effect)
-            can_pay = "炼金术" not in name or state.gold is not None and state.gold >= 20
-            output_hazard = any(term in text for term in HALO_OUTPUT_HAZARDS)
-            eligible = (s for s in candidates if s.unit and _name(s.unit.name) in allowed_names
-                        and not (output_hazard and s in outputs))
-            target = min(eligible, key=lambda s: (
-                allowed_names.index(_name(s.unit.name)), -(s.unit.stars or 0), s.zone != "front", s.index,
-            ), default=None)
-            exclusions = [reason for excluded, reason in (
-                (score <= 0, "图鉴未匹配或评分不为正"),
-                (not plane_ok, f"位面要求{roles}光环"),
-                (target is None, "推荐角色没有可用卡位"),
-                (not has_space, "额外人口不足"),
-                (not can_pay, "炼金术至少需要 20 金币"),
-            ) if excluded]
-            trace.debug.append(f"{title(card)} 图鉴效果={effect}，策略评分={score}，"
-                               f"对象={_slot_text(target) if target else '无'}，排除理由={_items(exclusions)}")
-            if not exclusions:
-                ranked.append((score, card, target))
-            viable = has_space and can_pay
-            refreshable.append(((True, plane_ok, viable, target is not None, score), card))
-            if viable:
-                forced_cards.append((card, entry, score, text, output_hazard))
-                if not plane_ok:
-                    other_cards.append((score, card))
-
-        if ranked:
-            score, card, target = max(ranked, key=lambda item: (item[0], -item[1].index))
-            return select(card, target, f"可选词条中评分最高（{score} 分），立即停止刷新")
-
-        if state.probe_only:
-            return SkipHaloAction()
-
-        # 空白栏无法核对刷新回执，也不能因此刷掉另一栏保留的高分词条。
-        if other_cards and len(state.options) > 1:
-            _, kept = max(other_cards, key=lambda pair: (pair[0], -pair[1].index))
-            refreshable = [(key, card) for key, card in refreshable if card != kept]
-
-        limit = min(10, state.refresh_limit)
-        if state.attempt_round >= limit:
-            refresh_block = f"已达刷新上限 {limit}"
-        elif state.refresh_remaining == 0:
-            refresh_block = "刷新余次为 0"
-        elif state.refresh_price is None or state.gold is None or state.refresh_price < 0:
-            refresh_block = "刷新报价或光环金币未核对"
-        elif state.stage in RESTRICTED_STAGES and state.refresh_price > 0:
-            refresh_block = "限消费节点禁止付费刷新光环"
-        elif state.refresh_price > state.gold:
-            refresh_block = "光环金币不足"
-        elif refreshable:
-            _, card = min(refreshable, key=lambda item: (item[0], item[1].index != state.attempt_round % 2))
-            return trace.choose(RefreshHaloAction(card.index), f"刷新 {title(card)}",
-                                "两侧均不可选，优先刷新潜力较低的一侧")
-        else:
-            refresh_block = "没有核对到可刷新的卡标题"
-        trace.debug.append(f"本轮停止刷新：{refresh_block}")
-        if required is not None:
-            free = tuple(s for s in candidates if s.unit and _name(s.unit.name) not in NON_CHARACTERS)
-            if not required:
-                # 只有实盘确认原光环且评分严格提升时，才可向执行层申请替换。
-                old = self.core_halo
-                for card, entry, score, _, hazard in sorted(forced_cards, key=lambda row: (-row[2], row[0].index)):
-                    if hazard or HERTA_HALO_ROLES.get(entry.name) != (CORE,):
-                        continue
-                    for core in provided:
-                        if (not core.unit or _name(core.unit.name) != CORE or core.blocked
-                                or not core.occupied or core.zone not in ("front", "back")):
-                            continue
-                        if core in free and not old:
-                            return select(card, core, f"{refresh_block}，大黑塔尚无光环")
-                        if core.unit.has_halo and old in HERTA_HALO_SCORES and score > HERTA_HALO_SCORES[old]:
-                            return trace.choose(SelectHaloOptionAction(card.index, core, replaces=old),
-                                                f"{title(card)} → {CORE}", f"{refresh_block}，评分高于原光环《{old}》")
-            choices = []
-            for card, entry, score, _, hazard in forced_cards:
-                safe = tuple(s for s in free if not (hazard and s in outputs)
-                             and (required or _name(s.unit.name) != CORE))
-                if not safe:
-                    continue
-                core = tuple(s for s in safe if _name(s.unit.name) == CORE)
-                choices.append(((bool(core), score, -card.index), card, core or safe))
-            if choices:
-                _, card, targets = max(choices, key=lambda row: row[0])
-                return select(card, random.choice(targets), f"{refresh_block}，按最高分安全兜底")
-            return trace.choose(SkipHaloAction(), "停止点选", f"{refresh_block}，无安全对象或词条，禁止跳过")
-
-        if state.can_skip:
-            return trace.choose(SkipHaloAction(), "跳过光环", f"{refresh_block}，没有可选词条")
-
-        fallback = []
-        for card, entry, score, text, output_hazard in forced_cards:
-            risks = _risk_matches(text, HALO_RISKS, HALO_RISK_PATTERN)
-            transfer_risks = any(word in text for word in ("不可脱下", "不可修改", "重选主角光环"))
-            difficulty = entry.difficulty_delta
-            benefits = sum(word in text for word in (*HALO_DAMAGE, *HALO_SUPPORT))
-            safe = not risks and difficulty <= 5
-            tier = (0 if score == 0 and safe else
-                    1 if score > 0 and safe and difficulty == 0 and not transfer_risks else 2)
-            for target in candidates:
-                if target.unit is None:
-                    if tier != 0:
-                        continue
-                elif output_hazard and target in outputs:
-                    continue
-                key = (tier, len(risks), difficulty, -score, -benefits, card.index,
-                       target.unit is None, target.unit is not None and _name(target.unit.name) == CORE,
-                       target in outputs, target.index)
-                fallback.append((key, card, target))
-            trace.debug.append(f"{title(card)} 兜底档={tier}，风险={_items(risks)}，敌人难度={_known(difficulty)}")
-
-        if fallback:
-            _, card, target = min(fallback, key=lambda item: item[0])
-            return select(card, target, f"{refresh_block}且不可跳过，按安全优先级兜底")
-        return trace.choose(SkipHaloAction(), "停止点选", f"{refresh_block}且不可跳过，没有允许授予的词条与角色")
+        return decide_halo(
+            state, self._begin(state.stage, "光环词条"), core_name=CORE, previous_halo=self.core_halo,
+            scores=HERTA_HALO_SCORES, roles_by_card=HERTA_HALO_ROLES,
+            outputs_by_name=OUTPUTS, restricted_stages=RESTRICTED_STAGES,
+        )
 
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction:
         trace = self._begin(state.stage, "备战席溢出", star_conflict=state.star_conflict)
@@ -4296,7 +4001,10 @@ class HertaRunner(AutonomousRunner):
     track_enemy_affixes = True
     review_names = True
     verify_opening_cards = True
-    supply_equipment_icons = SUPPLY_EQUIPMENT_ICONS
+    track_supply = True
+    decide_mentor = True
+    decide_tea_menu = True
+    allow_tea_menu_change = False
     # 保留原有两名角色的首次星级观察记录，不影响阵容与追星目标。
     tracked_employees = (*HERTA_LINEUP.cores, "流萤")
 

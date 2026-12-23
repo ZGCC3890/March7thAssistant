@@ -20,7 +20,9 @@ def test_phase2_full_and_local_text_share_per_frame_normalization(monkeypatch):
     options = ui.FrameOptions(preserve_fullwidth_parentheses=True, strict_badge_digits=True)
     default = ui.Frame.from_ocr(image, results)
     strict = ui.Frame.from_ocr(image, results, options=options)
-    assert strict.labels == ui.Frame.from_ocr(image, results, options=firefly.FireflyRunner.frame_options).labels
+    strategy = ui.Frame.from_ocr(image, results, options=firefly.FireflyRunner.frame_options)
+    assert strategy.labels == default.labels
+    assert strategy.number(ui.WHOLE, 99, badge=True) is None
     assert len(strict.labels) == len(default.labels) == 2
     assert strict.labels[0] == ui.Label("流萤（测·试）/-", (30, 36), .52)
     assert default.labels[0] == ui.Label("流萤(测·试)/-", (30, 36), .52)
@@ -28,15 +30,16 @@ def test_phase2_full_and_local_text_share_per_frame_normalization(monkeypatch):
     assert strict.number(ui.WHOLE, 99, badge=True) is None
     assert default.number(ui.WHOLE, 99, badge=True) == 71
     assert default.number(ui.WHOLE, 99) is None
-    read = Mock(side_effect=(raw, raw, "[7.1]", "[71]", "[71]"))
+    read = Mock(side_effect=(raw, raw, raw, "[7.1]", "[71]", "[71]"))
     monkeypatch.setattr(ui.CurrencyWarsIO, "read_region_text", read)
     area = (0, 0, 50, 50)
     assert strict.read_local(area) == strict.labels[0].text
     assert default.read_local(area) == default.labels[0].text
+    assert strategy.read_local(area) == default.labels[0].text
     assert strict.number(area, 99, local=True, badge=True) is None
     assert strict.number(area, 99, local=True, badge=True) == 71
     assert strict.number(area, 70, local=True, badge=True) is None
-    assert read.call_count == 5
+    assert read.call_count == 6
 
 
 def test_phase2_detailed_supply_keeps_icon_without_inventing_employee(monkeypatch):

@@ -19,6 +19,7 @@ from tasks.weekly.currency_wars_strategies._workflow import (
 
 class AutonomousRunner(AutonomousActions, StrategyRunner):
     tracked_employees = ()
+    supply_equipment_icons = ("折叠小刀", "幸运星", "光能电池", "轮滑鞋", "生命之花", cw.RED_DIAMOND, cw.BLUE_DIAMOND)
     decide_mentor = False
 
     def _reread_autonomous(self, before, stage):
@@ -539,14 +540,15 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
 
         def option(f, attempt):
             nonlocal choice
-            if (f.stage not in (None, stage) or tuple((q.text, q.point) for q in f.mentor_candidates)
-                    != tuple((c.title, c.point) for c in original)):
+            if (f.stage not in (None, stage) or tuple(q.text for q in f.mentor_candidates)
+                    != tuple(c.title for c in original)):
                 return None
             if choice is None:
                 state = cw.DialogSnapshot(Page.HALO_MENTOR, f.page.value, stage, self.last_board, original,
                                           attempted_indices=frozenset(attempted), mentor_candidates=original,
                                           learner=self._last_learner)
                 result = self.autonomous_strategy.decide_dialog(state)
+                self._emit_autonomous_trace()
                 if (not isinstance(result, cw.SelectDialogIndicesAction) or len(result.indices) != 1
                         or result.learner not in (None, self._last_learner)
                         or result.indices[0] in attempted or result.indices[0] not in range(len(original))):

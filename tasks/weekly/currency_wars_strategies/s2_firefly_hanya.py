@@ -18,10 +18,12 @@ from tasks.weekly.currency_wars_driver import (
 )
 from tasks.weekly.currency_wars_strategies._facts import empty_slot as _empty
 from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
-from tasks.weekly.currency_wars_s2_card_catalog import normalize_catalog_name, resolve_halo
+from tasks.weekly.currency_wars_strategies._scored_choices import (
+    ChoiceTrace, decide_halo, decide_investment, decide_tea, dialog_card_text, encounter_rank, halo_candidate, items_text,
+)
 
 
-# 流萤的投资、遭遇与补给偏好，按快照提供的图鉴名称和风险原文判定。
+# 遭遇、补给与一般事件偏好。
 SUPPLY_ITEMS = ("火力风暴潮", "反螺旋舞步", "永动机", "电磁弹射器", "轮滑鞋", "折叠小刀",
                 "生命之花", "和平手枪", "幸运星", "光能电池", "以太钻头", "量产型装甲",
                 "生命之环", "信心注入器", "绝对热量", "反卫星狙击枪")
@@ -30,37 +32,13 @@ SAFE_BENEFITS = ("免费刷新", "额外金币", "获得金币", "简易装备",
                  "伤害提高", "伤害增幅", "额外造成", "回复生命值", "经验", "治疗",
                  "前台强度", "后台强度", "速度增幅提高", "战利品晶矿")
 EVENT_RISKS = ("失去", "消耗", "出售", "替换", "变为", "无法上场", "随机移除", "敌人难度", "扣除", "损失")
-# 已核对的正常强化和被动收益，说明中的风险词不代表选择时会扣除资源或替换阵容。
-INVESTMENT_WHITELIST = frozenset((
-    "星变", "胜利，还是胜利", "超光速提拔", "读博深造", "完美进化", "脱颖而出",
-    "武装突入", "幸运闪避EX", "离火燎原", "藏一手", "保险", "星际和平保险",
-    "淘金客", "按劳分配", "超充站", "回收计划", "回收计划+", "升级锅炉", "晋升名额",
-    "简单模式", "难度修改器", "退化", "远见", "锻冶专家：刃",
-))
-INVESTMENT_BLACKLIST = (
-    # 强制出售或重新随机已有角色，破坏正在使用的阵容。
-    "全员晋升", "人力重组", "大裁员", "降本增效", "现金为王", "都是这家伙的错！",
-    "公司人才流动", "乱成一锅粥", "乱成一锅粥+",
-    # 禁用或自动操作商店、改变等级上限及购买经验的支付方式。
-    "躺平", "市场混乱", "双手狸开键盘！", "控制规模", "奋斗协议",
-    # 强制扣除、交换已有资源，或使积累的免费刷新到期消失。
-    "超发货币", "先亏后盈", "大扩招", "不等价交换", "高效决策",
-)
+RESTRICTED_STAGES = frozenset(("1-8", "2-6", "3-6"))
 INVESTMENT_RESTRICTIONS = ("节省工位", "只有3个备战", "奋斗协议", "钻石商人", "长线空头", "无法合成")
-HALO_RISKS = ("熄火", "只能造成1", "变为", "无法", "献祭", "离场", "乱披风拳法", "优先施放普攻",
-              "自伤", "退回备战席", "同名角色不可上阵")
 WEAPON_BOXES = ("武装箱", "简易武装箱", "完整武装箱", "进阶武装箱", "特权武装箱")
 EQUIPMENT_REWARD = "选择装备"
 AHA_EQUIPMENT_REWARD = "为阿哈选择1件简易装备"
 ITEM_CHOICES = (*WEAPON_BOXES, *(f"阿哈·{box}" for box in WEAPON_BOXES),
                 "星徽秘典", "阿哈", "好运令牌", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
-
-
-_INVESTMENT_SYMBOLS = str.maketrans(",:!", "，：！", "「」『』【】")
-
-
-def _investment_key(text):
-    return normalize_catalog_name(text).translate(_INVESTMENT_SYMBOLS)
 
 
 FIREFLY_HEALERS = HIGH_HEALERS - {EVERNIGHT}
@@ -733,118 +711,601 @@ def _firefly_saving_copies(board: Board) -> bool:
             and len({s.unit.name for s in board.field if s.unit} & FIREFLY_BREAK) >= 2)
 
 
-# 数值是本队选牌权重。动态条件与桌面攻略一致，未知卡名不能授权覆盖已有光环。
-FIREFLY_HALO_POINTS = {
-    "伤痕击破者": 98,
-    "灵魂打击者": 95,
-    "双数跃迁": 90,
-    "速度专家": 90,
-    "心灵激励师": 88,
-    "如履添翼": 87,
-    "双数成阵": 86,
-    "飞速进场": 85,
-    "星狩誓言": 83,
-    "涡轮增压": 82,
-    "脆弱杀手": 81,
-    "战场学者·精英": 80,
-    "战场学者": 79,
-    "与死神赛跑": 79,
-    "疾行派对客": 78,
-    "遇强则强": 77,
-    "逐日": 76,
-    "前台专家": 75,
-    "高傲巨人": 74,
-    "闪耀蓝星": 73,
-    "全阶共鸣": 72,
-    "囤金勇者": 72,
-    "纳米改件": 70,
-    "仰卧起坐": 69,
-    "毒药专家": 68,
-    "虚弱猎手": 68,
-    "黑洞引力": 67,
-    "集气勇者": 66,
-    "终结火铳": 64,
-    "收割者": 63,
-    "终结精英": 62, "战技精英": 62,
-    "天可汗": 61,
-    "富翁的梦泡": 60,
-    "命定主角": 59,
-    "蚁群效应": 58,
-    "炼金术": 57,
-    "光环辐射": 56,
-    "全勤底薪": 55, "刷新视界·进阶": 55, "刷新视界": 55,
-    "自我拷贝·过载": 54, "自我拷贝": 54, "未来增援": 54,
-    "狂热连胜": 52,
-    "社交大师": 50,
-    "重甲护卫": 48,
-    "普攻精英": 47,
-    "追忆回唤者": 45,
-    "三项冠军": 44,
-    "领猎人": 42, "邀请函": 42, "苦战寻宝": 42,
-    "天才医师": 41, "花团锦簇": 41, "守阵者": 41,
-    "五冕之王": 40, "天选幸运儿": 40, "幸运勇者": 40, "弑君王储": 40,
-    "从师": 36,
-    "社交达人": 30,
-    "一瞬提拔": 0, "四维狂潮": 0, "连携追击": 0, "后台专家": 0, "信心激励": 0, "强化激素": 0, "渐冻寒潮": 0,
-    "风眼骑士": 0, "枯海行者": 0, "乱披风拳法": 0,
-    "闭关": 0, "意志传承": 0, "替罪羊": 0, "薪火相传": 0, "救世主": 0,
-    "共生战衣": 0, "靴履收藏家": 0, "刀具收藏家": 0, "枪炮收藏家": 0, "战技点奖池": 0,
+# 流萤独立评分。优先击破、成装、升星与保命，排除强制换人、扣费及改变合成规则的选项。
+# -1 排除，0 无明显收益，1 至 5 为递增优先级。策略只引用本模块的表。
+FIREFLY_ENVIRONMENT_SCORES: dict[str, int] = {
+    "火药味": 5,
+    "特权阶级": 3,
+    "增发货币": 4,
+    "深井角斗场": 0,
+    "经济过热": 0,
+    "二手市场": 1,
+    "人身意外险": 5,
+    "过剩经费": 5,
+    "人才引进": 2,
+    "彩虹时代": 1,
+    "黄金时代": 0,
+    "白银时代": 5,
+    "蓝海": -1,
+    "轮岗": -1,
+    "三星佩佩": 1,
+    "粗星佩佩": 1,
+    "战争边疆": -1,
+    "劳务派遣合同": 1,
+    "经济严重过热": 1,
+    "长线利好": 2,
+    "人才下沉": 4,
+    "联席决策": 1,
+    "头彩": 1,
+    "尾彩": 1,
+    "红钻贵族": 4,
+    "蓝钻贵族": 4,
+    "英雄登场": 1,
+    "命运礼物": 1,
+    "银·金·彩": 3,
+    "战力提升": 3,
+    "战力飙升": 4,
+    "成功经验": 2,
+    "人才储备": 1,
+    "进化算法": 5,
+    "敌后破坏": 4,
+    "策略大师": 1,
+    "提前登场": -1,
+    "刷刷刷": 3,
+    "光环采购": 3,
+    "青梅牛马": 1,
+    "仙舟舰队邀请": 2,
+    "奇兽花园邀请": 1,
+    "幻月游戏邀请": 0,
+    "星间旅人邀请": 0,
+    "开拓银轨邀请": 1,
+    "星核猎手邀请": 2,
+    "小小巨人邀请": 1,
+    "梦境交织邀请": 0,
+    "黄金大饭店邀请": 0,
+    "追击邀请": 0,
+    "持续伤害邀请": 0,
+    "群攻邀请": 0,
+    "连击邀请": 0,
+    "击破邀请": 5,
+    "召唤邀请": 0,
+    "欢愉邀请": 0,
+    "反击邀请": 0,
+    "能量邀请": 0,
+    "仙舟舰队概念股": 1,
+    "奇兽花园概念股": 1,
+    "幻月游戏概念股": 0,
+    "开拓银轨概念股": 1,
+    "千星商会概念股": 0,
+    "追击概念股": 4,
+    "持续伤害概念股": 0,
+    "群攻概念股": 3,
+    "连击概念股": 0,
+    "击破概念股": 5,
+    "召唤概念股": 0,
+    "欢愉概念股": 0,
+    "反击概念股": 0,
+    "能量概念股": 0,
+}
+
+FIREFLY_INVESTMENT_SCORES: dict[str, int] = {
+    "开源节流": 4,
+    "商业间谍": 3,
+    "概率事件": 4,
+    "天降救兵": 2,
+    "被动收入": 2,
+    "及时雨": 3,
+    "利息上调": 4,
+    "买断制": 0,
+    "本金充裕": 4,
+    "本金充裕+": 4,
+    "节节高升": 2,
+    "彩虹矿": 2,
+    "彩虹矿+": 2,
+    "晋升名额": 1,
+    "公司严选": 2,
+    "爆晶矿·彩": 5,
+    "淘金客": 3,
+    "高效决策": -1,
+    "奋斗协议": -1,
+    "临时工合约": 3,
+    "武装突入": 4,
+    "黄晶矿工": 2,
+    "黄金投资": 4,
+    "决议：娱乐星球": -1,
+    "伟大征服": 2,
+    "孪生姵姵": 0,
+    "价值投资·彩": 3,
+    "节假日礼盒": 1,
+    "藏一手": 5,
+    "控制规模": -1,
+    "星际和平保险": 5,
+    "采购专员·彩": 0,
+    "金币大使叽米": 4,
+    "武器批发商": 3,
+    "远见": -1,
+    "搜打撤": 3,
+    "不等价交换": -1,
+    "着眼当下": -1,
+    "装备变现": 3,
+    "装备变现+": 4,
+    "中坚接力": 1,
+    "再议一次·彩": 3,
+    "分批扩招": 2,
+    "星徽大使叽米": 3,
+    "仙舟舰队星徽套组": 2,
+    "奇兽花园星徽套组": 1,
+    "幻月游戏星徽套组": 1,
+    "星间旅人星徽套组": 1,
+    "开拓银轨星徽套组": 1,
+    "星核猎手星徽套组": 1,
+    "小小巨人星徽套组": 2,
+    "梦境交织星徽套组": 1,
+    "黄金大饭店星徽套组": 0,
+    "追击星徽套组": 0,
+    "持续伤害星徽套组": 0,
+    "群攻星徽套组": 0,
+    "连击星徽套组": 0,
+    "击破星徽套组": 5,
+    "召唤星徽套组": 1,
+    "欢愉星徽套组": 1,
+    "反击星徽套组": 1,
+    "能量星徽套组": 1,
+    "治疗星徽套组": 2,
+    "守护星徽套组": 1,
+    "优势火力论": 3,
+    "财富就是力量": 2,
+    "复印件": 1,
+    "客制化服务": 3,
+    "军备供应链": 4,
+    "公司军火更新·彩": -1,
+    "手枪发烧友": 1,
+    "多元化团队": 3,
+    "终身学习": 1,
+    "佩佩客串": 2,
+    "入职礼包": 2,
+    "独家代言": -1,
+    "精密拆装·彩": 1,
+    "好运令牌·彩": 3,
+    "全都要·彩": 3,
+    "分解万物": -1,
+    "脱颖而出": 4,
+    "融合召唤": -1,
+    "环保大使叽米": 4,
+    "跨界礼包": 4,
+    "人脉网络": 2,
+    "人脉网络+": 2,
+    "扩编筹备": 3,
+    "人脉进阶": 1,
+    "独乐乐不如众乐乐": 0,
+    "幸运之子": 2,
+    "超光速提拔": 1,
+    "战术义眼": 2,
+    "战术义眼+": 2,
+    "战术义眼++": 2,
+    "榜样的力量·彩": 3,
+    "佩佩驾到": 1,
+    "万箭齐发": 1,
+    "后勤超响应": 0,
+    "三五成群": 2,
+    "更快，更幸运": 3,
+    "打通上下游·彩": 4,
+    "野蛮成长": 3,
+    "攻防一体": 2,
+    "幸运闪避EX": 3,
+    "羁绊的力量": 3,
+    "定点爆破": 4,
+    "乱成一锅粥": -1,
+    "乱成一锅粥+": -1,
+    "扩张的代价": -1,
+    "定期福利": 3,
+    "孪生素数": 2,
+    "加油站": 2,
+    "价值投资·金": 2,
+    "枪在手": 2,
+    "枪在手+": 3,
+    "小复制": 4,
+    "小复制+": 4,
+    "延迟收益": 1,
+    "市场活力": 3,
+    "不要小看我们的羁绊": 0,
+    "星级压制": 1,
+    "彩虹期货": 2,
+    "彩虹期货+": 2,
+    "采购专员·金": -1,
+    "长期主义": 3,
+    "长期主义+": 4,
+    "星变": 2,
+    "嘴硬": -1,
+    "固定理财": 1,
+    "固定理财+": 1,
+    "市场混乱": -1,
+    "爆晶矿·金": 5,
+    "大裁员": -1,
+    "四费晋升": 3,
+    "空仓": 1,
+    "空仓+": 1,
+    "超发货币": -1,
+    "人才空洞": 2,
+    "人才济济": 0,
+    "剩余价值": 2,
+    "成本控制": 5,
+    "五百强": 1,
+    "大扩招": -1,
+    "白银投资": 3,
+    "专家招募": 3,
+    "专家招募+": 3,
+    "全都要·金": 3,
+    "广聚天下英才": 3,
+    "双星馈赠": 2,
+    "人才大礼包": 2,
+    "人才大礼包+": 3,
+    "人才大礼包++": 3,
+    "新人报到": 1,
+    "换角开演": 1,
+    "刷新连锁": 2,
+    "刷新连锁+": 2,
+    "再议一次·金": 3,
+    "仙舟舰队星徽": 2,
+    "奇兽花园星徽": 0,
+    "幻月游戏星徽": 0,
+    "星间旅人星徽": 1,
+    "开拓银轨星徽": 1,
+    "星核猎手星徽": 2,
+    "小小巨人星徽": 2,
+    "梦境交织星徽": 0,
+    "黄金大饭店星徽": 0,
+    "追击星徽": 0,
+    "持续伤害星徽": 0,
+    "群攻星徽": 0,
+    "连击星徽": 0,
+    "击破星徽": 5,
+    "召唤星徽": 0,
+    "欢愉星徽": 0,
+    "反击星徽": 0,
+    "能量星徽": 2,
+    "治疗星徽": 0,
+    "守护星徽": 0,
+    "幸运星祝福": 2,
+    "折叠小刀祝福": 0,
+    "和平手枪祝福": 0,
+    "公司军火更新·金": -1,
+    "回收计划": -1,
+    "回收计划+": -1,
+    "升级锅炉": -1,
+    "秘密典籍": 2,
+    "秘密典籍+": 3,
+    "全武行": 1,
+    "这么大的钻石": 2,
+    "红钻闪耀": 4,
+    "蓝钻闪耀": 4,
+    "精密拆装·金": 2,
+    "好运令牌·金": 3,
+    "好运来": -1,
+    "黄金垃圾": 3,
+    "奇美成长记": 0,
+    "舰装焕新": 1,
+    "幻月集结": 1,
+    "全速开拓": 2,
+    "全速开拓+": 2,
+    "终结加演": 1,
+    "伙伴总动员": 1,
+    "愈挫愈烈": 0,
+    "阿哈大悦": 0,
+    "人海战术": 1,
+    "打通上下游·金": 4,
+    "独狼": 3,
+    "中产阶级": 3,
+    "前段发力": 2,
+    "三三三": 4,
+    "创伤小组": -1,
+    "绕口令": 2,
+    "榜样的力量·金": 2,
+    "OOTD·金": 1,
+    "打人就打脸·金": 3,
+    "团队力量·金": 2,
+    "钻石恒永久": 4,
+    "星魂升华": 3,
+    "爆仓": 3,
+    "终身雇佣": -1,
+    "高端人才投资": 2,
+    "超额幸运": 1,
+    "退化": 5,
+    "特战资金": 2,
+    "特战资金+": 2,
+    "经验到账": 2,
+    "免费午餐": 4,
+    "二费援军": 3,
+    "三费援军": 2,
+    "四费援军": 3,
+    "存款回报": 2,
+    "尾款交付": 3,
+    "打捞人才库": 2,
+    "打捞人才库+": 2,
+    "胜利，还是胜利": 1,
+    "全队的希望": 3,
+    "黄金期货": 2,
+    "黄金期货+": 2,
+    "返利": 0,
+    "返利+": 1,
+    "规模效应": 4,
+    "军火贸易": 2,
+    "军火贸易+": 3,
+    "以战养战": 3,
+    "人才激励": 4,
+    "人才激励+": 4,
+    "成长基金": 2,
+    "武力刷新": 1,
+    "节省工位": -1,
+    "躺平": -1,
+    "公司人才流动": -1,
+    "市场干预": -1,
+    "恢复生机": 3,
+    "扩充团队": 2,
+    "武装支援": 2,
+    "武装支援+": 2,
+    "爆晶矿·银": 5,
+    "全员晋升": -1,
+    "合并同类项": 3,
+    "无伤通关": 1,
+    "招聘资金": 3,
+    "招聘资金+": 2,
+    "气氛组": 2,
+    "气氛组+": 2,
+    "健康充值": 5,
+    "溜佩佩": 2,
+    "溜佩佩+": 1,
+    "招财狗": 1,
+    "成长的快乐": 2,
+    "二极管": 3,
+    "免费升舱": 2,
+    "星星相印": 2,
+    "片场解散": -1,
+    "投资升级": 1,
+    "实习生培养计划": 1,
+    "买彩票": 2,
+    "买彩票+": 2,
+    "公司军火更新·银": -1,
+    "许诺特权": 1,
+    "赌神·银": 0,
+    "钻石商人": -1,
+    "保险": 2,
+    "自由市场": 5,
+    "先亏后盈": -1,
+    "精密拆装·银": 1,
+    "好运令牌·银": 3,
+    "全都要·银": -1,
+    "无害垃圾": 2,
+    "团队力量·银": 1,
+    "应援团": 4,
+    "正能量": 2,
+    "完美开局": 1,
+    "基层贡献": 1,
+    "榜样的力量·银": 1,
+    "当头一棒": 3,
+    "简单模式": 4,
+    "难度修改器": 4,
+    "幸运喷雾": 2,
+    "免战牌": 3,
+}
+
+FIREFLY_HALO_SCORES: dict[str, int] = {
+    "蚁群效应": 2,
+    "一瞬提拔": 1,
+    "双数跃迁": 5,
+    "三项冠军": 2,
+    "五冕之王": 5,
+    "光环辐射": 2,
+    "集气勇者": 3,
+    "天可汗": 2,
+    "全阶共鸣": 3,
+    "刷新视界": 2,
+    "社交达人": 1,
+    "战场学者": 3,
+    "战场学者·精英": 4,
+    "自我拷贝": 2,
+    "领猎人": 1,
+    "刷新视界·进阶": 2,
+    "与死神赛跑": 3,
+    "囤金勇者": 3,
+    "未来增援": 2,
+    "高傲巨人": 3,
+    "炼金术": 2,
+    "狂热连胜": 2,
+    "全勤底薪": 2,
+    "纳米改件": 3,
+    "邀请函": 1,
+    "共生战衣": -1,
+    "脆弱杀手": 4,
+    "虚弱猎手": 3,
+    "信心激励": 2,
+    "飞速进场": 4,
+    "刀具收藏家": 0,
+    "枪炮收藏家": 0,
+    "战技点奖池": 0,
+    "终结火铳": 2,
+    "渐冻寒潮": 0,
+    "疾行派对客": 3,
+    "追忆回唤者": 1,
+    "伤痕击破者": 5,
+    "乱披风拳法": -1,
+    "毒药专家": 3,
+    "天选幸运儿": 1,
+    "涡轮增压": 4,
+    "遇强则强": 3,
+    "前台专家": 3,
+    "后台专家": 1,
+    "花团锦簇": 1,
+    "如履添翼": 4,
+    "终结精英": 2,
+    "重甲护卫": 1,
+    "天才医师": 1,
+    "守阵者": 1,
+    "速度专家": 5,
+    "薪火相传": -1,
+    "强化激素": 2,
+    "普攻精英": 1,
+    "战技精英": 2,
+    "收割者": 2,
+    "从师": 1,
+    "连携追击": 0,
+    "星狩誓言": 4,
+    "黑洞引力": 3,
+    "双数成阵": 4,
+    "意志传承": -1,
+    "富翁的梦泡": 2,
+    "闭关": -1,
+    "弑君王储": 1,
+    "靴履收藏家": 0,
+    "逐日": 3,
+    "枯海行者": -1,
+    "心灵激励师": 4,
+    "四维狂潮": 0,
+    "闪耀蓝星": 3,
+    "替罪羊": -1,
+    "自我拷贝·过载": 2,
+    "社交大师": 2,
+    "幸运勇者": 1,
+    "苦战寻宝": 1,
+    "灵魂打击者": 5,
+    "风眼骑士": -1,
+    "救世主": -1,
+    "命定主角": 2,
+    "仰卧起坐": 3,
+}
+
+FIREFLY_HALO_ROLES: dict[str, tuple[str, ...]] = {
+    "蚁群效应": ("流萤",),
+    "双数跃迁": ("流萤",),
+    "三项冠军": ("流萤", "雪衣", "乱破", "忘归人"),
+    "五冕之王": ("雪衣",),
+    "光环辐射": ("流萤", "雪衣", "大丽花", "花火", "忘归人"),
+    "集气勇者": ("流萤",),
+    "天可汗": ("流萤",),
+    "全阶共鸣": ("流萤",),
+    "刷新视界": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "社交达人": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "战场学者": ("流萤", "雪衣", "大丽花", "花火", "忘归人"),
+    "战场学者·精英": ("流萤", "雪衣", "大丽花", "花火", "忘归人"),
+    "自我拷贝": ("流萤", "雪衣", "大丽花"),
+    "领猎人": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "刷新视界·进阶": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "与死神赛跑": ("流萤",),
+    "囤金勇者": ("流萤",),
+    "未来增援": ("流萤", "雪衣", "大丽花"),
+    "高傲巨人": ("流萤",),
+    "炼金术": ("流萤",),
+    "狂热连胜": ("流萤",),
+    "全勤底薪": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "纳米改件": ("流萤",),
+    "邀请函": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "脆弱杀手": ("流萤", "雪衣", "波提欧", "乱破"),
+    "虚弱猎手": ("流萤", "雪衣", "波提欧", "乱破"),
+    "飞速进场": ("流萤", "雪衣", "大丽花", "花火", "忘归人"),
+    "终结火铳": ("流萤",),
+    "疾行派对客": ("流萤",),
+    "追忆回唤者": ("雪衣", "乱破", "波提欧"),
+    "伤痕击破者": ("流萤", "雪衣", "波提欧", "乱破"),
+    "毒药专家": ("流萤",),
+    "天选幸运儿": ("雪衣", "乱破", "波提欧"),
+    "涡轮增压": ("流萤", "雪衣", "大丽花", "花火", "忘归人"),
+    "遇强则强": ("流萤",),
+    "前台专家": ("流萤",),
+    "花团锦簇": ("灵砂", "风堇", "白露", "藿藿"),
+    "如履添翼": ("流萤", "雪衣", "波提欧", "乱破"),
+    "终结精英": ("流萤",),
+    "重甲护卫": ("灵砂", "白露", "风堇", "藿藿"),
+    "天才医师": ("灵砂", "风堇", "白露", "藿藿"),
+    "守阵者": ("灵砂", "白露", "风堇", "藿藿"),
+    "速度专家": ("流萤", "雪衣", "波提欧", "乱破"),
+    "普攻精英": ("波提欧", "寒鸦"),
+    "战技精英": ("流萤",),
+    "收割者": ("流萤",),
+    "从师": ("流萤", "雪衣", "大丽花", "花火", "忘归人"),
+    "星狩誓言": ("流萤",),
+    "黑洞引力": ("流萤",),
+    "双数成阵": ("流萤",),
+    "富翁的梦泡": ("流萤",),
+    "弑君王储": ("雪衣", "乱破", "波提欧"),
+    "逐日": ("流萤",),
+    "心灵激励师": ("流萤", "雪衣", "波提欧", "乱破"),
+    "闪耀蓝星": ("流萤",),
+    "自我拷贝·过载": ("流萤", "雪衣", "大丽花"),
+    "社交大师": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "幸运勇者": ("雪衣", "乱破", "波提欧"),
+    "苦战寻宝": ("大丽花", "忘归人", "花火", "寒鸦"),
+    "灵魂打击者": ("流萤", "雪衣", "波提欧", "乱破"),
+    "命定主角": ("流萤", "雪衣", "大丽花", "忘归人", "波提欧", "乱破"),
+    "仰卧起坐": ("流萤",),
+    "信心激励": ("花火", "寒鸦"),
+    "强化激素": ("花火", "寒鸦"),
+    "一瞬提拔": ("波提欧", "忘归人", "灵砂"),
+    "后台专家": ("大丽花", "忘归人", "寒鸦"),
 }
 
 
-def firefly_halo_score(title, holder, board=None, *, two_cost_stars=0, one_cost_stacks=None):
+# 每条规则直接在整数档位上调整。基础分为 -1 或 0 时，不因局面变化启用。
+def firefly_halo_score(title: str, holder: Unit, board: Board | None = None) -> int | None:
+    base = FIREFLY_HALO_SCORES.get(title)
+    if base is None or base <= 0:
+        return base
 
-    score = FIREFLY_HALO_POINTS.get(title)
-    if score is None or not score:
-        return score
-    field = [s.unit for s in board.field if s.unit and not s.blocked] if board else []
-    if board:
-        two_cost_stars = sum(u.stars or 0 for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 2)
-        one_cost_stacks = sum(1 + (u.stars == 3) for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 1)
+    def adjust(delta: int) -> int:
+        return min(5, max(1, base + delta))
+
     stars, gear = holder.stars, holder.equipment
+    if title == "一瞬提拔":
+        return base if (holder.cost or SUPPLY_COST.get(holder.name)) == 1 and stars in (1, 2, 3) else 0
     if title == "双数跃迁":
-        return {1: 99, 2: 92}.get(stars, 0)
-    if title == "双数成阵":
-        return min(90, 56 + 6 * two_cost_stars)
-    if title == "三项冠军":
-        return 22 * ((stars == 3) + (gear == 3))
-    if title == "速度专家":
-        return 94 if board and board.firefly_core_gear_ready else 84
-    if title == "星狩誓言":
-        others = [s.unit for s in board.field if s.zone == "front" and s.unit and s.unit.name != holder.name] if board else []
-        return min(91, 45 + 7 * sum({1: 1, 2: 2, 3: 4, 4: 8}.get(u.stars, 0) for u in others))
-    if title == "与死神赛跑":
-        lost = max(0, 100 - board.hp) if board and board.hp is not None else 0
-        return min(94, 35 + 10 * (lost // 10))
-    if title == "高傲巨人":
-        return score if board and board.used < board.capacity else 0
-    if title == "全阶共鸣":
-        return score + 5 * ({1, 2, 3, 4, 5} <= {u.cost or SUPPLY_COST.get(u.name) for u in field})
-    if title in ("囤金勇者", "富翁的梦泡"):
-        gold = board.gold if board and board.gold is not None else 0
-        return (44 + min(60, gold) // 2 if title == "囤金勇者" else 30 + min(60, gold) // 2)
-    if title == "纳米改件":
-        return score if board and board.firefly_core_gear_ready else 43 if gear else 0
-    if title == "集气勇者":
-        return min(76, 35 + 7 * len({u.name for u in field} & FIREFLY_BREAK))
-    if title == "蚁群效应":
-        return min(76, 35 + 12 * one_cost_stacks) if one_cost_stacks else 0
-    if title == "炼金术":
-        return score if board and board.gold is not None and board.gold >= 20 and not should_buy_exp(board, 4) else 0
-    if title.startswith("战场学者"):
-        before_nine = bool(board and board.level and board.level < 9)
-        return (86 if before_nine else 74) if title.endswith("精英") else (79 if before_nine else 73)
+        if (holder.cost or SUPPLY_COST.get(holder.name)) != 2 or stars not in (1, 2):
+            return 0
+        return base if stars == 1 else adjust(-1)
     if title in ("未来增援", "自我拷贝", "自我拷贝·过载"):
-        return score if stars in (1, 2) else 0
-    if title == "狂热连胜" and board and board.recent_loss:
-        return 32
-    return score
-
-
-def firefly_halo_upgrade(old, candidate, net_score, holder, board):
-    previous = firefly_halo_score(old, holder, board)
-    return (previous is not None and candidate in FIREFLY_HALO_POINTS and old != candidate
-            and net_score >= max(65, previous + 10))
+        return base if stars in (1, 2) else 0
+    if title == "三项冠军":
+        count = int(stars == 3) + int(gear == 3) + int((holder.cost or SUPPLY_COST.get(holder.name)) == 3)
+        return adjust(count - 2) if count else 0
+    if not board:
+        return base
+    if title == "高傲巨人":
+        return base if board.used < board.capacity else 0
+    if title == "炼金术":
+        return base if board.gold is not None and board.gold >= 20 and not should_buy_exp(board, 4) else 0
+    if holder.name != _LINEUP.core:
+        return base
+    field = [s.unit for s in board.field if s.unit and not s.blocked]
+    if title == "双数成阵":
+        total = sum(u.stars or 0 for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 2)
+        return adjust(min(total // 2, 3) - 2)
+    if title == "速度专家":
+        return base if board.firefly_core_gear_ready else adjust(-1)
+    if title == "星狩誓言":
+        weight = sum({1: 1, 2: 2, 3: 4, 4: 8}.get(s.unit.stars, 0) for s in board.field
+                     if s.zone == "front" and s.unit and not s.blocked and s.unit.name != holder.name)
+        return adjust(sum(weight >= threshold for threshold in (3, 5, 7)) - 2)
+    if title == "与死神赛跑":
+        lost = max(0, 100 - board.hp) if board.hp is not None else 0
+        return adjust(sum(lost >= threshold for threshold in (20, 30, 50, 60)) - 2)
+    if title == "全阶共鸣":
+        return adjust(int({1, 2, 3, 4, 5} <= {u.cost or SUPPLY_COST.get(u.name) for u in field}))
+    if title in ("囤金勇者", "富翁的梦泡"):
+        gold = board.gold or 0
+        if title == "囤金勇者":
+            return adjust(0 if gold >= 42 else -1 if gold >= 12 else -2)
+        return base if gold >= 40 else adjust(-1)
+    if title == "纳米改件":
+        return base if board.firefly_core_gear_ready else adjust(-2) if gear else 0
+    if title == "集气勇者":
+        count = len({u.name for u in field} & FIREFLY_BREAK)
+        return adjust(0 if count >= 5 else -1 if count >= 3 else -2)
+    if title == "蚁群效应":
+        stacks = sum(1 + (u.stars == 3) for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 1)
+        return adjust(1 if stacks >= 3 else 0 if stacks == 2 else -1) if stacks else 0
+    if title.startswith("战场学者"):
+        return base if board.level and board.level < 9 else adjust(-1)
+    if title == "狂热连胜" and board.recent_loss:
+        return adjust(-1)
+    return base
 
 
 def retired_gear_holders(board: Board) -> tuple[Slot, ...]:
@@ -1171,194 +1632,6 @@ def equipment_override(board, option, *, core, imminent, sustain):
     if core and item == "反螺旋舞步":
         return 153 if item not in worn else 65
     return None
-
-
-def reroll_opening_environments(titles):
-    weak = {"召唤邀请", "反击邀请", "轮岗", "联席决策", "深井角斗场"}
-    return len(titles) == 3 and all(name in weak for name in titles)
-
-
-def investment_cost_text(effect):
-    # 免疫致命伤害后的恢复值不是选择卡牌的代价。保留同栏、同组选项中的其他代价。
-    if "藏一手" in effect and "免疫" in effect:
-        return re.sub(r"生命值变为(?=\d)", "生命值恢复至", effect)
-    return effect
-
-
-def investment_fit(effect, stage, board, boss_stages):
-    if "前段发力" in effect and "行动提前" in effect and "强度提高" in effect:
-        pressured = (board is not None and stage.startswith(("2-", "3-")) and board.hp is not None
-                     and board.recent_loss > 0 and board.hp <= board.recent_loss)
-        return (40 if pressured else 10), "全队开战时行动提前并提高前后台强度，强度随行动值衰减"
-    if "爆仓" in effect and "敌方目标" in effect and "斩杀" in effect:
-        threshold = re.search(r"生命(?:值)?百分比(?:少于|低于)([1-9]\d?)%", effect)
-        if threshold:
-            percent = int(threshold[1])
-            return min(38, 2 * percent), f"我方攻击后斩杀生命低于 {percent}% 的敌方目标，适合限时战收尾"
-    if "全武行" in effect and "武器大师" in effect:
-        return 8, "立刻获得一件武器大师，额外增益要求实际有人佩戴"
-    if "藏一手" in effect:
-        hp = board.hp if board else None
-        if hp is not None and (hp <= 40 or hp <= board.recent_loss):
-            value = 85
-        elif board and (board.consecutive_losses >= 2 or hp is not None and hp <= 65):
-            value = 55
-        else:
-            value = 22
-        return value, f"当前生命 {hp if hp is not None else '未知'}，致命伤害时免疫并恢复到40，届时获得30经验和80金"
-    if "入职礼包" in effect:
-        eligible = [s.unit for s in board.field if not s.blocked and s.unit and s.unit.equipment == 2] if board else []
-        count = min(4, len(eligible))
-        return 8 * count + 8 * any(u.name == "流萤" for u in eligible), f"当前 {count} 名上阵角色可得到随机推荐装备"
-    if re.search(r"好运令牌[·•・]彩", effect):
-        plane, node = map(int, stage.split("-"))
-        remaining = max(0, sum(int(boss.split("-")[1]) for boss in boss_stages[plane-1:]) - node)
-        tokens = 1 + remaining // 4
-        return 10 + 4 * (tokens - 1), f"立即获得1个令牌，到终战最多可领 {tokens} 个"
-
-    if "人才引进" in effect:
-        return 19, "开局得到一个随机四费，可上场过渡或出售回款"
-    if "彩虹时代" in effect:
-        return 12, "后续投资均为棱彩，兑现取决于拿到的选项，高品质投资还会提高敌人难度"
-    if "战力提升" in effect or "战力飙升" in effect:
-        return (26 if "战力飙升" in effect else 25), "直接获得一个二星角色过渡，新节点成长只计在本人身上"
-    if "击破邀请" in effect:
-        return 15, "获得击破星徽，可交给非原生击破队友补羁绊"
-    invitation = re.match(r"^([\u4e00-\u9fff]{1,8})邀请(?:获得|$)", effect)
-    if invitation and ("星徽" in effect or invitation[1] in {"召唤", "反击"}):
-        bond = invitation[1]
-        opening = {name for name, _, _ in OPENING_BONDS}
-        return (5 if bond in opening else -5), f"只发一枚{bond}星徽，按本队可用的过渡羁绊计"
-    if "轮岗" in effect:
-        return 1, "每节点随机提高一个费用的出现率，无法指定流萤的费用档"
-    if "联席决策" in effect:
-        return 9, "到达2-6可额外三选一，不需要改阵或花金币触发"
-    if "追击概念股" in effect:
-        return 24, "开局的轮滑鞋可直接保留给流萤，过渡后照常转击破"
-    if "高效决策" in effect:
-        return -45, "限时商店尚未执行限时购牌，不能把免费刷新计为收益"
-    evolves = "进化算法" in effect
-    if evolves or "打通上下游" in effect or ("每个节点" in effect and "速度增幅额外提高" in effect):
-        plane, node = map(int, stage.split("-"))
-        ends = [int(boss.split("-")[1]) for boss in boss_stages]
-        remaining = max(0, sum(ends[plane-1:]) - node)
-        if evolves:
-            return 10 + min(26, 2 * remaining), f"每个新节点场上角色叠加4%前后台强度和2%减伤，预计还有 {remaining} 个节点"
-        return 9 + min(20, remaining), f"全队获得速度，每过新节点继续叠加，预计还有 {remaining} 个节点"
-    if "和平手枪祝福" in effect:
-        return 2, "获得手枪、后台强度和初始能量，开战即享受"
-    if "健康充值" in effect or "成本控制" in effect:
-        hp = board.hp if board else None
-        low = hp is not None and hp < 85
-        value = 20 if low else 10
-        if "成本控制" in effect and int(stage[0]) < 3:
-            value += 6
-        return value, f"当前生命 {hp if hp is not None else '未知'}，即时生命与上限有助于保住结算评级"
-    if "人身意外险" in effect:
-        return 12, "每个首领前自动多一次补给，按缺少的核心、击破成员和装备选择"
-    if "三三三" in effect or ("3星" in effect and "3费" in effect and "穿戴3件" in effect and "叠加" in effect):
-        main = allies = 0
-        for slot in board.field if board else ():
-            unit = slot.unit
-            if not unit or slot.blocked or unit.name in SPECIAL:
-                continue
-            stacks = sum((unit.stars == 3, (unit.cost or COSTS.get(unit.name)) == 3, unit.equipment == 3))
-            if unit.name == "流萤":
-                main = max(main, stacks)
-            else:
-                allies += stacks
-        return 12 * main + min(6, 2 * allies), f"流萤可吃 {main} 层，速度 +{main*10}%、强度 +{main*25}%；其他上阵角色共 {allies} 层"
-    if "四费晋升" in effect:
-        wants_four = board and any((u.cost or COSTS.get(u.name)) == 4 and u.stars == 1
-                                   and u.name in (board.lineup or _LINEUP).preferences for u in board.units)
-        return (9 if wants_four else 4), "即时金币可用，下张四费优先正常阵容所需角色"
-    if "打人就打脸" in effect:
-        return 5, "幸运一击可施加易伤，按可用的全队增益计"
-    if "应援团" in effect or ("后排至少有4个" in effect and "速度" in effect):
-        back = sum(s.zone == "back" for s in board.field) if board else 0
-        return (32 if back >= 4 else -7), f"已上阵 {back} 名后台，四名可触发全队速度增幅"
-    if "返利" in effect or ("购买3个5费" in effect and "金币" in effect):
-        upfront = "返利+" in effect or "立刻获得6" in effect
-        return (1 if upfront else -6), "只计已知即时收益，流萤路线不会专门购买五费刷返利"
-    if "片场解散" in effect or "主角光环全部失效" in effect:
-        return -35, "会失去已选的主角光环"
-    if "装备方案A" in effect or ("反重力皮靴" in effect and "光速螺旋桨" in effect):
-        return 30, "直接获得流萤双核心装备"
-    if "二手市场" in effect or "员工投影仪" in effect and re.search(r"刷新.{0,10}20次|20次.{0,8}刷新", effect):
-        return -9, "需要累计刷新二十次才到账，按存钱与速本路线折价"
-    if "小复制" in effect or "员工投影仪" in effect:
-        missing = firefly_copy_count(board, "流萤") if board else 0
-        wanted = missing is not None and missing < 9
-        return (18 if wanted else 3), "可用投影仪补流萤" if wanted else "流萤已成型或张数未确认"
-    if "扩编筹备" in effect or ("财富宝钻" in effect and "3个新节点" in effect):
-        plane, node = map(int, stage.split("-"))
-        final = (board.final_node if board else None) or boss_stages[-1]
-        time_left = plane < 3 or int(final.split("-")[1]) - node >= 3
-        return (11 if time_left else -9), "三个节点后自动发宝钻，交给击破队友" if time_left else "宝钻赶不上终战"
-    if "公司军火更新" in effect:
-        return -19, "每节点转化库存，可能换走留给流萤的轮滑鞋和钻头"
-    if "刷刷刷" in effect:
-        return 16, "各位面开始获2/3/4次免费刷新，留给普通节点搜主力"
-    if "长期主义" in effect:
-        plane, node = map(int, stage.split("-"))
-        ends = [int(boss.split("-")[1]) for boss in boss_stages]
-        steps = max(0, sum(ends[plane-1:]) - node)
-        amount = 9 if "+" in effect or "＋" in effect or "9金币" in effect else 7
-        immediate = "现在" in effect or "立即" in effect or "立刻" in effect
-        payments = min(3, steps) + int(immediate)
-        payout = amount * payments
-        if board and board.level and board.exp and board.level < 9 and board.gold is not None:
-            xp_cost = 4 * ((max(0, board.exp[1] - board.exp[0]) + 3) // 4)
-            if board.hp is not None and board.hp <= 30 and (not immediate or board.gold + amount < xp_cost):
-                return 2, "生命紧张且首笔收入不能买完本级，优先即时战力"
-            bonus = 8 if board.gold < xp_cost <= board.gold + payout else 0
-            return min(35, payout) + bonus, f"终战前可领 {payments} 笔，共 {payout} 金；本级还需 {xp_cost} 金"
-        return min(14, payout // 2), f"按终战前能到账的 {payout} 金计"
-    if "创伤小组" in effect:
-        return -12, "减轻行动值惩罚需要先受到致命攻击，生命上限降低30%，仅计即时15%增伤"
-    if "幸运星祝福" in effect:
-        return 14, "全队立即获得5%速度和15%幸运一击率，幸运星可装备或重铸"
-    if "经验到账" in effect:
-        if board and board.level == 6 and board.exp and board.exp[1] - board.exp[0] <= 10 and stage.startswith("1-") and not board.core_upgraded:
-            return -5, "可能越过六级找二星流萤的窗口"
-        return (17 if board and board.level is not None and board.level < 9 else 3), "直接获得十经验，缩短下个等级的买经验支出"
-    if "招财狗" in effect:
-        losing = board and (board.recent_loss > 0 or board.consecutive_losses > 0)
-        return (-3 if losing else 4), "只有战斗获胜且未损失小队生命时才发金币"
-    if "伙伴总动员" in effect:
-        early = board is not None and board.level is not None and board.level < 6
-        over_six = (board is not None and board.level == 6 and board.exp
-                    and board.exp[1] - board.exp[0] <= 12 and firefly_copy_count(board, "流萤") != 9)
-        return (-18 if over_six else 8 if early else 1), "按即时12经验估值，不为召唤力另凑阵容"
-    if "阿哈大悦" in effect:
-        return -3, "击破队只计简易武装箱，不计欢愉伤害"
-    if "火药味" in effect:
-        return 28, "开局拿两个武装箱，选流萤材料"
-    if "自由市场" in effect:
-        if "简易装备" in effect and any(word in effect for word in ("武装箱", "集装箱")):
-            return 40, "说明确认简易装备可转装备箱，补流萤所缺材料"
-        return 0, "未读到装备转换条件"
-    if "击破概念股" in effect:
-        return 52, "开局补击破角色和材料，提高击破角色刷新概率"
-    if "群攻概念股" in effect:
-        return 21, "开局群攻过渡并获得以太钻头，可留给流萤"
-    if "蓝钻贵族" in effect:
-        return 22, "开局蓝钻加一个自选基础装备箱"
-    if "增发货币" in effect:
-        return 18, "分位面收取晶矿，支持买牌和升级"
-    if "银·金·彩" in effect:
-        return 7, "固定投资提供银、金、彩三种品质，按可用效果选择；开局没有即时战力"
-    if "过剩经费" in effect:
-        return 32, "每次补给多带一件装备，两件都检查轮滑鞋"
-    if "深井角斗场" in effect:
-        return -18, "需五连胜才获得宝钻，不计为开局经济"
-    if "光环采购" in effect:
-        return 20, "两次主角节点能实际使用免费刷新，保留可用光环换另一侧"
-    if "经济过热" in effect:
-        return 7, "奖励节点改为扑满，按可打倒的目标领取战利品"
-    if "蓝海" in effect:
-        return 4, "只计开局额外六金，随机环境尚未确定"
-    return 0, ""
 
 
 ITEM_PRIORITIES = ("反重力皮靴", "光速螺旋桨", "火力风暴潮", "轮滑鞋", "星航履", "以太钻头", "反螺旋舞步",
@@ -3246,94 +3519,6 @@ def equipment_order(board: Board, options: tuple[EquipmentOption, ...], **_) -> 
     return tuple(option for _, _, option in choices)
 
 
-def _rank_halos(titles, gold, max_difficulty, allow_support, preferred, break_dps, firefly_holder,
-                one_cost_stacks, two_cost_stars, safe_break_field, halo_board):
-    ranked = []
-    for index, raw in titles:
-        entry = resolve_halo(raw)
-        if not entry:
-            continue
-        title = entry.name
-        text = re.sub(r"\s|[*＊]", "", f"{entry.name}。{entry.effect}")
-        if any(risk in text for risk in HALO_RISKS):
-            continue
-        if title == "高傲巨人" and (not halo_board or halo_board.used >= halo_board.capacity):
-            continue
-        if title == "炼金术" and (gold is None or gold < 20):
-            continue
-        if break_dps and title in ("共生战衣", "乱披风拳法"):
-            continue
-        if firefly_holder and title == "强化激素" and firefly_holder.name == "波提欧":
-            # 需要佩戴者主动拉条。队友施放拉条技能不能触发佩戴者的光环。
-            continue
-        difficulty = entry.difficulty_delta
-        limit = max_difficulty
-        if break_dps and safe_break_field and title == "双数成阵":
-            limit = max(limit, 3)
-        if difficulty > limit:
-            continue
-        if break_dps and firefly_holder and firefly_holder.name == "流萤":
-            points = firefly_halo_score(title, firefly_holder, halo_board,
-                                        two_cost_stars=two_cost_stars, one_cost_stacks=one_cost_stacks)
-            if points:
-                ranked.append((points - 3 * difficulty, index, title))
-            continue
-        if firefly_holder and firefly_holder.name == "雪衣":
-            if title in {"双数跃迁", "双数成阵", "一瞬提拔", "四维狂潮", "共生战衣", "枯海行者",
-                              "乱披风拳法", "替罪羊", "风眼骑士", "意志传承"}:
-                continue
-            specialist = {"伤痕击破者": 100, "灵魂打击者": 97, "五冕之王": 90, "心灵激励师": 86,
-                          "脆弱杀手": 84, "虚弱猎手": 83, "速度专家": 80, "如履添翼": 80}
-            if title in specialist:
-                ranked.append((specialist[title] * 10 - difficulty, index, title))
-                continue
-        bonuses = ("前台强度", "前/后台强度", "伤害增幅", "施放战技", "暴击", "恢复能量",
-                   "速度增幅", "额外伤害", "真实伤害", "幸运一击率", "幸运一击伤害")
-        resources = ("商店内概率刷出2星", "必定出现1个与该角色任一羁绊相同", "获得自身的一个复制")
-        score = 2 * sum(bonus in text for bonus in bonuses) + sum(bonus in text for bonus in resources)
-        if break_dps:
-            score += 8 * any(word in text for word in ("击破效率", "削韧", "击破伤害", "超击破", "弱点击破效率"))
-            score += 4 * any(word in text for word in ("速度增幅", "额外行动", "行动提前"))
-        if firefly_holder:
-            if title == "一瞬提拔":
-                if (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 1 or firefly_holder.stars not in (1, 2, 3):
-                    continue
-                score = 8
-            if title == "三项冠军":
-                count = sum((firefly_holder.stars == 3, firefly_holder.equipment == 3,
-                             (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 3))
-                if not count:
-                    continue
-                score = 3 * count * (2 if count == 3 else 1)
-            if title == "双数成阵":
-                two_cost_holder = (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) == 2
-                score = 5 * two_cost_holder + min(12, 2 * two_cost_stars)
-            if title == "五冕之王" and (firefly_holder.cost or SUPPLY_COST.get(firefly_holder.name)) != 5:
-                score = 2
-            if title == "蚁群效应" and one_cost_stacks is not None:
-                if not one_cost_stacks:
-                    continue
-                score = min(16, 3 * one_cost_stacks)
-            if title == "从师":
-                score = max(score, 2)
-            if title == "虚弱猎手":
-                # 在场即降低敌方伤害，独立于另需脆弱状态的增伤。
-                score += 5
-            if (title == "双数跃迁" and firefly_holder.name == "流萤"
-                    and firefly_holder.stars in (1, 2)):
-                score += 11
-        score += bool(re.search(r"获得\d*金币", text))
-        if allow_support and not score:
-            healing = "获得" in text and "治疗强度" in text and "分摊" not in text
-            shielding = "获得" in text and "护盾强度" in text and "分摊" not in text
-            extending_battle = "倒计时延后" in text and "行动值" in text and "终结技" in text
-            score = int(healing or shielding or extending_battle)
-        # 策略首选的光环遇到就选，排在其它增益之前。
-        if score or title in preferred:
-            ranked.append((score * 10 - difficulty + 1000 * (title in preferred), index, title))
-    return max(ranked, key=lambda option: option[0], default=None)
-
-
 class FireflyRunner(AutonomousRunner):
     review_names = True
     catalog_halos = True
@@ -3345,10 +3530,9 @@ class FireflyRunner(AutonomousRunner):
     craft_confirmation_attempts = 1
     independent_three_star = None
     three_star_spare_only = frozenset()
-    supply_equipment_icons = ("轮滑鞋",)
     tracked_employees = ("大黑塔", "流萤")
     frame_options = cw.FrameOptions(
-        preserve_fullwidth_parentheses=True, strict_badge_digits=True, strict_card_cost=True,
+        strict_badge_digits=True, strict_card_cost=True,
         synthesis_preview_on_board=True, encounter_icons_only=True,
     )
     strict_rank = True
@@ -3358,7 +3542,6 @@ class FireflyRunner(AutonomousRunner):
     retry_unready = 2
     strict_reward_orbs = True
     track_reward_nodes = True
-    allow_unread_encounter_exit = False
     enable_rail_shop = True
     controlled_overflow = True
     verify_sale_returns = True
@@ -3372,10 +3555,6 @@ class FireflyRunner(AutonomousRunner):
     sustain_names = FIREFLY_SUSTAIN
     controlled_consumables = True
     track_supply = True
-    investment_evidence = True
-    investment_whitelist = INVESTMENT_WHITELIST - {"藏一手"}
-    single_dance_input = True
-    halo_target_first = True
     decide_mentor = True
     decide_tea_menu = True
     allow_tea_menu_change = False
@@ -3450,7 +3629,6 @@ class FireflyAutonomousStrategy:
     cores = _LINEUP.cores
     allow_dual_output = True
     reforgeable_items = cw.BASIC - {"轮滑鞋"}
-    investment_whitelist = INVESTMENT_WHITELIST - {"藏一手"}
 
     def __init__(self):
         self.reset_match()
@@ -3470,7 +3648,7 @@ class FireflyAutonomousStrategy:
         self.supply_finishing_items = frozenset()
         self.firefly_halo = None
         self.last_halo_holder = None
-        self.halo_refresh_spending = {}
+        self._last_trace = None
         self.emblems = FireflyEmblems()
         self.inherited = {}
         self.inventory = ()
@@ -3495,9 +3673,7 @@ class FireflyAutonomousStrategy:
         self.equip_layout = None
         self.last_material_layout = None
         self.rail_seen = False
-        self.halo_excluded = set()
         self.formation_deferred = False
-        self.snow_available = False
 
     def _node(self, stage):
         if stage and self.stage != stage:
@@ -3562,7 +3738,8 @@ class FireflyAutonomousStrategy:
         return tuple(f"{s.unit.name}{s.unit.stars or '?'}星" for s in board.field if s.unit and not s.blocked)
 
     def consume_decision_trace(self):
-        return None
+        trace, self._last_trace = self._last_trace, None
+        return trace.freeze() if trace else None
 
     def decide_battle(self, board, failed_moves=frozenset(), *, can_retry=True):
         board = self._view(board, complete=True)
@@ -3753,8 +3930,6 @@ class FireflyAutonomousStrategy:
             self.mark_reward_node(stage)
         reward = stage in self.reward_nodes
         self.formation_deferred = "部署" in deferred
-        snow = _field_slot(board, "雪衣")
-        self.snow_available = bool(snow and not snow.unit.has_halo and snow.point not in self.halo_excluded)
         self.supply_finishing_items = self._finishers(board, state.wrench_charges)
         if state.pending_moves:
             return (_pending_move(board, state.pending_moves, state.failed_moves)
@@ -3867,7 +4042,7 @@ class FireflyAutonomousStrategy:
         return cw.OverflowAbortAction("备战席已满且没有可安全出售的角色")
 
     def halo_review(self, stage):
-        if stage and stage.startswith("2-") and not (stage == self.stage and self.snow_available):
+        if stage and stage.startswith("2-") and not self.firefly_halo:
             return cw.HaloReview(_LINEUP.core)
 
     def record_worn_halo(self, owner, title):
@@ -3875,120 +4050,38 @@ class FireflyAutonomousStrategy:
             self.firefly_halo = title
 
     def allow_halo_skip(self, stage):
-        return True
+        return not stage.startswith(("1-", "2-"))
 
     def allow_halo_replacement(self, stage, target, previous=None):
         return bool(stage and stage.startswith("2-") and target.unit and target.unit.name == _LINEUP.core
-                    and self.firefly_halo in FIREFLY_HALO_POINTS and previous in (None, self.firefly_halo))
+                    and self.firefly_halo in FIREFLY_HALO_SCORES and previous in (None, self.firefly_halo))
 
     def record_halo_selection(self, stage, target, title):
         if target.unit:
             self.last_halo_holder = target.unit.name
             self.record_worn_halo(target.unit.name, title)
 
-    def record_halo_replacement(self, stage, owner, before, title):
-        self.record_halo_selection(stage, owner, title)
-
-    def record_halo_refresh(self, state, action):
-        free, paid = self.halo_refresh_spending.get(state.stage, (0, 0))
-        self.halo_refresh_spending[state.stage] = (free + (state.refresh_price == 0),
-                                                   paid + (state.refresh_price > 0))
-
     def decide_halo_target(self, state: cw.HaloTargetSnapshot) -> cw.HaloTargetAction:
-        self._node(state.stage)
+        # 明确带目标的词条由查表流程直接授予。此处仅处理尚未指定目标的请求。
         board = self._view(state.board)
         second = state.stage.startswith("2-")
-        durable = {"波提欧", "大丽花", "雪衣", "乱破", "忘归人", "花火", "风堇", "寒鸦"}
-        candidates = [s for s in state.candidates if s.unit and not s.blocked and s.occupied
-                      and s.point not in state.excluded | self.halo_excluded
-                      and (s.zone == "front" or s.zone == "back" and s.unit.name in durable)
-                      and (not s.unit.has_halo or self.allow_halo_replacement(state.stage, s))]
-        if second:
-            candidates = [s for s in candidates if s.unit.name not in XUEYI_REPLACEMENTS] or candidates
-        if not candidates:
-            return None
-        target = max(candidates, key=lambda s: (second and s.unit.name == "雪衣", s.unit.name == board.core,
-                                                s.unit.name in durable, s.unit.is_output,
-                                                slot_priority(board, s.unit, s.zone)))
-        strict = second and (target.unit.name == "雪衣" or target.unit.name == board.core
-                             and (target.unit.has_halo or bool(self.firefly_halo)))
-        return cw.SelectHaloTargetAction(target, strict_identity=strict or target.point in state.strict_targets,
-                                         target_first=True)
-
-    def _halo_scores(self, state, board, difficulty=0):
-        target = state.target.unit
-        field = [s.unit for s in board.field if s.unit and not s.blocked]
-        two = sum(u.stars or 0 for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 2)
-        one = sum(1 + (u.stars == 3) for u in field if (u.cost or SUPPLY_COST.get(u.name)) == 1)
-        safe = (board.hp is not None and board.hp >= 80 and not board.recent_loss
-                and len(_active_names(board) & FIREFLY_BREAK) >= 4)
-        titles = [(c.index, c.title) for c in state.options if c.title and c.index in (0, 1)]
-        for support in (False, True):
-            if result := _rank_halos(titles, state.gold, difficulty, support, _LINEUP.halos,
-                                     target.name == board.core, target, one, two, safe, board):
-                return result
-
-    def _halo_refresh(self, state, board, effect):
-        free, paid = self.halo_refresh_spending.get(state.stage, (0, 0))
-        cost, gold = state.refresh_price, state.gold
-        attempt = state.attempt_round
-        if (cost is None or cost < 0 or gold is None or (state.refresh_remaining or 0) <= 0
-                or attempt >= state.refresh_limit or not cost and free >= 2):
-            return None
-        titles = {c.index: c.title for c in state.options}
-        index = attempt % 2
-        if effect:
-            score, column, _ = effect
-            index = 1 - column
-            if score >= 80 or attempt >= 2 or cost and attempt or not resolve_halo(titles.get(index, "")):
-                return None
-        else:
-            unknown = [i for i, title in titles.items() if title and not resolve_halo(title)]
-            if len(unknown) == 1:
-                index = unknown[0]
-            elif not titles.get(index):
-                index = 1 - index
-        if not titles.get(index):
-            return None
-        reserve = 2 if (state.target.unit.name == board.core and all(
-            titles.get(i) in ("共生战衣", "乱披风拳法") for i in (0, 1))) else 5
-        if gold >= 50:
-            reserve = 50
-        if cost and (paid or state.refresh_spent or cost > 1 or gold < 15 or gold - cost < reserve
-                     or gold // 10 != (gold - cost) // 10 or should_buy_exp(board, 4)):
-            return None
-        return cw.RefreshHaloAction(index)
-
-    def probe_halo_option(self, state):
-        return self.decide_halo_option(replace(state, probe_only=True))
+        pool = [s for s in state.candidates if s.unit and halo_candidate(s) and s.point not in state.excluded]
+        target = max(pool, key=lambda s: (second and s.unit.name == "雪衣", s.unit.name == board.core,
+                                          s.unit.name not in XUEYI_REPLACEMENTS, s.unit.name in FIREFLY_BREAK,
+                                          slot_priority(board, s.unit, s.zone), -s.index), default=None)
+        return cw.SelectHaloTargetAction(target) if target else None
 
     def decide_halo_option(self, state: cw.HaloSnapshot) -> cw.HaloOptionAction:
-        target = state.target
-        if (not state.target_verified or not target or not target.unit or not state.board
-                or target.point in state.excluded or target not in state.board.field or target.blocked):
-            return cw.SkipHaloAction()
         board = self._view(state.board)
-        core = target.unit.name == board.core
-        replacing = core and state.stage.startswith("2-") and (target.unit.has_halo or self.firefly_halo)
-        if state.stage.startswith("2-") and (replacing or target.unit.name == "雪衣") and not state.strict_identity:
-            return cw.SkipHaloAction()
-        effect = self._halo_scores(state, board)
-        if state.probe_only:
-            return (cw.SelectHaloOptionAction(effect[1], target, strict_identity=state.strict_identity)
-                    if effect else cw.SkipHaloAction())
-        if refresh := self._halo_refresh(state, board, effect):
-            return refresh
-        effect = effect or self._halo_scores(state, board, 5)
-        identified = any(resolve_halo(c.title or "") for c in state.options)
-        if (replacing and identified and (not effect or not firefly_halo_upgrade(
-                self.firefly_halo, effect[2], effect[0], target.unit, board))
-                or not effect and identified and not state.can_skip and core and len(state.candidates) > 1):
-            self.halo_excluded.add(target.point)
-            return cw.ReselectHaloTargetAction(target)
-        if not effect:
-            return cw.SkipHaloAction()
-        return cw.SelectHaloOptionAction(effect[1], target, self.firefly_halo if replacing else "",
-                                         strict_identity=state.strict_identity)
+        if board and state.gold is not None:
+            board = replace(board, gold=state.gold)
+        self._last_trace = ChoiceTrace(state.stage, "光环词条", self.display_name)
+        return decide_halo(
+            state, self._last_trace, core_name=_LINEUP.core, previous_halo=self.firefly_halo,
+            scores=FIREFLY_HALO_SCORES, roles_by_card=FIREFLY_HALO_ROLES,
+            outputs_by_name=frozenset(("流萤", "雪衣", "乱破", "波提欧")), restricted_stages=RESTRICTED_STAGES,
+            score_for=lambda name, unit: firefly_halo_score(name, unit, board),
+        )
 
     def _finishers(self, board, charges):
         fly = _field_slot(board, board.core)
@@ -4004,7 +4097,7 @@ class FireflyAutonomousStrategy:
         return frozenset({goal} | {n for n in FIREFLY_MATERIALS for other in self.inventory
                                    if other in FIREFLY_MATERIALS and RECIPES.get(frozenset((n, other))) == goal})
 
-    def _supply(self, state, board, cards):
+    def _supply(self, state, board, cards, trace):
         def rank(c):
             fee = SUPPLY_COST.get(c.title, 0)
             premium = c.title in ("雪衣", "翡翠") and fee == 5
@@ -4018,145 +4111,133 @@ class FireflyAutonomousStrategy:
         if (state.refresh_available and not keep and not state.attempted_indices and not any(c.selected for c in cards)
                 and not any(c.title in {"雪衣", "翡翠"} or "轮滑鞋" in c.supply_item.split("、")
                             or not self.supply_finishing_items.isdisjoint(c.supply_item.split("、")) for c in cards)):
-            return cw.RefreshDialogAction()
+            trace.debug.extend(f"{dialog_card_text(c)}，装备={c.supply_item}，刷新前排序键={rank(c)}" for c in cards)
+            return trace.choose(cw.RefreshDialogAction(), "刷新补给", "没有需要保留的关键角色、轮滑鞋或成装材料")
         eligible = [c for c in cards if not c.selected and c.title not in SPECIAL
                     and (c.title not in ("", "角色未辨认") or "轮滑鞋" in c.supply_item.split("、"))]
-        ranked = sorted(eligible, key=rank, reverse=True)
-        return cw.SelectDialogIndicesAction(tuple(c.index for c in ranked))
-
-    def record_supply_selection(self, state, indices):
-        if not state.board:
-            return
-        board = self._view(state.board)
-        owned = {u.name for u in board.units}
-        for c in state.cards:
-            if (c.index in indices and c.title and c.title not in owned | SPECIAL | {"雪衣", "翡翠", "角色未辨认"}
-                    and not firefly_supply_need(board, c.title)):
-                self.supply_for_sale.add(c.title)
+        for c in cards:
+            reason = (f"排序键={rank(c)}" if c in eligible else "排除：已选" if c.selected else
+                      "排除：特殊角色" if c.title in SPECIAL else "排除：角色未辨认且未读到轮滑鞋")
+            trace.debug.append(f"{dialog_card_text(c)}，装备={c.supply_item}，{reason}")
+        ranked = tuple(sorted(eligible, key=rank, reverse=True))
+        # 执行器逐张重读。返回候选顺序，普通日志只记录本次准备点选的目标。
+        return trace.choose(cw.SelectDialogIndicesAction(tuple(c.index for c in ranked)),
+                            dialog_card_text(ranked[0]) if ranked else "暂不点选",
+                            "依次比较成装材料、关键五费、轮滑鞋、阵容需求和费用")
 
     def record_supply_board(self, state, indices, board):
-        if all(s.unit or s.blocked or not s.occupied for s in board.slots):
-            self.supply_for_sale.intersection_update(s.unit.name for s in board.slots
-                                                    if s.zone == "bench" and s.unit and s.unit.stars == 1)
+        if not all(s.unit or s.blocked or not s.occupied for s in board.slots):
+            return
+        bench = {s.unit.name for s in board.slots if s.zone == "bench" and s.unit and s.unit.stars == 1}
+        self.supply_for_sale.intersection_update(bench)
+        if state.board:
+            before = self._view(state.board)
+            owned = {u.name for u in before.units}
+            for c in state.cards:
+                if (c.index in indices and c.title in bench and c.title not in owned | SPECIAL | {"雪衣", "翡翠", "角色未辨认"}
+                        and not firefly_supply_need(before, c.title)):
+                    self.supply_for_sale.add(c.title)
         if best := best_sustain(self._view(board)):
             self.supply_for_sale.discard(best.unit.name)
 
     def record_investment(self, state, group):
         self.investments.update(c.title for c in state.cards if c.index in group and c.title)
 
-    def _investment(self, state, board):
-        by_index = {c.index: c for c in state.cards}
-        groups = state.groups or tuple((i,) for i in by_index)
-        environment = state.title == "投资环境"
-        refresh = state.refresh_available and not any(c.selected for c in state.cards)
-        if environment and refresh and not state.catalog_first and reroll_opening_environments(
-                tuple(c.title for c in state.cards)):
-            return cw.RefreshDialogAction()
-        choices = []
-        for group in groups:
-            if not group or not all(i in by_index for i in group):
-                continue
-            cards = [by_index[i] for i in group]
-            effects, costs = [], []
-            for c in cards:
-                if not c.title:
-                    break
-                text = c.effect_text if c.title in c.effect_text else c.title + "。" + c.effect_text
-                evidence = "。".join((text, c.raw_risk_text or "", c.raw_cost_text or ""))
-                key = _investment_key(evidence)
-                if any(n in key for n in INVESTMENT_BLACKLIST + INVESTMENT_RESTRICTIONS):
-                    break
-                effects.append(text)
-                if environment or _investment_key(c.title) not in self.investment_whitelist:
-                    costs.append(investment_cost_text(evidence))
-                for i, raw in enumerate(c.group_costs):
-                    if i >= len(cards) or environment or _investment_key(cards[i].title) not in self.investment_whitelist:
-                        owner = cards[i].title if i < len(cards) else ""
-                        costs.append(investment_cost_text(owner + raw))
-            if len(effects) != len(cards):
-                continue
-            effect = "。".join(effects)
-            if _costly("。".join(costs)):
-                continue
-            score = _event_score(effect, board, state.stage)
-            score += sum(investment_fit(text, state.stage, board, BOSS_STAGES[state.mode])[0] for text in effects)
-            catalog = (state.catalog_first and any(c.uncollected for c in cards)
-                       and not re.search(r"从商店中移除|交换[^。；]{0,24}(?:生命值|金币)|移除[^。；]{0,24}角色", effect))
-            choices.append((catalog, score, group))
-        best = max(choices, key=lambda t: t[:2])[2] if choices else None
-        if refresh and not environment and all(c.title for c in state.cards):
-            compare = not state.catalog_first and groups == ((0,), (1,), (2,))
-            options = tuple(g for g in state.refreshable_groups if not best or compare and g != best)
-            if options:
-                return cw.RefreshDialogAction(options)
-        return cw.SelectDialogIndicesAction(best) if best else cw.SkipDialogAction()
-
-    def decide_tea_menu(self, state):
-        item = next((c for c in state.cards if c.selected), None) or next(iter(state.cards), None)
-        if item and item.point:
-            return cw.ClickDialogPointAction(item.point, item.title, allow_menu_change=False)
-        return cw.SkipDialogAction()
-
     def decide_dialog(self, state: cw.DialogSnapshot) -> cw.DialogAction:
         self.mode = state.mode
         page, title = state.page, state.title
-        board = self._view(state.board, state.worn_gear or None)
-        cards = [c for c in state.mentor_candidates or state.cards if c.index not in state.attempted_indices]
-        if page == Page.TEA:
-            return self.decide_tea_menu(state)
-        if page == Page.TREASURY and state.claim_point:
-            return cw.ClickDialogPointAction(state.claim_point, "领取全部")
-        if title == "补给阶段":
-            return self._supply(state, board, cards)
+        self._last_trace = trace = ChoiceTrace(state.stage, title, self.display_name)
         if title in ("投资环境", "投资策略", "请选择投资策略"):
-            return self._investment(state, board)
+            return decide_investment(state, trace, environments=FIREFLY_ENVIRONMENT_SCORES,
+                                     investments=FIREFLY_INVESTMENT_SCORES)
+
+        board = self._view(state.board, state.worn_gear or None)
+        observed = state.mentor_candidates or state.cards
+        cards = [c for c in observed if c.index not in state.attempted_indices]
+        trace.info.append("候选 " + items_text(
+            dialog_card_text(c) + (f"/{c.supply_item}" if c.supply_item else "") + ("（已选）" if c.selected else "")
+            for c in observed))
+        trace.debug.extend(f"{dialog_card_text(c)}，排除：本轮已尝试" for c in observed if c.index in state.attempted_indices)
+
+        def skip(reason):
+            return trace.choose(cw.SkipDialogAction(), "离开" if state.can_skip else "停止点选", reason)
+
+        def select(key, reason, *, reverse=False, exclude=None, learner=None):
+            ranked = []
+            for card in cards:
+                rejected = exclude(card) if exclude else None
+                if rejected:
+                    trace.debug.append(f"{dialog_card_text(card)}，排除：{rejected}")
+                    continue
+                rank = key(card)
+                trace.debug.append(f"{dialog_card_text(card)}，排序键={rank}")
+                ranked.append((rank, card))
+            if not ranked:
+                return skip("没有符合条件的候选")
+            _, best = (max if reverse else min)(ranked, key=lambda entry: entry[0])
+            return trace.choose(cw.SelectDialogIndicesAction((best.index,), learner=learner),
+                                dialog_card_text(best), reason)
+
+        if page == Page.TEA:
+            return decide_tea(state, trace)
+        if page == Page.TREASURY and state.claim_point:
+            return trace.choose(cw.ClickDialogPointAction(state.claim_point, "领取全部"), "领取全部", "已确认宝库领取按钮")
+        if title == "补给阶段":
+            return self._supply(state, board, cards, trace)
         if title == "遭遇节点":
             known = [c for c in cards if c.encounter_stars and c.encounter_stars > 0]
             if not any(c.encounter_stars == 1 for c in known):
                 if len(known) != 2:
-                    return cw.SkipDialogAction()
+                    if any(encounter_rank(c) < 11 for c in cards):
+                        return select(lambda c: (encounter_rank(c), _left(c)), "难度不全，按可见遭遇标题和位置选择")
+                    return skip("难度不全且没有可用标题")
                 if state.refresh_available and (state.refresh_remaining or 0) > 0:
-                    return cw.RefreshEncounterAction(state.stage, state.cards, state.refresh_remaining)
-            return _pick(min(known, key=lambda c: (c.encounter_stars, _left(c))))
+                    trace.debug.extend(f"{dialog_card_text(c)}，难度={c.encounter_stars} 星" for c in known)
+                    return trace.choose(cw.RefreshEncounterAction(state.stage, state.cards, state.refresh_remaining),
+                                        "刷新遭遇", "两侧都不是一星，尚有刷新次数")
+            return select(lambda c: (c.encounter_stars, _left(c)), "优先低星，同星取左侧",
+                          exclude=lambda c: "未读到难度" if c not in known else None)
         if not cards:
-            if state.fallback_point and title in ITEM_CHOICES:
-                return cw.ClickDialogPointAction(state.fallback_point, "详情上方的奖励")
-            return cw.SkipDialogAction()
+            if state.fallback_point and title in ITEM_CHOICES and not state.consumable_item:
+                return trace.choose(cw.ClickDialogPointAction(state.fallback_point, "详情上方的奖励"),
+                                    str(state.fallback_point), "未读到名称，已核实奖励详情位置")
+            return skip("没有读到可用候选")
         if page == Page.HALO_MENTOR:
             learner = state.learner or self.last_halo_holder
             field = _active_names(board) if board else set()
             active = [members for _, minimum, members in OPENING_BONDS
                       if learner and learner not in members and len(field & members) >= minimum]
-            chosen = max(cards, key=lambda c: sum(c.title in members for members in active))
-            return cw.SelectDialogIndicesAction((chosen.index,), learner=learner)
+            return select(lambda c: sum(c.title in members for members in active),
+                          f"优先补足{learner or '学习者'}未拥有的已激活羁绊，同分按可见顺序", reverse=True, learner=learner)
         if page == Page.SVAROG_MODIFICATION:
-            return _pick(next((c for c in cards if c.price == 0), None))
+            return select(lambda c: c.index, "只选已核实免费的改装",
+                          exclude=lambda c: "收费或报价未知" if c.price != 0 else None)
         if page in (Page.GARDEN, Page.HACK):
-            return _pick(min((c for c in cards if c.effect_text), key=_effect_priority, default=None))
+            return select(_effect_priority, "按效果风险和增益顺序选择", exclude=lambda c: None if c.effect_text else "未读到效果")
         if page in (Page.DRAGON_CLEANSE, Page.DRAGON_BOND):
-            return _pick(cards[0])
+            return select(lambda c: c.index, "按当前可见顺序选择")
         if page in (Page.DANCE, Page.RANGER) or title in ("选择主角", "请选择主角"):
             sequence = (*_LINEUP.dancers, *_LINEUP.preferences) if page == Page.DANCE else (
                 _LINEUP.preferences if page == Page.RANGER else _LINEUP.front)
-            return _pick(min((c for c in cards if not c.selected), key=lambda c: (
-                _order(sequence, c.title), _left(c)), default=None))
+            return select(lambda c: (_order(sequence, c.title), _left(c)), "按当前阵容角色顺位选择，同档取左侧",
+                          exclude=lambda c: "已选中" if c.selected else None)
         if title in ("员工招募书", "员工聘用书", "专家邀请函") or "费聘用书" in title or "费招募书" in title:
             best = best_sustain(board) if board else None
-            return _pick(min(cards, key=lambda c: (
+            return select(lambda c: (
                 c.title in SPECIAL, bool(best and c.title in FIREFLY_SUSTAIN and c.title != best.unit.name
                                          and sustain_priority(c.title) <= sustain_priority(best.unit.name)),
                 _order(_LINEUP.preferences, c.title), c.title not in FIREFLY_SUSTAIN,
-                state.pending_recruits.count(c.title), _left(c))))
+                state.pending_recruits.count(c.title), _left(c)), "按阵容、生存位和连续招募记录选择")
         if title == "星徽秘典":
             order = tuple(n for n in (*_LINEUP.emblems, *EMBLEM_PREFERENCES) if n != "连击星徽")
-            return _pick(min((c for c in cards if c.title.endswith("星徽")),
-                             key=lambda c: (_order(order, c.title), _left(c)), default=None))
+            return select(lambda c: (_order(order, c.title), _left(c)), "按击破阵容星徽顺位选择",
+                          exclude=lambda c: None if c.title.endswith("星徽") else "未识别为星徽")
         if title in ITEM_CHOICES or state.consumable_item or state.box_source:
             if board and state.consumable_slot:
                 target = state.consumable_slot
                 worn = dict(state.worn_gear).get(target.point, ())
-                return _pick(max(cards, key=lambda c: equipment_score(
-                    board, EquipmentOption(target, Equipment(c.title), worn))))
+                return select(lambda c: equipment_score(board, EquipmentOption(target, Equipment(c.title), worn)),
+                              "按使用道具的角色和已穿装备评分", reverse=True)
             order = ITEM_PRIORITIES
             stock = state.inventory_items
             if state.stage.startswith("2-") and not _has_survival(board, dict(state.worn_gear) or self.worn):
@@ -4167,16 +4248,22 @@ class FireflyAutonomousStrategy:
                     and "光速螺旋桨" not in board.firefly_worn_goals):
                 order = ("光速螺旋桨", "以太钻头", *order)
             items = (*_LINEUP.preferences, *order, *SUPPLY_ITEMS)
-            return _pick(min(cards, key=lambda c: (_order(items, c.title.removesuffix("·特权")),
-                                                    c.title.endswith("·特权"), _left(c))))
+            return select(lambda c: (_order(items, c.title.removesuffix("·特权")), c.title.endswith("·特权"), _left(c)),
+                          "按阵容和当前装备缺口选择")
         ranked = []
         for c in cards:
             effect = c.title + c.effect_text
             if _costly(effect) or any(word in effect for word in INVESTMENT_RESTRICTIONS):
+                trace.debug.append(f"{dialog_card_text(c)}，排除：含代价或限制，效果={effect}")
                 continue
-            if score := _event_score(effect, board, state.stage):
+            score = _event_score(effect, board, state.stage)
+            trace.debug.append(f"{dialog_card_text(c)}，效果={effect}，" + (f"评分={score}" if score else "排除：无收益"))
+            if score:
                 ranked.append((score, c))
-        return _pick(max(ranked, key=lambda pair: pair[0])[1] if ranked else None)
+        if not ranked:
+            return skip("没有可安全选择的收益")
+        score, card = max(ranked, key=lambda pair: pair[0])
+        return trace.pick((card,), f"安全事件中评分最高（{score} 分）")
 
     def observe_inventory(self, inventory, worn_gear):
         self.inventory = tuple(inventory)
@@ -4273,10 +4360,6 @@ def _left(card):
 
 def _order(sequence, name):
     return sequence.index(name) if name in sequence else len(sequence)
-
-
-def _pick(card):
-    return cw.SelectDialogIndicesAction((card.index,)) if card else cw.SkipDialogAction()
 
 
 def _effect_priority(card):

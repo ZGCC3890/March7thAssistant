@@ -46,6 +46,18 @@ def encounter_icons(frame) -> Reading:
     both = len({card.index for card in cards}) == len(ui.ENCOUNTER_CENTERS)
     easiest = any(card.encounter_stars == 1 for card in cards)
     missing = "" if both else "难度星标不全"
+    if not both and not easiest:
+        # 保持缺读状态，先用完整的重读预算。没有可比的星标时，按已读到的标题选择，不推算星数。
+        labels = encounter_labels(frame)
+        if labels:
+            columns = {c.index: c for c in cards}
+            for label in labels:
+                i = min(range(len(ui.ENCOUNTER_CENTERS)), key=lambda j: abs(label.point[0] - ui.ENCOUNTER_CENTERS[j]))
+                known = columns.get(i)
+                columns[i] = cw.DialogCard(i, label.text, point=label.point,
+                                           encounter_stars=known.encounter_stars if known else None)
+            choices = tuple(columns[i] for i in sorted(columns))
+            return Reading(tuple(c.title for c in choices), missing, True, choices)
     remaining = None
     if both and not easiest:
         remaining = frame.encounter_refresh_count

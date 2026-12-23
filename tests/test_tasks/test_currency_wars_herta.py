@@ -14,7 +14,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from tasks.weekly.currency_wars_strategies import _workflow as runtime
-from tasks.weekly.currency_wars_strategies._facts import node_result
+from tasks.weekly.currency_wars_strategies._facts import halo_capacity_available, node_result
 from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly import currency_wars_s2_card_catalog as s2_catalog
 from tasks.weekly import currency_wars_ui as ui
@@ -123,6 +123,7 @@ def test_herta_strategy_keeps_pure_driver_boundary():
         "tasks.weekly.currency_wars_s2_card_catalog",
         "tasks.weekly.currency_wars_strategies._facts",
         "tasks.weekly.currency_wars_strategies._autonomous",
+        "tasks.weekly.currency_wars_strategies._scored_choices",
     } <= sys.stdlib_module_names
     runner = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "HertaRunner")
     assert all(isinstance(node, (ast.Assign, ast.Expr)) for node in runner.body)
@@ -130,6 +131,20 @@ def test_herta_strategy_keeps_pure_driver_boundary():
         "_observe", "_tap", "_drag", "_click_to", "_wait", "read_local", "_read_board", "slot_occupied",
     } for n in ast.walk(source))
     assert load_strategy(HIGH_HERTA).AUTONOMOUS_STRATEGY().cores == ("大黑塔",)
+
+
+def test_shared_scoring_does_not_import_a_strategy_or_executor():
+    from tasks.weekly.currency_wars_strategies import _scored_choices
+
+    path = Path(_scored_choices.__file__)
+    source = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imports = {n.module for n in ast.walk(source) if isinstance(n, ast.ImportFrom)}
+    imports.update(alias.name for n in ast.walk(source) if isinstance(n, ast.Import) for alias in n.names)
+    assert {name for name in imports if name.split(".")[0] not in sys.stdlib_module_names} <= {
+        "tasks.weekly.currency_wars_driver",
+        "tasks.weekly.currency_wars_s2_card_catalog",
+        "tasks.weekly.currency_wars_strategies._facts",
+    }
 
 
 def test_phase2_herta_capture_uses_original_call_and_no_extra_reads(monkeypatch):
@@ -183,13 +198,14 @@ def test_name_review_and_catalog_halos_are_independent(monkeypatch):
 
 @pytest.mark.parametrize("spec", ["March7th Assistant.spec", "March7th Launcher.spec"])
 def test_herta_packaged_runner_is_included_with_the_public_workflow(spec):
-    # 外置策略源码不会经过 PyInstaller 静态扫描，公共执行器须作为打包入口。
+    # 外置策略源码不会经过 PyInstaller 静态扫描，执行器和共享评分模块均须显式打包。
     path = Path(__file__).resolve().parents[2] / spec
     tree = ast.parse(path.read_text(encoding="utf-8"))
     hidden = next(ast.literal_eval(arg.value) for node in ast.walk(tree)
                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Analysis"
                   for arg in node.keywords if arg.arg == "hiddenimports")
     assert herta.AutonomousRunner.__module__ in hidden
+    assert herta.decide_investment.__module__ in hidden
     assert runtime.__name__ in hidden
 
 
@@ -3098,9 +3114,9 @@ def test_herta_uses_catalog_capacity_instead_of_screen_text():
     policy = herta.HertaAutonomousStrategy()
     assert policy.decide_halo_option(state) == cw.SelectHaloOptionAction(0, core)
     giant = halo_option(0, "高傲巨人")
-    assert not herta._halo_capacity_available(giant, replace(b, capacity=1), giant.effect_text)
-    assert herta._halo_capacity_available(giant, b, giant.effect_text)
-    assert not herta._halo_capacity_available(giant, None, giant.effect_text)
+    assert not halo_capacity_available(giant, replace(b, capacity=1), giant.effect_text)
+    assert halo_capacity_available(giant, b, giant.effect_text)
+    assert not halo_capacity_available(giant, None, giant.effect_text)
     assert policy.decide_halo_option(replace(state, options=(giant,))) == cw.RefreshHaloAction(0)
 
 
@@ -3787,7 +3803,8 @@ def test_multi_supply_balances_provisional_selected_and_attempted_cards_once(obs
                                            refresh_available=True)) == (
             cw.SelectDialogIndicesAction((1315,))
         )
-        assert "轮滑鞋×1" in trace_text(policy)[0]
+        info, _ = trace_text(policy)
+        assert "轮滑鞋×0" in info and "预选及待核实奖励 轮滑鞋×1" in info
 
 
 @pytest.mark.parametrize("stage", ["1-4", "2-2", "3-2"])
@@ -3944,7 +3961,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         if before_click is not None:
             before_click()
 
-    def choose_supply(frame, received_count, received_layout, *, select_centers, on_selected):
+    def choose_supply(frame, received_count, received_layout, *, select_centers, on_selected, on_confirm):
         assert received_layout == layout and received_count == count
         attempted = task.supply_attempted
         state = task._autonomous_dialog_snapshot(frame, attempted=frozenset(attempted))
@@ -3952,6 +3969,7 @@ def test_autonomous_supply_dialog_refreshes_once_and_selects_current_cards(monke
         chosen = select_centers(frame, attempted)[0]
         clicks.append((chosen, 566))
         on_selected((chosen,))
+        on_confirm()
         if scenario in ("new-cards", "quota-only", "button-gone", "debit-before-cards", "fifth-read") and len(clicks) == 2:
             assert task.supply_batch.items == dict(zip(layout, fresh))
         return SimpleNamespace(page=cw.Page.BOARD, choice=None)
@@ -4599,7 +4617,9 @@ def test_recovers_consumable_reward_without_original_drag(item, rewards, expecte
     task.tools = ()
     assert task._play_step(task.screen(cw.Page.CHOICE, choice=item)).page == cw.Page.BOARD
     assert task.events == [("select", expected), ("confirm", expected)]
-    assert task.inventory == [expected] and task.autonomous_strategy.basic_acquired == {"折叠小刀": 2}
+    assert task.inventory == [expected] and not task.autonomous_strategy.basic_acquired
+    task._observe_autonomous_inventory(task.board.stage, tuple(task.inventory), ())
+    assert task.autonomous_strategy.basic_acquired == {"折叠小刀": 2}
     assert task._consumable_reward is None and not task.autonomous_strategy.inherited_gear
 
 

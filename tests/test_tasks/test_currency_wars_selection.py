@@ -291,8 +291,8 @@ def test_selection_review_timeout_preserves_last_usable_frame(runner, monkeypatc
     ((2, 2), 0, "", True),
     ((2, 3), None, "刷新次数不明", True),
     ((0, 1), None, "难度星标不全", True),
-    ((0, 2), None, "难度星标不全", False),
-    ((0, 0), None, "难度星标不全", False),
+    ((0, 2), None, "难度星标不全", True),
+    ((0, 0), None, "难度星标不全", True),
 ))
 def test_phase2_encounter_icon_reading_preserves_columns_and_refresh(stars, count, missing, usable):
     image = IMAGE.copy()
@@ -312,8 +312,13 @@ def test_phase2_encounter_icon_reading_preserves_columns_and_refresh(stars, coun
     default.read_local.assert_not_called()
     reading = selection.read(icons)
     assert (reading.missing, reading.usable, reading.refresh_remaining) == (missing, usable, count)
+    use_titles = 0 in stars and 1 not in stars
     assert [(c.index, c.encounter_stars, c.point) for c in reading.encounter_cards] == [
-        (i, n, (ui.ENCOUNTER_CENTERS[i], 390)) for i, n in enumerate(stars) if n]
+        (i, n or None, (ui.ENCOUNTER_CENTERS[i], 390)) for i, n in enumerate(stars) if n or use_titles]
+    if use_titles:
+        assert reading.cards == ("遭遇其一", "遭遇其二")
+        icons.__dict__["labels"] = ()
+        assert not selection.encounter_icons(icons).usable
     assert icons.read_local.call_count == int(missing == "刷新次数不明")
 
 
@@ -344,13 +349,9 @@ def test_selection_review_rechecks_the_existing_exit_after_missing_encounters(ru
     task = runner.task
     task.frame = prompt = screen(Page.CHOICE, ("离开", 1270, 899), choice="遭遇节点", options=runner.options)
     runner.frames.extend([prompt] * 6 + [runner.board])
-    if runner.board.encounter_icons_only:
-        with pytest.raises(workflow.CurrencyWarsUnavailable, match="没有可安全选择"):
-            task._play_step(prompt)
-        assert not runner.clicks
-    else:
-        assert task._play_step(prompt) is runner.board
-        assert runner.clicks == [(1270, 899)]
+    assert task._play_step(prompt) is runner.board
+    assert runner.reads[:5] == [160] * 5
+    assert runner.clicks == [(1270, 899)]
 
 
 def test_selection_review_two_same_title_boxes_need_two_new_frames(runner):
