@@ -20,7 +20,7 @@ ActionT = TypeVar("ActionT")
 
 class ChoiceTrace:
     def __init__(self, stage: str, section: str, strategy: str) -> None:
-        self.prefix = f"{stage} [{strategy}·{section}]"
+        self.prefix = f"{stage or '未知节点'} [{strategy}·{section}]"
         self.info: list[str] = []
         self.debug: list[str] = []
         self.stage = stage

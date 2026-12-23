@@ -22,6 +22,13 @@ S2_EMPLOYEE_ALIASES = {
     "干冶·刃": "千冶·刃",
     "丹恒饮月": "丹恒·饮月",
 }
+EVENT_RISKS = ("失去", "消耗", "出售", "替换", "变为", "无法上场", "随机移除", "敌人难度", "扣除", "损失")
+WEAPON_BOXES = ("武装箱", "简易武装箱", "完整武装箱", "进阶武装箱", "特权武装箱")
+EQUIPMENT_REWARD = "选择装备"
+AHA_EQUIPMENT_REWARD = "为阿哈选择1件简易装备"
+ITEM_CHOICES = (*WEAPON_BOXES, *(f"阿哈·{box}" for box in WEAPON_BOXES),
+                "星徽秘典", "阿哈", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
+
 Zone = Literal["front", "back", "bench"]
 Point = tuple[int, int]
 INTEREST_CAP = 50
@@ -147,6 +154,14 @@ class Board:
     transition_interest_floor: int | None = None
     replaced_transitions: frozenset[str] = frozenset()
     cyrene_perpetual_ready: bool = False
+    # 本节点已核实的经验费用与游戏效果，供各策略独立计算可用预算。
+    experience_surcharge: bool = False
+    experience_paid: tuple[int, int] | None = None
+
+    def experience_price(self, quote: int) -> int:
+        if self.experience_paid and self.experience_paid[0] == quote:
+            return self.experience_paid[1]
+        return quote + int(self.experience_surcharge and quote < 5)
 
     @property
     def core(self) -> str:
@@ -420,18 +435,6 @@ class ShopCatalog:
 
 
 @dataclass(frozen=True)
-class ShopSession:
-    """开店授权与后续货架共用同一节点和刷新起点。None 沿用原商店规则。"""
-    purpose: Literal["natural", "sustain", "normal"] | None = None
-    stage: str | None = None
-    allow_refresh: bool | None = None
-    gold_floor: int | None = None
-    refreshes_at_open: int | None = None
-    catalog: ShopCatalog | None = None
-    close_after_refresh: bool = False
-
-
-@dataclass(frozen=True)
 class RailOffer:
     column: int | None = None
     name: str | None = None
@@ -480,10 +483,10 @@ class PrepSnapshot:
     fast_mode: bool = False
     failed_moves: frozenset[tuple[Point, Point]] = frozenset()
     blocked_sales: frozenset[Point] = frozenset()
-    pending_moves: tuple[Move, ...] = ()
+    returned_to_prep: bool = False
     mode_confirmed: bool = True
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
-    reforge_charges: int = 0
+    reforge_charges: int | None = None
     equip_sync_needed: bool = False
     unavailable_equip_actions: frozenset[tuple[str, ...]] = frozenset()
     consumables: tuple[Consumable, ...] = ()
@@ -495,6 +498,18 @@ class PrepSnapshot:
     inventory_cells: tuple[InventoryCell, ...] = ()
     furnace: Point | None = None
     wrench_charges: int | float | None = None
+    wrench_point: Point | None = None
+    reforge_deferred: bool = False
+
+    def consumable_charges(self, name: str) -> int | None:
+        """同名实物只要有一格次数不明，就不能用部分合计授权。"""
+        total = 0
+        for item in self.consumables:
+            if item.name == name:
+                if item.charges is None:
+                    return None
+                total += item.charges
+        return total
 
     @property
     def stage(self) -> str:
@@ -516,7 +531,7 @@ class ShopSnapshot:
     failed_moves: frozenset[tuple[Point, Point]] = frozenset()
     allow_partial: bool = False
     offer_contradicts_stars: bool = False
-    session: ShopSession | None = None
+    unknown_columns: frozenset[int] = frozenset()
     rail_catalog: RailCatalog | None = None
 
     @property
@@ -537,7 +552,7 @@ class InventoryEquipSnapshot:
     fast_mode: bool = False
     is_boss_stage: bool = False
     unavailable_actions: frozenset[tuple[str, ...]] = frozenset()
-    reforge_charges: int = 0
+    reforge_charges: int | None = None
     mode_confirmed: bool = True
     acquired_basic_counts: tuple[tuple[str, int], ...] = ()
     before_battle: bool = False
@@ -547,6 +562,8 @@ class InventoryEquipSnapshot:
     inventory_cells: tuple[InventoryCell, ...] = ()
     furnace: Point | None = None
     wrench_charges: int | float | None = None
+    wrench_point: Point | None = None
+    reforge_deferred: bool = False
     active_bonds: tuple[tuple[str, int | None], ...] = ()
 
     @property
@@ -566,10 +583,6 @@ class DialogCard:
     supply_front: bool = False
     selected: bool = False
     price: int | None = None
-    raw_risk_text: str | None = None
-    raw_cost_text: str | None = None
-    group_costs: tuple[str, ...] = ()
-    refresh_remaining: int | None = None
 
 
 @dataclass(frozen=True)
@@ -590,6 +603,7 @@ class DialogSnapshot:
     can_skip: bool = False
     gold: int | None = None
     fallback_point: Point | None = None
+    detail_points: tuple[Point, ...] = ()
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
     consumable_item: str | None = None
@@ -663,7 +677,7 @@ class OverflowSnapshot:
 
 @dataclass(frozen=True)
 class CollectRewardsAction:
-    pass
+    target: Literal["box", "minerals"] = "box"
 
 
 @dataclass(frozen=True)
@@ -710,6 +724,7 @@ class DisassembleAction:
     purpose: Literal["upgrade", "reclaim", "refit", "transfer"] | None = None
     retained: tuple[str, ...] = ()
     min_charges: int = 1
+    tool_point: Point | None = None
 
 
 @dataclass(frozen=True)
@@ -744,7 +759,7 @@ class ExperienceReceipt:
 
 @dataclass(frozen=True)
 class OpenShopAction:
-    session: ShopSession | None = None
+    pass
 
 
 @dataclass(frozen=True)
@@ -785,9 +800,6 @@ PrepAction = (
 class BuyShopOfferAction:
     offer: Offer
     merges: bool = False
-    verify_same_column_restock: bool = False
-    allow_retry_once: bool = False
-    pair_stars: int | None = None
 
 
 @dataclass(frozen=True)
@@ -826,8 +838,7 @@ class CraftEquipmentAction:
     ingredients: tuple[str, str]
     result: str
     source_cells: tuple[Point, ...] = ()
-    allow_reverse_once: bool = False
-    substitute: str | None = None
+    allow_reverse_once: bool = True
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -838,7 +849,6 @@ class EquipAcceptance(Enum):
     CHIP = "独立芯片槽"
     DICE = "空装变三件"
     LAST_BASIC = "限定格末件散件"
-    UNKNOWN_ITEM = "未识别装备原格"
 
 
 @dataclass(frozen=True)
@@ -849,9 +859,9 @@ class EquipInventoryItemAction:
     acceptance: EquipAcceptance | None = None
     expected_worn: tuple[str, ...] = ()
     same_owner_refit: bool = False
-    allow_retry_once: bool = False
+    allow_retry_once: bool = True
     emblem: bool = False
-    active_bond: str | None = None
+    allow_basic_transfer: bool = False
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -985,9 +995,8 @@ class OverflowMoveAction:
 
 
 @dataclass(frozen=True)
-class OverflowBuyExpAction:
-    times: int = 1
-    probe: bool = False
+class OverflowBuyExpAction(BuyExpAction):
+    pass
 
 
 @dataclass(frozen=True)
@@ -1044,7 +1053,7 @@ class BattlePlan:
     warning: str = ""
     summary: str = ""
     blade: BladeAuthorization | None = None
-    # 仅允许本节点退回一次，重新推进须有可核实的备战进展。
+    # 每节点仅可申请一次。返回后由策略重新评估并明确给出是否出战。
     return_to_prep_once: bool = False
 
 
@@ -1064,34 +1073,105 @@ class DecisionTrace:
     milestones: tuple[str, ...] = ()
 
 
-class AutonomousStrategy(Protocol):
+class StrategyNotifications(Protocol):
+    """对局通知可按需处理。需要新许可的动作默认拒绝。"""
+
+    def mark_battle(self, stage: str | None) -> None:
+        return None
+
+    def mark_reward_node(self, stage: str | None) -> str | None:
+        return None
+
+    def record_node_result(self, result: NodeResult) -> str | None:
+        return None
+
+    def record_worn_halo(self, owner: str, title: str | None) -> None:
+        return None
+
+    def observe_merge(self, board: Board, name: str, stars: int | None) -> None:
+        return None
+
+    def record_consumable(self, action: UseConsumableAction) -> None:
+        return None
+
+    def record_loadout_sync(self, slot: Slot) -> None:
+        return None
+
+    def record_sale(self, name: str, successor: str | None, gear: tuple[str, ...]) -> None:
+        return None
+
+    def record_disassembly(self, successor: str, items: tuple[str, ...]) -> str | None:
+        return None
+
+    def record_equipped(self, name: str, item: str) -> None:
+        return None
+
+    def record_emblem_conflict(self, name: str, item: str) -> None:
+        return None
+
+    def observe_inventory(self, inventory, worn_gear) -> None:
+        return None
+
+    def record_equipment_reward(self, items: Iterable[str]) -> None:
+        return None
+
+    def record_reforge(self, item: str) -> None:
+        return None
+
+    def record_halo_selection(self, stage: str, target: Slot, title: str) -> None:
+        return None
+
+    def record_halo_replacement(self, stage: str, owner: Slot, before: str | None, title: str) -> None:
+        return None
+
+    def record_halo_refresh(self, state: HaloSnapshot, action: RefreshHaloAction) -> None:
+        return None
+
+    def record_battle_health(self, health: BattleHealth) -> None:
+        return None
+
+    def record_shop_purchase(self, receipt: ShopPurchaseReceipt) -> None:
+        return None
+
+    def record_experience(self, receipt: ExperienceReceipt) -> None:
+        return None
+
+    def record_supply_board(self, state: DialogSnapshot, card: DialogCard, board: Board) -> None:
+        return None
+
+    def record_investment(self, state: DialogSnapshot, group: tuple[int, ...]) -> None:
+        return None
+
+    def record_equipment_progress(self, receipt: EquipmentReceipt) -> None:
+        return None
+
+    def record_emblem_receipt(self, receipt: EmblemReceipt) -> None:
+        return None
+
+    def authorize_experience_retry(self, board: Board, action: BuyExpAction) -> bool:
+        return False
+
+
+class AutonomousStrategy(StrategyNotifications, Protocol):
+    def prioritize_minerals(self, board: Board) -> bool: ...
+    def open_box_for_space(self, board: Board) -> bool: ...
     strategy_id: str
     display_name: str
     cores: tuple[str, ...]
     allow_dual_output: bool
     reforgeable_items: frozenset[str]
 
-    def mark_battle(self, stage: str | None) -> None: ...
-    def mark_reward_node(self, stage: str | None) -> str | None: ...
-    def record_node_result(self, result: NodeResult) -> str | None: ...
-    def decide_battle(self, board: Board, failed_moves: frozenset[tuple[Point, Point]], *, can_retry: bool) -> BattlePlan: ...
-    def check_disassembly(self, inventory: tuple[str, ...]) -> bool: ...
-    def keep_shop_after_level(self, stage: str) -> bool: ...
+    def decide_blade_restore(
+        self, slot: Slot, item: str, remaining: tuple[str, ...], before: tuple[tuple[Point, str | None], ...],
+        after: tuple[tuple[Point, str | None], ...],
+    ) -> EquipInventoryItemAction | None: ...
+
+    def decide_battle(self, board: Board, failed_moves: frozenset[tuple[Point, Point]], *,
+                      can_retry: bool, returned_to_prep: bool = False) -> BattlePlan: ...
     def halo_review(self, stage: str) -> HaloReview | None: ...
-    def record_worn_halo(self, owner: str, title: str | None) -> None: ...
     def allow_halo_skip(self, stage: str) -> bool: ...
     def allow_halo_replacement(self, stage: str, target: Slot, previous: str | None = None) -> bool: ...
-    def observe_merge(self, board: Board, name: str, stars: int | None) -> None: ...
-    def record_consumable(self, action: UseConsumableAction) -> None: ...
-    def record_loadout_sync(self, slot: Slot) -> None: ...
-    def record_sale(self, name: str, successor: str | None, gear: tuple[str, ...]) -> None: ...
-    def record_disassembly(self, successor: str, items: tuple[str, ...]) -> str | None: ...
-    def record_equipped(self, name: str, item: str) -> None: ...
     def is_inherited_equipment(self, name: str, item: str) -> bool: ...
-    def record_emblem_conflict(self, name: str, item: str) -> None: ...
-    def observe_inventory(self, inventory, worn_gear) -> None: ...
-    def record_equipment_reward(self, items: Iterable[str]) -> None: ...
-    def record_reforge(self, item: str) -> None: ...
     def equipment_restrictions(self) -> dict[str, str]: ...
     def battle_roster(self, board: Board, worn_gear: dict[Point, tuple[str, ...]]) -> tuple[str, ...]: ...
 
@@ -1107,7 +1187,6 @@ class AutonomousStrategy(Protocol):
     def decide_dialog(self, state: DialogSnapshot) -> DialogAction: ...
     def decide_halo_target(self, state: HaloTargetSnapshot) -> HaloTargetAction: ...
     def decide_halo_option(self, state: HaloSnapshot) -> HaloOptionAction: ...
-    def record_halo_selection(self, stage: str, target: Slot, title: str) -> None: ...
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction: ...
 
 
@@ -1183,9 +1262,18 @@ REAR_SUPPORT = (*COMBO_SUPPORT, "缇宝", "符玄", "藿藿", "镜流", "砂金"
 EQUIPMENT_SPREAD_HP = 80
 
 
+def progress(board: Board) -> tuple[int, int]:
+    plane, _, node = (board.stage or "").partition("-")
+    return (int(plane), int(node)) if plane.isdecimal() and node.isdecimal() else (0, 0)
+
+
 def _progress(board: Board) -> tuple[int, int, bool]:
-    plane, _, node = (board.stage or "1-1").partition("-")
-    return int(plane), int(node), board.stage is not None and board.stage == board.final_node
+    plane, node = progress(board)
+    return plane, node, bool(plane and node and board.stage == board.final_node)
+
+
+def employee_name(name: str) -> str:
+    return S2_EMPLOYEE_ALIASES.get(name, name)
 
 
 def interest_tier(gold: int, cap: int = INTEREST_CAP) -> int:
@@ -1193,8 +1281,9 @@ def interest_tier(gold: int, cap: int = INTEREST_CAP) -> int:
 
 
 def _owned(board: Board, name: str) -> tuple[Slot, ...]:
+    target = employee_name(name)
     return tuple(slot for slot in board.slots if slot.occupied and not slot.blocked
-                 and slot.unit and slot.unit.name == name)
+                 and slot.unit and employee_name(slot.unit.name) == target)
 
 
 def _merge_ready(copies: tuple[Slot, ...]) -> bool:

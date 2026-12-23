@@ -6,6 +6,7 @@ from functools import wraps
 from time import perf_counter
 
 from module.logger import log
+from tasks.weekly import currency_wars_driver as cw
 
 
 def _counts(items):
@@ -81,8 +82,50 @@ class ShopReceipt:
                 self.journal.shop_failure(self.stage, self.batch, self.column, detail, "购买未确认，")
 
 
+def _slot_text(slot):
+    role = f"{slot.unit.name}{slot.unit.stars or '?'}★" if slot.unit else "空位"
+    return f"{role} {slot.zone}{slot.index + 1}"
+
+
+def _plan_text(action):
+    if isinstance(action, cw.BuyShopOfferAction):
+        item = action.offer
+        return f"购买第{item.column+1}栏 {item.name}{item.stars}★，{item.cost}金，合星={action.merges}"
+    if isinstance(action, cw.BuyExpAction):
+        return f"买经验最多{action.times}次，预算={action.budget}，试买={action.probe}"
+    if isinstance(action, (cw.MoveUnitAction, cw.OverflowMoveAction)):
+        return f"调位 {_slot_text(action.source)} → {_slot_text(action.target)}"
+    if isinstance(action, (cw.SellUnitAction, cw.OverflowSellAction)):
+        count = action.slot.unit.equipment if action.slot.unit else None
+        return f"出售 {_slot_text(action.slot)}，原穿戴{count if count is not None else '未知'}件"
+    if isinstance(action, cw.DisassembleAction):
+        return f"扳手{action.tool_point} 拆装 {_slot_text(action.slot)}，最低余次{action.min_charges}"
+    if isinstance(action, cw.CraftEquipmentAction):
+        return f"合成{action.result}，材料{action.ingredients}，格位{action.source_cells}"
+    if isinstance(action, cw.ReforgeItemAction):
+        return f"冶炼{action.item}，炉位{action.furnace}，材料格{action.source_cell}"
+    if isinstance(action, cw.EquipInventoryItemAction):
+        return f"穿戴{action.item}，{action.source_cell} → {_slot_text(action.slot)}"
+    if isinstance(action, cw.UseConsumableAction):
+        return f"使用{action.item} → {_slot_text(action.slot)}"
+    if isinstance(action, cw.CollectRewardsAction):
+        return "收集晶矿" if action.target == "minerals" else "开启武装箱"
+    if isinstance(action, cw.BattlePlan):
+        return action.blocked or action.warning or action.summary or "复核站位和出战条件"
+    names = {
+        cw.OpenShopAction: "打开商店", cw.CloseShopAction: "关闭商店", cw.RefreshShopAction: "刷新商店",
+        cw.OpenRailShopAction: "打开开拓商店", cw.RunEquipAction: "评估配装", cw.SkipEquipAction: "完成本轮配装",
+        cw.AdvanceBoardAction: "检查推进条件", cw.EnterHaloAction: "进入光环选择",
+    }
+    return names.get(type(action)) or getattr(action, "reason", None) or type(action).__name__
+
+
 class RunLog:
-    def __init__(self, tracked_employees=()):
+    def __init__(self, tracked_employees=(), *, pending=tuple):
+        self.pending = pending
+        # 只供诊断。跨页接续由执行器的实际回执管理。
+        self.unverified = set()
+        self.plan_number = 0
         self.tracked_employees = tracked_employees
         self.stack = []
         self.page = ""
@@ -119,9 +162,20 @@ class RunLog:
         if self.once(("商店识别失败", stage, batch, column), detail):
             log.info(f"{stage} [商店识别失败] 第{column + 1}栏，刷新批次={batch}，{context}{detail}")
 
+    @property
+    def prefix(self):
+        return f"[操作#{self.plan_number}] " if self.plan_number else ""
+
+    def plan(self, phase, action):
+        """一个策略决定可以含多个输入，例如逐笔购买经验。"""
+        self.number += 1
+        self.plan_number = self.number
+        log.info(f"{self.stage or '未知节点'} {self.prefix}[{phase}] {_plan_text(action)}")
+        log.debug(f"{self.prefix}操作要求 {action!r}")
+
     def enter(self, name, action=False):
         now = perf_counter()
-        if action:
+        if action and not self.plan_number:
             self.number += 1
         step = _Step(name, now, now + (60 if name == "战斗" else 15), self.timing.copy(),
                      self.number if action else 0)
@@ -172,7 +226,7 @@ class RunLog:
             if step.first_input is None:
                 step.first_input = perf_counter()
         source = "已派发" if reported else "调用输入接口"
-        if not step:
+        if not step and not self.plan_number:
             self.number += 1
         prefix = f"操作#{step.operation if step else self.number}"
         attempt = f"第{step.inputs + step.missed}次 " if step else ""
@@ -199,6 +253,9 @@ class RunLog:
         self.timing["截图"] += observation.capture_seconds
         self.timing["OCR"] += observation.ocr_seconds
         self.timing["帧"] += 1
+        if self.stack and self.stack[-1].operation:
+            log.debug(f"[操作#{self.stack[-1].operation}] 复核帧{self.timing['帧']}，"
+                      f"截图{observation.capture_seconds:.3f}秒，识别{observation.ocr_seconds:.3f}秒")
         now = perf_counter()
         for step in self.stack:
             if now >= step.next_report:
@@ -221,7 +278,9 @@ class RunLog:
         if self.stage == stage:
             return
         self.summarize_node()
+        self.unverified.clear()
         self.stage = stage
+        self.plan_number = 0
         self.node_start = perf_counter()
         self.node.clear()
         self.first_board = None
@@ -249,10 +308,12 @@ class RunLog:
             title = "固定伙伴" if slot.fixed_partner else "锁定" if slot.blocked else "身份未知"
             if unit:
                 title = f"{unit.name}{unit.stars or '?'}★"
+                if unit.equipment is not None:
+                    title += f" 装备{unit.equipment}件"
                 if unit.local_stars is not None:
                     title = f"{unit.name}{unit.local_stars}★（仅调位）"
                 if unit.name in self.tracked_employees and unit.stars:
-                    self.milestones.setdefault(f"首次观察到{title}", board.stage)
+                    self.milestones.setdefault(f"首次观察到{unit.name}{unit.stars}★", board.stage)
             current[f"{zone}{slot.index+1}"] = title
         changes = [f"{k} {self.roster.get(k, '空')}→{current.get(k, '空')}"
                    for k in dict.fromkeys((*current, *self.roster)) if self.roster.get(k) != current.get(k)]
@@ -280,7 +341,8 @@ class RunLog:
                 ("等级", "金币", "血量", "人口"), self.first_board, self.last_board))
         log.info(f"{self.stage} [节点汇总] 耗时{perf_counter()-self.node_start:.1f}秒，"
                  f"读盘变化={change or '无完整读盘'}，{_counts(self.node)}，"
-                 f"未解除限制={'、'.join(self.restrictions) or '无'}")
+                 f"未解除限制={'、'.join(self.restrictions) or '无'}，"
+                 f"待核实={'、'.join(dict.fromkeys((*self.pending(), *sorted(self.unverified)))) or '无'}")
 
     def finish(self, reason):
         if self.finished:

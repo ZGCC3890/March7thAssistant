@@ -1487,8 +1487,8 @@ class HanyaServal(StrategyRunner):
                 mode_name = ui.MODE_NAMES.get(self.mode, "模式未确认")
                 log.debug(f"货币战争 {mode_name} {board.stage} 商店，" + "；".join([selected, *details]))
             if offer:
-                result = self._buy_shop_offer(frame, board, offer, offers, refreshes,
-                                             merge_pair=self.shop_rules.merge_purchase(shop_board, offer),
+                action = cw.BuyShopOfferAction(offer, self.shop_rules.merge_purchase(shop_board, offer))
+                result = self._buy_shop_offer(frame, board, action, offers, refreshes,
                                              unavailable_columns=unavailable_columns)
                 if result[2] is not None:
                     return result

@@ -27,6 +27,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
     allow_tea_menu_change = False
     craft_confirmation_attempts = 1
     tracked_employees = ()
+    regular_sale_exclusions = cw.NON_CHARACTERS
     supply_equipment_icons = ("折叠小刀", "幸运星", "光能电池", "轮滑鞋", "生命之花", cw.RED_DIAMOND, cw.BLUE_DIAMOND)
 
     def _free_reward_slot(self, frame, *, optional=False):
@@ -34,18 +35,17 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
 
     def _reread_autonomous(self, before, stage):
         if before.page not in (Page.BOARD, Page.BENCH_FULL):
-            if not self._pending_move_check:
-                self.deployment_moves = ()
             return self._observe()
-        if pending := self._pending_move_check:
-            for slot in pending.move:
+        pending = self._pending_move_check
+        if pending or self.deployment_moves or self.held_deployment:
+            affected = ((pending.move,) if pending else self.deployment_moves)
+            for slot in (*(self.held_deployment or ()), *(s for pair in affected for s in pair)):
                 key = slot.zone, slot.index
                 self.slot_cache.pop(key, None)
                 self.moved_identities.pop(key, None)
         elif not self._pending_equipment and not self._pending_consumables:
             self.slot_cache.clear()
             self.moved_identities.clear()
-            self.deployment_moves = ()
             self.purchased_card = self.shop_catalog = self.last_board = None
             self.autonomous_worn_gear.clear()
             self._gear_marks.clear()
@@ -67,10 +67,9 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         self._replacement = None
 
     def _notify_reward(self, stage):
-        if stage and self.track_reward_nodes:
-            if stage in self._reward_nodes:
-                return
-            self._reward_nodes.add(stage)
+        if not stage or stage in self._reward_nodes:
+            return
+        self._reward_nodes.add(stage)
         if reason := self.autonomous_strategy.mark_reward_node(stage):
             log.info(reason)
 
@@ -142,8 +141,9 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             self.autonomous_strategy.record_consumable(action)
         return updated
 
-    def _buy_shop_offer(self, frame, board, offer, offers, refreshes, **kwargs):
-        result = super()._buy_shop_offer(frame, board, offer, offers, refreshes, **kwargs)
+    def _buy_shop_offer(self, frame, board, action, offers, refreshes, **kwargs):
+        offer = action.offer
+        result = super()._buy_shop_offer(frame, board, action, offers, refreshes, **kwargs)
         if not self.autonomous_strategy or not result[2]:
             return result
         review = self.star_review
@@ -154,8 +154,8 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         else:
             self._record_purchase(board, offer)
         if tracked:
-            unavailable = kwargs.get("unavailable_columns") or ()
-            review.purchased(board.stage, (o for o in offers if o != offer and o.column not in unavailable))
+            catalog = self.shop_catalog
+            review.purchased(board.stage, catalog.offers if catalog and catalog.stage == board.stage else ())
         if isinstance(result[2], cw.ShopPurchaseReceipt):
             if record := getattr(self.autonomous_strategy, "record_shop_purchase", None):
                 record(result[2])
@@ -467,7 +467,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
     def _halo_mentor(self, frame):
         if not self.decide_mentor:
             return super()._halo_mentor(frame)
-        stage = frame.stage or self.last_result_stage
+        stage = frame.stage or ""
         attempted = set()
         original = tuple(cw.DialogCard(i, label.text, point=label.point)
                          for i, label in enumerate(frame.mentor_candidates))
@@ -520,14 +520,20 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             layout = self._deployment_layout(board)
             remaining = self.autonomous_steps[board.stage] < MAX_AUTONOMOUS_STEPS
             can_retry = not self.held_deployment and layout not in self._failed_layouts and remaining
-            plan = self.autonomous_strategy.decide_battle(board, self._failed_moves(board), can_retry=can_retry)
             progress = self.preparation_progress, board.used, board.capacity, board.slots
-            if self._fight_returns.get(board.stage) == progress:
-                raise CurrencyWarsUnavailable("返回备战后无已确认进展，停止再次推进")
+            previous = self._fight_returns.get(board.stage)
+            plan = self.autonomous_strategy.decide_battle(
+                board, self._failed_moves(board), can_retry=can_retry, returned_to_prep=previous is not None)
+            self._run_log.plan("出战", plan)
+            if previous is not None:
+                log.info(f"{board.stage} [出战复核] 已返回备战 1 次，{'有进展' if previous != progress else '无进展'}")
+            if plan.blocked:
+                raise CurrencyWarsUnavailable(plan.blocked)
             if plan.return_to_prep_once:
-                if not can_retry or board.stage in self._fight_returns:
+                if not remaining or previous is not None:
                     raise CurrencyWarsUnavailable("本节点返回备战机会已耗尽")
                 self._fight_returns[board.stage] = progress
+                log.info(f"{board.stage} [出战复核] 按策略返回备战 1 次，{plan.summary}")
                 return frame
             if plan.retry_deployment:
                 if not can_retry:
@@ -537,8 +543,6 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 self.deferred_operations.discard((board.stage, "部署"))
                 log.info(f"{board.stage} 出战前仍有合法调位，重新读盘部署一次")
                 return frame
-            if plan.blocked:
-                raise CurrencyWarsUnavailable(plan.blocked)
             if plan.warning:
                 log.warning(plan.warning)
             log.info(plan.summary)
@@ -550,6 +554,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         return super()._advance_autonomous_board(frame)
 
     def _play_step(self, frame):
+        self._run_log.plan_number = 0
         if self.autonomous_strategy is not None:
             self._observe_battle_progress(frame)
         if pending := self._pending_move_check:
@@ -579,13 +584,13 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             if page == Page.BOARD:
                 return self._run_autonomous_prepare(frame)
             if page == Page.BENCH_FULL:
-                return self._run_autonomous_overflow(frame)
+                return self._free_reward_slot(frame)
             if page == Page.HALO:
                 return self._run_autonomous_halo(frame)
             if page == Page.CHOICE:
                 # 已选中的补给可能直接确认，不经过 decide_dialog。
                 if frame.choice == "补给阶段":
-                    self._notify_reward(frame.stage or self.supply_stage or self.last_result_stage)
+                    self._notify_reward(frame.stage or self.supply_stage)
                 return super()._play_step(frame)
             if page in AUTONOMOUS_DIALOGS:
                 return self._run_autonomous_dialog(frame)

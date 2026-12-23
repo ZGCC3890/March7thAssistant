@@ -16,6 +16,7 @@ from tasks.weekly.currency_wars_strategies._scored_choices import (
     risk_matches as _risk_matches, seat_text as _seat, slot_text as _slot_text,
 )
 from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner
+from tasks.weekly.currency_wars_strategies._s2_policy import S2Policy, TRACKED_EMPLOYEES
 from tasks.weekly.currency_wars_strategies._facts import (
     after_move as _after_move, employee_name as _name, empty_slot as _empty, field_names as _names,
     identified as _identified, known_worn as _known_worn,
@@ -23,10 +24,11 @@ from tasks.weekly.currency_wars_strategies._facts import (
 )
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, BASIC, BLUE_DIAMOND, COMBO_EMBLEM, FLEET_EMBLEM, FOLLOW_UP_EMBLEM, FORTUNE_TOKEN, INTEREST_CAP,
-    NON_CHARACTERS, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
+    EVENT_RISKS, NON_CHARACTERS, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
     RED_DIAMOND, S2_EMBLEM_RECIPES, S2_SUPPLY_COSTS, S2_RECIPES, SPECIAL,
     BOSS_STAGES, BattlePlan, BladeAuthorization, HaloReview, NodeResult,
     AdvanceBoardAction, BlockPrepAction, Board, BuyExpAction, BuyShopOfferAction, CraftEquipmentAction,
+    EmblemResult, EquipAcceptance,
     ClickDialogPointAction, CloseShopAction, CollectRewardsAction, DecisionTrace, DialogAction, DialogCard,
     DialogSnapshot, DisassembleAction, EnterHaloAction, EquipInventoryItemAction,
     HaloOptionAction, HaloSnapshot, HaloTargetAction, HaloTargetSnapshot,
@@ -973,13 +975,15 @@ def _exp_action(board: Board, price: int | None, deferred: frozenset[str], *,
             or board.gold is None or board.exp_per_purchase <= 0):
         return None
     purchases = board.purchases_to_level
+    cost = board.experience_price(price)
     if board.stage in EARLY_STAGES:
-        if board.exp is None and "经验探买" not in deferred and board.gold >= price:
-            return BuyExpAction(probe=True)
-        purchases = min(purchases, board.gold // price)
+        if board.exp is None and "经验探买" not in deferred and board.gold >= cost:
+            return BuyExpAction(probe=True, quoted_price=price, budget=cost)
+        purchases = min(purchases, board.gold // cost)
     reserve = 0 if previous_loss or _level_due(board) else INTEREST_CAP
-    if purchases and board.gold >= purchases * price + reserve:
-        return BuyExpAction(purchases)
+    if purchases and board.gold >= purchases * cost + reserve:
+        return BuyExpAction(purchases, quoted_price=price, budget=purchases * cost,
+                            allow_single_extra_gold=cost > price, allow_retry_once=True)
     return None
 
 
@@ -1494,10 +1498,8 @@ def _consumable_reward_order(state: DialogSnapshot, item: str) -> tuple[str, ...
 
 def _consumable_plan(state: PrepSnapshot, board: Board, *, formed=False,
                      trace: _Decision | None = None) -> UseConsumableAction | None:
-    charges = Counter()
-    for tool in state.consumables:
-        if tool.charges and tool.name not in state.deferred_ops:
-            charges[tool.name] += tool.charges
+    charges = {name: (state.consumable_charges(name) or 0) if name not in state.deferred_ops else 0
+               for name in (*PROJECTORS, PRIVILEGE_CARD)}
 
     core = _consumable_target(board, CORE)
     leader = _consumable_target(board, BACK_LEAD)
@@ -1580,14 +1582,52 @@ def _core_emblem_equip(slot: Slot, worn: tuple[str, ...], stock, unavailable) ->
     return None
 
 
+def _wrench_ready(state):
+    return state.disassembly_tool_ready and state.wrench_point is not None and (state.wrench_charges or 0) > 0
+
+
+def _craft_cells(cells, ingredients):
+    """优先右列与相邻列。列展开位置由执行器在拖动时计算。"""
+    pairs = ((a, b) for a, b in combinations(cells, 2)
+             if a.point != b.point and Counter((a.item, b.item)) == Counter(ingredients))
+    return next(((a.point, b.point) for a, b in pairs), ())
+
+
+def _reforge_budget(state: InventoryEquipSnapshot) -> int:
+    """次数缺读时，允许凭已定位的炉子规划单次冶炼，不计入已核实的剩余次数。"""
+    if state.reforge_deferred:
+        return 0
+    return state.reforge_charges if state.reforge_charges is not None else int(state.furnace is not None)
+
+
+def _select_cells(state, action):
+    cells = tuple(c for c in state.inventory_cells if c.point is not None and c.occupied and c.item)
+    if isinstance(action, CraftEquipmentAction):
+        points = _craft_cells(cells, action.ingredients)
+        return replace(action, source_cells=points) if points else SkipEquipAction()
+    if isinstance(action, SkipEquipAction):
+        return action
+    point = next((c.point for c in cells if c.item == action.item), None)
+    if point is None:
+        return SkipEquipAction()
+    if isinstance(action, ReforgeItemAction):
+        if not state.furnace or _reforge_budget(state) < action.min_charges:
+            return SkipEquipAction()
+        return replace(action, source_cell=point, furnace=state.furnace,
+                       allow_icon_only=state.reforge_charges is None and action.min_charges == 1)
+    mode = {"破解芯片": EquipAcceptance.CHIP, "随便骰子": EquipAcceptance.DICE}.get(action.item)
+    return replace(action, source_cell=point, emblem=action.item.endswith("星徽"), acceptance=mode,
+                   allow_retry_once=mode is None)
+
+
 def _inherit_disassembly(slot: Slot, successor: str, state: PrepSnapshot, worn: dict, trace: _Decision
                          ) -> DisassembleAction | RunEquipAction | None:
-    if not state.disassembly_tool_ready or not slot.unit.removable_equipment:
+    if not _wrench_ready(state) or not slot.unit.removable_equipment:
         return None
     if f"拆装:{slot.point}" in state.deferred_ops:
         return None
     if _known_worn(slot, worn):
-        return trace.choose(DisassembleAction(slot, inherit_to=successor), f"卸下{_slot_text(slot)}的装备",
+        return trace.choose(DisassembleAction(slot, inherit_to=successor, tool_point=state.wrench_point), f"卸下{_slot_text(slot)}的装备",
                             f"保留替补角色并将装备交给{successor}")
     if f"穿戴核对:{slot.point}" not in state.deferred_ops:
         return trace.choose(RunEquipAction(slot), f"核对{_slot_text(slot)}穿戴", f"确认{successor}要继承的装备")
@@ -1799,7 +1839,7 @@ def _reforge_excess(state: InventoryEquipSnapshot, trace: _Decision, stock: Coun
     for item in raw_stock:
         action = ReforgeItemAction(item, min_charges=2)
         pending = item in SMELT_ONLY or (item == FINISHER and smelt_finishers)
-        if pending and state.reforge_charges >= action.min_charges and action.key not in state.unavailable_actions:
+        if pending and (state.reforge_charges or 0) >= action.min_charges and action.key not in state.unavailable_actions:
             return trace.choose(action, f"冶炼{item}", "转钻和闲置散件均已处理，保留最后一次冶炼")
     return None
 
@@ -1833,7 +1873,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
 
     core_pending = pending_core_merge or any(s not in verified for s in slots if _name(s.unit.name) == CORE)
     full = not core_pending and len(loadouts.get(CORE, ())) == 3
-    plan = _emblem_plan(stock, _equipment_totals((), state.worn_gear), state.reforge_charges, full=full)
+    plan = _emblem_plan(stock, _equipment_totals((), state.worn_gear), _reforge_budget(state), full=full)
     emblem_reserve = _emblem_reserve(plan)
     if core_slot or core_pending:
         wear = "待核对" if core_pending else _items(loadouts.get(CORE, ()))
@@ -1893,7 +1933,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
 
     # 核对主卡后才放行多余的连击星徽。可以优先拆装时交回备战流程处理。
     core_worn = loadouts.get(CORE, ())
-    can_disassemble_core = state.disassembly_tool_ready and not any(
+    can_disassemble_core = COMBO_EMBLEM in state.inventory and _wrench_ready(state) and not any(
         s.unit and s.unit.name == CORE and s.point in state.deferred_disassembly for s in state.board.slots)
     surplus_combo = not core_pending and (COMBO_EMBLEM in core_worn or full and not (
         can_disassemble_core and any(item in (*CORE_GEAR, FINISHER) for item in core_worn)))
@@ -2033,7 +2073,7 @@ def _inventory_equip_plan(state: InventoryEquipSnapshot, trace: _Decision, *,
             return trace.choose(CraftEquipmentAction(RECIPES[item], item), f"终局合成{item}给{owner}",
                                 "解除散件预留，优先规范配装，再最大化可穿戴总件数")
 
-    if state.reforge_charges > 0 and not core_pending:
+    if _reforge_budget(state) > 0 and not core_pending:
         if action := _reforge_excess(state, trace, stock, raw_stock, reserved, smelt_finishers):
             return action
     return trace.choose(SkipEquipAction(), "跳过配装", "当前没有可执行的背包配装操作")
@@ -2740,7 +2780,6 @@ HERTA_HALO_ROLES: dict[str, tuple[str, ...]] = {
 }
 
 INVESTMENT_RESTRICTIONS = ("全员晋升", "只有3个备战", "节省工位", "无法合成", "钻石商人", "长线空头", "奋斗协议")
-EVENT_RISKS = ("失去", "消耗", "出售", "替换", "变为", "无法上场", "随机移除", "敌人难度", "扣除", "损失")
 EVENT_RISK_PATTERN = r"(?:敌人|敌方(?:小队|全体|目标)?)(?:获得|提高|提升|增加)"
 INVESTMENT_RISK_PATTERN = r"从商店中移除|交换[^。；]{0,24}(?:生命值|金币)|移除[^。；]{0,24}角色"
 SAFE_BENEFITS = ("免费刷新", "额外金币", "获得金币", "简易装备", "获得装备", "提升伤害",
@@ -2788,7 +2827,7 @@ def _event_score(text: str, hp: int | None, *, exclusions: list[str]) -> int | N
     return score
 
 
-class HertaAutonomousStrategy:
+class HertaAutonomousStrategy(S2Policy):
     strategy_id = HIGH_HERTA
     display_name = "连击大黑塔"
     cores = HERTA_LINEUP.cores
@@ -2864,8 +2903,7 @@ class HertaAutonomousStrategy:
             self.inherited_gear.setdefault(successor, []).extend(transferable)
 
     def record_sale(self, name: str, successor: str | None, gear: tuple[str, ...]) -> None:
-        returned = tuple(item for item in gear if item != "翻飞之币")
-        items = (*returned, *self.inherited_gear.pop(_name(name), ()))
+        items = (*gear, *self.inherited_gear.pop(_name(name), ()))
         if successor and items:
             self._inherit(successor, items)
 
@@ -2924,9 +2962,9 @@ class HertaAutonomousStrategy:
     def equipment_restrictions(self) -> dict[str, str]:
         return {f"{name}穿戴{item}": "游戏明确拒绝，本局保持限制" for name, item in self.emblem_conflicts}
 
-    @staticmethod
-    def check_disassembly(inventory: tuple[str, ...]) -> bool:
-        return COMBO_EMBLEM in inventory
+    def record_emblem_receipt(self, receipt):
+        if receipt.result == EmblemResult.REFUSED:
+            self.record_emblem_conflict(receipt.target.unit.name, receipt.item)
 
     def observe_merge(self, board: Board, name: str, stars: int | None) -> None:
         if _name(name) == CORE and any(s.unit.stars == stars and s.unit.equipment for s in _owned(board, CORE)):
@@ -2936,8 +2974,10 @@ class HertaAutonomousStrategy:
         if action.item in PROJECTORS and _name(action.slot.unit.name) == CORE and action.slot.unit.equipment:
             self.pending_core_merge = True
 
-    def keep_shop_after_level(self, stage: str) -> bool:
-        return self.first_halo_stage == stage
+    def authorize_experience_retry(self, board, action):
+        plan = _exp_action(board, action.quoted_price, frozenset(), previous_loss=self._previous_battle_lost(board))
+        return bool(plan and plan.allow_retry_once and not action.probe
+                    and action.budget >= board.experience_price(action.quoted_price))
 
     def halo_review(self, stage: str) -> HaloReview | None:
         return HaloReview(CORE) if stage.startswith("2-") and not self.core_halo else None
@@ -3115,12 +3155,11 @@ class HertaAutonomousStrategy:
     def _log_prep_options(self, state: PrepSnapshot, board: Board, trace: _Decision,
                           exp: BuyExpAction | None, sales: tuple[Slot, ...]) -> None:
         deferred = state.deferred_ops
-        deployment_status = ("两步调位待完成" if state.pending_moves else
-                             "已延后" if "部署" in deferred and board.front_count else "可评估")
+        deployment_status = "已延后" if "部署" in deferred and board.front_count else "可评估"
         options = (
             f"备战选项 奖励={'可领' if state.has_uncollected_rewards else '无'}，"
             f"经验={f'可买 {exp.times} 次' if exp else '暂缓'}，"
-            f"部署={deployment_status}，拆装={'工具可用' if state.disassembly_tool_ready else '无可用工具'}，"
+            f"部署={deployment_status}，拆装={'工具可用' if _wrench_ready(state) else '无可用工具'}，"
             f"可出售={_items(s.unit.name for s in sales)}，"
             f"商店={'已延后' if '商店' in deferred else '已读' if state.cached_shop else '待读'}，"
             f"配装={'已处理' if state.equip_done or '配装' in deferred else '待评估'}，"
@@ -3142,39 +3181,17 @@ class HertaAutonomousStrategy:
                     trace.info.append(f"升9延后 缺少首张{_items(sorted(missing))}")
         for tool in state.consumables:
             if tool.name in PROJECTORS:
-                count = f"剩余{tool.charges}次" if tool.charges is not None else "次数未确认，不计入可用次数"
+                total = state.consumable_charges(tool.name)
+                count = f"同类共{total}次" if total is not None else "次数未确认，不计入可用次数"
                 trace.status(tool.name, f"{tool.name}位置{tool.point}，OCR 识别{count}")
         trace.status("本局简易获取", _acquired_text(self._acquired_counts(state)))
         trace.debug.append(f"经验报价={_known(state.experience_cost)}，达到升本条件={bool(exp)}，"
                            f"已到固定节点={_level_due(board)}，上一场有效战斗失败={self._previous_battle_lost(board)}，"
-                           f"延后操作={_items(sorted(deferred))}，待完成调位={_plan_text(state.pending_moves) or '无'}")
-
-    @staticmethod
-    def _pending_move(state: PrepSnapshot, board: Board, trace: _Decision, in_transition: bool) -> PrepAction:
-        source, target = state.pending_moves[0]
-        actual = {s.point: s for s in board.slots}
-        current_source, current_target = actual.get(source.point), actual.get(target.point)
-        if (current_source and current_target and current_source.unit and source.unit
-                and current_source.unit.name == source.unit.name
-                and current_source.unit.move_stars is not None
-                and source.unit.move_stars in (None, current_source.unit.move_stars)
-                and (source.point, target.point) not in state.failed_moves
-                and (_can_move(board, current_source, current_target, population_fill=True)
-                     if current_source.zone == "bench" and board.used < board.capacity
-                     else _transition_move_allowed(board, current_source, current_target, fallback=True)
-                     if in_transition else _can_move(board, current_source, current_target))):
-            return trace.choose(MoveUnitAction(current_source, current_target),
-                                _plan_text(((current_source, current_target),)), "完成两步保底换阵的第二步")
-        trace.info.append(f"后续调位复核失败，计划{_slot_text(source)} {source.unit.move_stars}★ → {_seat(target)}，"
-                          f"实际来源{current_source and current_source.unit}，目标占用{current_target and current_target.occupied}，"
-                          f"目标锁定{current_target and current_target.blocked}")
-        return trace.choose(AdvanceBoardAction(), "回退暂存调位", "第二步当前无法安全执行，先恢复原位")
+                           f"延后操作={_items(sorted(deferred))}")
 
     def decide_prep(self, state: PrepSnapshot) -> PrepAction:
-        self._reforge_charges = state.reforge_charges
+        self._reforge_charges = state.reforge_charges or 0
         trace = self._begin(state.stage, "备战", star_conflict=state.star_conflict)
-        if state.advance_text in NON_COMBAT_ADVANCE and (reason := self.mark_reward_node(state.stage)):
-            trace.info.append(reason)
         final_node = "3-5" if state.mode_confirmed and state.mode == "overclock" else state.board.final_node
         board = replace(state.board, lineup=HERTA_LINEUP, final_node=final_node)
         self._log_prep_view(state, board, trace)
@@ -3205,7 +3222,7 @@ class HertaAutonomousStrategy:
         can_merge = buy and not board.has_bench_space and _can_merge(buy, _owned(board, _name(buy.name)))
         merge = can_merge and not cleanup
         fill = ()
-        if (not state.pending_moves and not board.has_bench_space and board.used < board.capacity
+        if (not board.has_bench_space and board.used < board.capacity
                 and ("部署" not in deferred or full_opening and not board.front_count)):
             fill = (_population_plan(board, state.failed_moves, overflow=True, transition=True) if in_transition
                     else deployment(board, formed=formed, failed_moves=state.failed_moves, debug=trace.debug))
@@ -3241,8 +3258,6 @@ class HertaAutonomousStrategy:
         else:
             self._last_protection = None
 
-        if state.pending_moves:
-            return self._pending_move(state, board, trace, in_transition)
         halo_ready = first_halo and (ready or state.refreshes_used > 0 or not shop_allowed) and not exp
         if halo_ready and CORE in _names(board.field):
             return trace.choose(EnterHaloAction(), "进入主角光环", "自然购买与升级已处理，大黑塔已在场")
@@ -3310,7 +3325,7 @@ class HertaAutonomousStrategy:
                     and name not in SPECIAL | NON_CHARACTERS and _known_worn(slot, worn) is None
                     and "配装" not in deferred and f"穿戴核对:{slot.point}" not in deferred):
                 return trace.choose(RunEquipAction(slot), f"核对{_slot_text(slot)}穿戴", "出售或交接前核实穿戴")
-            if state.disassembly_tool_ready and slot.point in protected and (successor := _successor(name, field_names)):
+            if _wrench_ready(state) and slot.point in protected and (successor := _successor(name, field_names)):
                 if action := _inherit_disassembly(slot, successor, state, worn, trace):
                     return action
         if sales:
@@ -3362,14 +3377,14 @@ class HertaAutonomousStrategy:
             return trace.choose(CollectRewardsAction(), "领取奖励", "1-8 已处理可安全清仓的角色，再领取武装箱或晶矿")
         if cleanup and can_merge:
             return trace.choose(OpenShopAction(), "打开商店", f"{buy.name}可直接合星，无需先卖副本")
-        if not in_transition and state.disassembly_tool_ready and board.has_bench_space:
+        if not in_transition and _wrench_ready(state) and board.has_bench_space:
             for slot in _identified(board.field):
                 name = _name(slot.unit.name)
                 if not slot.unit.equipment or f"拆装:{slot.point}" in deferred or name in SPECIAL:
                     continue
                 target = _stronger_copy(board, slot, preserve_gear=False)
                 if target and target.unit.equipment < slot.unit.equipment:
-                    return trace.choose(DisassembleAction(slot, target), f"卸下{_slot_text(slot)}的装备",
+                    return trace.choose(DisassembleAction(slot, target, tool_point=state.wrench_point), f"卸下{_slot_text(slot)}的装备",
                                         f"为同名 {target.unit.stars}★ 替换保留装备")
                 if (name == "星期日" and "配装" not in deferred
                         and any(base_equipment_name(i) == "星航履" for i in _known_worn(slot, worn) or ())
@@ -3377,7 +3392,7 @@ class HertaAutonomousStrategy:
                     crow = next((s for s in _owned(board, "寒鸦") if s.zone != "bench"), None)
                     gear = _known_worn(crow, worn) if crow else None
                     if gear is not None and len(gear) < 3 and "星航履" not in map(base_equipment_name, gear):
-                        return trace.choose(DisassembleAction(slot, inherit_to="寒鸦"), "交接星航履",
+                        return trace.choose(DisassembleAction(slot, inherit_to="寒鸦", tool_point=state.wrench_point), "交接星航履",
                                             "寒鸦有空位，核实装备回包后将其他装备归还星期日")
         if "配装" not in deferred:
             for reserve in _owned(board, CORE):
@@ -3387,13 +3402,16 @@ class HertaAutonomousStrategy:
             if state.equip_sync_needed and not state.equip_done:
                 return trace.choose(RunEquipAction(), "核对穿戴", "在场角色的穿戴明细有变化")
             can_requip = not state.fast_mode or _equipment_boss(state.stage, state.mode, state.mode_confirmed)
-            if (state.disassembly_tool_ready and (self.inherited_gear or can_requip or any(item in CORE_EMBLEMS for item in state.inventory_items))
+            if (_wrench_ready(state) and (self.inherited_gear or can_requip or any(item in CORE_EMBLEMS for item in state.inventory_items))
                     and (blocked_loadout := _blocked_loadout(state, board, self.inherited_gear))):
-                return trace.choose(DisassembleAction(blocked_loadout), f"卸下{_slot_text(blocked_loadout)}的装备",
+                return trace.choose(DisassembleAction(blocked_loadout, tool_point=state.wrench_point), f"卸下{_slot_text(blocked_loadout)}的装备",
                                     "已有可用核心装备，腾出满载的穿戴栏后重新配装")
             equipment = InventoryEquipSnapshot(
                 board, state.inventory_items, state.worn_gear, mode=state.mode, fast_mode=state.fast_mode,
-                unavailable_actions=state.unavailable_equip_actions, reforge_charges=state.reforge_charges,
+                unavailable_actions=state.unavailable_equip_actions,
+                reforge_charges=state.reforge_charges, reforge_deferred=state.reforge_deferred,
+                inventory_cells=state.inventory_cells, furnace=state.furnace, wrench_point=state.wrench_point,
+                disassembly_tool_ready=state.disassembly_tool_ready, wrench_charges=state.wrench_charges,
                 mode_confirmed=state.mode_confirmed, acquired_basic_counts=state.acquired_basic_counts,
             )
             equipment_trace = _Decision(state.stage, "背包配装", DISPLAY_NAME)
@@ -3572,8 +3590,13 @@ class HertaAutonomousStrategy:
                                      terminal_wearers={} if preview else self._terminal_wearers)
 
     def decide_inventory_equip(self, state: InventoryEquipSnapshot) -> InventoryEquipAction:
-        self._reforge_charges = state.reforge_charges
-        return self._plan_equipment(state, self._begin(state.stage, "背包配装"))
+        self._reforge_charges = state.reforge_charges or 0
+        action = _select_cells(state, self._plan_equipment(state, self._begin(state.stage, "背包配装")))
+        if (isinstance(action, EquipInventoryItemAction) and action.item in BASIC
+                and self.is_inherited_equipment(action.slot.unit.name, action.item)):
+            return replace(action, allow_basic_transfer=True,
+                           expected_worn=_known_worn(action.slot, dict(state.worn_gear)) or ())
+        return action
 
     def _reward_counts(self, state: DialogSnapshot, selected: tuple[str, ...],
                        trace: _Decision) -> tuple[Counter, Counter]:
@@ -3743,8 +3766,6 @@ class HertaAutonomousStrategy:
             return select((c for c in cards if c.effect_text), rank, "先避开风险，再按正向效果优先级和栏位排序",
                           excluded="未读到效果，无法判断风险")
         if title == "补给阶段":
-            if reason := self.mark_reward_node(state.stage):
-                trace.info.append(reason)
             return self._decide_supply(state, cards, trace)
         if title == "遭遇节点":
             return decide_encounter(state, trace)
@@ -3778,8 +3799,8 @@ class HertaAutonomousStrategy:
                     return select(emblems, lambda c: (_index(CORE_EMBLEMS, c.title), c.index),
                                   "没有缺少的目标星徽，按已有顺位取一件，同档取左")
                 return skip("未识别到星徽，使用离开入口")
-            if not emblems and state.fallback_point is not None:
-                return click(state.fallback_point, "详情上方的星徽", "未核对到星徽标题，按详情按钮位置兜底")
+            if not emblems and (point := self.reward_position(state)) is not None:
+                return click(point, "详情上方的星徽", "未核对到星徽标题，按详情按钮位置兜底")
             return select(emblems or cards, lambda c: (bool(owned[c.title]), c.title in CORE_EMBLEMS, c.index),
                           "不可跳过，优先尚未持有的星徽",
                           excluded="未识别为星徽")
@@ -3799,8 +3820,8 @@ class HertaAutonomousStrategy:
         if title == "选择装备" or "武装箱" in title or "阿哈" in title:
             selected = tuple(c.title for c in state.cards if c.selected or c.index in state.attempted_indices)
             acquired, stock = self._reward_counts(state, selected, trace)
-            if not cards and state.fallback_point is not None:
-                return click(state.fallback_point, "详情上方的奖励", "未读到奖励标题，按详情按钮位置兜底")
+            if not cards and (point := self.reward_position(state)) is not None:
+                return click(point, "详情上方的奖励", "未读到奖励标题，按详情按钮位置兜底")
             loadouts = _reward_loadouts(state)
             if title in SIMPLE_ITEM_CHOICES:
                 worn = _equipment_totals((), state.worn_gear)
@@ -3913,7 +3934,7 @@ class HertaAutonomousStrategy:
         if moves and not sales:
             return trace.choose(OverflowMoveAction(*moves[0]), _plan_text(moves), "空位补阵，直接腾出备战位")
         if exp and not sales:
-            return trace.choose(OverflowBuyExpAction(exp.times, exp.probe), f"购买经验 {exp.times} 次",
+            return trace.choose(OverflowBuyExpAction(**vars(exp)), f"购买经验 {exp.times} 次",
                                 self._level_reason(board))
         if sales:
             action = _sale_action(board, sales[0], overflow=True)
@@ -3922,7 +3943,12 @@ class HertaAutonomousStrategy:
         reason = "备战席已满，未确认可以安全出售的候补角色"
         return trace.choose(OverflowAbortAction(reason), "中止腾位", reason)
 
-    def decide_battle(self, board: Board, failed_moves: frozenset[tuple[Point, Point]], *, can_retry: bool) -> BattlePlan:
+    def decide_battle(self, board: Board, failed_moves: frozenset[tuple[Point, Point]], *,
+                      can_retry: bool, returned_to_prep: bool = False) -> BattlePlan:
+        if not board.front_count:
+            return BattlePlan(HERTA_LINEUP, blocked=f"{board.stage} 前台仍为空，停止出战")
+        if board.used > board.capacity:
+            return BattlePlan(HERTA_LINEUP, blocked=f"{board.stage} 人口超限，停止出战")
         shortage = board.used < board.capacity and _can_fill_population(board)
         board = replace(board, lineup=HERTA_LINEUP)
         formed = self._formed(board)
@@ -3940,17 +3966,19 @@ class HertaAutonomousStrategy:
         unknown = {s.unit.name for s in _identified(board.slots) if s.unit.stars is None}
         lead_displaced = any(s.zone == "back" and s.index != 0 and _name(s.unit.name) == BACK_LEAD
                              for s in _identified(board.field))
+        warning = ""
         if shortage or illegal or short or lead_displaced or (missing or wrong) and (
                 deployment(board, formed=formed) or (missing | wrong) & unknown):
-            if can_retry and deployment(board, formed=formed, failed_moves=failed_moves):
+            if not returned_to_prep and can_retry and deployment(board, formed=formed, failed_moves=failed_moves):
                 return BattlePlan(HERTA_LINEUP, retry_deployment=True)
             reason = ("刻律德菈未站后台1号位" if lead_displaced else
                       f"仍可补至 {_capacity(board)} 人" if shortage else "出战前站位未达标")
-            return BattlePlan(HERTA_LINEUP, blocked=(
-                f"{board.stage} {reason}，目标{rows}，实际{_items(_slot_text(s) for s in _identified(board.field))}，"
-                f"备战空位{len(board.empty_bench)}，失败调位{failed_moves}，保留现场"))
-        warning = ""
-        if core_displaced or missing:
+            detail = (f"{board.stage} {reason}，目标{rows}，实际{_items(_slot_text(s) for s in _identified(board.field))}，"
+                      f"备战空位{len(board.empty_bench)}，失败调位{failed_moves}")
+            if not returned_to_prep:
+                return BattlePlan(HERTA_LINEUP, return_to_prep_once=True, summary=detail)
+            warning = f"{detail}，返回备战后仍有缺口，保留现有阵容继续出战"
+        elif core_displaced or missing:
             warning = (f"{board.stage} 前台未按目标落位，目标{rows[0]}，实际{_items(_slot_text(s) for s in _identified(front))}，"
                        f"备战空位{len(board.empty_bench)}，失败调位{failed_moves}")
         summary = (f"{board.stage} [出战检查] 人口{board.used}/{board.capacity}，"
@@ -3964,9 +3992,8 @@ class HertaRunner(AutonomousRunner):
 
     independent_three_star = CORE
     three_star_spare_only = frozenset({CORE})
-    regular_sale_exclusions = NON_CHARACTERS
     # 保留原有两名角色的首次星级观察记录，不影响阵容与追星目标。
-    tracked_employees = (*HERTA_LINEUP.cores, "流萤")
+    tracked_employees = TRACKED_EMPLOYEES
 
 
 RUNNER = HertaRunner

@@ -5,7 +5,8 @@ from dataclasses import dataclass, replace
 import re
 
 from tasks.weekly.currency_wars_driver import (
-    Board, HaloOptionCard, NodeResult, Offer, Point, S2_EMPLOYEE_ALIASES, S2_SUPPLY_COSTS, Slot,
+    Board, HaloOptionCard, NodeResult, Offer, Point, S2_SUPPLY_COSTS, Slot,
+    _owned as owned, employee_name as employee_name, progress as progress,
     experience_purchases as experience_purchases,
 )
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_halo
@@ -16,25 +17,12 @@ def recipe_matches(ingredients: tuple[str, str], observed: tuple[str | None, ...
     return len(ingredients) == len(observed) == 2 and all(observed) and Counter(observed) == Counter(ingredients)
 
 
-def employee_name(name: str) -> str:
-    return S2_EMPLOYEE_ALIASES.get(name, name)
-
-
-def progress(board: Board) -> tuple[int, int]:
-    plane, _, node = (board.stage or "").partition("-")
-    return (int(plane), int(node)) if plane.isdecimal() and node.isdecimal() else (0, 0)
-
-
 def identified(slots: tuple[Slot, ...]) -> tuple[Slot, ...]:
     return tuple(s for s in slots if s.occupied and not s.blocked and s.unit is not None)
 
 
 def field_names(slots: tuple[Slot, ...]) -> set[str]:
     return {employee_name(s.unit.name) for s in identified(slots)}
-
-
-def owned(board: Board, name: str) -> tuple[Slot, ...]:
-    return tuple(s for s in identified(board.slots) if employee_name(s.unit.name) == name)
 
 
 def owned_by_name(board: Board) -> dict[str, list[Slot]]:
@@ -55,11 +43,19 @@ def after_move(board: Board, source: Slot, target: Slot) -> Board:
                                for s in board.slots))
 
 
+def after_moves(board: Board, moves: tuple[tuple[Slot, Slot], ...]) -> Board:
+    """按顺序推算，后一步可能移动前一步刚暂存的角色。"""
+    for source, target in moves:
+        cells = {s.point: s for s in board.slots}
+        board = after_move(board, cells[source.point], cells[target.point])
+    return board
+
+
 def known_worn(slot: Slot, gear: dict[Point, tuple[str, ...]]) -> tuple[str, ...] | None:
-    if slot.unit.equipment == 0:
-        return ()
-    worn = gear.get(slot.point)
-    return worn if worn is not None and all(worn) and len(worn) == slot.unit.equipment else None
+    if not slot.unit or slot.unit.equipment is None:
+        return None
+    worn = gear.get(slot.point, ())
+    return worn if all(worn) and len(worn) == slot.unit.equipment else None
 
 
 HALO_CAPACITY = r"占用([2-9二两三四五六七八九])(?:个)?(?:团队规模|人口|上阵位置)"

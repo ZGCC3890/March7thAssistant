@@ -17,7 +17,9 @@ from tasks.weekly.currency_wars_s2_card_catalog import (
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import (
     FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
-    S2_EMBLEM_RECIPES, S2_EMPLOYEE_ALIASES, S2_RECIPES,
+    S2_EMBLEM_RECIPES, S2_RECIPES, employee_name as _employee_name,
+    WEAPON_BOXES as WEAPON_BOXES, EQUIPMENT_REWARD as EQUIPMENT_REWARD, ITEM_CHOICES as ITEM_CHOICES,
+    AHA_EQUIPMENT_REWARD as AHA_EQUIPMENT_REWARD,
     Consumable, FrameOptions, InventoryCell, Page, RailCatalog, RailOffer, base_equipment_name,
 )
 from tasks.weekly.currency_wars_strategies._equipment import (
@@ -213,16 +215,11 @@ MODE_NAMES = {"normal": "标准博弈", "overclock": "超频博弈"}
 MODE_ENTRIES = tuple("进入" + name for name in MODE_NAMES.values())
 CONTINUE_MATCH = ("继续进度", "继续对局", "继续博弈")
 END_MATCH = ("结束并结算", "放弃并结算")
-WEAPON_BOXES = ("武装箱", "简易武装箱", "完整武装箱", "进阶武装箱", "特权武装箱")
-EQUIPMENT_REWARD = "选择装备"
 FORTUNE_REWARD = FORTUNE_TOKEN
 S2_TOOLBAR = (1536, 106, 1896, 213)
 S2_REWARD_TOOLS = (FORTUNE_REWARD, PRIVILEGE_CARD)
 _S2_RECIPE_RESULTS = {frozenset(parts): item for parts, item in S2_RECIPES.items()}
 _S2_EMBLEM_RESULTS = {frozenset(parts): item for parts, item in S2_EMBLEM_RECIPES.items()}
-AHA_EQUIPMENT_REWARD = "为阿哈选择1件简易装备"
-ITEM_CHOICES = (*WEAPON_BOXES, *(f"阿哈·{box}" for box in WEAPON_BOXES),
-                "星徽秘典", "阿哈", EQUIPMENT_REWARD, AHA_EQUIPMENT_REWARD)
 RECRUIT_CHOICES = ("员工招募书", "员工聘用书", "专家邀请函")
 INVESTMENT_CHOICES = ("请选择投资策略", "投资策略")
 # PP-OCRv4 容易把「孪」读成「李」，字表不含「铳」。仅在对应卡牌的标题行整词纠正。
@@ -266,10 +263,6 @@ def reward_equipment_label(label: Label, title: str) -> Label:
     if title in ("特权武装箱", "阿哈·特权武装箱", PRIVILEGE_CARD) and label.text + "·特权" in EQUIPMENT_PRIVILEGED:
         return Label(label.text + "·特权", label.point, label.confidence)
     return label
-
-
-def _employee_name(text: str) -> str:
-    return S2_EMPLOYEE_ALIASES.get(text, text)
 
 
 def known_employee(text: str) -> bool:
@@ -690,6 +683,7 @@ class Frame:
     review_names = True
     detail_name_unconfirmed = False
     shop_read_context = ""
+    shop_settled_after_auto_refresh = False
     equipment_option_recipes = None
     strict_card_cost = False
 
@@ -1490,16 +1484,20 @@ class Frame:
     def active_reward_node(self) -> bool:
         # 路线中仅当前节点在图标正下方显示金色文字牌。模板同时包含高亮宝箱和文字牌。
         advance = self.board_advance
-        return (bool(advance and advance.text in ("开启宝库", "幕后茶歇", "开始茶歇", "前往茶歇", "前往补给"))
+        return (bool(advance and advance.text in NON_COMBAT_ADVANCE)
                 or self.has("奖励", "茶歇", "幕后茶歇", "补给", area=(540, 83, 1490, 104))
                 or self.match("screen/currency_wars/s2_active_reward_node.png", (528, 25, 1500, 111), 0.77)
                 is not None
                 or self.match("screen/currency_wars/s2_reward_advance.png", (1645, 701, 1780, 800), 0.85)
                 is not None)
 
+    @cached_property
+    def _regular_orbs(self) -> tuple[Point, ...]:
+        return self._reward_orbs_in((1275, 202, 1624, 465), verify_glow=True)
+
     def reward_orbs(self, *, include_large=False) -> tuple[Point, ...]:
         gold = self.large_gold_orbs if include_large else ()
-        lower = self._reward_orbs_in((1275, 202, 1624, 465), verify_glow=True)
+        lower = self._regular_orbs
         return gold + tuple(p for p in lower if all((p[0] - x)**2 + (p[1] - y)**2 > 54**2 for x, y in gold))
 
     @cached_property
@@ -1554,8 +1552,12 @@ class Frame:
                 found.append(point)
         return tuple(found)
 
-    def opening_orbs(self) -> tuple[Point, ...]:
+    @cached_property
+    def _opening_orbs(self) -> tuple[Point, ...]:
         return self._reward_orbs_in((1250, 203, 1640, 540))
+
+    def opening_orbs(self) -> tuple[Point, ...]:
+        return self._opening_orbs
 
     def slot_mark(self, point: Point) -> np.ndarray:
         x, y = point
