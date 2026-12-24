@@ -473,6 +473,11 @@ def _privileged_originals():
     return EQUIPMENT_PRIVILEGED, np.stack([_normalized_art(im) for im in originals]), frequency > 0.85, frequency < 0.20
 
 
+def same_tool_slot(expected: Point, observed: Point | None) -> bool:
+    # 工具格间距约 77px。炉身与次数模板的中心会相差数像素。
+    return observed is not None and max(abs(a - b) for a, b in zip(expected, observed)) <= 8
+
+
 def _inventory_icon_center(x: int, y: int) -> Point:
     """只校正图标取样，保留原格位标识和拖动坐标。"""
     if not 240 <= y <= 665 or (x not in EXPANDED_INVENTORY_COLUMNS and x != 1767):
@@ -512,12 +517,25 @@ def _equipment_bank(source):
     return tuple(names), offsets, np.stack(images)
 
 
+def _same_emblem_symbol(sample, reference):
+    # 群攻星徽两季沿用相同的金框和粉底，旧图的整图相似度仍可达 0.90。单独核对中央白色图案。
+    def center(vector):
+        return vector.reshape(40, 40, 3)[13:27, 13:27]
+
+    return cv2.matchTemplate(center(sample), center(reference), cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.60
+
+
 def _best_equipment(sample, source):
     names, offsets, images = _equipment_bank(source)
     # 卡位偏移时，同一列的三行和各个采样位置一起评分，再与其他装备比较。
-    match = np.einsum("ij,kj->ki", images, np.atleast_2d(sample)).max(axis=0)
-    scores = np.maximum.reduceat(match, offsets)
+    vectors = np.atleast_2d(sample)
+    matches = np.einsum("ij,kj->ki", images, vectors)
+    scores = np.maximum.reduceat(matches.max(axis=0), offsets)
     best = int(scores.argmax())
+    if names[best] == "群攻星徽":
+        row, column = np.unravel_index(matches.argmax(), matches.shape)
+        if not _same_emblem_symbol(vectors[row], images[column]):
+            return names[best], float(scores[best]), 0.0
     runner_up = np.partition(scores, -2)[-2]
     return names[best], float(scores[best]), float(scores[best] - runner_up)
 
@@ -624,15 +642,23 @@ def scaled_equipment_templates(names, sizes):
 
 
 def scaled_equipment_name(tile, names, sizes, threshold, margin):
+    def match(art):
+        _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(tile, art, cv2.TM_CCOEFF_NORMED))
+        return score, x, y, art
+
     scores = []
     for name, arts in scaled_equipment_templates(names, sizes):
-        best = max(cv2.minMaxLoc(cv2.matchTemplate(tile, art, cv2.TM_CCOEFF_NORMED))[1]
-                   for art in arts)
-        scores.append((best, name))
-    scores.sort(reverse=True)
+        best, x, y, art = max(map(match, arts), key=lambda result: result[0])
+        scores.append((best, name, x, y, art))
+    scores.sort(key=lambda result: result[:2], reverse=True)
     if (scores and scores[0][1] not in INDISTINGUISHABLE_EMBLEMS and scores[0][0] >= threshold
             and (len(scores) == 1 or scores[0][0] - scores[1][0] >= margin)):
-        return scores[0][1]
+        _, name, x, y, art = scores[0]
+        if name == "群攻星徽":
+            mark = tile[y:y + art.shape[0], x:x + art.shape[1]]
+            if not _same_emblem_symbol(_normalized_art(mark), _normalized_art(art)):
+                return None
+        return name
     return None
 
 
@@ -2084,8 +2110,11 @@ class Frame:
         band = self.crop((left, y + 66, x + 110, y + 100)).astype(np.int16)
         red, green, blue = band[..., 0], band[..., 1], band[..., 2]
         gold = (red > 165) & (green > 120) & (blue < 125) & (red - blue > 70)
+        # 主角卡框下沿会横跨三个装备位。上半段只采信竖边，下半段保留较细的图标底边。
+        sides = gold[:18].sum(axis=0) >= 8
+        bottoms = gold[18:].sum(axis=0) >= 2
         groups = []
-        for column in np.flatnonzero(gold.sum(axis=0) >= 2):
+        for column in np.flatnonzero(sides | bottoms):
             if groups and column - groups[-1][1] <= 16:
                 groups[-1][1] = column
             else:
@@ -2409,17 +2438,27 @@ class Frame:
                 name = self._bag_symbol(point)
             if name is None:
                 name = self._nearby_equipment_art(x, y)
+            advanced = name is None and self.advanced_item_tile((x, y))
+            if advanced:
+                # 相似星徽的 48px 内芯常分不出高下。按背包整格复核主图集，保留强匹配门槛。
+                samples = [self.crop((x + dx - 34, y + dy - 34, x + dx + 34, y + dy + 34))
+                           for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+                vectors = np.stack([_normalized_art(sample) for sample in samples])
+                full, score, margin = _best_equipment(vectors, "observed")
+                if (full in EQUIPMENT_EMBLEM and full not in INDISTINGUISHABLE_EMBLEMS
+                        and score >= 0.85 and margin >= 0.045):
+                    name = full
             if name is None:
                 extra = equipment_name(mark, extended=True)
                 if (extra in (RED_DIAMOND, BLUE_DIAMOND, ROASTED_SWEET_POTATO, "天基轨道炮")
                         or extra in FINISHED_ART_NAMES and self._finished_icon(x, y) == extra):
                     name = extra
-            if name is None and not self.advanced_item_tile((x, y)):
+            if name is None and not advanced:
                 tile = self.crop((x-35, y-35, x+35, y+35))
                 name = scaled_equipment_name(tile, EQUIPMENT_BASIC, (32, 40, 48, 52, 56, 60, 64), 0.86, 0.13)
             if name is None:
                 name = self._inner_equipment_icon(x, y)
-            if name is None and self.advanced_item_tile((x, y)):
+            if name is None and advanced:
                 name = self._finished_icon(x, y)
             cache[point] = name
         return cache[point]

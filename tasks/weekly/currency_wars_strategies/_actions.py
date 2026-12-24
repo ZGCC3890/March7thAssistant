@@ -255,6 +255,22 @@ class AutonomousActions:
         if recipe_matches(action.ingredients, getattr(frame, 'synthesis_materials', ())):
             return frame.inventory_craft_buttons[1]
 
+    @staticmethod
+    def _furnace_issue(frame, action, charges):
+        furnace = frame.smelting_furnace
+        if not action.furnace or not ui.same_tool_slot(action.furnace, furnace):
+            return f"冶金炉格预期{action.furnace}，实读{furnace}"
+        if frame.reforge_charges != charges:
+            return f"冶金炉余次变化，预期{charges}，实读{frame.reforge_charges}"
+        if charges is None:
+            if not action.allow_icon_only or action.min_charges != 1:
+                return f"冶金炉位{furnace}余次缺读，要求至少{action.min_charges}次，不能仅凭图标操作"
+        elif charges < max(1, action.min_charges):
+            return f"冶金炉余次不足，要求至少{max(1, action.min_charges)}次，实读{charges}"
+        elif not ui.same_tool_slot(furnace, point := frame.reforge_tool()):
+            return f"冶金炉图标{furnace}与余次定位{point}不在同一格"
+        return None
+
     def _drag_pair(self, frame, board, action, current):
         craft = isinstance(action, cw.CraftEquipmentAction)
         stage = board.stage
@@ -274,12 +290,12 @@ class AutonomousActions:
         else:
             start, end = action.furnace, action.source_cell
             charges = frame.reforge_charges
-            if (not start or not end or not action.item or (end, action.item) not in layout
-                    or start != frame.smelting_furnace or max(abs(a - b) for a, b in zip(start, end)) <= 55
-                    or charges is None and (not action.allow_icon_only or action.min_charges != 1)
-                    or charges is not None and (charges < max(1, action.min_charges)
-                                                or frame.reforge_tool() != start)):
-                raise CurrencyWarsActionUnready("冶金炉位、材料或最低次数未核实")
+            if issue := self._furnace_issue(frame, action, charges):
+                raise CurrencyWarsActionUnready(issue)
+            if not end or not action.item or (end, action.item) not in layout:
+                raise CurrencyWarsActionUnready(f"冶炼材料格{end}预期{action.item}，实读{dict(layout).get(end)}")
+            if max(abs(a - b) for a, b in zip(start, end)) <= 55:
+                raise CurrencyWarsActionUnready(f"冶金炉{start}与材料格{end}重叠")
             diamond = {cw.RED_DIAMOND: cw.BLUE_DIAMOND, cw.BLUE_DIAMOND: cw.RED_DIAMOND}.get(action.item)
             boxes = self._box_count(frame)
             seats = {s.point for s in frame.bench_slots() if not s.occupied and not s.blocked}
@@ -316,13 +332,17 @@ class AutonomousActions:
                     return cw.EquipmentReceipt(stage, action, (action.item,), new_box=True)
 
         def locate(f):
-            if (not sent and self._equipment_board(f, board)
-                    and self._inventory_points_match(layout, self._inventory_equipment(f), (start, end))):
-                if craft:
-                    return start, synthesis_drop_point(end)
-                if f.smelting_furnace == start and f.reforge_charges == charges and (
-                        charges is None or f.reforge_tool() == start):
-                    return start, end
+            if sent or not self._equipment_board(f, board):
+                return None
+            if not self._inventory_points_match(layout, self._inventory_equipment(f), (start, end)):
+                self._equipment_block(f"背包占用或材料格变化，原计划{action.key}，来源{start}，目标{end}")
+                return None
+            if craft:
+                return start, synthesis_drop_point(end)
+            if issue := self._furnace_issue(f, action, charges):
+                self._equipment_block(issue)
+                return None
+            return start, end
 
         def submitted():
             current.confirmed = True

@@ -64,6 +64,25 @@ def test_s2_inventory_templates_keep_the_standard_equipment_atlas_distinct():
             assert result == (None if name in ui.INDISTINGUISHABLE_EMBLEMS else name)
 
 
+def test_s2_aoe_emblem_from_live_inventory(monkeypatch):
+    image = CANVAS.copy()
+    with Image.open(Path(__file__).with_name("fixtures") / "currency_wars_aoe_emblem.png") as icon:
+        image.paste(icon, (1809, 365))
+    for frame_type in (Frame, firefly_frame):
+        frame = frame_type(image, ())
+        monkeypatch.setattr(frame, "_finished_icon", Mock(side_effect=AssertionError("实机星徽应直接命中")))
+        assert frame.equipment_icon(1844, 402) == "群攻星徽"
+
+
+def test_aoe_emblem_needs_its_symbol_even_when_the_frame_matches():
+    name = "群攻星徽"
+    icon = ui.equipment_art()[name][0].copy()
+    assert ui.scaled_equipment_name(cv2.resize(icon, (48, 48)), (name,), (48,), 0.78, 0.10) == name
+    icon[13:27, 13:27] = icon[12, 20]
+    assert ui.equipment_name(icon, detailed_art=True) is None
+    assert ui.scaled_equipment_name(cv2.resize(icon, (48, 48)), (name,), (48,), 0.78, 0.10) is None
+
+
 def test_live_inventory_column_names_and_empty_backgrounds():
     image = CANVAS.copy()
     with Image.open(Path(__file__).with_name("fixtures") / "currency_wars_inventory_column.png") as strip:
@@ -15740,6 +15759,24 @@ class TestPhase3B:
         assert self.war._equipment_facts(initial)["reforge_deferred"]
         assert not self.drags and not self.war._pending_equipment
         self.policy.record_equipment_progress.assert_not_called()
+
+    @pytest.mark.parametrize("charge_point", [(1845, 161), (1768, 161), None])
+    def test_furnace_centers_may_differ_only_within_one_slot(self, charge_point):
+        a, b = sorted(model.BASIC)[:2]
+        tool = (1846, 157)
+        initial = self.screen(((self.a, a),), smelting_furnace=tool, bench_slots=lambda: (),
+                              reforge_tool=lambda: charge_point, reforge_charges=2)
+        after = self.screen(((self.a, b),), reforge_charges=1)
+        self.inputs(initial, after)
+        action = model.ReforgeItemAction(a, source_cell=self.a, furnace=tool)
+        if charge_point == (1845, 161):
+            assert self.war._board_pair(initial, self.team, action) is after
+            assert self.drags == [(tool, self.a)]
+            assert self.policy.record_equipment_progress.call_args.args[0].gained == (b,)
+        else:
+            with pytest.raises(task.CurrencyWarsActionUnready, match="余次定位"):
+                self.war._board_pair(initial, self.team, action)
+            assert not self.drags and not self.war._pending_equipment
 
     @pytest.mark.parametrize("authorized", [False, True])
     def test_icon_furnace_needs_authorization(self, authorized):

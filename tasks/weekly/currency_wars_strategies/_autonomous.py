@@ -58,6 +58,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             self.purchased_card = self.shop_catalog = self.last_board = None
             self.autonomous_worn_gear.clear()
             self._gear_marks.clear()
+            self._gear_corrections.clear()
             for point in tuple(self._failed_gear_reads):
                 self._clear_gear_failure(point)
             self.autonomous_equip_inventory = None
@@ -177,6 +178,9 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             for key in tuple(self._sold_slots):
                 if key[0] != frame.stage:
                     del self._sold_slots[key]
+            for point, (key, _) in tuple(self._gear_corrections.items()):
+                if key[1] != frame.stage:
+                    del self._gear_corrections[point]
             for point, (key, _) in tuple(self._failed_gear_reads.items()):
                 if key[1] != frame.stage:
                     self._clear_gear_failure(point)

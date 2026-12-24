@@ -48,6 +48,57 @@ def scene(request, monkeypatch):
     return runner, frame, card, mark
 
 
+@pytest.mark.parametrize("count", range(4))
+@pytest.mark.parametrize("edge", [475, 480])
+def test_card_bottom_highlight_does_not_join_separate_icons(count, edge):
+    card = cw.Slot("front", 0, (745, 405), True)
+    canvas = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    gold = (232, 186, 70)
+    canvas[edge:edge + 3, 670:811] = gold
+    for i in range(count):
+        x = round(736 + (i - (count - 1) / 2) * 41.5)
+        cv2.rectangle(canvas, (x - 18, 466), (x + 18, 501), gold, 2)
+    assert ui.Frame(Image.fromarray(canvas), ()).card_equipment(card) == count
+
+
+def test_whole_emblem_uses_existing_atlas_before_slow_search(monkeypatch):
+    canvas = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    icon = ui.equipment_art()["群攻星徽"][0]
+    canvas[368:436, 1812:1880] = cv2.resize(icon, (68, 68))
+    frame = ui.Frame(Image.fromarray(canvas), ())
+    monkeypatch.setattr(frame, "_nearby_equipment_art", lambda *a: None)
+    monkeypatch.setattr(frame, "_bag_symbol", lambda *a: None)
+    monkeypatch.setattr(frame, "advanced_item_tile", lambda *a: True)
+    monkeypatch.setattr(ui, "equipment_name", lambda *a, **kw: None)
+    monkeypatch.setattr(frame, "_finished_icon", Mock(side_effect=AssertionError("不应再次逐件缩放")))
+    assert frame.equipment_icon(1844, 402) == "群攻星徽"
+
+
+def test_detail_count_correction_is_local_and_tracks_outer_icons(scene):
+    runner, frame, card, mark = scene
+    side = mark.copy()
+    frame.card_equipment = lambda _: 3
+    frame.gear_icon_marks = lambda _, n: (side.copy(), mark.copy(), side.copy()) if n == 3 else (mark.copy(),)
+    frame.field_equipment.return_value = (None, "反重力皮靴", None)
+    for _ in range(5):
+        _, board = runner._read_board(frame)
+        assert board.field[0].unit.equipment == 1
+        assert frame.stage in runner.autonomous_equip_done
+    runner._inspect_slot_gear.assert_called_once()
+    frame.stage = "2-2"
+    runner._read_board(frame)
+    assert runner._inspect_slot_gear.call_count == 2
+    runner.autonomous_equip_done.add(frame.stage)
+    side[:] = 155
+    actual = ("红钻", "反重力皮靴", "蓝钻")
+    runner._inspect_slot_gear.return_value = frame, actual
+    _, board = runner._read_board(frame)
+    assert runner._inspect_slot_gear.call_count == 3
+    assert runner._autonomous_loadouts(board) == (((card.point, actual),), ())
+    assert frame.stage not in runner.autonomous_equip_done
+    assert not runner._gear_corrections
+
+
 def test_missing_stars_do_not_reopen_confirmed_equipment(scene):
     runner, frame, card, _ = scene
     for _ in range(10):
@@ -329,7 +380,7 @@ def test_board_changed_after_gear_detail_does_not_commit_stale_gear(scene):
     assert not runner.autonomous_worn_gear
 
 
-def test_prepare_with_wrench_empty_bag_and_covered_stars_moves_on(scene, monkeypatch):
+def _prepare_scene(scene, monkeypatch):
     runner, frame, card, _ = scene
     frame.__dict__.update(
         active_reward_node=False, inventory_craft_buttons=None, halo_preview=lambda: False, s2_consumables=(),
@@ -341,6 +392,38 @@ def test_prepare_with_wrench_empty_bag_and_covered_stars_moves_on(scene, monkeyp
     monkeypatch.setattr(runner, "_inventory_equipment", lambda f: ())
     monkeypatch.setattr(runner, "_box_button", lambda f: None)
     monkeypatch.setattr(runner, "_autonomous_sale_blocks", lambda *a, **kw: frozenset())
+    return runner, frame, card
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_repeated_empty_equipment_returns_control_to_strategy(scene, monkeypatch, change):
+    runner, frame, _ = _prepare_scene(scene, monkeypatch)
+    decisions = []
+
+    def decide(state):
+        decisions.append(state)
+        if "配装" in state.deferred_ops:
+            return cw.OpenShopAction()
+        assert len(decisions) < 5
+        return cw.RunEquipAction()
+
+    def skip(state):
+        if change and len(decisions) == 1:
+            frame.gold += 1
+        return cw.SkipEquipAction()
+
+    monkeypatch.setattr(runner.autonomous_strategy, "decide_prep", decide)
+    monkeypatch.setattr(runner.autonomous_strategy, "decide_inventory_equip", skip)
+    shop = SimpleNamespace(page=cw.Page.SHOP)
+    monkeypatch.setattr(runner, "_run_autonomous_shop", Mock(return_value=shop))
+    assert runner._run_autonomous_prepare(frame) is shop
+    assert len(decisions) == (4 if change else 3)
+    assert "配装" not in runner._autonomous_deferred(frame.stage)
+    runner._run_autonomous_shop.assert_called_once()
+
+
+def test_prepare_with_wrench_empty_bag_and_covered_stars_moves_on(scene, monkeypatch):
+    runner, frame, card = _prepare_scene(scene, monkeypatch)
     execute = Mock(return_value=SimpleNamespace(page=cw.Page.SHOP))
     monkeypatch.setattr(runner, "_execute_autonomous_prep", execute)
     decide = Mock(wraps=runner.autonomous_strategy.decide_prep)
