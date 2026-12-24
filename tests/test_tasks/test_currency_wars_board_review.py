@@ -141,7 +141,7 @@ def test_new_detail_and_recovered_stars_share_one_observation(scene, monkeypatch
         employee_output=lambda **_: True, equipped_names=Mock(return_value=("垃圾袋",)),
     )
     monkeypatch.setattr(runner, "_open_detail", Mock(return_value=detail))
-    monkeypatch.setattr(runner, "_close_detail", lambda _: frame)
+    monkeypatch.setattr(runner, "_close_detail", lambda _, **kw: frame)
     for _ in range(2):
         _, board = runner._read_board(frame)
         assert board.field[0].unit.stars == 2
@@ -437,3 +437,196 @@ def test_prepare_with_wrench_empty_bag_and_covered_stars_moves_on(scene, monkeyp
     assert not any(isinstance(call.args[-1], cw.RunEquipAction) for call in execute.call_args_list[1:])
     assert runner.autonomous_steps[frame.stage] == 10
     runner._inspect_slot_gear.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["fresh", "cached", "portrait_changed", "star_flicker", "missing", "wrong_name"])
+def test_new_card_only_reuses_current_detail_after_three_stable_reads(scene, monkeypatch, source):
+    runner, frame, card, _ = scene
+    name = card.unit.name
+    runner.confirmed_copies[name] = 0
+    runner._star_history.clear()
+    if source != "cached":
+        runner.slot_cache.clear()
+    frame.card_stars = lambda *a, **kw: 1
+    frame.card_equipment = lambda _: 0
+    detail = SimpleNamespace(page=cw.Page.DETAIL, stage=frame.stage, employee_name=lambda **_: name,
+                             employee_output=lambda **_: True, equipped_names=lambda: (), find=lambda *a, **kw: None)
+    opened = Mock(return_value=detail)
+    monkeypatch.setattr(runner, "_open_detail", opened)
+
+    def close(original, button, closed, message, *, same_view, **kwargs):
+        closing = SimpleNamespace(**vars(original))
+        closing.employee_name = lambda: {"missing": None, "wrong_name": "白露"}.get(source, name)
+        assert same_view(closing) and closed(frame)
+        return frame
+
+    monkeypatch.setattr(runner, "_click_to", close)
+    first, second = SimpleNamespace(**vars(frame)), SimpleNamespace(**vars(frame))
+    if source == "star_flicker":
+        first.card_stars = lambda *a, **kw: None
+    if source == "portrait_changed":
+        second.slot_portrait_matches = lambda *a: False
+    runner._observe.side_effect = (first, second)
+    current, board = runner._read_board(frame)
+    assert runner._observe.call_count == 2
+    assert opened.call_count == (2 if source in ("missing", "wrong_name") else 1)
+    if source == "portrait_changed":
+        assert current is second and board is None
+    elif source == "star_flicker":
+        assert board.field[0].unit.stars is None
+    else:
+        assert board.field[0].unit.stars == 1
+        assert opened.call_args.args[0] is (frame if source == "fresh" else second)
+    assert runner.confirmed_copies[name] == (0 if source in ("portrait_changed", "star_flicker") else 1)
+
+
+@pytest.mark.parametrize("change", ["same", "outer", "inner", "stage", "stars", "before_drag", "recovered"])
+def test_wear_only_reuses_matching_detail_correction(scene, monkeypatch, change):
+    runner, frame, slot, mark = scene
+    source = (1844, 248)
+    worn = ("反重力皮靴",)
+    item = "光速螺旋桨"
+    frame.inventory_cells = (cw.InventoryCell(source, True, item),)
+    frame.locked_bench_slots = frame.black_hole_slots = frozenset()
+    frame.card_stars = lambda *a, **kw: 2
+    frame.card_equipment = lambda _: 3
+    outer = mark.copy()
+    frame.gear_icon_marks = lambda _, n: (outer.copy(), mark.copy(), outer.copy()) if n == 3 else (mark.copy(),)
+    raw = replace(slot, unit=replace(slot.unit, equipment=3))
+    runner._record_gear_marks(frame, raw, worn)
+    if change == "outer":
+        outer[:] = 180
+    if change == "inner":
+        mark[:] = 180
+    if change == "stage":
+        frame.stage = "1-9"
+    if change == "stars":
+        frame.card_stars = lambda *a, **kw: None
+    board = cw.Board(frame.stage, 47, 32, 1, 6, 6, None, (slot,))
+    action = cw.EquipInventoryItemAction(slot, item, source)
+
+    def drag(current, locate, received, *args, before_drag, **kwargs):
+        assert locate(current) == (source, slot.point)
+        if change == "recovered":
+            fresh = SimpleNamespace(**vars(frame))
+            fresh.card_equipment = lambda _: 1
+            assert locate(fresh) == (source, slot.point)
+        if change == "before_drag":
+            outer[:] = 180
+            assert locate(SimpleNamespace(**vars(frame))) is None
+            raise runtime.CurrencyWarsActionUnready("图标变化")
+        before_drag()
+        applied = SimpleNamespace(**vars(frame))
+        applied.inventory_cells = ()
+        applied.card_equipment = lambda _: 2
+        assert received(applied)
+        return applied
+
+    monkeypatch.setattr(runner, "_drag_to", drag)
+    if change in ("outer", "inner", "stage", "stars"):
+        runner._inspect_slot_gear.return_value = frame, None
+        with pytest.raises(runtime.CurrencyWarsActionUnready, match="详情复核"):
+            runner._wear_from_cell(frame, board, action, worn)
+        runner._inspect_slot_gear.assert_called_once()
+    elif change == "before_drag":
+        with pytest.raises(runtime.CurrencyWarsActionUnready, match="图标变化"):
+            runner._wear_from_cell(frame, board, action, worn)
+        runner._inspect_slot_gear.assert_not_called()
+    else:
+        assert runner._wear_from_cell(frame, board, action, worn)[1] == cw.EmblemResult.APPLIED
+        runner._inspect_slot_gear.assert_not_called()
+
+
+@pytest.mark.parametrize("evidence", ["clear", "hidden", "animating", "wrong_face", "weak_pattern"])
+def test_merge_checks_close_frame_before_waiting(scene, monkeypatch, evidence):
+    runner, frame, slot, _ = scene
+    slot = replace(slot, unit=replace(slot.unit, stars=1))
+    other = replace(slot, zone="bench", index=0, point=(440, 912), unit=replace(slot.unit, equipment=0))
+    board = cw.Board(frame.stage, 47, 32, 1, 6, 6, None, (slot, other))
+    frame.slot_occupied = lambda p: p == slot.point or evidence == "animating"
+    frame.card_stars = lambda *a, **kw: None if evidence == "hidden" else 2
+    frame.card_star_pattern_matches = lambda *a: evidence != "weak_pattern"
+    if evidence == "wrong_face":
+        runner.slot_cache.clear()
+    late = SimpleNamespace(page=cw.Page.CHOICE)
+    wait = Mock(return_value=late)
+    monkeypatch.setattr(runner, "_wait", wait)
+    actual = runner._verify_merge(board, slot.unit.name, stars=1, current=frame)
+    if evidence == "clear":
+        assert actual is frame
+        wait.assert_not_called()
+    else:
+        assert actual is late
+        wait.assert_called_once()
+        assert wait.call_args.args[1] == 5
+
+
+def test_card_reads_are_per_image_and_include_reference_and_recognition_mode(monkeypatch):
+    image = Image.new("RGB", (1920, 1080))
+    point = (888, 405)
+    slot = cw.Slot("front", 1, point, True)
+    named = replace(slot, unit=cw.Unit("流萤", True, False, 2))
+    portrait = np.zeros((61, 60, 3), np.uint8)
+    occupied = Mock(side_effect=(False, True))
+    stars = Mock(side_effect=(None, 2, 3))
+    count = Mock(side_effect=(0, 1))
+    score = Mock(side_effect=(0.9, 0.2, 0.7))
+    for key, read in (("_read_slot_occupied", occupied), ("_read_card_stars", stars),
+                      ("_read_card_equipment", count), ("_match_slot_portrait", score)):
+        monkeypatch.setattr(ui.Frame, key, read)
+    frame = ui.Frame(image, ())
+    for card in (slot, named):
+        assert not frame.slot_occupied(point)
+        assert frame.card_stars(card) is None
+        assert frame.card_equipment(card) == 0
+        assert frame.slot_portrait_score(point, portrait.copy()) == 0.9
+    assert frame.card_stars(slot, separate_glow=True) == 2
+    portrait[:] = 255
+    assert frame.slot_portrait_score(point, portrait) == 0.2
+    fresh = ui.Frame(image, ())
+    assert fresh.slot_occupied(point)
+    assert fresh.card_stars(named) == 3
+    assert fresh.card_equipment(named) == 1
+    assert fresh.slot_portrait_score(point, portrait) == 0.7
+
+
+@pytest.mark.parametrize("result", ["one", "two", "missing", "popup", "stage", "pending", "moved"])
+def test_projector_review_reads_board_only_on_latest_frame(scene, monkeypatch, result):
+    runner, frame, card = _prepare_scene(scene, monkeypatch)
+    tool = cw.Consumable("员工投影仪", (1650, 153), None)
+    frame.s2_consumables = (tool,)
+    frame.card_stars = lambda *a, **kw: card.unit.stars
+    fresh, last = SimpleNamespace(**vars(frame)), SimpleNamespace(**vars(frame))
+    if result == "popup":
+        fresh.page = cw.Page.CHOICE
+    elif result == "stage":
+        fresh.stage = "1-9"
+    elif result == "pending":
+        runner._pending_recruits["白露"] = 1
+        last.s2_consumables = (replace(tool, charges=8),)
+    elif result == "moved":
+        fresh.s2_consumables = (replace(tool, point=(1727, 153)),)
+        last.s2_consumables = (replace(fresh.s2_consumables[0], charges=8),)
+    elif result in ("one", "two"):
+        resolved = fresh if result == "one" else last
+        resolved.s2_consumables = (replace(tool, charges=8),)
+    runner._observe.side_effect = (fresh, last)
+    read = Mock(wraps=runner._read_board)
+    decide = Mock(return_value=cw.OpenShopAction())
+    monkeypatch.setattr(runner, "_read_board", read)
+    monkeypatch.setattr(runner.autonomous_strategy, "decide_prep", decide)
+    monkeypatch.setattr(runner, "_run_autonomous_shop", Mock(return_value=SimpleNamespace(page=cw.Page.SHOP)))
+    current = runner._run_autonomous_prepare(frame)
+    assert runner._observe.call_count == (1 if result in ("one", "popup", "stage") else 2)
+    if result in ("popup", "stage"):
+        assert current is fresh
+        read.assert_not_called()
+        decide.assert_not_called()
+    else:
+        if result in ("pending", "moved"):
+            assert read.call_count == 2
+            assert read.call_args_list[0].args[0] is (frame if result == "pending" else fresh)
+        else:
+            read.assert_called_once()
+        assert read.call_args.args[0] is (fresh if result == "one" else last)
+        assert decide.call_args.args[0].consumables[0].charges == (None if result == "missing" else 8)

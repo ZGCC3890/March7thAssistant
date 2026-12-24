@@ -1841,7 +1841,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.info(f"{board.stage} 持牌核对受阻，下次读盘复核备战席{slot.index + 1}的未知角色")
 
     @measured("星级复核")
-    def _verify_board_stars(self, frame, board, *, require_pair=None, skip_name=None):
+    def _verify_board_stars(self, frame, board, *, require_pair=None, skip_name=None, detail_identities=None):
         """一次读盘的异常卡共用两帧。只在完整棋盘核对，局部读盘不能推算持牌量。"""
         departures, self._pending_departures = self._pending_departures, {}
         next_departures = {}
@@ -2007,6 +2007,14 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if point in verified or not slots[point].occupied:
                         continue
                     slot = slots[point]
+                    # 仅省去本次读盘刚核实过的新卡详情。三帧星级、整盘布局和高星图案仍须通过。
+                    identity = detail_identities.get(point) if detail_identities else None
+                    if (identity is not None and reason == "新增独立卡位" and not surplus
+                            and name != require_pair and point not in self._copy_basis.get(name, {})
+                            and identity.name == slot.unit.name and self._cached_identity(frame, slot) is identity
+                            and frame.slot_portrait_matches(point, identity.mark)):
+                        verified.add(point)
+                        continue
                     detail = self._open_detail(frame, slot, check_portrait=True)
                     if detail.page != Page.DETAIL:
                         if detail.page == Page.PARTNER_DETAIL:
@@ -2250,7 +2258,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return ("bench", fresh[0].index), card.name, output
 
     @measured("读盘")
-    def _read_board(self, frame, *, front_only=False, bench_only=False, gear_reads=None):
+    def _read_board(self, frame, *, front_only=False, bench_only=False, gear_reads=None, detail_identities=None):
         # 完整自主读盘由调用方在星级复核后收尾。局部读盘只处理本次实际读到的格。
         reads = {} if gear_reads is None else gear_reads
         frame, slots = self._board_layout(frame, bench_only=bench_only)
@@ -2360,7 +2368,18 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if autonomous is not None and name not in cw.SPECIAL:
                         detail_gear = detail.equipped_names()
                 stage = frame.stage
-                frame = self._close_detail(detail)
+                # 关详情前本就会获取新帧。两次姓名一致才允许省去持牌纠正时的再次开关。
+                confirmed_name = False
+                if detail_identities is not None and name and ui.known_employee(name):
+                    def check_name(f):
+                        nonlocal confirmed_name
+                        confirmed_name = (f is not detail and f.stage in (None, stage)
+                                          and not (slot.zone == "bench" and f.employee_deployment_locked())
+                                          and f.employee_name() == name)
+
+                    frame = self._close_detail(detail, check_name=check_name)
+                else:
+                    frame = self._close_detail(detail)
                 if frame.page != board_page:
                     return frame, None
                 if autonomous is not None and not slot.blocked:
@@ -2374,6 +2393,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     current = frame.slot_mark(slot.point)
                     self.slot_cache[key] = SlotIdentity(cv2.resize(current, (12, 12)).astype(np.int16),
                                                         name, output, current.copy())
+                    if confirmed_name and frame.slot_portrait_matches(slot.point, mark):
+                        detail_identities[slot.point] = self.slot_cache[key]
                     if name and named:
                         stars = self._card_stars(frame, slot)
             else:
@@ -2533,7 +2554,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         )
         return self._review_employee_detail(detail, slot, frame.stage)
 
-    def _close_detail(self, frame):
+    def _close_detail(self, frame, *, check_name=None):
         def closed(f):
             return f.page in BOARD_PAGES or f.page in PREP_OVERLAYS
 
@@ -2541,7 +2562,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             stage = frame.stage or self.last_result_stage
 
             def same_detail(f):
-                return f.page == frame.page and (stage is None or f.stage in (None, stage))
+                same = f.page == frame.page and (stage is None or f.stage in (None, stage))
+                if same and check_name is not None:
+                    check_name(f)
+                return same
 
             # 这是详情页外的固定空白点；背景动画和节点号漏读不代表详情已经关闭。
             return self._click_to(frame, lambda f: (12, 12), closed, "未退出角色详情",
@@ -3920,7 +3944,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                                                     frozenset(slot.index for slot in board.empty_bench))
         if confirmed and merge_pair and frame.page == Page.BOARD:
             if self.autonomous_strategy is not None:
-                frame = self._verify_merge(board, offer.name, stars=offer.stars)
+                frame = self._verify_merge(board, offer.name, stars=offer.stars, current=frame)
             else:
                 frame = self._verify_merge(board, offer.name)
         if confirmed and autonomous:
@@ -3928,7 +3952,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 board.stage, offer, before.gold - balance, received_slot, restocked)
         return frame, refreshes, confirmed
 
-    def _verify_merge(self, before, name, *, stars=None):
+    def _verify_merge(self, before, name, *, stars=None, current=None):
         autonomous = self.autonomous_strategy is not None and stars is not None
         copies = (tuple(s for s in cw._owned(before, name) if s.unit.stars == stars) if autonomous else
                   tuple(s for s in before.slots if s.unit and s.unit.name == name))
@@ -3956,8 +3980,21 @@ class StrategyRunner(io.CurrencyWarsIO):
                 any(not f.slot_occupied(slot.point) for slot in copies if slot.unit.stars == 1)
             )
 
-        # 已核对购买，合成后如果牌落入不同格，交给棋盘重读，不能重发购买。
-        settled = self._wait(confirmed, 5)
+        # 收店回执已经是购买后的新帧。只有原两张明确合成同人高一星时才省去等待。
+        settled = None
+        if (autonomous and current is not None and current.page == Page.BOARD and current.stage == before.stage
+                and current.capacity == (before.used, before.capacity) and len(copies) == 2):
+            remaining = [s for s in copies if current.slot_occupied(s.point)]
+            if len(remaining) == 1:
+                survivor = remaining[0]
+                identity = self._cached_identity(current, survivor)
+                if (identity and identity[1] == survivor.unit.name
+                        and self._card_stars(current, survivor) == stars + 1
+                        and current.card_star_pattern_matches(survivor, stars + 1)):
+                    settled = current
+        # 星标被遮挡、动画未结束或改落其他格时，保留原来的独立取帧和等待时间。
+        if settled is None:
+            settled = self._wait(confirmed, 5)
         if settled is not None:
             if autonomous and settled.page == Page.BOARD:
                 for slot in copies:
@@ -9146,6 +9183,28 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._reward_nodes.add(stage)
         return stage in self._reward_nodes
 
+    def _review_projector_charges(self, frame, stage):
+        """先复核工具栏，最后一帧再完整读盘。余次仍由同一帧的整屏与局部读数共同确认。"""
+        while self._projector_rechecks[stage] < 2:
+            unknown = [(t.name, t.point) for t in frame.s2_consumables
+                       if t.name in cw.PROJECTORS and t.charges is None]
+            if not unknown:
+                break
+            self._projector_rechecks[stage] += 1
+            names = "、".join(name for name, _ in unknown)
+            log.info(f"{stage} {names}次数未确认，重新取帧复核（{self._projector_rechecks[stage]}/2）")
+            previous, frame = frame, self._observe()
+            if frame.page != Page.BOARD or frame.stage != stage:
+                break
+            if self.track_reward_nodes:
+                self._observe_reward_node(frame, stage)
+            if self.track_battle_health:
+                self._observe_battle_progress(frame)
+            positions = {(t.name, t.point) for t in frame.s2_consumables}
+            if not frame.capacity or frame.capacity != previous.capacity or not positions.issuperset(unknown):
+                break
+        return frame
+
     def _run_autonomous_prepare(self, frame):
         if self.track_battle_health:
             self._observe_battle_progress(frame)
@@ -9193,6 +9252,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                     raise CurrencyWarsUnavailable(f"{stage} 暂存角色尚未核实，节点已改变，保留现场")
                 self.deployment_stage, self.deployment_moves = stage, ()
                 self._release_move()
+            # 有待核实的操作时先处理其回场证据，避免为余次跳过首张棋盘。
+            if not (self.deployment_moves or self._sold_slots or self.purchased_card or any(self._unsettled_actions())):
+                frame = self._review_projector_charges(frame, stage)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
             frame, board = self._read_board(frame)
             if frame.page != Page.BOARD or frame.stage != stage:
                 return frame
@@ -9212,14 +9276,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._run_log.plan("备战", minerals)
                 frame = self._execute_autonomous_prep(frame, board, minerals)
                 continue
-            if not self.held_deployment and not self.deployment_moves and self._projector_rechecks[stage] < 2:
-                unknown = [tool.name for tool in frame.s2_consumables
-                           if tool.name in cw.PROJECTORS and tool.charges is None]
-                if unknown:
-                    self._projector_rechecks[stage] += 1
-                    log.info(f"{stage} {'、'.join(unknown)}次数未确认，重新取帧复核（{self._projector_rechecks[stage]}/2）")
-                    frame = self._observe()
-                    continue
+            # 读盘可能开过详情并换帧。新出现的缺读仍使用本节点剩余的复核次数。
+            if self._projector_rechecks[stage] < 2 and any(
+                    t.name in cw.PROJECTORS and t.charges is None for t in frame.s2_consumables):
+                frame = self._review_projector_charges(frame, stage)
+                continue
             deferred = self._autonomous_deferred(stage)
             if self._deployment_layout(board) in self.deployment_history and not self.deployment_moves:
                 deferred |= {"部署"}

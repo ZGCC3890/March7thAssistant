@@ -141,10 +141,10 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             if record := getattr(self.autonomous_strategy, "record_battle_health", None):
                 record(replace(pending, next_stage=frame.stage, hp_after=hp))
 
-    def _verify_merge(self, before, name, *, stars=None):
+    def _verify_merge(self, before, name, *, stars=None, current=None):
         if self.autonomous_strategy is not None:
             self.autonomous_strategy.observe_merge(before, name, stars)
-        return super()._verify_merge(before, name, stars=stars)
+        return super()._verify_merge(before, name, stars=stars, current=current)
 
     def _use_autonomous_consumable(self, frame, board, action):
         updated = super()._use_autonomous_consumable(frame, board, action)
@@ -186,7 +186,9 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                     self._clear_gear_failure(point)
         reads = {} if (self.autonomous_strategy is not None and not front_only and not bench_only
                        and frame.page == Page.BOARD) else None
-        frame, board = super()._read_board(frame, front_only=front_only, bench_only=bench_only, gear_reads=reads)
+        details = {} if reads is not None else None
+        frame, board = super()._read_board(frame, front_only=front_only, bench_only=bench_only,
+                                           gear_reads=reads, detail_identities=details)
         policy = self.autonomous_strategy
         if self.track_battle_health and policy is not None:
             self._observe_battle_progress(frame)
@@ -198,6 +200,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 review.low_streak = 0
             return frame, board
         if request := self.pending_halo_check:
+            details = None  # 光环检查会另开页面，不能再用之前的详情代替持牌复核。
             owner = halo_owner(frame, board, request)
             if self._replacement:
                 stage, target, before, title = self._replacement
@@ -221,7 +224,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         check = review.begin(board, self.confirmed_copies.get(review.name)) if review else None
         frame, board = self._verify_board_stars(
             frame, board, require_pair=review.name if check and check.required and not check.paused else None,
-            skip_name=review.name if check and check.paused else None)
+            skip_name=review.name if check and check.paused else None, detail_identities=details)
         self.last_board = board
         if board is None:
             if review:

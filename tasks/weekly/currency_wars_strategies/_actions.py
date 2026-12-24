@@ -14,7 +14,7 @@ from tasks.weekly.currency_wars_io import CurrencyWarsActionUnready, CurrencyWar
 from tasks.weekly.currency_wars_strategies._facts import employee_name, owned, recipe_matches
 from tasks.weekly.currency_wars_strategies._workflow import (
     AUTONOMOUS_CRAFT_SECONDS, IDENTITY_STABLE_DIFF, PREP_OVERLAYS, SlotReadUnready,
-    CurrencyWarsReceiptTimeout, CurrencyWarsUnavailable, _PendingEquipment, synthesis_drop_point,
+    CurrencyWarsReceiptTimeout, CurrencyWarsUnavailable, SlotIdentity, _PendingEquipment, synthesis_drop_point,
 )
 
 
@@ -424,7 +424,22 @@ class AutonomousActions:
             raise CurrencyWarsActionUnready("原格、装备图标、原穿戴或末件许可未核实")
         face = frame.slot_mark(slot.point)
         observed_count = frame.card_equipment(slot)
-        if observed_count != count:
+
+        def corrected(f):
+            # 按卡面原读数比对纠正记录，另外核对真实件数对应的图标，不能只看两侧空位。
+            if (not self.verify_gear_icons or slot.point not in self._gear_corrections
+                    or observed_count is None or len(worn) != count
+                    or self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars)) != tuple(worn)):
+                return False
+            identity = self._cached_identity(f, slot)
+            raw = replace(slot, unit=replace(slot.unit, equipment=observed_count))
+            return (isinstance(identity, SlotIdentity) and identity.name == slot.unit.name
+                    and identity.stars == slot.unit.stars and identity.stars in (1, 2, 3)
+                    and self._card_stars(f, slot) == slot.unit.stars
+                    and self._gear_count_matches(f, raw, worn) and self._worn_matches(f, slot, worn))
+
+        reused = observed_count != count and corrected(frame)
+        if observed_count != count and not reused:
             frame, verified = self._inspect_slot_gear(frame, slot)
             if verified is None or len(verified) != count or Counter(verified) != Counter(worn):
                 raise CurrencyWarsActionUnready("棋盘穿戴数与原记录不符，未通过详情复核")
@@ -441,6 +456,11 @@ class AutonomousActions:
             observed = f.card_equipment(slot)
             if observed not in (count, observed_count):
                 return self._equipment_block(f"穿戴件数预期{count}，实读{observed}")
+            if reused:
+                # 卡面恢复正确件数时直接核对实际穿戴，仍误读时须继续核对原布局。
+                matches = self._worn_matches(f, slot, worn) if observed == count else corrected(f)
+                if not matches:
+                    return self._equipment_block(f"角色{slot.point}穿戴纠正依据已变化")
             current = tuple(c for c in f.inventory_cells if c.occupied)
             if current != cells:
                 # 已发出时必须确认整个背包原样。末件基础装的许可也依赖其他格。
@@ -448,7 +468,7 @@ class AutonomousActions:
                 if not first or mode is not None or not self._inventory_points_match(layout, actual, (origin,)):
                     log.debug(f"穿戴背包复核 {cells} → {current}")
                     return self._equipment_block(f"装备原格{origin}、背包占用或已识别名称不符")
-            if count and (basic or action.expected_worn):
+            if not reused and count and (basic or action.expected_worn):
                 matches = (self._worn_matches(f, slot, worn) if self.verify_gear_icons
                            else Counter(f.field_equipment(slot)) == Counter(worn))
                 if not matches:

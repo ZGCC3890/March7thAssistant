@@ -738,6 +738,11 @@ class Frame:
     def __init__(self, image: Image.Image, labels: tuple[Label, ...], *, options: FrameOptions | None = None):
         self.image = image
         self.labels = labels
+        # 仅复用本帧的图像计算。新截图独立识别，不能把同一结果计作多帧证据。
+        self._occupied: dict[Point, bool] = {}
+        self._portrait_scores = {}
+        self._stars = {}
+        self._equipment_counts = {}
         if options is not None:
             if options.preserve_fullwidth_parentheses:
                 self.normalize_local_text = _keep_parentheses
@@ -1616,9 +1621,16 @@ class Frame:
         return self.crop((x - 30, y - 31, x + 30, y + 30))
 
     def slot_portrait_score(self, point: Point, previous: np.ndarray) -> float:
-        x, y = point
         # 忽略卡边和星徽。拖放后角色卡可能抬起，允许肖像在目标格内偏移。
         face = previous[1:47, 6:54]
+        # 同一格可能先后核对不同的来源肖像，不能仅按格位或数组地址复用。
+        key = point, face.shape, face.dtype, face.tobytes()
+        if key not in self._portrait_scores:
+            self._portrait_scores[key] = self._match_slot_portrait(point, face)
+        return self._portrait_scores[key]
+
+    def _match_slot_portrait(self, point: Point, face: np.ndarray) -> float:
+        x, y = point
         if face.std() < 12:
             return 0.0
         area = self.crop((x - 55, y - 67, x + 55, y + 48))
@@ -1648,6 +1660,11 @@ class Frame:
         return None
 
     def slot_occupied(self, point: Point) -> bool:
+        if point not in self._occupied:
+            self._occupied[point] = self._read_slot_occupied(point)
+        return self._occupied[point]
+
+    def _read_slot_occupied(self, point: Point) -> bool:
         if point[1] == FRONT_Y and point in self.front_markers:
             return False
         if point[1] == BENCH_Y and point in self.black_hole_slots:
@@ -1807,6 +1824,12 @@ class Frame:
                 if 21 <= area <= 140 and 5 <= w <= 20 and 5 <= h <= 18]
 
     def card_stars(self, slot: Slot, *, separate_glow=False) -> int | None:
+        key = slot.zone, slot.point, separate_glow
+        if key not in self._stars:
+            self._stars[key] = self._read_card_stars(slot, separate_glow=separate_glow)
+        return self._stars[key]
+
+    def _read_card_stars(self, slot: Slot, *, separate_glow: bool) -> int | None:
         img, radius, gold, blue = self._star_pixels(slot, separate_glow)
         if not separate_glow:
             count = len(self._star_centers(gold | blue))
@@ -2102,6 +2125,12 @@ class Frame:
         return tuple(names)
 
     def card_equipment(self, slot: Slot) -> int | None:
+        key = slot.zone, slot.point
+        if key not in self._equipment_counts:
+            self._equipment_counts[key] = self._read_card_equipment(slot)
+        return self._equipment_counts[key]
+
+    def _read_card_equipment(self, slot: Slot) -> int | None:
         # 卡片下方的装备图标按件数居中排列，每件约 38 像素宽、间隔约 3 像素，四周是金色边框。
         # 透视使整组图标随卡位略向两侧偏移。按卡片正下方那组金框的总宽度换算件数；
         # 「0」等角标遮住底边一角时，左右竖边仍在。
