@@ -70,6 +70,15 @@ class CurrencyWarsPageBlocked(CurrencyWarsUnavailable):
         self.frame = frame
 
 
+class SlotReadUnready(CurrencyWarsActionUnready):
+    """读盘异常已定位到单格，恢复时无需丢弃无关角色。"""
+
+    def __init__(self, slot, message, *, gear_only=False):
+        super().__init__(message)
+        self.slot = slot
+        self.gear_only = gear_only
+
+
 class CurrencyWarsEquipmentReplan(CurrencyWarsActionUnready):
     """装备回执期间棋盘已变化，先重新读取阵容。"""
 
@@ -1596,6 +1605,8 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _reset_board_tracking(self):
         self._gear_marks = {}
+        self._failed_gear_reads = {}
+        self._sold_slots = {}
         self._box_assets = None
         self._pending_equipment = None
         self._pending_consumables = set()
@@ -2077,10 +2088,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             if (moved := self.moved_identities.get(key)) and moved[1] is entry:
                 self.moved_identities[key] = moved[0], self.slot_cache[key]
         updated = replace(slot, unit=replace(slot.unit, stars=stars))
-        if self.autonomous_strategy is not None:
-            if self.verify_gear_icons and slot.unit.stars != stars:
-                self._forget_autonomous_worn(slot.point)
-                return updated
+        # 自主读盘在同卡历史补全和独立三星复核后，再一起核对装备。
+        if self.autonomous_strategy is not None and not self.verify_gear_icons:
             gear = self.autonomous_worn_gear.get((slot.point, slot.unit.name, slot.unit.stars))
             if gear is not None:
                 self._remember_autonomous_worn(updated, gear)
@@ -2216,10 +2225,25 @@ class StrategyRunner(io.CurrencyWarsIO):
         return ("bench", fresh[0].index), card.name, output
 
     @measured("读盘")
-    def _read_board(self, frame, *, front_only=False, bench_only=False):
+    def _read_board(self, frame, *, front_only=False, bench_only=False, gear_reads=None):
+        # 完整自主读盘由调用方在星级复核后收尾。局部读盘只处理本次实际读到的格。
+        reads = {} if gear_reads is None else gear_reads
         frame, slots = self._board_layout(frame, bench_only=bench_only)
         if not slots:
             return frame, None
+        if self._sold_slots and not front_only:
+            sold = {slot.point: self._sold_slots[frame.stage, slot.point] for slot in slots
+                    if (frame.stage, slot.point) in self._sold_slots}
+            if sold:
+                frame, slots = self._settle_sold_slots(frame, slots, sold, bench_only=bench_only)
+                if not slots:
+                    return frame, None
+                for slot in slots:
+                    if slot.point in sold:
+                        del self._sold_slots[frame.stage, slot.point]
+                        self.slot_cache.pop((slot.zone, slot.index), None)
+                        self.moved_identities.pop((slot.zone, slot.index), None)
+                        log.debug(f"{frame.stage} 出售后原格{slot.point}已稳定，占用={slot.occupied}")
         frame, slots = self._settle_identities(frame, slots, front_only=front_only, bench_only=bench_only)
         bought = None if front_only else self._purchased_slot(frame, slots)
         occupied, capacity = frame.capacity
@@ -2276,6 +2300,8 @@ class StrategyRunner(io.CurrencyWarsIO):
 
                     fresh = self._wait(same_slot, 6)
                     if fresh is None:
+                        if autonomous is not None and isinstance(error, (CurrencyWarsReadTimeout, CurrencyWarsActionUnready)):
+                            raise SlotReadUnready(slot, f"{slot.point}角色详情未确认，{error}") from error
                         raise
                     if fresh.page != board_page:
                         return fresh, None
@@ -2308,9 +2334,16 @@ class StrategyRunner(io.CurrencyWarsIO):
                     self.unit_outputs[name] = output
                     if autonomous is not None and name not in cw.SPECIAL:
                         detail_gear = detail.equipped_names()
+                stage = frame.stage
                 frame = self._close_detail(detail)
                 if frame.page != board_page:
                     return frame, None
+                if autonomous is not None and not slot.blocked:
+                    if frame.stage != stage or frame.capacity != (occupied, capacity):
+                        return frame, None
+                    if (not frame.slot_occupied(slot.point) or
+                            np.abs(cv2.resize(frame.slot_mark(slot.point), (12, 12)) - portrait).mean() > 27):
+                        raise SlotReadUnready(slot, f"{slot.point}详情返回后原角色已变化")
                 if not slot.blocked and frame.slot_occupied(slot.point):
                     # 未读出姓名也记住肖像，持牌冲突时仅复核未知格。
                     current = frame.slot_mark(slot.point)
@@ -2334,52 +2367,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                 cost = frame.card_cost(slot) if name in cw.VARIABLE_COST_EMPLOYEES else cw.s2_board_cost(name)
             elif a820 and slot.zone == "bench":
                 cost = frame.card_cost(slot)
-            if autonomous is not None:
-                # 装备可按已确认的同一张卡沿用，星级随当前棋盘读数更新。
-                identity = self._cached_identity(frame, slot)
-                confirmed = self.autonomous_worn_gear.get((slot.point, name, stars))
-                if isinstance(identity, SlotIdentity):
-                    if confirmed is None:
-                        confirmed = self.autonomous_worn_gear.get((slot.point, name, identity.stars))
-                    if stars != identity.stars:
-                        self.slot_cache[key] = identity._replace(stars=stars)
-                mismatch = self.verify_gear_icons and confirmed is not None and (
-                    not isinstance(identity, SlotIdentity) or stars != identity.stars
-                    or equipped != len(confirmed) or not self._worn_matches(frame, slot, confirmed))
-                if mismatch:
-                    self._forget_autonomous_worn(slot.point)
-                    self.autonomous_equip_done.discard(frame.stage)
-                    self.autonomous_equip_failed.discard(("sync", frame.stage, str(slot.point), name,
-                                                         str(stars), str(equipped)))
-                    confirmed = None
-                if self.verify_gear_icons and confirmed is None and equipped and not (detail_gear and all(detail_gear)):
-                    visible = frame.field_equipment(slot)
-                    if len(visible) == equipped and all(visible):
-                        detail_gear = visible
-                if detail_gear and all(detail_gear):
-                    confirmed = detail_gear
-                elif mismatch and board_page == Page.BOARD and name not in cw.SPECIAL:
-                    # 原记录已失效，图标仍缺读或卡面误报空槽时才切到详情。
-                    target = replace(slot, unit=cw.Unit(name, front, back, stars, output, equipment=equipped, cost=cost))
-                    stage = frame.stage
-                    frame, confirmed = self._inspect_slot_gear(frame, target)
-                    if frame.page != board_page or frame.stage != stage or frame.capacity != (occupied, capacity):
-                        return frame, None
-                    if confirmed is None:
-                        raise CurrencyWarsActionUnready(f"{name}穿戴有变化，详情未核实装备")
-                    detail_gear = confirmed
-                if confirmed is not None:
-                    equipped = len(confirmed)
             unit = cw.Unit(name, front, back, stars, output, equipment=equipped, cost=cost)
             identified = replace(slot, unit=unit)
             if autonomous is not None:
-                if confirmed is not None:
-                    if self.autonomous_worn_gear.get((slot.point, name, stars)) != confirmed:
-                        self._remember_autonomous_worn(identified, confirmed)
-                    if self.verify_gear_icons and detail_gear and all(detail_gear):
-                        self._gear_marks[slot.point] = frame.gear_icon_marks(identified, len(confirmed))
-                elif equipped == 0:
-                    self._forget_autonomous_worn(slot.point)
+                identity = self._cached_identity(frame, slot)
+                reads[slot.point] = slot, identity, detail_gear
             scanned.append(identified)
         # 读详情会多次切换画面，统一从返回棋盘后的同一帧确认光环。
         scanned = [replace(slot, unit=replace(slot.unit, has_halo=True))
@@ -2393,6 +2385,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             BOSS_STAGES[self.mode][-1] if named and (autonomous is None or self.mode_confirmed) else None,
         )
         if autonomous is not None:
+            if gear_reads is None:
+                frame, board = self._resolve_board_gear(frame, board, reads)
+                if board is None:
+                    return frame, None
             board = self._experience_board(board, frame.experience_cost)
         if a820:
             damage = 0
@@ -2423,6 +2419,70 @@ class StrategyRunner(io.CurrencyWarsIO):
                 # 自主策略在外层完成星级纠正，再将核实的棋盘记入汇总。
                 self._run_log.board_sources = sources
         return frame, board
+
+    def _resolve_board_gear(self, frame, board, reads):
+        """按复核后的身份、星级提交穿戴。临时星级不参与记录失效判断。"""
+        resolved = []
+        for slot in board.slots:
+            if slot.point not in reads:
+                resolved.append(slot)
+                continue
+            raw, identity, detail_gear = reads[slot.point]
+            if identity is not None and not self._same_gear_target(frame, slot):
+                raise SlotReadUnready(slot, f"{slot.point}星级复核后原角色已变化")
+            name, stars, count = slot.unit.name, slot.unit.stars, slot.unit.equipment
+            if isinstance(identity, SlotIdentity) and identity.stars != stars:
+                self._set_slot_stars(slot, stars)
+            if self.verify_gear_icons and (stars is None or count is None) and not detail_gear:
+                # 读数尚未确定，不转记旧装备，也不把缺读当作卸装。
+                resolved.append(slot)
+                continue
+            self._refresh_gear_failure(frame, slot)
+            key = slot.point, name, stars
+            confirmed = self.autonomous_worn_gear.get(key)
+            if confirmed is None and isinstance(identity, SlotIdentity):
+                confirmed = self.autonomous_worn_gear.get((slot.point, name, identity.stars))
+            mismatch = self.verify_gear_icons and confirmed is not None and (
+                not isinstance(identity, SlotIdentity) or identity.stars not in (None, stars)
+                or count != len(confirmed) or not self._worn_matches(frame, raw, confirmed))
+            if mismatch:
+                self._forget_autonomous_worn(slot.point)
+                self.autonomous_equip_done.discard(board.stage)
+                confirmed = None
+            fresh = detail_gear if detail_gear and all(detail_gear) else None
+            if self.verify_gear_icons and confirmed is None and count and fresh is None:
+                visible = frame.field_equipment(slot)
+                if len(visible) == count and all(visible):
+                    fresh = visible
+            if mismatch and fresh is None and frame.page == Page.BOARD and name not in cw.SPECIAL:
+                frame, fresh = self._inspect_slot_gear(frame, slot)
+                if frame.page != Page.BOARD or frame.stage != board.stage or frame.capacity != (board.used, board.capacity):
+                    return frame, None
+                if not self._same_gear_target(frame, slot):
+                    raise SlotReadUnready(slot, f"{slot.point}核对穿戴后原角色已变化")
+                if fresh is None:
+                    self._mark_gear_failure(frame, slot)
+                    raise SlotReadUnready(slot, f"{name}穿戴有变化，详情未核实装备", gear_only=True)
+            if fresh is not None:
+                confirmed = fresh
+            if confirmed is not None:
+                slot = replace(slot, unit=replace(slot.unit, equipment=len(confirmed)))
+                if self.autonomous_worn_gear.get(key) != confirmed:
+                    self._remember_autonomous_worn(slot, confirmed)
+                if self.verify_gear_icons and fresh is not None:
+                    self._gear_marks[slot.point] = frame.gear_icon_marks(slot, len(confirmed))
+            elif count == 0:
+                if slot.point in self._failed_gear_reads:
+                    slot = replace(slot, unit=replace(slot.unit, equipment=None))
+                else:
+                    self._forget_autonomous_worn(slot.point)
+            resolved.append(slot)
+        return frame, replace(board, slots=tuple(resolved))
+
+    def _same_gear_target(self, frame, slot):
+        key = slot.zone, slot.index
+        return key not in self.slot_cache or (
+            frame.slot_occupied(slot.point) and self._cached_identity(frame, slot) is not None)
 
     def _open_detail(self, frame, slot, *, check_portrait=False, ready=None):
         overlays = PREP_OVERLAYS - {frame.page}
@@ -8414,7 +8474,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                             if prepare_failures > 2:
                                 raise CurrencyWarsUnavailable(f"{stage} 备战连续重读仍失败：{error}") from error
                             log.warning(f"{stage} 备战重读（{prepare_failures}/2）：{error}")
-                            frame = self._reread_autonomous(before, stage)
+                            frame = self._reread_autonomous(before, stage, error)
                             continue
                         if isinstance(error, (CurrencyWarsReceiptTimeout, CurrencyWarsReceiptInterrupted)):
                             raise CurrencyWarsUnavailable(f"{stage} 备战输入结果未确认，停止重复操作：{error}") from error
@@ -8947,6 +9007,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             target, items = receipt.inheritance
             record(receipt.unit, target, tuple(item for item in items if item != "翻飞之币"))
         self.reserve_sales.pop(key)
+        if self.verify_gear_icons:
+            self._sold_slots[key] = receipt.portrait
         self._forget_autonomous_worn(point)
         self.autonomous_equip_done.discard(stage)
         self._retry_autonomous_item_actions()
@@ -9117,7 +9179,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             worn_gear, unsynced = self._autonomous_loadouts(
                 board, include_bench=True, include_confirmed=True, inventory=inventory,
             )
-            self._observe_autonomous_inventory(stage, inventory, worn_gear, frame=frame)
+            self._observe_autonomous_inventory(stage, inventory, worn_gear, frame=frame, board=board)
             if frame.privilege_card_unlocated and (stage, "特权赋予卡定位") not in self.deferred_operations:
                 self.deferred_operations.add((stage, "特权赋予卡定位"))
                 log.warning(f"{stage} 已识别到特权赋予卡文字，但未核对到工具栏位置，需补充道具图标模板")
@@ -9613,7 +9675,32 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise TypeError(f"未知自主商店动作 {action!r}")
         return frame
 
+    def _clear_gear_failure(self, point):
+        if failed := self._failed_gear_reads.pop(point, None):
+            key, _ = failed
+            self.autonomous_equip_failed.discard(key)
+            self.deferred_operations.discard((key[1], f"穿戴核对:{point}"))
+
+    def _mark_gear_failure(self, frame, slot):
+        key = self._autonomous_sync_key(frame.stage, slot)
+        self.autonomous_equip_failed.add(key)
+        if self.verify_gear_icons:
+            marks = frame.gear_icon_marks(slot, slot.unit.equipment or 0)
+            self._failed_gear_reads[slot.point] = key, marks
+
+    def _refresh_gear_failure(self, frame, slot):
+        failed = self._failed_gear_reads.get(slot.point)
+        if not failed:
+            return
+        key, previous = failed
+        marks = frame.gear_icon_marks(slot, slot.unit.equipment or 0)
+        if key != self._autonomous_sync_key(frame.stage, slot) or (
+                marks and (not previous or not frame.worn_icons_match(slot, marks, previous))):
+            self._clear_gear_failure(slot.point)
+            self.autonomous_equip_done.discard(frame.stage)
+
     def _forget_autonomous_worn(self, point):
+        self._clear_gear_failure(point)
         if self.verify_gear_icons:
             self._gear_marks.pop(point, None)
         for key in tuple(self.autonomous_worn_gear):
@@ -9842,7 +9929,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._run_log.unverified.add(f"奖励入包{'、'.join(missing.elements())}")
             log.warning(f"{stage} [奖励待核实] 未观察到{'、'.join(missing.elements())}净增，不计为已获得")
 
-    def _observe_autonomous_inventory(self, stage, inventory, worn_gear, *, frame=None):
+    def _observe_autonomous_inventory(self, stage, inventory, worn_gear, *, frame=None, board=None):
         self._settle_reward_items(stage, inventory)
         previous_frame = self._inventory_frame
         if self.read_inventory_cells and frame is not None:
@@ -9852,8 +9939,16 @@ class StrategyRunner(io.CurrencyWarsIO):
                             for c in frame.inventory_cells if c.occupied)):
                 self.autonomous_equip_done.discard(stage)
         previous_loadout = self._observed_loadout
-        loadout = (stage, tuple(inventory), tuple(sorted(worn_gear)))
-        if previous_loadout and previous_loadout[0] == stage and previous_loadout[2] != loadout[2]:
+        # 暂缺星级或件数时只保留上次比较基准，实际通知仍只含本次能核实的装备。
+        comparable = dict(worn_gear)
+        if board and previous_loadout and previous_loadout[0] == stage:
+            for slot in board.slots:
+                if (slot.unit and not slot.blocked and slot.point not in comparable
+                        and (slot.unit.stars is None or slot.unit.equipment is None)
+                        and slot.point in previous_loadout[3]):
+                    comparable[slot.point] = previous_loadout[3][slot.point]
+        loadout = (stage, tuple(inventory), tuple(sorted(worn_gear)), comparable)
+        if previous_loadout and previous_loadout[0] == stage and previous_loadout[3] != comparable:
             self.autonomous_equip_done.discard(stage)
             self._retry_autonomous_item_actions()
             log.info(f"{stage} 棋盘穿戴记录变化，重新评估配装")
@@ -9894,9 +9989,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             return detail, previous
 
         confirmed = None
+        remaining = 5
 
         def ready(f):
-            nonlocal previous, confirmed
+            nonlocal previous, confirmed, remaining
+            remaining -= 1
             if f.page != Page.DETAIL:
                 return True
             observed = self._autonomous_detail_gear(f, stage, name)
@@ -9905,7 +10002,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 confirmed = observed
                 return True
             previous = observed
-            return False
+            return remaining == 0
 
         settled = self._wait(ready, AUTONOMOUS_DETAIL_SECONDS)
         if confirmed is not None and len(confirmed) != slot.unit.equipment:
@@ -9937,7 +10034,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 frame, gear = self._inspect_slot_gear(frame, slot)
             except CurrencyWarsRecoverable:
                 frame = self._recover_equipment_menu(stage)
-            if frame.page != Page.BOARD or frame.stage != stage or frame.capacity != (board.used, board.capacity):
+            if (frame.page != Page.BOARD or frame.stage != stage or frame.capacity != (board.used, board.capacity)
+                    or not self._same_gear_target(frame, slot)):
                 return frame
             if gear is not None:
                 confirmed = replace(slot, unit=replace(slot.unit, equipment=len(gear)))
@@ -9948,7 +10046,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     synced(confirmed)
                 board = replace(board, slots=tuple(confirmed if s.point == slot.point else s for s in board.slots))
             else:
-                self.autonomous_equip_failed.add(key)
+                self._mark_gear_failure(frame, slot)
                 log.info(f"{stage} {slot.unit.name}的穿戴明细暂未核对，继续评估其他角色")
                 if sync_slot is not None:
                     self.deferred_operations.add((stage, f"穿戴核对:{slot.point}"))
@@ -9961,7 +10059,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             layout = self._inventory_equipment(frame)
             inventory = tuple(name for _, name in layout if name)
             worn, _ = self._autonomous_loadouts(board, include_bench=True, include_confirmed=True, inventory=inventory)
-            self._observe_autonomous_inventory(stage, inventory, worn, frame=frame)
+            self._observe_autonomous_inventory(stage, inventory, worn, frame=frame, board=board)
             state = cw.InventoryEquipSnapshot(
                 board, inventory, worn,
                 mode=self.mode, fast_mode=cfg.currencywars_fast_mode,

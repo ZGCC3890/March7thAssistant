@@ -13,7 +13,8 @@ from tasks.weekly.currency_wars_s2_card_catalog import S2_HALOS
 from tasks.weekly.currency_wars_io import CurrencyWarsActionUnready, CurrencyWarsRecoverable
 from tasks.weekly.currency_wars_strategies._facts import employee_name, owned, recipe_matches
 from tasks.weekly.currency_wars_strategies._workflow import (
-    AUTONOMOUS_CRAFT_SECONDS, PREP_OVERLAYS, CurrencyWarsReceiptTimeout, CurrencyWarsUnavailable, _PendingEquipment, synthesis_drop_point,
+    AUTONOMOUS_CRAFT_SECONDS, IDENTITY_STABLE_DIFF, PREP_OVERLAYS, SlotReadUnready,
+    CurrencyWarsReceiptTimeout, CurrencyWarsUnavailable, _PendingEquipment, synthesis_drop_point,
 )
 
 
@@ -22,6 +23,58 @@ class AutonomousActions:
 
     # 策略可禁止用普通出售动作绕过副本复核，与独立星级识别分别声明。
     three_star_spare_only: frozenset[str] = frozenset()
+
+    def _settle_sold_slots(self, frame, slots, sold, *, bench_only):
+        """只复核已成交的卡位，不重发出售，也不把原肖像残影当作新人。"""
+        stage, page, capacity = frame.stage, frame.page, frame.capacity
+        previous = {}
+        settled = ()
+        unstable = {}
+
+        def sample(f, current):
+            nonlocal settled
+            unstable.clear()
+            seen = set()
+            for slot in current:
+                point = slot.point
+                if point not in sold:
+                    continue
+                seen.add(point)
+                mark = f.slot_mark(point).astype(np.int16) if slot.occupied else None
+                if mark is not None and np.abs(mark - sold[point]).mean() <= 27:
+                    previous.pop(point, None)
+                elif point in previous:
+                    old = previous[point]
+                    if (mark is None and old is None or mark is not None and old is not None
+                            and np.abs(mark - old).mean() <= IDENTITY_STABLE_DIFF):
+                        previous[point] = mark
+                        continue
+                    previous[point] = mark
+                else:
+                    previous[point] = mark
+                unstable[point] = slot
+            if seen == sold.keys() and not unstable:
+                settled = current
+                return True
+            return False
+
+        def ready(f):
+            if f.page != page or f.stage != stage or f.capacity != capacity:
+                return True
+            current = f.bench_slots() if bench_only else f.slots()
+            if not current or not bench_only and not f.field_count_matches(current):
+                previous.clear()
+                return False
+            return sample(f, current)
+
+        sample(frame, slots)
+        latest = self._wait(ready, 6)
+        if latest is None:
+            if len(unstable) == 1:
+                slot = next(iter(unstable.values()))
+                raise SlotReadUnready(slot, f"出售后原格{slot.point}占用或肖像仍不稳定")
+            raise CurrencyWarsActionUnready("出售后棋盘布局未稳定")
+        return latest, settled
 
     @staticmethod
     def _equipment_board(frame, board):

@@ -522,6 +522,28 @@ def _best_equipment(sample, source):
     return names[best], float(scores[best]), float(scores[best] - runner_up)
 
 
+_TRASH_BAG_HASH = 0x850B15A1E9500EBC
+# 棋盘前、后台的图标透视不同。比较内芯，排除金框与卡面星标。
+_WORN_TRASH_BAG_HASHES = (0x194B1B61D0981B17, 0x191397E15198BB37)
+
+
+def _icon_hash(mark: np.ndarray) -> int:
+    gray = cv2.cvtColor(mark, cv2.COLOR_RGB2GRAY)
+    sample = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+    edges = np.packbits(sample[:, 1:] > sample[:, :-1])
+    return int.from_bytes(edges.tobytes(), "big")
+
+
+def _worn_trash_bag(mark: np.ndarray) -> bool:
+    if min(mark.shape[:2]) < 24:
+        return False
+    signature = _icon_hash(mark)
+    if (signature ^ _TRASH_BAG_HASH).bit_count() <= 5:
+        return True
+    return (any((signature ^ ref).bit_count() <= 6 for ref in _WORN_TRASH_BAG_HASHES)
+            and 0.25 < (mark.max(axis=2) < 75).mean() < 0.8 and mark[..., 1].std() > 35)
+
+
 def equipment_name(mark: np.ndarray, *, extended=False, detailed_art=False, privileged=False) -> str | None:
     if min(mark.shape[:2]) < 12 or mark.std(axis=(0, 1)).max() < 24:
         return None
@@ -2039,6 +2061,9 @@ class Frame:
             # 图标内芯和完整卡框的透视偏移不同，以图集对应的裁剪尺寸辨认。
             inner_x = round(x + (x - 960) * 0.027 + offset)
             inner = self.crop((inner_x - 12, y + 66, inner_x + 12, y + 90))
+            if _worn_trash_bag(inner):
+                names.append("垃圾袋")
+                continue
             name = equipment_name(inner, extended=True)
             if name not in (*INNER_ICON_EQUIPMENT, "蓄能帆", "行星钻地弹", "天基轨道炮"):
                 cx = round(x + (x - 960) * 0.04 + offset)
@@ -2338,11 +2363,8 @@ class Frame:
         if mark is None:
             return None
         # 用实物内芯定位图标，避开选中边框。星徽还需和图集中其他羁绊的徽记区分。
-        gray = cv2.cvtColor(mark, cv2.COLOR_RGB2GRAY)
-        sample = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
-        edges = np.packbits(sample[:, 1:] > sample[:, :-1])
-        icon_hash = int.from_bytes(edges.tobytes(), "big")
-        if (icon_hash ^ 0x850B15A1E9500EBC).bit_count() <= 5:
+        icon_hash = _icon_hash(mark)
+        if (icon_hash ^ _TRASH_BAG_HASH).bit_count() <= 5:
             return "垃圾袋"
         if (icon_hash ^ 0x4BCFE6309182C065).bit_count() <= 6:
             # 面具的眉心是红点，白色面部占据大半内芯。图标从背包第二格移到第一格仍可核对。
@@ -2455,10 +2477,10 @@ class Frame:
                 return privileged_names[best]
         return None
 
-    def _equipment_label_at(self, x, y) -> tuple[bool, str | None]:
+    def _equipment_label_at(self, x, y, *, worn=False) -> tuple[bool, str | None]:
         """用同一格的装备文字或完整 V 角标确认名称。"""
         labels = self.texts((x - 37, y - 37, x + 37, y + 37))
-        names = {label.text for label in labels if label.text in OBSERVED_ITEMS}
+        names = {label.text for label in labels if label.text in OBSERVED_ITEMS or worn and label.text == "垃圾袋"}
         badge = any(label.text in ("特权", "·特权") for label in labels)
         if names:
             if badge:
@@ -2477,11 +2499,14 @@ class Frame:
 
     def equipment_icon(self, x: int, y: int, *, worn: bool = False) -> str | None:
         """读取一个装备槽，已穿戴装备按详情面板的显示大小复核。"""
-        labeled, name = self._equipment_label_at(x, y)
+        labeled, name = self._equipment_label_at(x, y, worn=worn)
         if labeled:
             return name
         if worn:
             mark = self.crop((x - 24, y - 24, x + 24, y + 24))
+            # 详情图比卡面大，按完整图标和去边框后的内芯分别核对。
+            if any(_worn_trash_bag(mark[i:48 - i, i:48 - i]) for i in (0, 4, 7, 9)):
+                return "垃圾袋"
             name = equipment_name(mark, detailed_art=True) or self._nearby_equipment_art(x, y)
             if name is not None:
                 return name
@@ -2667,6 +2692,10 @@ class Frame:
         return Equipment(name, ingredients, (column, row))
 
     def equipped_names(self) -> tuple[str | None, ...]:
+        return self._equipped_names
+
+    @cached_property
+    def _equipped_names(self) -> tuple[str | None, ...]:
         return tuple(self.equipment_icon(x, 817, worn=True)
                      for x, mark in zip((1646, 1731, 1819), self.equipped_slots())
                      if mark.std(axis=(0, 1)).max() >= 28)

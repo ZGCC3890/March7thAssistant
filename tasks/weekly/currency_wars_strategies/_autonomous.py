@@ -12,7 +12,7 @@ from tasks.weekly.currency_wars_strategies._actions import AutonomousActions
 from tasks.weekly.currency_wars_strategies._facts import after_move, halo_options, halo_owner, node_result, owned
 from tasks.weekly.currency_wars_strategies._workflow import (
     AUTONOMOUS_DIALOGS, MAX_AUTONOMOUS_STEPS, PLAY_PAGES, CurrencyWarsPageBlocked, CurrencyWarsUnavailable,
-    CurrencyWarsMoveUnconfirmed, HaloSelection, StrategyRunner,
+    CurrencyWarsMoveUnconfirmed, HaloSelection, SlotReadUnready, StrategyRunner,
 )
 
 
@@ -33,7 +33,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
     def _free_reward_slot(self, frame, *, optional=False):
         return self._run_autonomous_overflow(frame, optional=optional)
 
-    def _reread_autonomous(self, before, stage):
+    def _reread_autonomous(self, before, stage, error=None):
         if before.page not in (Page.BOARD, Page.BENCH_FULL):
             return self._observe()
         pending = self._pending_move_check
@@ -43,12 +43,23 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 key = slot.zone, slot.index
                 self.slot_cache.pop(key, None)
                 self.moved_identities.pop(key, None)
+        elif isinstance(error, SlotReadUnready):
+            slot = error.slot
+            if not error.gear_only:
+                self.slot_cache.pop((slot.zone, slot.index), None)
+                self.moved_identities.pop((slot.zone, slot.index), None)
+                self._forget_autonomous_worn(slot.point)
+            self.last_board = None
+            scope = "穿戴" if error.gear_only else "身份"
+            log.info(f"{stage} 仅重查{slot.point}的{scope}，保留其他卡位和货架记录")
         elif not self._pending_equipment and not self._pending_consumables:
             self.slot_cache.clear()
             self.moved_identities.clear()
             self.purchased_card = self.shop_catalog = self.last_board = None
             self.autonomous_worn_gear.clear()
             self._gear_marks.clear()
+            for point in tuple(self._failed_gear_reads):
+                self._clear_gear_failure(point)
             self.autonomous_equip_inventory = None
             self._invalidate_operation(stage, "配装")
         self._park_pointer(stage)
@@ -162,7 +173,16 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
         return result
 
     def _read_board(self, frame, *, front_only=False, bench_only=False):
-        frame, board = super()._read_board(frame, front_only=front_only, bench_only=bench_only)
+        if frame.page == Page.BOARD and frame.stage:
+            for key in tuple(self._sold_slots):
+                if key[0] != frame.stage:
+                    del self._sold_slots[key]
+            for point, (key, _) in tuple(self._failed_gear_reads.items()):
+                if key[1] != frame.stage:
+                    self._clear_gear_failure(point)
+        reads = {} if (self.autonomous_strategy is not None and not front_only and not bench_only
+                       and frame.page == Page.BOARD) else None
+        frame, board = super()._read_board(frame, front_only=front_only, bench_only=bench_only, gear_reads=reads)
         policy = self.autonomous_strategy
         if self.track_battle_health and policy is not None:
             self._observe_battle_progress(frame)
@@ -205,6 +225,11 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
             return frame, None
         if check:
             self.last_board = board = self._finish_star_review(board, review, check)
+        if reads:
+            frame, board = self._resolve_board_gear(frame, board, reads)
+            self.last_board = board
+            if board is None:
+                return frame, None
         if self.track_supply and self._pending_supply and all(
                 not s.occupied or s.blocked or s.unit for s in board.slots):
             pending, self._pending_supply = self._pending_supply, []
