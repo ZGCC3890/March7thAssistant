@@ -14628,13 +14628,19 @@ class TestPhase3A:
                     shop_slot_empty=lambda _: False, slot_occupied=lambda point: point in occupied,
                     slot_portrait_score=lambda *_: 1.0, shop_price_matches=lambda _: True)
 
+    @pytest.mark.parametrize("strategy", [HIGH_HERTA, registry.HIGH_FIREFLY])
     @pytest.mark.parametrize("price", [0, 2])
-    def test_shop_remains_open_after_refresh_for_new_decision(self, monkeypatch, world, price):
+    def test_shop_remains_open_after_refresh_for_new_decision(self, monkeypatch, world, price, strategy):
+        self.war = world.war = registry.load_strategy(strategy).RUNNER()
+        self.war.autonomous_strategy = self.policy
         team = board(slot("bench", 0))
         initial = page(Page.BOARD, ("商店", 1624, 983), stage=team.stage, active_reward_node=False, experience_cost=4)
         first = self.shop_frame(price=price)
         refreshed = self.shop_frame(price=price, gold=7-price)
         refreshed.shop_changed = lambda before, column: before is first
+        first.same_control = lambda p, *_: p != (1618, 488)  # 刷新字样附近有动画
+        settle = Mock(wraps=self.war._settle_shop)
+        monkeypatch.setattr(self.war, "_settle_shop", settle)
         self.policy.decide_shop = Mock(side_effect=[model.RefreshShopAction(), model.CloseShopAction()])
         monkeypatch.setattr(self.war, "_shop_columns", lambda *_: (frozenset(), (), frozenset()))
         def click(s, point):
@@ -14648,6 +14654,41 @@ class TestPhase3A:
         assert state.clicks.count((Page.SHOP, (1618, 488))) == 1
         assert [c.args[0].refreshes_used for c in self.policy.decide_shop.call_args_list] == [0, 1]
         assert self.war.shop_catalog.refreshes == self.war.stage_refreshes[team.stage] == 1
+        settle.assert_called_once_with(first)
+        assert f"7→{7-price}金" in self.war._run_log.last_trade
+
+    def test_refresh_waits_for_forced_batch_without_clicking_again(self, monkeypatch, world):
+        first = self.shop_frame()
+        auto = self.shop_frame(gold=5)
+        auto.shop_auto_refreshing = True
+        final = self.shop_frame(gold=5)
+        auto.shop_changed = final.shop_changed = lambda prev, column: prev is first
+        def capture(s):
+            if s.frame is auto and world.now[0] > 2:
+                s.frame = final
+        state = drive(monkeypatch, world, first, lambda s, p: setattr(s, "frame", auto), capture)
+        assert self.war._refresh_shop(first, 2, 0, "1-3") == (final, True)
+        assert final.shop_settled_after_auto_refresh
+        assert state.clicks == [(Page.SHOP, (1618, 488))]
+        assert self.war.stage_refreshes["1-3"] == 1
+
+    @pytest.mark.parametrize("case", ["auto", "moved", "price", "catalog", "stage"])
+    def test_refresh_still_needs_the_authorized_button_and_batch(self, monkeypatch, world, case):
+        first = self.shop_frame()
+        other = self.shop_frame(price=3 if case == "price" else 2)
+        if case == "auto":
+            other.shop_auto_refreshing = True
+        if case == "moved":
+            points = iter([(1624, 488), (1618, 488)] * 100)
+            other.find = lambda *args, **kw: Label("刷新", next(points))
+        if case == "catalog":
+            other.shop_changed = lambda *_: True
+        if case == "stage":
+            other.stage = "1-4"
+        state = drive(monkeypatch, world, other)
+        with pytest.raises(task.CurrencyWarsActionUnready):
+            self.war._refresh_shop(first, 2, 0, "1-3")
+        assert not state.clicks and not self.war.stage_refreshes
 
     @pytest.mark.parametrize("case", ("ok", "name", "portrait", "stars", "two", "wrong_gold", "unauthorized"))
     def test_same_column_receipt(self, world, monkeypatch, case):
@@ -15021,6 +15062,7 @@ class TestPhase3A:
         self.war._remember_autonomous_worn(card, gear)
         assert self.war._execute_autonomous_prep(first, team, action) is pending
         assert not self.war.reserve_sales
+        assert "16→18金" in self.war._run_log.last_trade
         self.policy.record_sale.assert_called_once_with(name, "瓦尔特", ("光能电池",))
         assert state.clicks.count((Page.DETAIL, (1780, 915))) == 1
 
@@ -15253,6 +15295,138 @@ class TestPhase3B:
         war._mark_battle_entry()
         self.policy.mark_battle.assert_not_called()
         assert war._pending_health.hp_before == 75
+
+    @pytest.mark.parametrize("strategy", [HIGH_HERTA, registry.HIGH_FIREFLY])
+    @pytest.mark.parametrize("case", ["blink", "flags", "conflict", "source", "stars", "missing", "moved"])
+    def test_first_wear_checks_authorized_cell_and_owner(self, strategy, case):
+        self.war = self.world.war = registry.load_strategy(strategy).RUNNER()
+        self.war.autonomous_strategy = self.policy
+        items = ((self.a, "甲"), (self.b, "乙"))
+        initial = self.screen(items)
+        latest = self.screen(items)
+        a, b = latest.inventory_cells
+        if case == "blink":
+            b = replace(b, item=None)
+        elif case == "flags":
+            b = replace(b, advanced=True, comparable=False)
+        elif case == "conflict":
+            b = replace(b, item="丙")
+        elif case == "source":
+            a = replace(a, item=None)
+        elif case == "moved":
+            b = replace(b, point=(1844, 402))
+        elif case in ("stars", "missing"):
+            latest.card_stars = lambda *args, **kw: None if case == "missing" else 3
+        latest.inventory_cells = (a, b)
+        applied = self.screen(items[1:], 1)
+        state = self.inputs(initial, applied)
+        state.frame = latest
+        action = model.EquipInventoryItemAction(self.owner, "甲", self.a)
+        if case in ("blink", "flags"):
+            assert self.war._equip_directed(initial, self.team, action, ()) is applied
+            assert self.drags == [(self.a, self.owner.point)]
+        else:
+            with pytest.raises(task.CurrencyWarsActionUnready):
+                self.war._equip_directed(initial, self.team, action, ())
+            assert not self.drags
+
+    def test_unsent_wear_replans_once_and_isolates_one_item(self):
+        initial = self.screen(((self.a, "甲"), (self.b, "乙")))
+        action = model.EquipInventoryItemAction(self.owner, "甲", self.a)
+        other = model.EquipInventoryItemAction(self.owner, "乙", self.b)
+        applied = self.screen(((self.a, "甲"),), 1)
+        self.inputs(initial, applied)
+        original = self.war._wear_from_cell
+        def wear(frame, team, request, gear):
+            if request.item == "甲":
+                raise task.CurrencyWarsActionUnready("穿戴未派发")
+            return original(frame, team, request, gear)
+        self.patch.setattr(self.war, "_wear_from_cell", wear)
+        self.policy.decide_inventory_equip.side_effect = [action, action, other, model.SkipEquipAction()]
+        for _ in range(2):
+            assert self.war._run_autonomous_inventory_equip(initial, self.team) is initial
+        assert self.war._run_autonomous_inventory_equip(initial, self.team) is applied
+        states = [c.args[0] for c in self.policy.decide_inventory_equip.call_args_list]
+        assert [action.key in s.unavailable_actions for s in states] == [False, False, True, True]
+        assert self.drags == [(self.b, self.owner.point)]
+        assert (self.team.stage, "配装") not in self.war.deferred_operations
+
+    @pytest.mark.parametrize("fault", ["none", "holder", "copies", "change", "stars"])
+    def test_missing_stars_require_same_confirmed_card(self, fault):
+        owner = self.owner
+        name = owner.unit.name
+        frame = self.screen(card_stars=lambda *args, **kw: 1 if fault == "stars" else None)
+        face = frame.slot_mark(owner.point)
+        self.war.slot_cache[owner.zone, owner.index] = task.SlotIdentity(
+            cv2.resize(face, (12, 12)).astype(np.int16), "乙" if fault == "holder" else name,
+            False, face, owner.unit.stars)
+        self.war._star_history[name] = {owner.point: owner.unit.stars}
+        self.war.confirmed_copies[name] = 1 if fault == "copies" else 3
+        if fault == "change":
+            self.war._changed_copies.add(name)
+        assert self.war._same_equipment_owner(frame, self.team, owner, face, review=True) == (fault == "none")
+        assert not self.war._same_equipment_owner(frame, self.team, owner, face)
+
+    def test_unread_wrench_does_not_consume_retry_or_pause_all_equipment(self):
+        owner = slot("front", 0, replace(CORE, equipment=1))
+        tool = (1700, 163)
+        frame = self.screen(count=1, disassembly_tool=lambda: tool, wrench_charges=lambda _: None)
+        self.inputs(frame)
+        action = model.DisassembleAction(owner, tool_point=tool)
+        for exhausted in (False, True):
+            assert self.war._execute_autonomous_prep(frame, board(owner), action) is frame
+            assert ((frame.stage, f"拆装:{owner.point}") in self.war.deferred_operations) == exhausted
+        assert (frame.stage, "配装") not in self.war.deferred_operations
+        assert not self.drags and not self.war._pending_equipment
+        self.policy.record_disassembly.assert_not_called()
+
+    @pytest.mark.parametrize("offset, remaining, ok", [(5, 2, True), (6, 2, False), (0, None, False), (0, 1, False)])
+    @pytest.mark.parametrize("strategy", [HIGH_HERTA, registry.HIGH_FIREFLY])
+    def test_first_wrench_tolerates_animation_but_checks_tool(self, offset, remaining, ok, strategy):
+        self.war = self.world.war = registry.load_strategy(strategy).RUNNER()
+        self.war.autonomous_strategy = self.policy
+        source = slot("front", 0, replace(CORE, equipment=1))
+        tool = (1700, 163)
+        initial = self.screen(count=1, disassembly_tool=lambda: tool, wrench_charges=lambda _: 2)
+        latest = self.screen(count=1, disassembly_tool=lambda: (1700 + offset, 163),
+                             wrench_charges=lambda _: remaining)
+        latest.crop = lambda area: np.zeros_like(initial.crop(area))
+        applied = self.screen(((self.a, "甲"),))
+        state = self.inputs(initial, applied)
+        state.frame = latest
+        action = model.DisassembleAction(source, tool_point=tool)
+        if ok:
+            assert self.war._disassemble_authorized(initial, board(source), action) is applied
+            assert len(self.drags) == 1
+        else:
+            with pytest.raises(task.CurrencyWarsActionUnready):
+                self.war._disassemble_authorized(initial, board(source), action)
+            assert not self.drags and not self.war._pending_equipment
+            assert not self.war.deferred_operations
+
+    def test_refit_reports_only_actual_receipts_after_an_unsent_wear(self):
+        source = slot("front", 0, replace(CORE, equipment=2))
+        tool = (1700, 163)
+        initial = self.screen(count=2, disassembly_tool=lambda: tool, wrench_charges=lambda _: 2)
+        self.war._remember_autonomous_worn(source, ("甲", "乙"))
+        self.war._gear_marks[source.point] = initial.gear_icon_marks(source, 2)
+        action = model.DisassembleAction(source, source, CORE.name, True, ("甲", "乙"), "refit", tool_point=tool)
+        returned = self.screen(((self.a, "甲"), (self.b, "乙")))
+        worn = self.screen(((self.b, "乙"),), 1)
+        self.inputs(initial, returned, worn)
+        assert self.war._execute_autonomous_prep(initial, board(source), action) is returned
+        first = model.EquipInventoryItemAction(self.owner, "甲", self.a)
+        assert self.war._equip_directed(returned, self.team, first, ()) is worn
+        target = slot("front", 0, replace(CORE, equipment=1))
+        second = model.EquipInventoryItemAction(target, "乙", self.b)
+        self.war.last_board = board(target)
+        self.war._recover_unsent_equipment(board(target), second, task.CurrencyWarsActionUnready("目标不稳"))
+        lines = []
+        self.patch.setattr(task.log, "info", lines.append)
+        self.war._report_loadout_transfers(self.team.stage)
+        assert len(self.drags) == 2 and self.policy.record_equipped.call_count == 1
+        assert "核实返包('甲', '乙')" in lines[0] and "后续穿戴('甲',)" in lines[0]
+        assert "穿戴1件" in lines[0] and "乙，目标不稳" in lines[0]
 
     def test_box_wait_for_real_return_and_reward_source(self):
         bench = slot("bench", 0, occupied=True)
@@ -15491,6 +15665,39 @@ class TestPhase3B:
         assert self.war._settle_equipment(after) is after
         receipt = self.policy.record_equipment_progress.call_args.args[0]
         assert receipt.consumed == ("乙",) and receipt.gained == ("垃圾袋",)
+
+    @pytest.mark.parametrize("product", ["丙", "垃圾袋", None])
+    def test_late_craft_is_counted_only_at_final_settlement(self, product):
+        initial = self.screen(((self.a, "甲"), (self.b, "乙")))
+        action = model.CraftEquipmentAction(("甲", "乙"), "丙", (self.a, self.b))
+        prompt = page(Page.INVENTORY_CRAFT, stage=self.team.stage,
+                      inventory_craft_buttons=((1500, 560), (1700, 560)), synthesis_materials=("甲", "乙"))
+        state = self.inputs(initial, prompt)
+        sent = []
+        def click(point, **kw):
+            sent.append(self.world.now[0])
+            return True
+        def observe(**kw):
+            if sent:
+                item = product if self.world.now[0] - sent[0] >= 6.5 else None
+                state.frame = self.screen(((self.a, item),))
+            self.war.frame = state.frame
+            return state.frame
+        self.world.auto.click_element_with_pos.side_effect = click
+        self.patch.setattr(self.war, "_observe", observe)
+        journal = self.war._run_log
+        journal.stage_changed(self.team.stage)
+        journal.plan("配装", action)
+        self.war._board_pair(initial, self.team, action)
+        assert len(sent) == len(self.drags) == 1
+        assert not journal.late_crafts and not journal.pending_inputs
+        assert journal.total["操作异常"] == int(product is None)
+        assert journal.total["合成迟到确认"] == int(product is not None)
+        assert self.policy.record_equipment_progress.call_count == int(product is not None)
+        if product:
+            assert self.policy.record_equipment_progress.call_args.args[0].gained == (product,)
+        else:
+            assert self.war._recipe_attempts[self.team.stage, "丙"].pending_receipt
 
     @pytest.mark.parametrize("reforge", [False, True])
     def test_changed_cell_requests_fresh_strategy_authorization_before_drag(self, reforge):

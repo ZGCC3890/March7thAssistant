@@ -19,7 +19,7 @@ class _Step:
     start: float
     next_report: float
     counters: Counter
-    operation: int = 0
+    operation: str = ""
     inputs: int = 0
     reported: int = 0
     missed: int = 0
@@ -126,6 +126,10 @@ class RunLog:
         # 只供诊断。跨页接续由执行器的实际回执管理。
         self.unverified = set()
         self.plan_number = 0
+        self.substep = 0
+        self.last_trade = ""
+        self.pending_inputs = {}
+        self.late_crafts = {}
         self.tracked_employees = tracked_employees
         self.stack = []
         self.page = ""
@@ -170,15 +174,56 @@ class RunLog:
         """一个策略决定可以含多个输入，例如逐笔购买经验。"""
         self.number += 1
         self.plan_number = self.number
+        self.substep = 0
         log.info(f"{self.stage or '未知节点'} {self.prefix}[{phase}] {_plan_text(action)}")
         log.debug(f"{self.prefix}操作要求 {action!r}")
 
+    def _next_operation(self):
+        if self.plan_number:
+            self.substep += 1
+            return f"{self.plan_number}.{self.substep}"
+        self.number += 1
+        return str(self.number)
+
+    @property
+    def operation(self):
+        return next((s.operation for s in reversed(self.stack) if s.operation), "")
+
+    def resolve_input(self, operation):
+        """外层已根据同一笔输入的实际结果结清回执。"""
+        self.pending_inputs.pop(operation, None)
+
+    def trade(self, name, before, after, *, operation=""):
+        self.resolve_input(operation)
+        if before is None or after is None:
+            return
+        # 一笔购买可能在关店、读详情后才确认，交易归属原计划，不能归给最后一次点击。
+        number = operation or self.plan_number or self.number
+        self.last_trade = f"#{number} {name} {before}→{after}金，节点内{perf_counter()-self.node_start:.1f}秒"
+
+    def _failure(self, reason):
+        self.failures[reason] += 1
+        self.count("操作异常")
+
+    def finish_craft(self, operation, product, receipt):
+        self.resolve_input(operation)
+        delayed = self.late_crafts.pop(operation, None) is not None
+        if receipt is None:
+            self._failure("合成最终未确认")
+            result = "最终未确认"
+        else:
+            result = "迟到确认" if delayed else "正常确认"
+            if delayed:
+                self.count("合成迟到确认")
+            if receipt.gained != (product,):
+                result += f"，实际获得{receipt.gained}，目标未获得"
+        label = f"[操作#{operation}] " if operation else ""
+        log.info(f"{self.stage} {label}合成{product}，{result}")
+
     def enter(self, name, action=False):
         now = perf_counter()
-        if action and not self.plan_number:
-            self.number += 1
         step = _Step(name, now, now + (60 if name == "战斗" else 15), self.timing.copy(),
-                     self.number if action else 0)
+                     self._next_operation() if action else "")
         self.stack.append(step)
         if name == "战斗":
             log.info(f"{self.stage} [战斗开始] 已识别战斗页面")
@@ -190,10 +235,14 @@ class RunLog:
         page = getattr(getattr(result, "page", None), "value", self.page) if step.operation else self.page
         if step.operation:
             prefix = f"{self.stage} [操作#{step.operation}]"
-            if error is not None:
+            if error is not None and step.operation in self.late_crafts:
+                log.info(f"{prefix} 合成首段超时，等待回场复核，{step.status(error)}，"
+                         f"页面={self.page}，耗时{elapsed:.1f}秒")
+            elif error is not None:
                 reason = "输入后未确认" if step.inputs else "未记录派发"
-                self.failures[reason] += 1
-                self.count("操作异常")
+                self._failure(reason)
+                if step.inputs:
+                    self.pending_inputs[step.operation] = step.name
                 log.info(f"{prefix} {reason}，{step.name}，{step.status(error)}，"
                          f"页面={self.page}，耗时{elapsed:.1f}秒")
             else:
@@ -226,9 +275,7 @@ class RunLog:
             if step.first_input is None:
                 step.first_input = perf_counter()
         source = "已派发" if reported else "调用输入接口"
-        if not step and not self.plan_number:
-            self.number += 1
-        prefix = f"操作#{step.operation if step else self.number}"
+        prefix = f"操作#{step.operation if step else self._next_operation()}"
         attempt = f"第{step.inputs + step.missed}次 " if step else ""
         self.last_input = f"{prefix} {attempt}{source} {description}"
         log.info(f"{self.stage} [{prefix}] {attempt}{source} {description}，页面={self.page}")
@@ -279,6 +326,8 @@ class RunLog:
             return
         self.summarize_node()
         self.unverified.clear()
+        self.pending_inputs.clear()
+        self.last_trade = ""
         self.stage = stage
         self.plan_number = 0
         self.node_start = perf_counter()
@@ -339,15 +388,24 @@ class RunLog:
         if self.first_board:
             change = "，".join(f"{k}{a}→{b}" for k, a, b in zip(
                 ("等级", "金币", "血量", "人口"), self.first_board, self.last_board))
+        unresolved = dict.fromkeys((*self.pending(), *sorted(self.unverified)))
+        for number, name in self.pending_inputs.items():
+            unresolved[f"输入#{number} {name}"] = None
+        for number, product in self.late_crafts.items():
+            unresolved[f"合成#{number} {product}"] = None
         log.info(f"{self.stage} [节点汇总] 耗时{perf_counter()-self.node_start:.1f}秒，"
                  f"读盘变化={change or '无完整读盘'}，{_counts(self.node)}，"
+                 f"最新核实交易={self.last_trade or '无'}，最后页面={self.page or '未知'}，"
                  f"未解除限制={'、'.join(self.restrictions) or '无'}，"
-                 f"待核实={'、'.join(dict.fromkeys((*self.pending(), *sorted(self.unverified)))) or '无'}")
+                 f"待核实={'、'.join(unresolved) or '无'}")
 
     def finish(self, reason):
         if self.finished:
             return
         self.finished = True
+        for number, product in tuple(self.late_crafts.items()):
+            self.unverified.add(f"合成#{number} {product}")
+            self.finish_craft(number, product, None)
         self.summarize_node()
         lineup = self.last_lineup or "、".join(f"{k} {v}" for k, v in self.roster.items() if not k.startswith("备战席"))
         board = "未核对"

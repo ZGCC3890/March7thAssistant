@@ -97,3 +97,29 @@ def test_log_links_plan_input_and_pending_at_node_end(monkeypatch):
     assert sum("操作#1" in line for line in lines) >= 3
     assert any("节点汇总" in line and "调位落点" in line for line in lines)
     assert not events.plan_number
+
+
+def test_summary_keeps_trade_separate_and_does_not_merge_recovery_clicks(monkeypatch):
+    lines = []
+    monkeypatch.setattr(_run_log.log, "info", lines.append)
+    events = _run_log.RunLog()
+    events.stage_changed("3-6")
+    events.board(replace(team(), stage="3-6", gold=15), {})
+    events.plan("商店", cw.RefreshShopAction())
+    first = events.enter("刷新", action=True)
+    events.leave(first, error=TimeoutError("未派发"))
+    close = events.enter("关店", action=True)
+    events.input("点击", True)
+    events.leave(close)
+    events.trade("出售", 15, 23)
+    events.observe("角色详情")
+    step = events.enter("未退出角色详情", action=True)
+    events.input("点击", True)
+    events.leave(step, error=TimeoutError("总时限"))
+    events.stage_changed("3-7")
+    assert any("操作#1.1" in s and "未记录派发" in s for s in lines)
+    assert any("操作#1.2" in s and "收到画面回执" in s for s in lines)
+    summary = next(s for s in lines if "节点汇总" in s)
+    assert "金币15→15" in summary and "出售 15→23金" in summary
+    assert "待核实=输入#1.3 未退出角色详情" in summary and "最后页面=角色详情" in summary
+    assert not events.last_trade and not events.pending_inputs

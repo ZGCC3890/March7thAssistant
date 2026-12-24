@@ -81,12 +81,37 @@ class AutonomousActions:
         return (frame.page == Page.BOARD and frame.stage == board.stage
                 and frame.capacity == (board.used, board.capacity))
 
-    def _same_equipment_owner(self, frame, board, slot, portrait):
-        return (self._equipment_board(frame, board) and slot in board.slots and slot.occupied
-                and not slot.blocked and not slot.fixed_partner and slot.unit and slot.unit.stars in (1, 2, 3)
-                and slot.point not in frame.locked_bench_slots | frame.black_hole_slots
-                and frame.slot_occupied(slot.point) and frame.slot_portrait_matches(slot.point, portrait)
-                and self._card_stars(frame, slot) == slot.unit.stars)
+    def _equipment_block(self, reason):
+        self._input_block = reason
+        log.debug(f"配装复核未通过，{reason}")
+        return False
+
+    def _same_equipment_owner(self, frame, board, slot, portrait, *, review=False):
+        if not self._equipment_board(frame, board):
+            return self._equipment_block(f"备战页、节点或人口变化，预期{board.stage} {board.used}/{board.capacity}")
+        if (slot not in board.slots or not slot.occupied or slot.blocked or slot.fixed_partner
+                or not slot.unit or slot.unit.stars not in (1, 2, 3)
+                or slot.point in frame.locked_bench_slots | frame.black_hole_slots
+                or not frame.slot_occupied(slot.point)):
+            return self._equipment_block(f"目标格{slot.point}不可用或未确认角色")
+        if not frame.slot_portrait_matches(slot.point, portrait):
+            return self._equipment_block(f"目标格{slot.point}肖像不符")
+        stars = self._card_stars(frame, slot)
+        if stars == slot.unit.stars:
+            return True
+        if stars is None and review:
+            # 只在首次定位时补证。要求最近完整读盘核对过同格、同人及同名持牌。
+            name = self._card_name(slot.unit.name)
+            history = self._star_history.get(name, {})
+            identity = self._cached_identity(frame, slot)
+            if (identity and identity.name and self._card_name(identity.name) == name
+                    and identity.stars == history.get(slot.point) == slot.unit.stars
+                    and name not in self._changed_copies and name not in self._copy_deltas
+                    and self.confirmed_copies.get(name) == self._copy_count(history.values())
+                    and self.confirmed_copies.get(name) is not None):
+                log.debug(f"配装复核 {slot.point}星级缺读，已核对肖像、身份和持牌{history}")
+                return True
+        return self._equipment_block(f"目标格{slot.point}星级预期{slot.unit.stars}，实读{stars or '缺读'}")
 
     def _drag_disassembly(self, frame, board, action):
         source, target, tool = action.slot, action.replacement, action.tool_point
@@ -95,9 +120,10 @@ class AutonomousActions:
                 or not self._equipment_board(frame, board) or source not in board.slots
                 or target and (target not in board.slots or not target.unit)):
             raise CurrencyWarsUnavailable("拆装来源、接收对象或前次回执未核实")
-        if not tool or frame.disassembly_tool() != tool:
+        initial_tool = frame.disassembly_tool()
+        if not tool or not initial_tool or not ui.Frame.same_position(tool, initial_tool):
             raise CurrencyWarsActionUnready("未核实指定扳手原格，取消拆装")
-        charges = frame.wrench_charges(tool)
+        charges = frame.wrench_charges(initial_tool)
         if not charges or charges < max(1, action.min_charges):
             raise CurrencyWarsActionUnready("扳手余次缺读或不足，未拖动")
         worn = self.autonomous_worn_gear.get((source.point, unit.name, unit.stars), ())
@@ -107,53 +133,85 @@ class AutonomousActions:
             raise CurrencyWarsActionUnready("交接前未认全可拆装备，未拖动")
         face = frame.slot_mark(source.point)
         receiver = frame.slot_mark(target.point) if target and source != target else None
-        x, y = tool
-        area = x - 24, y - 24, x + 28, y + 36
-        image = frame.crop(area).copy()
-        layout = self._inventory_equipment(frame)
-        stock = Counter(n for _, n in layout if n)
+        sent_frame = sent_tool = None
+        layout, stock = (), Counter()
+        verified_tool = retry_frame = None
         remaining = unit.equipment - unit.removable_equipment
         changed = False
 
-        def same_owners(f):
-            return (self._same_equipment_owner(f, board, source, face)
-                    and (receiver is None or self._same_equipment_owner(f, board, target, receiver)
-                         and f.card_equipment(target) == target.unit.equipment))
+        def same_owners(f, *, review=False):
+            if not self._same_equipment_owner(f, board, source, face, review=review):
+                return False
+            if receiver is not None:
+                if not self._same_equipment_owner(f, board, target, receiver, review=review):
+                    return False
+                if f.card_equipment(target) != target.unit.equipment:
+                    return self._equipment_block("拆装接收人穿戴件数不符")
+            return True
 
         def unchanged(f):
-            return (same_owners(f) and f.disassembly_tool() == tool and f.wrench_charges(tool) == charges
-                    and np.array_equal(f.crop(area), image) and f.card_equipment(source) == unit.equipment
-                    and (not action.inherit_to or not self.verify_gear_icons or self._worn_matches(f, source, worn))
-                    and self._inventory_equipment(f) == layout and not self._equipment_inventory_changed(frame, f))
+            nonlocal verified_tool
+            if not same_owners(f, review=sent_frame is None):
+                return False
+            point = f.disassembly_tool()
+            if not point or not ui.Frame.same_position(tool, point):
+                return self._equipment_block(f"扳手位置预期{tool}，实读{point}")
+            left = f.wrench_charges(point)
+            if left != charges:
+                return self._equipment_block(f"扳手类型或余次变化，预期{charges}，实读{left}")
+            if f.card_equipment(source) != unit.equipment:
+                return self._equipment_block(f"拆装角色穿戴件数不符，预期{unit.equipment}")
+            if action.inherit_to and self.verify_gear_icons and not self._worn_matches(f, source, worn):
+                return self._equipment_block("拆装交接的原穿戴未核实")
+            if sent_frame is None:
+                verified_tool = point
+                return True
+            x, y = sent_tool
+            area = x - 24, y - 24, x + 28, y + 36
+            return (point == sent_tool and np.array_equal(f.crop(area), sent_frame.crop(area))
+                    and self._inventory_equipment(f) == layout and not self._equipment_inventory_changed(sent_frame, f))
 
         def locate(f):
-            if not changed and unchanged(f):
+            # 派发后 settled 已用同一帧核过角色、工具和背包，避免再读一次角标。
+            if not changed and (retry_frame is f if sent_frame is not None else unchanged(f)):
                 return tool, source.point
 
         def verify(f):
             if not same_owners(f) or f.card_equipment(source) != remaining:
                 return None
             current = self._inventory_equipment(f)
-            if len(current) != len(layout) or self._equipment_inventory_changed(frame, f):
+            if len(current) != len(layout) or self._equipment_inventory_changed(sent_frame, f):
                 added = Counter(n for _, n in current if n) - stock
                 return cw.EquipmentReceipt(board.stage, action, gained=tuple(added.elements()))
 
-        def dispatched():
-            self._pending_equipment = _PendingEquipment(board, action, verify, transfer=items)
-
         def settled(f):
-            nonlocal changed
+            nonlocal changed, retry_frame
             pending = self._pending_equipment
             if f.page in PREP_OVERLAYS:
                 return True
             if pending:
                 if pending.check(f):
                     return True
-                if not unchanged(f):
+                if not changed:
+                    # 读图异常或任一条件变化都永久取消本次补拖资格。
                     changed = True
+                    if unchanged(f):
+                        retry_frame, changed = f, False
             return False
 
         def send(f, origin, recipient, *, mark_sent):
+            nonlocal layout, stock
+            if sent_frame is None:
+                layout = self._inventory_equipment(f)
+                stock = Counter(n for _, n in layout if n)
+
+            def dispatched():
+                nonlocal sent_frame, sent_tool
+                if sent_frame is None:
+                    sent_frame, sent_tool = f, verified_tool
+                    self._pending_equipment = _PendingEquipment(
+                        board, action, verify, transfer=items, operation=self._run_log.operation)
+
             return self._drag(f, origin, recipient, mark_sent=mark_sent, before_drag=dispatched)
 
         log.info(f"{board.stage} [拆装] 扳手{tool}，余次{charges}，{unit.name}{source.point}，"
@@ -162,7 +220,8 @@ class AutonomousActions:
             return self._action(frame, locate, send, settled, "未确认拆下装备",
                                 attempts=2, seconds=9, retry_after=4, track_control=False, require_same_points=True)
         except CurrencyWarsReceiptTimeout:
-            if not changed and unchanged(self.frame):
+            if sent_frame is not None and not changed and unchanged(self.frame):
+                self._run_log.resolve_input(self._pending_equipment.operation)
                 self._pending_equipment = None
                 log.warning(f"{board.stage} {unit.name}拆装未生效，暂停本节点该角色拆装")
             return self.frame
@@ -267,7 +326,7 @@ class AutonomousActions:
 
         def submitted():
             current.confirmed = True
-            self._pending_equipment = _PendingEquipment(board, action, verify)
+            self._pending_equipment = _PendingEquipment(board, action, verify, operation=self._run_log.operation)
 
         def dispatched():
             nonlocal sent
@@ -333,6 +392,7 @@ class AutonomousActions:
                 or item in cw.BASIC and not basic and count and not action.allow_basic_transfer):
             raise CurrencyWarsUnavailable("指定穿戴的物品、目标或验收类型不符")
         cells = tuple(c for c in frame.inventory_cells if c.occupied)
+        layout = tuple((c.point, c.item) for c in cells)
         origin = action.source_cell
         source = next((c for c in cells if c.point == origin), None)
         stock = Counter(c.item for c in cells)
@@ -353,21 +413,35 @@ class AutonomousActions:
         cleared = not action.emblem or not frame.equipment_refused()
         previous = last = None
         retry = action.allow_retry_once and mode is None
+        operation = ""
 
-        def unchanged(f):
-            return (self._same_equipment_owner(f, board, slot, face)
-                    and f.card_equipment(slot) in (count, observed_count)
-                    and tuple(c for c in f.inventory_cells if c.occupied) == cells
-                    and (not (basic or action.expected_worn) or not count or (
-                        self._worn_matches(f, slot, worn) if self.verify_gear_icons
-                        else Counter(f.field_equipment(slot)) == Counter(worn))))
+        def unchanged(f, *, first=False):
+            if not self._same_equipment_owner(f, board, slot, face, review=first):
+                return False
+            observed = f.card_equipment(slot)
+            if observed not in (count, observed_count):
+                return self._equipment_block(f"穿戴件数预期{count}，实读{observed}")
+            current = tuple(c for c in f.inventory_cells if c.occupied)
+            if current != cells:
+                # 已发出时必须确认整个背包原样。末件基础装的许可也依赖其他格。
+                actual = tuple((c.point, c.item) for c in current)
+                if not first or mode is not None or not self._inventory_points_match(layout, actual, (origin,)):
+                    log.debug(f"穿戴背包复核 {cells} → {current}")
+                    return self._equipment_block(f"装备原格{origin}、背包占用或已识别名称不符")
+            if count and (basic or action.expected_worn):
+                matches = (self._worn_matches(f, slot, worn) if self.verify_gear_icons
+                           else Counter(f.field_equipment(slot)) == Counter(worn))
+                if not matches:
+                    return self._equipment_block(f"角色{slot.point}原穿戴{worn}未核实")
+            return True
 
         def locate(f):
-            if not sent and unchanged(f):
+            if not sent and unchanged(f, first=attempt == 0):
                 return origin, slot.point
 
         def dispatched():
-            nonlocal sent
+            nonlocal sent, operation
+            operation = self._run_log.operation
             sent = True
 
         def received(f):
@@ -406,6 +480,8 @@ class AutonomousActions:
                     raise
                 stable = (not changed and isinstance(error, CurrencyWarsReceiptTimeout) and previous is not None
                           and previous is not last and last is self.frame and unchanged(previous) and unchanged(last))
+                if stable:
+                    self._run_log.resolve_input(operation)
                 if stable and retry and not attempt:
                     frame = last
                     sent = False
@@ -424,6 +500,7 @@ class AutonomousActions:
                         return self.frame, cw.EmblemResult.UNKNOWN, error
                     if (actual and Counter(actual) == Counter((*worn, item))
                             and self._same_equipment_owner(updated, board, slot, face)):
+                        self._run_log.resolve_input(operation)
                         return updated, cw.EmblemResult.APPLIED, "详情确认穿戴与精确扣件"
                 return self.frame, cw.EmblemResult.UNKNOWN, error
             if refused:

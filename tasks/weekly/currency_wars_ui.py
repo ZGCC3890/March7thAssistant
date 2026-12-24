@@ -747,9 +747,13 @@ class Frame:
         dialog = {Page.CHOICE: "choice", Page.REVEAL: "reveal_kind"}.get(self.page)
         return self.page, self.stage, getattr(self, dialog) if dialog else None
 
+    @staticmethod
+    def same_position(target: Point, previous: Point) -> bool:
+        return max(abs(target[0] - previous[0]), abs(target[1] - previous[1])) <= 5
+
     def same_control(self, target: Point, older: "Frame", old_target: Point) -> bool:
         x, y = target
-        if max(abs(x - old_target[0]), abs(y - old_target[1])) > 5:
+        if not self.same_position(target, old_target):
             return False
         # 只比较控件附近。场景粒子和角色的循环动画不会阻塞其它控件。
         area = max(0, x - 19), max(0, y - 9), min(1920, x + 20), min(1080, y + 10)
