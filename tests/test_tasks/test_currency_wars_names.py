@@ -120,9 +120,10 @@ def test_halo_rechecks_only_clipped_title_and_never_borrows_another_frame(frame)
 
 @pytest.mark.parametrize("review, a820", [(True, False), (False, False), (False, True)])
 def test_title_corrections_keep_full_screen_evidence_and_need_no_extra_ocr(frame, review, a820):
-    f = frame(choice="请选择投资策略", review_names=review, a820=a820)
+    options = load_strategy("s2_anaxa_a820").MODE_FRAME_OPTIONS["normal"] if a820 else ui.FrameOptions()
+    f = frame(choice="请选择投资策略", review_names=review, options=options)
     f.labels = (ui.Label("李生素数", (1460, 490), .93, "【李生素数】"), ui.Label("李生素数", (1460, 565)))
-    halo = frame(review_names=review, a820=a820)
+    halo = frame(review_names=review, options=options)
     halo.labels = (ui.Label("终结火", (1500, 436), .97, " 终结火 "),)
     card = f.investment_card_title(2)
     assert card == ui.Label("孪生素数", (1460, 490), .93)

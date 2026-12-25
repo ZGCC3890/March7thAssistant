@@ -901,7 +901,6 @@ def test_firefly_full_team_fills_front_with_dual_role_fugue():
 
 
 def test_firefly_uses_environment_catalog_only(world):
-    world.war.default_strategy = False
     frame = page(Page.CHOICE, ("火药味", 460, 393), ("获得简易武装箱", 460, 483),
                  ("自由市场", 960, 393), ("获得简易装备时转换为集装箱", 960, 483),
                  ("连击概念股", 1460, 393), ("获得连击角色", 1460, 483), choice="投资环境")
@@ -911,7 +910,6 @@ def test_firefly_uses_environment_catalog_only(world):
 
 
 def test_firefly_compares_a_known_opening_with_a_random_environment(world):
-    world.war.default_strategy = False
     frame = page(Page.CHOICE, ("人才储备", 460, 393), ("开局补给替换为3个随机3费角色", 460, 483),
                  ("蓝海", 960, 393), ("随机投资环境，额外获得6金币", 960, 483),
                  ("群攻概念股", 1460, 393), ("获得群攻角色和初始简易装备", 1460, 483), choice="投资环境")
@@ -2152,7 +2150,6 @@ def test_final_roll_only_buys_affordable_star_upgrades_for_deployed_carries():
 ])
 def test_same_shop_card_requires_exact_debit_and_a_verified_bench_arrival(world, monkeypatch, case):
     war = world.war
-    war.default_strategy = False
     offer = policy.Offer("灵砂", 1, (1280, 194), 3)
     spare = slot("bench", 0)
     b = board(slot("front", 0, FILLER), spare, slot("bench", 1), stage="1-1", gold=11, lineup=LINEUP)
@@ -2212,7 +2209,6 @@ def test_same_shop_card_requires_exact_debit_and_a_verified_bench_arrival(world,
 @pytest.mark.parametrize("confirmed, stars", [(True, 1), (True, 2), (False, 1)])
 def test_firefly_shop_failure_during_purchase_waits_for_receipt(world, monkeypatch, confirmed, stars):
     war = world.war
-    war.default_strategy = False
     offer = policy.Offer("灵砂", 1 if stars == 1 else 3, (1280, 194), 3, stars=stars)
     b = board(slot("front", 0, FILLER), slot("bench", 0), stage="1-1", gold=11, lineup=LINEUP)
     shop = page(Page.SHOP, stage=b.stage, offers=(offer,), gold=11, active_reward_node=True)
@@ -2244,7 +2240,6 @@ def test_firefly_shop_failure_during_purchase_waits_for_receipt(world, monkeypat
 @pytest.mark.parametrize("case", ["miss", "twice", "debit", "portrait", "bench", "catalog", "rich", "earlier"])
 def test_final_hanya_merge_never_repeats_an_uncertain_click(world, monkeypatch, case):
     war = world.war
-    war.default_strategy = False
     offer = policy.Offer("寒鸦", 4, (1280, 194), 3, front=False, back=True)
     hanya = replace(BAILU, name="寒鸦", cost=4)
     b = dahlia_team(2, stage="3-5" if case == "earlier" else "3-7", level=9, gold=8 if case == "rich" else 6,

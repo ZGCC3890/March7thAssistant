@@ -6,7 +6,9 @@ should_buy_exp、should_refresh、equipment_order 等棋盘决策。需要分模
 MODE_PROFILES 以模式为键，值依次为显示名称、本模块的阵容和装备关注名单。
 模块通过 RUNNER 指定执行流程。独立策略可直接继承 CurrencyWarsIO，提供 start 方法，
 按需要复用策略目录中的对局流程。
-通过共用执行器处理快照和动作的策略可以导出 AUTONOMOUS_STRATEGY 工厂，每局保持独立状态。
+内置策略使用 AutonomousRunner 和 AUTONOMOUS_STRATEGY 工厂，每局保持独立状态。
+工厂默认无参数，声明 MODE_AWARE 后接收 StrategyBinding。自定义阵容算法由 LINEUP.rules
+显式声明。旧式 StrategyRunner 插件的同名函数和 BOARD_TYPE 在加载插件时绑定一次。
 """
 import ast
 from collections.abc import Mapping
@@ -27,16 +29,13 @@ HIGH_FIREFLY = "s2_firefly_hanya"
 HIGH_HERTA = "s2_herta_high"
 HIGH_SERVAL = "s2_serval_hanya"
 
-# 尚未迁移到自主决策接口的入口沿用原有观察范围，避免修改旧策略模块。
+# 沿用旧插件及使用推荐页配装的入口原有的观察范围。
 LEGACY_TRACKED_EMPLOYEES = ("大黑塔", "流萤")
-LEGACY_OPENING_CHECKS = {HIGH_ANAXA: False, HIGH_SERVAL: False, A820_ANAXA: False}
 
 
 def legacy_opening_check(lineup):
     if not lineup:
         return False
-    if lineup.strategy_id in LEGACY_OPENING_CHECKS:
-        return LEGACY_OPENING_CHECKS[lineup.strategy_id]
     # 局内推荐攻略和外部旧阵容没有能力声明，保持原有入口行为。
     return lineup.core == "流萤"
 
@@ -86,6 +85,23 @@ def catalog():
     return discover(strategy_directory())
 
 
+def _bind_lineup(module, key, lineup):
+    if getattr(module, "AUTONOMOUS_STRATEGY", None) is not None:
+        return replace(lineup, strategy_id=key)
+
+    from tasks.weekly.currency_wars_driver import LineupRules
+
+    names = (
+        "slot_priority", "_zone_allowed", "_open_seat", "deployment", "shop_purchase", "should_refresh",
+        "_can_expand", "_experience_reserve", "should_buy_exp", "should_probe_exp", "merge_purchase",
+        "has_merge_pair", "_high_target", "_quality_pressure", "_potential_offer", "_high_purchase",
+        "_high_refresh", "should_make_shop_space", "equipment_score", "equipment_order",
+    )
+    callbacks = {name.lstrip("_"): fn for name in names if (fn := getattr(module, name, None)) is not None}
+    rules = LineupRules.bind(getattr(module, "BOARD_TYPE", None), **callbacks)
+    return replace(lineup, strategy_id=key, rules=rules)
+
+
 @lru_cache(maxsize=None)
 def load_strategy(key):
     info = catalog().get(key)
@@ -99,8 +115,16 @@ def load_strategy(key):
     sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
-        if getattr(module, "LINEUP", None) is not None:
-            module.LINEUP = replace(module.LINEUP, strategy_id=key)
+        lineup = getattr(module, "LINEUP", None)
+        if lineup is not None:
+            module.LINEUP = _bind_lineup(module, key, lineup)
+        if getattr(module, "MODE_PROFILES", None) and getattr(module, "AUTONOMOUS_STRATEGY", None) is None:
+            # 插件可以为不同模式声明自己的阵容，不能丢掉原先依靠 strategy_id 查找的决策。
+            module.MODE_PROFILES = {
+                mode: (title, _bind_lineup(module, key, team) if team and (
+                    team is lineup or team.strategy_id == key) else team, focus)
+                for mode, (title, team, focus) in module.MODE_PROFILES.items()
+            }
     except BaseException:
         sys.modules.pop(module_name, None)
         raise
@@ -110,26 +134,10 @@ def load_strategy(key):
 def available_choice(preferred, current=None):
     """快捷预设和旧配置只选择仍安装且可见的策略。"""
     installed = catalog()
-    for key in (preferred, current, "default"):
+    for key in (preferred, current, DEFAULT_STRATEGY):
         if key in installed and installed[key].visible:
             return key
     return next((key for key, entry in installed.items() if entry.visible), None)
-
-
-def selected_module(board):
-    lineup = board.lineup
-    if lineup and lineup.strategy_id:
-        return load_strategy(lineup.strategy_id)
-    return None
-
-
-def decision(board, name):
-    module = selected_module(board)
-    handler = getattr(module, name, None)
-    model = getattr(module, "BOARD_TYPE", None)
-    if handler and model and not isinstance(board, model):
-        return lambda observed, *args, **kwargs: handler(model(**vars(observed)), *args, **kwargs)
-    return handler
 
 
 class StrategyNames(Mapping):

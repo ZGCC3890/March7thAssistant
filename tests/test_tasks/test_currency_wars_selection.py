@@ -142,7 +142,8 @@ def test_detail_review_obeys_both_dialog_and_task_deadlines(runner, monkeypatch,
 def test_detail_review_skips_complete_locked_and_partner_and_stops_on_page_change(runner):
     slot = ui.Slot("bench", 3, (815, 912), True)
     for f in (detail_screen(runner, "爻光"), detail_screen(runner, employee_deployment_locked=lambda: True),
-              screen(Page.PARTNER_DETAIL), detail_screen(runner, review_names=False), detail_screen(runner, a820=True)):
+              screen(Page.PARTNER_DETAIL), detail_screen(runner, review_names=False),
+              screen(Page.DETAIL, options=load_strategy("s2_anaxa_a820").MODE_FRAME_OPTIONS["normal"])):
         assert runner.task._review_employee_detail(f, slot, "1-3") is f
     assert not runner.reads
     runner.frames.append(runner.board)

@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 
-from tasks.weekly.currency_wars_catalog import decision
 from tasks.weekly.currency_wars_driver import (
     BACK_LEAD, Board, COMBO_SUPPORT, COSTS, Offer, SPECIAL, Slot, Unit, _copies_short, _merge_ready,
     _owned, _progress,
@@ -15,7 +14,7 @@ from tasks.weekly.currency_wars_strategies._formation import (
 
 def shop_purchase(board: Board, offers: tuple[Offer, ...], *, experience_price: int | None = None,
                   skipped: dict[Offer, str] | None = None) -> Offer | None:
-    handler = decision(board, "shop_purchase")
+    handler = board.rules.shop_purchase
     if handler is not None:
         return handler(board, offers, experience_price=experience_price, skipped=skipped)
     if board.gold is None:
@@ -28,7 +27,7 @@ def shop_purchase(board: Board, offers: tuple[Offer, ...], *, experience_price: 
 
 
 def should_refresh(board: Board, price: int, refreshes: int, *, experience_price=None) -> bool:
-    handler = decision(board, "should_refresh")
+    handler = board.rules.should_refresh
     if handler is not None:
         return handler(board, price, refreshes, experience_price=experience_price)
     if board.lineup is None:
@@ -37,7 +36,7 @@ def should_refresh(board: Board, price: int, refreshes: int, *, experience_price
 
 
 def _can_expand(board: Board, price: int | None) -> bool:
-    handler = decision(board, "_can_expand")
+    handler = board.rules.can_expand
     if handler is not None:
         return handler(board, price)
     if board.lineup and _progress(board)[:2] < board.lineup.level_from:
@@ -48,7 +47,7 @@ def _can_expand(board: Board, price: int | None) -> bool:
 
 
 def _experience_reserve(board: Board) -> int:
-    handler = decision(board, "_experience_reserve")
+    handler = board.rules.experience_reserve
     if handler is not None:
         return handler(board)
     if board.lineup is None:
@@ -70,7 +69,7 @@ def _upgrade_budget(board: Board, price: int | None) -> int | None:
 
 
 def should_buy_exp(board: Board, price: int | None) -> bool:
-    handler = decision(board, "should_buy_exp")
+    handler = board.rules.should_buy_exp
     if handler is not None:
         return handler(board, price)
     budget = _upgrade_budget(board, price)
@@ -78,24 +77,23 @@ def should_buy_exp(board: Board, price: int | None) -> bool:
 
 
 def should_probe_exp(board: Board, price: int | None) -> bool:
-    handler = decision(board, "should_probe_exp")
+    handler = board.rules.should_probe_exp
     if handler is not None:
         return handler(board, price)
     return board.exp is None and _can_expand(board, price) and (board.gold is not None) and (board.gold >= price + _experience_reserve(board))
 
 
 def merge_purchase(board: Board, offer: Offer) -> bool:
-    handler = decision(board, "merge_purchase")
+    handler = board.rules.merge_purchase
     if handler is not None:
         return handler(board, offer)
     if board.lineup is None:
         return False
-    copies = _owned(board, offer.name)
-    return _merge_ready(copies) if offer.stars == 1 else offer.stars == 2 and offer.name == board.core and False
+    return offer.stars == 1 and _merge_ready(_owned(board, offer.name))
 
 
 def has_merge_pair(board: Board) -> bool:
-    handler = decision(board, "has_merge_pair")
+    handler = board.rules.has_merge_pair
     if handler is not None:
         return handler(board)
     lineup = board.lineup
@@ -106,7 +104,7 @@ def has_merge_pair(board: Board) -> bool:
 
 
 def _high_target(board: Board, name: str, stars: int, copies: tuple[Slot, ...]) -> int:
-    handler = decision(board, "_high_target")
+    handler = board.rules.high_target
     if handler is not None:
         return handler(board, name, stars, copies)
     (plane, node, _) = _progress(board)
@@ -136,7 +134,7 @@ def _needs_copy(board: Board, name: str, target: int, copies: tuple[Slot, ...]) 
 
 
 def _quality_pressure(board: Board) -> int:
-    handler = decision(board, "_quality_pressure")
+    handler = board.rules.quality_pressure
     if handler is not None:
         return handler(board)
     if not board.core_ready:
@@ -156,7 +154,7 @@ def _quality_pressure(board: Board) -> int:
 
 
 def _potential_offer(board: Board, offer: Offer) -> Unit:
-    handler = decision(board, "_potential_offer")
+    handler = board.rules.potential_offer
     if handler is not None:
         return handler(board, offer)
     lineup = board.lineup
@@ -173,7 +171,7 @@ def _valuable_expansion(board: Board) -> bool:
 
 def _high_purchase(board: Board, offers: tuple[Offer, ...], experience_price: int | None,
                    skipped: dict[Offer, str] | None) -> Offer | None:
-    handler = decision(board, "_high_purchase")
+    handler = board.rules.high_purchase
     if handler is not None:
         return handler(board, offers, experience_price, skipped)
     def skip(offer: Offer, reason: str):
@@ -346,7 +344,7 @@ def _search_targets(board: Board) -> tuple[tuple[str, int], ...]:
 
 
 def _high_refresh(board: Board, price: int, refreshes: int, experience_price: int | None) -> bool:
-    handler = decision(board, "_high_refresh")
+    handler = board.rules.high_refresh
     if handler is not None:
         return handler(board, price, refreshes, experience_price)
     if board.gold is None or price < 0 or not board.has_bench_space:
@@ -449,7 +447,7 @@ def disposable_bench(board: Board, *, kept: dict[Slot, str] | None = None) -> tu
 
 
 def should_make_shop_space(board: Board, *, kept: dict[Slot, str] | None=None) -> bool:
-    handler = decision(board, "should_make_shop_space")
+    handler = board.rules.should_make_shop_space
     if handler is not None:
         return handler(board, kept=kept)
     if not board.lineup or not board.front_count or board.gold is None:

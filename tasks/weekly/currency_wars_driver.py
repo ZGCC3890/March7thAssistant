@@ -1,7 +1,7 @@
 """货币战争的共享实体、识别快照和原子操作接口。"""
 
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal, Protocol
@@ -23,6 +23,8 @@ S2_EMPLOYEE_ALIASES = {
     "丹恒饮月": "丹恒·饮月",
 }
 EVENT_RISKS = ("失去", "消耗", "出售", "替换", "变为", "无法上场", "随机移除", "敌人难度", "扣除", "损失")
+HALO_RISKS = ("熄火", "只能造成1", "变为", "无法", "献祭", "离场", "乱披风拳法", "优先施放普攻",
+              "自伤", "退回备战席", "同名角色不可上阵")
 WEAPON_BOXES = ("武装箱", "简易武装箱", "完整武装箱", "进阶武装箱", "特权武装箱")
 EQUIPMENT_REWARD = "选择装备"
 AHA_EQUIPMENT_REWARD = "为阿哈选择1件简易装备"
@@ -34,6 +36,49 @@ Point = tuple[int, int]
 INTEREST_CAP = 50
 BOSS_STAGES = {"normal": ("1-9", "2-7", "3-7"), "overclock": ("1-6", "2-5", "3-5")}
 NON_COMBAT_ADVANCE = ("开启宝库", "幕后茶歇", "开始茶歇", "前往茶歇", "前往补给")
+
+
+@dataclass(frozen=True)
+class LineupRules:
+    """阵容可覆盖的纯决策。未声明的项使用共享算法，不按策略 ID 加载代码。"""
+    slot_priority: Callable | None = None
+    zone_allowed: Callable | None = None
+    open_seat: Callable | None = None
+    deployment: Callable | None = None
+    shop_purchase: Callable | None = None
+    should_refresh: Callable | None = None
+    can_expand: Callable | None = None
+    experience_reserve: Callable | None = None
+    should_buy_exp: Callable | None = None
+    should_probe_exp: Callable | None = None
+    merge_purchase: Callable | None = None
+    has_merge_pair: Callable | None = None
+    high_target: Callable | None = None
+    quality_pressure: Callable | None = None
+    potential_offer: Callable | None = None
+    high_purchase: Callable | None = None
+    high_refresh: Callable | None = None
+    should_make_shop_space: Callable | None = None
+    equipment_score: Callable | None = None
+    equipment_order: Callable | None = None
+
+    @classmethod
+    def bind(cls, board_type=None, **rules):
+        """仅在需要时将原始快照转换成策略自己的棋盘，保留已有的局内推算。"""
+        def bind_one(handler):
+            def apply(board, *args, **kwargs):
+                if not isinstance(board, board_type):
+                    board = board_type(**vars(board))
+                return handler(board, *args, **kwargs)
+
+            return apply
+
+        if board_type is not None:
+            rules = {name: bind_one(handler) for name, handler in rules.items()}
+        return cls(**rules)
+
+
+_SHARED_RULES = LineupRules()
 
 
 @dataclass(frozen=True)
@@ -67,8 +112,8 @@ class Lineup:
     guide_front: frozenset[str] = frozenset()
     # 丹恒·饮月上阵时，「双龙吟」要加入的羁绊。
     dragon_bond: str | None = None
-    a820: bool = False
     strategy_id: str | None = field(default=None, compare=False)
+    rules: LineupRules = field(default=_SHARED_RULES, compare=False, repr=False)
 
     @property
     def core(self) -> str:
@@ -78,6 +123,49 @@ class Lineup:
     @property
     def preferences(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((*self.cores, *(name for name, _ in self.stars), *self.front, *self.back)))
+
+
+@dataclass(frozen=True)
+class GuideInput:
+    """同一张推荐攻略详情解析出的站位、追星、搜牌和装备要求。"""
+    lineup: Lineup
+    title: str
+    operation: str
+    bonds: tuple[tuple[str, int, tuple[int, ...]], ...]
+    source: str
+    complete: bool
+
+    @property
+    def confirmed(self) -> bool:
+        lineup = self.lineup
+        members = (*lineup.front, *lineup.back)
+        return (self.complete and bool(self.title.strip()) and self.source == "局内推荐攻略第一条"
+                and 2 <= len(lineup.front) <= 4 and len(lineup.back) <= 5 and len(members) >= 4
+                and all(name.strip() for name in members) and len(set(members)) == len(members)
+                and bool(lineup.cores) and set(lineup.cores) <= set(members)
+                and not lineup.strategy_id)
+
+
+@dataclass(frozen=True)
+class SlotEvidence:
+    """原格证据随 Slot 传递。肖像编号仅在本局有效，图像保留在感知层。"""
+    stage: str
+    zone: Zone
+    index: int
+    point: Point
+    occupied: bool
+    cost: int | None
+    stars: int | None
+    portrait_id: int
+    portrait_matches: bool
+    copies_checked: bool = False
+    deployed_copy: Point | None = None
+
+    def matches(self, stage: str, slot: "Slot") -> bool:
+        return (self.stage == stage and self.portrait_matches and self.portrait_id > 0
+                and (self.zone, self.index, self.point) == (slot.zone, slot.index, slot.point)
+                and self.occupied and slot.occupied and not slot.blocked and not slot.fixed_partner
+                and slot.unit is not None and (self.cost, self.stars) == (slot.unit.cost, slot.unit.stars))
 
 
 @dataclass(frozen=True)
@@ -118,6 +206,7 @@ class Slot:
     unit: Unit | None = None
     blocked: bool = False
     fixed_partner: bool = False
+    evidence: SlotEvidence | None = None
 
 
 Move = tuple[Slot, Slot]
@@ -146,17 +235,15 @@ class Board:
     slots: tuple[Slot, ...]
     lineup: Lineup | None = None
     final_node: str | None = None
-    interest_bank: int = 0
-    recent_damage: int = 0
     rejected_recruits: frozenset[str] = frozenset()
-    interest_cap: int = INTEREST_CAP
     exp_per_purchase: int = 4
-    transition_interest_floor: int | None = None
-    replaced_transitions: frozenset[str] = frozenset()
-    cyrene_perpetual_ready: bool = False
     # 本节点已核实的经验费用与游戏效果，供各策略独立计算可用预算。
     experience_surcharge: bool = False
     experience_paid: tuple[int, int] | None = None
+
+    @property
+    def rules(self) -> LineupRules:
+        return self.lineup.rules if self.lineup else _SHARED_RULES
 
     def experience_price(self, quote: int) -> int:
         if self.experience_paid and self.experience_paid[0] == quote:
@@ -184,10 +271,6 @@ class Board:
     @property
     def sustain(self):
         return HIGH_SUSTAIN if self.lineup else SUSTAIN
-
-    @property
-    def a820(self) -> bool:
-        return bool(self.lineup and self.lineup.a820)
 
     @property
     def units(self) -> tuple[Unit, ...]:
@@ -264,12 +347,28 @@ COMBO_EMBLEM = "连击星徽"
 FLEET_EMBLEM = "仙舟舰队星徽"
 SUMMON_EMBLEM = "召唤星徽"
 FOLLOW_UP_EMBLEM = "追击星徽"
+# 入画奇航「合成配方」 https://wiki.biligame.com/sr/红钻 (107319)、蓝钻 (107320)。
+# 两种钻石各有八种简易装备配方，另各有一条垃圾袋配方。双钻产物为财富宝钻，不是星徽。
+# 这里只记录游戏事实。策略按目标选择配方，不能从收录范围推断允许消耗的材料。
 S2_EMBLEM_RECIPES = {
     (BLUE_DIAMOND, "折叠小刀"): COMBO_EMBLEM,
     (RED_DIAMOND, "折叠小刀"): FLEET_EMBLEM,
     (BLUE_DIAMOND, "生命之花"): SUMMON_EMBLEM,
     (BLUE_DIAMOND, "轮滑鞋"): FOLLOW_UP_EMBLEM,
     (RED_DIAMOND, "幸运星"): "小小巨人星徽",
+    (RED_DIAMOND, "生命之花"): DREAM_EMBLEM,
+    (RED_DIAMOND, "轮滑鞋"): "奇兽花园星徽",
+    (RED_DIAMOND, "和平手枪"): "幻月游戏星徽",
+    (RED_DIAMOND, "量产型装甲"): "星核猎手星徽",
+    (RED_DIAMOND, "以太钻头"): "星间旅人星徽",
+    (RED_DIAMOND, "光能电池"): "开拓银轨星徽",
+    (BLUE_DIAMOND, "和平手枪"): "反击星徽",
+    (BLUE_DIAMOND, "幸运星"): "群攻星徽",
+    (BLUE_DIAMOND, "量产型装甲"): "持续伤害星徽",
+    (BLUE_DIAMOND, "以太钻头"): "击破星徽",
+    (BLUE_DIAMOND, "光能电池"): "能量星徽",
+    (RED_DIAMOND, "垃圾袋"): "欢愉星徽",
+    (BLUE_DIAMOND, "垃圾袋"): "欢愉星徽",
 }
 
 
@@ -298,7 +397,6 @@ SUPPORT = {"信心注入器", "武器大师", "胜利之旗", "掩体生成枪",
 
 
 BASIC = frozenset(ITEMS[:8])
-REFORGEABLE = BASIC | {RED_DIAMOND, BLUE_DIAMOND}
 
 
 # 保留两个材料的位置，同种散件也需要消耗两件。
@@ -345,6 +443,41 @@ S2_RECIPES = {
 _BASIC_PARTS = {product: parts for parts, product in S2_RECIPES.items()}
 
 
+class RecipeConflict(ValueError):
+    """同一对材料有多个产物，不能据此选择或执行合成。"""
+
+
+def recipe_result(parts: tuple[str | None, ...]) -> str | None:
+    """仅接受两个完整读数。同种材料也必须出现两次，保留钻石颜色。"""
+    if len(parts) != 2 or not all(parts):
+        return None
+    a, b = parts
+    results = {product for table in (S2_RECIPES, S2_EMBLEM_RECIPES)
+               for pair in ((a, b), (b, a)) if (product := table.get(pair))}
+    if len(results) > 1:
+        raise RecipeConflict(f"合成配方冲突，{a}＋{b} 对应{'、'.join(sorted(results))}，停止该配方")
+    return next(iter(results), None)
+
+
+def recipes_for(product: str) -> tuple[tuple[str, str], ...]:
+    """按原表顺序返回全部材料组合，不将同名材料去重。"""
+    pairs = []
+    for table in (S2_RECIPES, S2_EMBLEM_RECIPES):
+        for pair, name in table.items():
+            if name == product and recipe_result(pair) == product and pair[::-1] not in pairs and pair not in pairs:
+                pairs.append(pair)
+    return tuple(pairs)
+
+
+def craftable_recipes(inventory: Iterable[str | None], targets: Iterable[str]):
+    """只枚举策略指定的目标，不自行选用替代配方或安排材料预算。"""
+    stock = Counter(inventory)
+    for name in targets:
+        for parts in recipes_for(name):
+            if Counter(parts) <= stock:
+                yield parts, name
+
+
 def base_equipment_name(item: str) -> str:
     name = item.removesuffix("·特权")
     return "星航履" if name == "电光履" else name
@@ -361,6 +494,34 @@ class Equipment:
     name: str | None
     ingredients: tuple[str | None, ...] = ()
     cell: tuple[int, int] | None = None
+    recipe_conflict: bool = False
+
+    @classmethod
+    def from_recipe(cls, name, parts, cell=None, *, ambiguous=False):
+        """预览和推荐共用。图标与材料相悖或文字有歧义时禁止按缺图补全。"""
+        result = recipe_result(parts)
+        if ambiguous or (all(parts) and (not result or name and name != result)):
+            return cls(None, parts, cell, recipe_conflict=True)
+        return cls(name or result, parts, cell)
+
+    @property
+    def needs_recipe_review(self) -> bool:
+        """旧推荐页仍可读普通装备，涉及钻石或星徽时要能核实双方材料。"""
+        emblem = (self.name or "").endswith("星徽") or any(
+            item in (RED_DIAMOND, BLUE_DIAMOND) for item in self.ingredients)
+        return self.recipe_conflict or bool(self.ingredients and emblem and (
+            not self.name or recipe_result(self.ingredients) != self.name))
+
+    def confirms_recipe(self, parts: tuple[str, str], target: str) -> bool:
+        """拖动已核对两实物格后，遮挡一件时还需成品和可唯一确定配方的可见材料。"""
+        if (self.recipe_conflict or not target or recipe_result(parts) != target
+                or self.name not in (None, target) or len(self.ingredients) != 2):
+            return False
+        visible = Counter(item for item in self.ingredients if item)
+        if visible == Counter(parts):
+            return True
+        return (self.name == target and visible.total() == 1 and visible <= Counter(parts)
+                and sum(visible <= Counter(pair) for pair in recipes_for(target)) == 1)
 
 
 @dataclass(frozen=True)
@@ -368,6 +529,31 @@ class EquipmentOption:
     slot: Slot
     action: Equipment
     worn: tuple[str | None, ...]
+    executable: bool = True
+    source: str = "推荐页"
+
+
+@dataclass(frozen=True)
+class RecommendedEquipmentSnapshot:
+    """同一次全队扫描。slot 绑定姓名、区域、索引、位置和星级，action.cell 绑定推荐格。"""
+    board: Board
+    inventory: tuple[tuple[Point, str | None], ...]
+    options: tuple[EquipmentOption, ...]
+    skipped: tuple[tuple[Slot, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class EquipRecommendationAction:
+    option: EquipmentOption
+    expected_item: str
+
+
+@dataclass(frozen=True)
+class RecommendationReceipt:
+    stage: str
+    action: EquipRecommendationAction
+    result: Literal["未派发", "已穿戴", "已拒绝", "待核实"]
+    worn_after: tuple[str | None, ...] = ()
 
 
 class Page(Enum):
@@ -418,11 +604,46 @@ class Page(Enum):
 
 
 @dataclass(frozen=True)
+class StrategyBinding:
+    """配置意图与入口实读分开。本局编号只在当前 Runner 内有效。"""
+    strategy_id: str
+    requested_mode: str
+    actual_mode: str | None
+    confirmed: bool
+    match_id: int
+
+    @property
+    def mode(self) -> str:
+        return self.actual_mode if self.confirmed else self.requested_mode
+
+
+@dataclass(frozen=True)
 class FrameOptions:
-    """执行器按需声明。只影响当前公共帧，全屏与局部 OCR 共用同一种文本规则。"""
+    """Runner 声明的感知范围。None 继承该入口的读盘默认值，不授予任何操作或消费许可。"""
     preserve_fullwidth_parentheses: bool = False
     strict_card_cost: bool = False
+    # 保留既有构造参数，允许旧接入声明已知子集，不能再据此改写或屏蔽公共配方。
     equipment_option_recipes: Mapping[frozenset[str], str] | None = None
+    anonymous_slots: bool = False
+    review_names: bool | None = None
+    read_card_cost: bool | None = None
+    read_equipment: bool = True
+    verify_gear_icons: bool | None = None
+    read_inventory_cells: bool | None = None
+    verify_opening_cards: bool | None = None
+    local_shop_names: frozenset[str] = frozenset()
+    environment_titles: frozenset[str] = frozenset()
+    allow_offset_star: bool = False
+    read_bench_cost: bool = False
+    reuse_detail_roles: bool = False
+    read_match_grade: bool = False
+    read_encounter_icons: bool = False
+
+    def __post_init__(self):
+        for parts, target in (self.equipment_option_recipes or {}).items():
+            pair = tuple(parts) * 2 if len(parts) == 1 else tuple(parts)
+            if recipe_result(pair) != target:
+                raise RecipeConflict(f"识别选项中的配方 {pair} → {target} 与公共配方不符")
 
 
 @dataclass(frozen=True)
@@ -467,6 +688,18 @@ class Consumable:
 
 
 @dataclass(frozen=True)
+class RewardSnapshot:
+    """同一帧可见的奖励与备战席。坐标均为原画面位置，未读到画面时保留未知。"""
+    mineral_points: tuple[Point, ...] | None = None
+    blocked_minerals: tuple[Point, ...] = ()
+    minerals_blocked: bool = False
+    can_collect_minerals: bool = False
+    box_slots: tuple[Point, ...] = ()
+    can_open_box: bool = False
+    free_bench_points: tuple[Point, ...] = ()
+
+
+@dataclass(frozen=True)
 class PrepSnapshot:
     board: Board
     mode: str = "normal"
@@ -500,6 +733,14 @@ class PrepSnapshot:
     wrench_charges: int | float | None = None
     wrench_point: Point | None = None
     reforge_deferred: bool = False
+    # 步数变化不能让同一棋盘的空配装、重复决策被误判为有进展。
+    steps_used: int = field(default=0, compare=False)
+    steps_remaining: int | None = field(default=None, compare=False)
+    rewards: RewardSnapshot = RewardSnapshot()
+    inventory_layout: tuple[tuple[Point, str | None], ...] = ()
+
+    def can_finish(self, move: "MoveUnitAction") -> bool:
+        return self.steps_remaining is not None and move.required_steps <= self.steps_remaining
 
     def consumable_charges(self, name: str) -> int | None:
         """同名实物只要有一格次数不明，就不能用部分合计授权。"""
@@ -533,6 +774,7 @@ class ShopSnapshot:
     offer_contradicts_stars: bool = False
     unknown_columns: frozenset[int] = frozenset()
     rail_catalog: RailCatalog | None = None
+    free_refresh_visible: bool = False
 
     @property
     def stage(self) -> str:
@@ -565,6 +807,8 @@ class InventoryEquipSnapshot:
     wrench_point: Point | None = None
     reforge_deferred: bool = False
     active_bonds: tuple[tuple[str, int | None], ...] = ()
+    consumables: tuple[Consumable, ...] = ()
+    deferred_ops: frozenset[str] = frozenset()
 
     @property
     def stage(self) -> str:
@@ -583,6 +827,7 @@ class DialogCard:
     supply_front: bool = False
     selected: bool = False
     price: int | None = None
+    active_bond: bool = False
 
 
 @dataclass(frozen=True)
@@ -617,6 +862,25 @@ class DialogSnapshot:
     box_source: Point | None = None
     consumable_slot: Slot | None = None
     pending_reward_items: tuple[str, ...] = ()
+    investment_refresh_counts: tuple[tuple[tuple[int, ...], int | None], ...] = ()
+    hp: int | None = None
+    refreshes_used: int = 0
+    resuming: bool = False
+
+
+@dataclass(frozen=True)
+class DialogReceipt:
+    """同局同一事件沿用编号。转场、确认和实际到手分别提供证据。"""
+    event_id: int
+    stage: str
+    page: Page
+    title: str
+    selected: tuple[str, ...] = ()
+    confirmation_sent: bool = False
+    departed: bool = False
+    recruited: tuple[str, ...] = ()
+    received: tuple[str, ...] = ()
+    released: bool = False
 
 
 @dataclass(frozen=True)
@@ -628,6 +892,8 @@ class HaloTargetSnapshot:
     excluded: frozenset[Point] = frozenset()
     target_first: bool = False
     strict_targets: frozenset[Point] = frozenset()
+    assigned_points: frozenset[Point] = frozenset()
+    unknown_assignment_points: frozenset[Point] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -637,6 +903,10 @@ class HaloOptionCard:
     effect_text: str = ""
     uses_extra_capacity: bool = False
     point: Point | None = None
+    # 效果缺读时不能把未知当成零难度、零额外人口。
+    difficulty: int | None = None
+    extra_capacity: int | None = None
+    unknown: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -658,6 +928,10 @@ class HaloSnapshot:
     strict_identity: bool = False
     excluded: frozenset[Point] = frozenset()
     refresh_spent: int | None = None
+    assigned_points: frozenset[Point] = frozenset()
+    target_assigned: bool | None = None
+    unknown: frozenset[str] = frozenset()
+    lowest_difficulty: bool = False
 
 
 @dataclass(frozen=True)
@@ -673,6 +947,9 @@ class OverflowSnapshot:
     inventory_items: tuple[str, ...] = ()
     worn_gear: tuple[tuple[Point, tuple[str, ...]], ...] = ()
     star_conflict: bool = False
+    steps_used: int = 0
+    steps_remaining: int | None = None
+    rewards: RewardSnapshot = RewardSnapshot()
 
 
 @dataclass(frozen=True)
@@ -699,6 +976,11 @@ class MoveUnitAction:
     allow_same_star_equipped: bool = False
     halo_withdrawal: HaloWithdrawal | None = None
 
+    @property
+    def required_steps(self) -> int:
+        """首步、连续动作及暂存到备战席后可能需要的立即补位。"""
+        return 1 + len(self.remaining) + int(self.hold_step and self.target.zone == "bench")
+
 
 @dataclass(frozen=True)
 class SellUnitAction:
@@ -712,6 +994,7 @@ class SellUnitAction:
     # 一次性特殊出售仅绑定本动作的原格、节点、身份和精确售价。溢出出售无此许可。
     special_name_once: str | None = None
     stage: str | None = None
+    anonymous: SlotEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -732,6 +1015,8 @@ class UseConsumableAction:
     item: str
     slot: Slot
     source_point: Point | None = None
+    expected_charges: int | None = None
+    token_points: tuple[Point, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -742,6 +1027,7 @@ class BuyExpAction:
     budget: int | None = None
     allow_single_extra_gold: bool = False
     allow_retry_once: bool = False
+    max_gain: int = 5
 
 
 @dataclass(frozen=True)
@@ -755,6 +1041,38 @@ class ExperienceReceipt:
     capacity: int | None = None
     exp: tuple[int, int] | None = None
     retried: bool = False
+    before: Board | None = None
+    gold_after: int | None = None
+    gain: int | None = None
+    page: Page | None = None
+
+
+@dataclass(frozen=True)
+class RefreshReceipt:
+    stage: str
+    original_batch: int
+    quoted_price: int | None
+    gold_before: int | None
+    gold_after: int | None
+    changed: bool
+    dispatched: bool
+    automatic: bool = False
+
+    @property
+    def free(self) -> bool | None:
+        return None if self.automatic or self.quoted_price is None else self.quoted_price == 0
+
+    @property
+    def actual_cost(self) -> int | None:
+        if self.gold_before is not None and self.gold_after is not None:
+            return self.gold_before - self.gold_after
+        return None
+
+    @property
+    def confirmed(self) -> bool:
+        return (self.dispatched and not self.automatic and self.changed
+                and self.quoted_price is not None and self.quoted_price >= 0
+                and self.actual_cost is not None and self.actual_cost <= self.quoted_price)
 
 
 @dataclass(frozen=True)
@@ -775,6 +1093,11 @@ class RunEquipAction:
 
 
 @dataclass(frozen=True)
+class ScanRecommendationsAction:
+    slots: tuple[Slot, ...]
+
+
+@dataclass(frozen=True)
 class EnterHaloAction:
     pass
 
@@ -787,12 +1110,13 @@ class AdvanceBoardAction:
 @dataclass(frozen=True)
 class BlockPrepAction:
     reason: str
+    opening_blocked: bool = False
 
 
 PrepAction = (
     CollectRewardsAction | MoveUnitAction | SellUnitAction | DisassembleAction | BuyExpAction
     | OpenShopAction | RunEquipAction | EnterHaloAction | AdvanceBoardAction | UseConsumableAction | BlockPrepAction
-    | OpenRailShopAction
+    | OpenRailShopAction | ScanRecommendationsAction
 )
 
 
@@ -839,6 +1163,7 @@ class CraftEquipmentAction:
     result: str
     source_cells: tuple[Point, ...] = ()
     allow_reverse_once: bool = True
+    require_exact_product: bool = False
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -862,6 +1187,7 @@ class EquipInventoryItemAction:
     allow_retry_once: bool = True
     emblem: bool = False
     allow_basic_transfer: bool = False
+    verify_detail: bool = False
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -875,6 +1201,7 @@ class ReforgeItemAction:
     source_cell: Point | None = None
     furnace: Point | None = None
     allow_icon_only: bool = False
+    expected_charges: int | None = None
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -887,14 +1214,14 @@ class SkipEquipAction:
 
 
 InventoryEquipAction = (CraftEquipmentAction | EquipInventoryItemAction | ReforgeItemAction
-                        | DisassembleAction | SkipEquipAction)
+                        | DisassembleAction | UseConsumableAction | SkipEquipAction)
 
 
 @dataclass(frozen=True)
 class EquipmentReceipt:
     """仅记录已核实的单次实物变化，实际新增与计划产物分开。"""
     stage: str | None = None
-    action: InventoryEquipAction | UseConsumableAction | CollectRewardsAction | None = None
+    action: InventoryEquipAction | EquipRecommendationAction | UseConsumableAction | CollectRewardsAction | None = None
     consumed: tuple[str | None, ...] = ()
     gained: tuple[str, ...] = ()
     new_box: bool = False
@@ -921,6 +1248,8 @@ class EmblemReceipt:
 class SelectDialogIndicesAction:
     indices: tuple[int, ...]
     learner: str | None = None
+    fixed_columns: tuple[int, ...] = ()
+    verify_inventory_gain: bool = False
 
 
 @dataclass(frozen=True)
@@ -956,6 +1285,9 @@ class SelectHaloTargetAction:
     slot: Slot
     strict_identity: bool = False
     target_first: bool = False
+    allow_anonymous: bool = False
+    # 仅在肖像复核耗尽后，按授权顺序尝试未获光环的前台原格。空元组不授权。
+    position_candidates: tuple[Slot, ...] = ()
 
 
 HaloTargetAction = SelectHaloTargetAction | None
@@ -972,6 +1304,7 @@ class SelectHaloOptionAction:
 @dataclass(frozen=True)
 class RefreshHaloAction:
     index: int = 0
+    reduce_difficulty: bool = False
 
 
 @dataclass(frozen=True)
@@ -1006,6 +1339,8 @@ class OverflowSellAction:
     allow_equipped: bool = False
     inherit_to: str | None = None
     as_three_star_spare: bool = False
+    minimum_price: int | None = None
+    anonymous: SlotEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -1013,7 +1348,8 @@ class OverflowAbortAction:
     reason: str
 
 
-OverflowAction = OverflowMoveAction | OverflowBuyExpAction | OverflowSellAction | OverflowAbortAction
+OverflowAction = (OverflowMoveAction | OverflowBuyExpAction | OverflowSellAction | OverflowAbortAction
+                  | CollectRewardsAction)
 
 
 @dataclass(frozen=True)
@@ -1047,7 +1383,7 @@ class BladeAuthorization:
 @dataclass(frozen=True)
 class BattlePlan:
     """战前决策只提出要求。流程仍须核实人口、回场及所有未决输入。"""
-    lineup: Lineup
+    lineup: Lineup | None
     retry_deployment: bool = False
     blocked: str = ""
     warning: str = ""
@@ -1133,13 +1469,28 @@ class StrategyNotifications(Protocol):
     def record_shop_purchase(self, receipt: ShopPurchaseReceipt) -> None:
         return None
 
+    def record_refresh(self, receipt: RefreshReceipt) -> None:
+        return None
+
+    def record_deployment(self, stage: str, move: Move, withdrawn: Slot | None, *, rejected: bool) -> None:
+        return None
+
     def record_experience(self, receipt: ExperienceReceipt) -> None:
         return None
 
     def record_supply_board(self, state: DialogSnapshot, card: DialogCard, board: Board) -> None:
         return None
 
+    def record_dialog(self, receipt: DialogReceipt) -> None:
+        return None
+
     def record_investment(self, state: DialogSnapshot, group: tuple[int, ...]) -> None:
+        return None
+
+    def decide_recommendation(self, state: RecommendedEquipmentSnapshot) -> EquipRecommendationAction | None:
+        return None
+
+    def record_recommendation(self, receipt: RecommendationReceipt) -> None:
         return None
 
     def record_equipment_progress(self, receipt: EquipmentReceipt) -> None:
@@ -1153,6 +1504,7 @@ class StrategyNotifications(Protocol):
 
 
 class AutonomousStrategy(StrategyNotifications, Protocol):
+    # 返回 False 时交给完整快照排序，只有显式返回 CollectRewardsAction 才执行相应操作。
     def prioritize_minerals(self, board: Board) -> bool: ...
     def open_box_for_space(self, board: Board) -> bool: ...
     strategy_id: str
@@ -1190,17 +1542,7 @@ class AutonomousStrategy(StrategyNotifications, Protocol):
     def decide_overflow(self, state: OverflowSnapshot) -> OverflowAction: ...
 
 
-A820_LOW_HP = 50
-A820_CRITICAL_HP = 35
 INTEREST_STEP = 10
-A820_INTEREST_CAPS = {"利息上调": 100, "开源节流": 90}
-A820_ENVIRONMENT_SCORES = {
-    "梦境交织邀请": 78, "连击概念股": 73, "红钻贵族": 70, "火药味": 66,
-    "蓝钻贵族": 58, "进化算法": 64, "人身意外险": 62, "增发货币": 57,
-    "光环采购": 60, "提前登场": 49, "策略大师": 52,
-}
-A820_UNSAFE_HALOS = frozenset(("闭关", "意志传承", "替罪羊", "风眼骑士", "共生战衣",
-                             "薪火相传", "炼金术", "枯海行者", "乱披风拳法", "救世主"))
 # 入画奇航补给的基础费阶。商店报价从当前画面读取。
 S2_SUPPLY_COSTS = {name: fee for fee, group in enumerate((
     "桂乃芬 真珠 三月七·巡猎 火花 灵砂 那刻夏 瓦尔特 波提欧 托帕&账账 刻律德菈 景元 忘归人 长夜月 黑天鹅",
@@ -1231,34 +1573,9 @@ def s2_board_cost(name: str) -> int | None:
 COSTS = {CORE: 1, "刻律德菈": 1, "火花": 1, "瓦尔特": 1, "灵砂": 1,
          "花火": 2, "星期日": 2, "白露": 2, "知更鸟": 2, "飞霄": 3,
          "寒鸦": 4, "流萤": 2, "希露瓦": 4}
-A820_COSTS = COSTS | {"景元": 1, "万敌": 2, "赛飞儿": 3, "风堇": 4, "昔涟": 4, "千冶·刃": 4}
 COMBO_SUPPORT = ("刻律德菈", "白露", "寒鸦", "星期日")
 COMBO_MEMBERS = frozenset((*COMBO_SUPPORT, "镜流", "阿格莱雅", CORE))
-A820_GIANTS = frozenset((BACK_LEAD, "花火", "藿藿", "符玄", "缇宝"))
-A820_GARDEN = frozenset((CORE, EVERNIGHT, "海瑟音", "万敌", "赛飞儿", "风堇", "阿格莱雅"))
-A820_GARDEN_GAIN = 34
-A820_GARDEN_RESERVES = frozenset(("万敌", "赛飞儿"))
-A820_GARDEN_COMPANIONS = {
-    "努努斯": CORE, "车厘比斯": "风堇", "胶糖卷": EVERNIGHT, "咕噜鱼儿": "海瑟音",
-    "蜜果羹": "万敌", "猫咪神偷": "赛飞儿", "燕麦粥": "阿格莱雅",
-}
-A820_LATE_RECRUITS = {"风堇": (True, True), "寒鸦": (False, True),
-                      "昔涟": (True, False), "千冶·刃": (True, True)}
-A820_ENDGAME = frozenset((CORE, BACK_LEAD, "花火", "星期日", "知更鸟", *A820_LATE_RECRUITS))
-A820_GUIDE_COMBO = frozenset((CORE, BACK_LEAD, "星期日", "白露", "寒鸦"))
-A820_LATE_TRANSITIONS = {"风堇": ("万敌", "长夜月"), "寒鸦": ("白露",),
-                         "昔涟": ("知更鸟·晴歌", "赛飞儿"), "千冶·刃": ("知更鸟·晴歌", "赛飞儿")}
-A820_EARLY_FRONT_DAMAGE = frozenset({
-    "火花", "长夜月", CORE, "波提欧", "桂乃芬", "景元", "托帕&账账", "瓦尔特",
-    "绯英", "海瑟音", "万敌", "大黑塔", "流萤", "云璃", "银狼LV.999", "遐蝶", "飞霄", "椒丘", "镜流",
-})
-A820_SEATING = (
-    ((CORE, BACK_LEAD, "星期日", "花火"), ("白露",)),
-    ((CORE, "知更鸟", "花火", "星期日"), (BACK_LEAD, "白露", "知更鸟·晴歌")),
-    ((CORE, "花火", "知更鸟", "昔涟"), (BACK_LEAD, "寒鸦", "星期日", "风堇", "千冶·刃")),
-)
 FRONT_SUPPORT = ("星期日", "花火", "知更鸟")
-REAR_SUPPORT = (*COMBO_SUPPORT, "缇宝", "符玄", "藿藿", "镜流", "砂金", "千冶·刃")
 EQUIPMENT_SPREAD_HP = 80
 
 

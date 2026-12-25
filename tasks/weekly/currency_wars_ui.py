@@ -16,18 +16,18 @@ from tasks.weekly.currency_wars_s2_card_catalog import (
 )
 from tasks.weekly import weekly_reward as reward_ui
 from tasks.weekly.currency_wars_driver import (
-    FORTUNE_TOKEN, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
-    S2_EMBLEM_RECIPES, S2_RECIPES, employee_name as _employee_name,
-    WEAPON_BOXES as WEAPON_BOXES, EQUIPMENT_REWARD as EQUIPMENT_REWARD, ITEM_CHOICES as ITEM_CHOICES,
+    FORTUNE_TOKEN, HALO_RISKS, NON_COMBAT_ADVANCE, PRIVILEGE_CARD, PROJECTORS,
+    employee_name as _employee_name,
+    EQUIPMENT_REWARD as EQUIPMENT_REWARD, ITEM_CHOICES as ITEM_CHOICES,
     AHA_EQUIPMENT_REWARD as AHA_EQUIPMENT_REWARD,
     Consumable, FrameOptions, InventoryCell, Page, RailCatalog, RailOffer, base_equipment_name,
 )
-from tasks.weekly.currency_wars_strategies._equipment import (
+from tasks.weekly.currency_wars_driver import (
     BLUE_DIAMOND, DREAM_EMBLEM, PRIVILEGED_PROPELLER, RED_DIAMOND, ROASTED_SWEET_POTATO,
-    A820_RECIPES, Equipment, ITEMS,
+    Equipment, ITEMS,
 )
 from tasks.weekly.currency_wars_driver import (
-    A820_ENDGAME, A820_ENVIRONMENT_SCORES, A820_GUIDE_COMBO, S2_DISPLAY_COSTS as DISPLAY_COSTS,
+    S2_DISPLAY_COSTS as DISPLAY_COSTS,
     S2_SUPPLY_COSTS, Offer, Point, Slot,
 )
 
@@ -194,8 +194,6 @@ HALO_PORTRAIT_MIN_SCORE = 0.72
 HALO_PORTRAIT_MIN_GAP = 0.08
 HALO_EFFECTS = ((235, 401, 610, 758), (1320, 401, 1700, 758))
 HALO_OPTION_POINTS = ((420, 435), (1499, 435))
-HALO_RISKS = ("熄火", "只能造成1", "变为", "无法", "献祭", "离场", "乱披风拳法", "优先施放普攻",
-              "自伤", "退回备战席", "同名角色不可上阵")
 HALO_TARGET_FACE = (930, 412, 989, 468)
 HALO_DETAIL_BUTTON = (27, 919, 262, 994)
 HALO_DETAIL_NAME = (813, 180, 1088, 225)
@@ -218,8 +216,6 @@ END_MATCH = ("结束并结算", "放弃并结算")
 FORTUNE_REWARD = FORTUNE_TOKEN
 S2_TOOLBAR = (1536, 106, 1896, 213)
 S2_REWARD_TOOLS = (FORTUNE_REWARD, PRIVILEGE_CARD)
-_S2_RECIPE_RESULTS = {frozenset(parts): item for parts, item in S2_RECIPES.items()}
-_S2_EMBLEM_RESULTS = {frozenset(parts): item for parts, item in S2_EMBLEM_RECIPES.items()}
 RECRUIT_CHOICES = ("员工招募书", "员工聘用书", "专家邀请函")
 INVESTMENT_CHOICES = ("请选择投资策略", "投资策略")
 # PP-OCRv4 容易把「孪」读成「李」，字表不含「铳」。仅在对应卡牌的标题行整词纠正。
@@ -727,12 +723,11 @@ def same_gear_marks(current, previous, *, occluded=False) -> bool:
 
 
 class Frame:
-    a820 = False
+    options = FrameOptions()
     review_names = True
     detail_name_unconfirmed = False
     shop_read_context = ""
     shop_settled_after_auto_refresh = False
-    equipment_option_recipes = None
     strict_card_cost = False
 
     def __init__(self, image: Image.Image, labels: tuple[Label, ...], *, options: FrameOptions | None = None):
@@ -744,10 +739,12 @@ class Frame:
         self._stars = {}
         self._equipment_counts = {}
         if options is not None:
+            self.options = options
             if options.preserve_fullwidth_parentheses:
                 self.normalize_local_text = _keep_parentheses
             self.strict_card_cost = options.strict_card_cost
-            self.equipment_option_recipes = options.equipment_option_recipes
+            if options.review_names is not None:
+                self.review_names = options.review_names
 
     @classmethod
     def from_ocr(cls, image: Image.Image, results, *, options: FrameOptions | None = None):
@@ -836,7 +833,7 @@ class Frame:
         left, top, right, bottom = area
         point = label.point if label else ((left + right) // 2, (top + bottom) // 2)
         # 放大可能漏掉首字，优先按原尺寸读取，直接识别仍使用两倍放大的图像。
-        methods = ("original", "direct", "local") if self.review_names and not self.a820 else ("local", "direct")
+        methods = ("original", "direct", "local") if self.review_names else ("local", "direct")
         for method in methods:
             key = area, method
             first = key not in self._name_reads
@@ -1089,7 +1086,7 @@ class Frame:
 
     def _review_card_row(self, labels, details, top, bottom, matches, kind):
         """以本栏名称或详情按钮定位，缺一栏时不借用相邻卡的坐标。"""
-        if not self.review_names or self.a820:
+        if not self.review_names:
             return labels
         result = []
         for label in labels:
@@ -1111,7 +1108,7 @@ class Frame:
     def recruitment_cards(self) -> tuple[Label, ...]:
         labels = tuple(label for label in self.texts((375, 369, 1680, 408))
                        if re.fullmatch(EMPLOYEE_NAME, label.text))
-        if self.review_names and not self.a820:
+        if self.review_names:
             labels = tuple(label for label in labels if label.text not in ("详情", "查看详情"))
         details = self.matching(("详情", "查看详情"), EMPLOYEE_EVENT_DETAILS)
         cards = self._review_card_row(labels, details, 369, 408, known_employee, "招募角色")
@@ -1477,12 +1474,12 @@ class Frame:
                     continue
                 if border is None and player_trailblazer(self.shop_column_name(index)):
                     continue
-                if self.a820:
+                if self.options.local_shop_names:
                     if not names:
                         failed("名称区域无有效文本")
                         continue
                     name = _employee_name(self.read_local((x + 12, 288, x + 170, 324)) or "")
-                    if name not in (A820_ENDGAME | A820_GUIDE_COMBO):
+                    if name not in self.options.local_shop_names:
                         failed("局部名称未匹配攻略候选")
                         continue
                 else:
@@ -1638,6 +1635,16 @@ class Frame:
 
     def slot_portrait_matches(self, point: Point, previous: np.ndarray) -> bool:
         return self.slot_portrait_score(point, previous) >= 0.70
+
+    def bench_portrait_matches(self, point: Point, field_mark: np.ndarray) -> bool:
+        """暂存后按缩小的原场上肖像复核备战格，允许落位时卡面轻微偏移。"""
+        x, y = point
+        area = self.crop((x - 40, y - 54, x + 41, y + 30))
+        face = field_mark[4:44, 8:52]
+        if face.std(axis=(0, 1)).max() < 12:
+            return False
+        return any(cv2.matchTemplate(area, cv2.resize(face, None, fx=scale, fy=scale),
+                                     cv2.TM_CCOEFF_NORMED).max() >= 0.70 for scale in (0.96, 0.90, 0.84))
 
     def deployed_copy(self, source: Slot, deployed: tuple[Slot, ...]) -> Slot | None:
         """同一肖像在前后台比备战席略大，卡片上抬时也会偏移。"""
@@ -1824,7 +1831,8 @@ class Frame:
                 if 21 <= area <= 140 and 5 <= w <= 20 and 5 <= h <= 18]
 
     def card_stars(self, slot: Slot, *, separate_glow=False) -> int | None:
-        key = slot.zone, slot.point, separate_glow
+        # 偏离中心的单颗星在两种读法下判据不同，不能复用另一种读法的结果。
+        key = slot.zone, slot.point, separate_glow, self.options.allow_offset_star
         if key not in self._stars:
             self._stars[key] = self._read_card_stars(slot, separate_glow=separate_glow)
         return self._stars[key]
@@ -1875,7 +1883,7 @@ class Frame:
                     beam = (pb > 174) & (pr - pg > 18) & (pb - pg > 35)
                     if rim.sum() >= 5 and core.sum() >= 17 and beam.sum() >= 8:
                         return 2
-        if not self.a820:
+        if not self.options.allow_offset_star:
             # 遮挡复核也没有找到第二颗星时，偏离中心的单颗亮点不足以确认一星。
             groups = [stars for stars in groups if len(stars) > 1 or abs(stars[0][0] - radius) <= 9]
         if len(groups) == 1:
@@ -1954,7 +1962,7 @@ class Frame:
             )
 
         names = {label.text: label for label in self.texts(area) if valid(label.text)}
-        if local and self.review_names and not self.a820 and len(names) <= 1:
+        if local and self.review_names and len(names) <= 1:
             label = next(iter(names.values()), None)
             reviewed = self.review_name(label, area, known_employee, "角色详情")
             if reviewed:
@@ -2552,7 +2560,7 @@ class Frame:
     def _equipment_label_at(self, x, y, *, worn=False) -> tuple[bool, str | None]:
         """用同一格的装备文字或完整 V 角标确认名称。"""
         labels = self.texts((x - 37, y - 37, x + 37, y + 37))
-        names = {label.text for label in labels if label.text in OBSERVED_ITEMS or worn and label.text == "垃圾袋"}
+        names = {label.text for label in labels if known_equipment(label.text) or label.text == "垃圾袋"}
         badge = any(label.text in ("特权", "·特权") for label in labels)
         if names:
             if badge:
@@ -2732,7 +2740,8 @@ class Frame:
         x, y = confirm[0] + 16, (cancel[1] + confirm[1]) // 2 - 77
         parts = tuple(self.equipment_icon(x + dx, y) for dx in (-210, -105))
         result = self.equipment_icon(x, y)
-        return cancel, confirm, Equipment(result, parts)
+        ambiguous = result is None and self._equipment_label_at(x, y)[0]
+        return cancel, confirm, Equipment.from_recipe(result, parts, ambiguous=ambiguous)
 
     def equipment_actions(self) -> tuple[Label, ...]:
         return self.matching(("穿戴", "合成"), (940, 490, 1440, 974))
@@ -2751,16 +2760,16 @@ class Frame:
         name = self.equipment_icon(column, row)
         ingredients = ()
         if button.text == "合成":
-            ingredients = tuple(equipment_name(self.crop((column + 48, row + dy - 11,
-                                                           column + 70, row + dy + 11)), extended=True) for dy in (-19, 18))
-            if name is None and all(ingredients) and not self._equipment_label_at(column, row)[0]:
-                recipes = self.equipment_option_recipes
-                if recipes is None:
-                    if self.a820:
-                        recipes = A820_RECIPES
-                    else:
-                        recipes = _S2_RECIPE_RESULTS | _S2_EMBLEM_RESULTS
-                name = recipes.get(frozenset(ingredients))
+            def material(dy):
+                mark = self.crop((column + 48, row + dy - 11, column + 70, row + dy + 11))
+                item = equipment_name(mark, extended=True)
+                if item is None and (_icon_hash(mark) ^ _TRASH_BAG_HASH).bit_count() <= 5:
+                    return "垃圾袋"
+                return item
+
+            ingredients = tuple(material(dy) for dy in (-19, 18))
+            ambiguous = name is None and self._equipment_label_at(column, row)[0]
+            return Equipment.from_recipe(name, ingredients, (column, row), ambiguous=ambiguous)
         return Equipment(name, ingredients, (column, row))
 
     def equipped_names(self) -> tuple[str | None, ...]:
@@ -2868,7 +2877,7 @@ class Frame:
             return None, texts
         fixes = _INVESTMENT_TITLE_FIXES if self.choice in INVESTMENT_CHOICES else None
         raw = title
-        if self.review_names and not self.a820:
+        if self.review_names:
             resolve = resolve_environment if environment else resolve_investment
             # 普通和配对卡的标题行高度不同。只重读单行，绝不从整段说明中搜索卡名。
             # 标题整行消失时，普通卡的首行说明也可能落在候选区内。保留说明中的代价信息。
@@ -2885,7 +2894,7 @@ class Frame:
             if verified is not raw:
                 texts = tuple(verified if t is raw else t for t in texts) if raw else (verified, *texts)
             return verified, texts
-        if title and environment and (title.text in A820_ENVIRONMENT_SCORES if self.a820
+        if title and environment and (title.text in self.options.environment_titles if self.options.environment_titles
                                       else resolve_environment(title.text)):
             return title, texts
         if title and any(label.point[1] >= title.point[1] + 24 for label in texts):
@@ -3034,7 +3043,7 @@ class Frame:
             if all(abs(x - column) > DANCE_MIN_CARD_GAP and abs(x - card.point[0]) > DANCE_MIN_CARD_GAP
                    for card, column in cards):
                 cards.append((name, x))
-        if self.review_names and not self.a820:
+        if self.review_names:
             for i, (card, x) in enumerate(cards):
                 label = None if card.text == "候选角色" else card
                 corrected = self.review_name(label, (x - 103, 330, x + 103, 380), known_employee, "共舞角色")
@@ -3158,6 +3167,15 @@ class Frame:
             cards.append((card, effect))
         return tuple(cards)
 
+    def garden_result(self, name: str) -> tuple[bool, bool]:
+        """只认回场的明确结果文字，候选名、效果说明和页面消失都不是招募证据。"""
+        if not name or self.page not in (Page.BOARD, Page.DETAIL, Page.PARTNER_DETAIL):
+            return False, False
+        texts = tuple(label.text for label in self.labels)
+        recruit = rf"(?:成功招募|已招募|招募成功|获得奇美拉)[：:]?[「【]?{re.escape(name)}[」】]?[!！]?"
+        return any(re.fullmatch(recruit, text) for text in texts), any(
+            text.rstrip("！!") == "花园里的奇美拉们都获得了自由" for text in texts)
+
     def rail_entry(self) -> Label | None:
         if self.page != Page.BOARD:
             return None
@@ -3214,7 +3232,7 @@ class Frame:
         # 双装备卡的两行文字中心约为 646、750。只用装备证据判断，避免把羁绊当作角色名。
         return tuple(label.point[0] for label in self.texts((100, 621, 1830, 776))
                      if not 674 <= label.point[1] < 724 and (label.text in OBSERVED_ITEMS
-                         or self.review_names and not self.a820 and label.text in (RED_DIAMOND, BLUE_DIAMOND)))
+                         or self.review_names and label.text in (RED_DIAMOND, BLUE_DIAMOND)))
 
     @cached_property
     def supply_layout(self) -> tuple[int, ...] | None:
@@ -3296,13 +3314,13 @@ class Frame:
         labels = self.texts((x - 150, 380, x + 150, 843))
         known_names = list(dict.fromkeys(label.text for label in labels if label.text in S2_SUPPLY_COSTS))
         names = known_names or names
-        if self.review_names and not self.a820 and len(names) <= 1:
+        if self.review_names and len(names) <= 1:
             raw = Label(names[0], (x, 566 - shift)) if names else None
             line = (x - 129, 545 - shift, x + 129, 586 - shift)
             if label := self.review_name(raw, line, known_employee, "补给角色"):
                 names = [label.text]
 
-        if self.review_names and not self.a820:
+        if self.review_names:
             # 过剩经费的两行独立复核。两件同时读在一个框里时沿用下方的组合文字解析。
             bands = ((621, 674), (724, 776)) if shift else ((674, 724),)
             for top, bottom in bands:
@@ -3343,7 +3361,7 @@ class Frame:
         for x in centers or self.supply_layout or SUPPLY_CENTERS:
             # 双装备卡的姓名条和前后台标记同步上移，点击位置仍在卡内。
             double = detailed and any(abs(px - x) <= 65 for px in self._double_supply_equipment_x)
-            if detailed and self.review_names and not self.a820 and self._double_supply_equipment_x:
+            if detailed and self.review_names and self._double_supply_equipment_x:
                 # 本卡两行都漏读时，可由同批其他列确认双装备布局。
                 double = double or not any(known_equipment(label.text)
                                            for label in self.texts((x - 137, 674, x + 137, 724)))
@@ -3363,7 +3381,7 @@ class Frame:
                     if item not in equipment and self._supply_equipment_icon(x, item):
                         equipment.append(item)
             name = names[0] if len(names) == 1 else ""
-            if detailed and self.review_names and not self.a820 and (
+            if detailed and self.review_names and (
                     not known_employee(name) or sum(map(known_equipment, equipment)) < (2 if double else 1)):
                 self.incomplete_supply_columns.add(x)
             if not name and not equipment:
@@ -3458,7 +3476,7 @@ class Frame:
         """只在预览已确认的格位补读，不为错位、重叠或重复的词条猜位置。"""
         names = self.intro_affixes
         slots = self.intro_affix_slots(expected) if expected else None
-        if not self.review_names or self.a820 or not slots or None not in slots:
+        if not self.review_names or not slots or None not in slots:
             return names, slots
         result = list(slots)
         for i, name in enumerate(slots):
@@ -3614,7 +3632,7 @@ class Frame:
         labels = {label.text: label for label in self.texts((left, 409, right, 463))
                   if re.search(r"[\u3400-\u9fff]{2}", label.text)}
         title = next(iter(labels.values())) if len(labels) == 1 else None
-        if self.review_names and not self.a820 and len(labels) <= 1:
+        if self.review_names and len(labels) <= 1:
             return self.review_name(title, (left, 409, right, 463), resolve_halo, "主角光环",
                                     title_fixes=HALO_TITLE_FIXES) or title
         return _title_correction(title, HALO_TITLE_FIXES) or title

@@ -5,16 +5,109 @@ from dataclasses import dataclass, replace
 import re
 
 from tasks.weekly.currency_wars_driver import (
-    Board, HaloOptionCard, NodeResult, Offer, Point, S2_SUPPLY_COSTS, Slot,
+    Board, Equipment, HaloOptionCard, NodeResult, Offer, Point, S2_SUPPLY_COSTS, Slot, SlotEvidence, recipe_result,
     _owned as owned, employee_name as employee_name, progress as progress,
     experience_purchases as experience_purchases,
 )
 from tasks.weekly.currency_wars_s2_card_catalog import resolve_halo
 
 
+class VisualCards:
+    """本局卡位肖像。只把匹配结果和局内编号交给策略，不用格位描述冒充姓名。"""
+
+    def __init__(self):
+        self._marks = {}
+        self._sequence = 0
+
+    @staticmethod
+    def landed(frame, source, target, mark):
+        if frame.slot_portrait_matches(target.point, mark):
+            return True
+        if source.zone == "bench" and target.zone != "bench":
+            return frame.match_deployed_portrait(mark[2:50], (target,)) == target
+        if source.zone != "bench" and target.zone == "bench":
+            # 备战席头像比场上略小，按不同倍率对照原场上卡面。
+            return frame.bench_portrait_matches(target.point, mark)
+        return False
+
+    def transfer(self, frame, source, target, *, identity=None):
+        evidence = (identity or source).evidence
+        if evidence and evidence.portrait_matches:
+            self._marks[target.point] = evidence.portrait_id, frame.slot_mark(target.point).copy()
+            self._marks.pop(source.point, None)
+
+    def observe(self, frame, board, *, bench_only):
+        if not hasattr(frame, "slot_mark"):
+            return board
+        slots = []
+        deployed = tuple(s for s in board.field if s.unit and not s.blocked and not s.fixed_partner)
+        # _board_layout 已核对人数。固定伙伴占格，双人口光环另占一个名额，均不参与同副本比对。
+        complete = not bench_only and all(s.unit or s.blocked or s.fixed_partner for s in board.field)
+        for slot in board.slots:
+            if not slot.unit or slot.blocked or slot.fixed_partner:
+                self._marks.pop(slot.point, None)
+                slots.append(slot)
+                continue
+            point, unit = slot.point, slot.unit
+            mark = frame.slot_mark(point)
+            visible = bool(mark.size and mark.std(axis=(0, 1)).max() >= 12
+                           and frame.slot_portrait_matches(point, mark))
+            previous = self._marks.get(point)
+            if not visible or not previous or not frame.slot_portrait_matches(point, previous[1]):
+                self._sequence += 1
+                self._marks[point] = self._sequence, mark.copy()
+            token = self._marks[point][0]
+            checked = visible and slot.zone == "bench" and complete
+            copy = frame.deployed_copy(slot, deployed) if checked and deployed else None
+            evidence = SlotEvidence(board.stage, slot.zone, slot.index, point, slot.occupied, unit.cost,
+                                    unit.stars, token, visible, checked, copy.point if copy else None)
+            slots.append(replace(slot, evidence=evidence))
+        return replace(board, slots=tuple(slots))
+
+    def matches(self, frame, board, slot, *, copies=False):
+        evidence = slot.evidence
+        previous = self._marks.get(slot.point)
+        if (not evidence or not evidence.matches(board.stage, slot) or not previous
+                or previous[0] != evidence.portrait_id or slot not in board.slots
+                or frame.stage != board.stage or frame.capacity != (board.used, board.capacity)
+                or not frame.slot_occupied(slot.point) or frame.fixed_partner(slot.point)
+                or slot.point in frame.locked_bench_slots | frame.black_hole_slots
+                or not frame.slot_portrait_matches(slot.point, previous[1])
+                or frame.card_cost(slot) != evidence.cost
+                or frame.card_stars(slot, separate_glow=True) != evidence.stars
+                or frame.card_equipment(slot) != slot.unit.equipment):
+            return False
+        if not copies:
+            return True
+        if not evidence.copies_checked or any(not frame.slot_occupied(s.point) for s in board.field):
+            return False
+        deployed = tuple(s for s in board.field if s.unit and not s.blocked and not s.fixed_partner)
+        copy = frame.deployed_copy(slot, deployed) if deployed else None
+        return (copy.point if copy else None) == evidence.deployed_copy
+
+
+def recommendation_matches(item: Equipment, inventory) -> bool:
+    """只授权确定的推荐格。合成须核对两份实物，不能把同一格算两次。"""
+    if not item.cell or not item.name or item.needs_recipe_review:
+        return False
+    if not item.ingredients:
+        return True
+    stock = Counter(name for _, name in inventory if name)
+    return (len(dict(inventory)) == len(inventory) and recipe_result(item.ingredients) == item.name
+            and Counter(item.ingredients) <= stock)
+
+
 def recipe_matches(ingredients: tuple[str, str], observed: tuple[str | None, ...]) -> bool:
     """预览必须恰好读出两件材料，同名时也不能只验一件。"""
     return len(ingredients) == len(observed) == 2 and all(observed) and Counter(observed) == Counter(ingredients)
+
+
+def recipe_cells_match(ingredients, points, layout) -> bool:
+    """两件实物必须在两个独立格。重复位置的背包读数不能按最后一条覆盖。"""
+    cells = dict(layout)
+    return (len(points) == 2 and None not in points and points[0] != points[1]
+            and len(cells) == len(layout)
+            and recipe_matches(ingredients, tuple(cells.get(p) for p in points)))
 
 
 def identified(slots: tuple[Slot, ...]) -> tuple[Slot, ...]:
@@ -87,8 +180,21 @@ def halo_options(frame, points, *, include_effects=False):
         title = frame.halo_title(i) or ""
         entry = resolve_halo(title)
         text = "".join(effects[i]) if effects is not None else ""
-        extra = bool(entry and entry.name == "高傲巨人" or text and re.search(HALO_CAPACITY, text))
-        options.append(HaloOptionCard(i, entry.name if entry else title, text, extra, points[i]))
+        capacity = re.search(HALO_CAPACITY, text)
+        amount = None
+        if capacity:
+            number = capacity[1].replace("两", "二")
+            amount = int(number) - 1 if number.isdecimal() else "一二三四五六七八九".index(number)
+        elif entry and entry.name == "高傲巨人":
+            amount = 1
+        elif text and "占用" not in text:
+            amount = 0
+        increase = re.search(r"敌人难度\s*[+＋]\s*([1-9]\d?)", text)
+        difficulty = int(increase[1]) if increase else (0 if text and "敌人难度" not in text else None)
+        unknown = frozenset(name for name, missing in (("标题", not title), ("效果", not text),
+                            ("难度", difficulty is None), ("额外人口", amount is None)) if missing)
+        options.append(HaloOptionCard(i, entry.name if entry else title, text, bool(amount), points[i],
+                                      difficulty, amount, unknown))
     return tuple(options)
 
 

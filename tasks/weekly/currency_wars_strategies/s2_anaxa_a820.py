@@ -1,30 +1,90 @@
 """货币战争 · 那刻夏（A820）。"""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from tasks.weekly.currency_wars_strategies._equipment import EquipmentOption
-
 from collections import Counter
 from collections.abc import Set
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import re
 
 from tasks.weekly import currency_wars_driver as model
 from tasks.weekly.currency_wars_strategies import _formation as formation
+from tasks.weekly.currency_wars_strategies import _guide_policy as guide
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
-from tasks.weekly.currency_wars_strategies._workflow import StrategyRunner
+from tasks.weekly.currency_wars_strategies._anaxa_serval_policy import (
+    AnaxaServalPolicy, _move_plan,
+)
+from tasks.weekly.currency_wars_strategies._guide_policy import halo_effect_score, lineup_event
+from tasks.weekly.currency_wars_strategies._autonomous import RecommendedEquipmentRunner
 
 DISPLAY_NAME = "那刻夏（A820）"
 ORDER = 20
 VISIBLE = True
+VERIFY_SAVED_MODE = True
+MODE_AWARE = True
+A820_ENVIRONMENT_SCORES = {
+    "梦境交织邀请": 78, "连击概念股": 73, "红钻贵族": 70, "火药味": 66,
+    "蓝钻贵族": 58, "进化算法": 64, "人身意外险": 62, "增发货币": 57,
+    "光环采购": 60, "提前登场": 49, "策略大师": 52,
+}
+A820_UNSAFE_HALOS = frozenset(("闭关", "意志传承", "替罪羊", "风眼骑士", "共生战衣",
+                             "薪火相传", "炼金术", "枯海行者", "乱披风拳法", "救世主"))
+A820_GIANTS = frozenset((model.BACK_LEAD, "花火", "藿藿", "符玄", "缇宝"))
+A820_GARDEN = frozenset((model.CORE, model.EVERNIGHT, "海瑟音", "万敌", "赛飞儿", "风堇", "阿格莱雅"))
+A820_GARDEN_COMPANIONS = {
+    "努努斯": model.CORE, "车厘比斯": "风堇", "胶糖卷": model.EVERNIGHT, "咕噜鱼儿": "海瑟音",
+    "蜜果羹": "万敌", "猫咪神偷": "赛飞儿", "燕麦粥": "阿格莱雅",
+}
+A820_LATE_RECRUITS = {"风堇": (True, True), "寒鸦": (False, True),
+                      "昔涟": (True, False), "千冶·刃": (True, True)}
+A820_ENDGAME = frozenset((model.CORE, model.BACK_LEAD, "花火", "星期日", "知更鸟", *A820_LATE_RECRUITS))
+A820_GUIDE_COMBO = frozenset((model.CORE, model.BACK_LEAD, "星期日", "白露", "寒鸦"))
+A820_EMBLEMS = {
+    "连击星徽": (model.COMBO_MEMBERS, (2, 4, 6, 8)),
+    "奇兽花园星徽": (A820_GARDEN, (3,)),
+    "小小巨人星徽": (A820_GIANTS, (2, 4, 6)),
+}
+# 只保留 A820 原有候选和同分时的枚举顺序。材料由统一配方提供。
+A820_CRAFT_TARGETS = (*model.S2_RECIPES.values(), model.DREAM_EMBLEM, "奇兽花园星徽", "小小巨人星徽", "连击星徽")
+A820_CORE_GEAR = ("火力风暴潮", "反螺旋舞步")
+A820_CORE_RECIPES = {item: Counter(parts) for item in A820_CORE_GEAR for parts in model.recipes_for(item)}
+A820_GUIDE_LOADOUT = (
+    ("那刻夏", model.DREAM_EMBLEM), ("那刻夏", A820_CORE_GEAR[0]), ("那刻夏", A820_CORE_GEAR[1]),
+    ("昔涟", "永动机"), ("刻律德菈", "电磁弹射器"), ("花火", "蓄能帆"),
+    ("风堇", "痛觉阻断芯片"), ("风堇", "痛觉阻断芯片"),
+)
+A820_GUIDE_RECIPES = {item: Counter(parts) for _, item in A820_GUIDE_LOADOUT for parts in model.recipes_for(item)}
+A820_COMPONENT_ORDER = ("轮滑鞋", "生命之花", "折叠小刀", "光能电池", "量产型装甲", "和平手枪", "幸运星", "以太钻头")
+A820_BACKUP_DAMAGE = {"高周波电锯", "冷笑话引擎", "碎星斩舰刀", "战场进化手册", "杀红眼", "光速螺旋桨", "追逐星辰"}
+A820_TEMP_OUTPUTS = {"瓦尔特", "景元"}
+A820_VANGUARD_GEAR = {"痛觉阻断芯片", "生命之环", "掩体生成枪", "很硬的甲", "光能盾牌", "绝对热量"}
+A820_TEAM_STARTUP = {"动能激发剑", "流星飞翼"}
+A820_UTILITY = {
+    "刻律德菈": ("电磁弹射器", "蓄能帆", "星航履", "反重力皮靴", "胜利之旗"),
+    "花火": ("蓄能帆", "反重力皮靴", "星航履", "电磁弹射器", "胜利之旗"),
+    "昔涟": ("永动机", "蓄能帆", "星航履", "反重力皮靴"),
+    "星期日": ("蓄能帆", "星航履", "反重力皮靴", "胜利之旗"),
+    "寒鸦": ("蓄能帆", "反重力皮靴", "星航履", "胜利之旗"),
+    "知更鸟": ("蓄能帆", "星航履", "反重力皮靴", "胜利之旗"),
+    "知更鸟·晴歌": ("蓄能帆", "星航履", "胜利之旗"),
+    "千冶·刃": ("胜利之旗", "蓄能帆", "星航履", "反重力皮靴"),
+}
+
+A820_SUPPLY_ITEMS = ("梦境交织星徽", "火力风暴潮", "红钻", "反螺旋舞步", "高周波电锯", "电磁弹射器", "轮滑鞋", "生命之花",
+                     "折叠小刀", "痛觉阻断芯片", "蓄能帆", *guide.SUPPLY_ITEMS)
+A820_EMBLEM_PREFERENCES = ("梦境交织星徽", "连击星徽", "奇兽花园星徽", "治疗星徽", "小小巨人星徽")
+
+MODE_FRAME_OPTIONS = {"normal": model.FrameOptions(
+    review_names=False, verify_gear_icons=True, read_inventory_cells=True, read_card_cost=False, verify_opening_cards=False,
+    local_shop_names=A820_ENDGAME | A820_GUIDE_COMBO, environment_titles=frozenset(A820_ENVIRONMENT_SCORES),
+    read_bench_cost=True, reuse_detail_roles=True, allow_offset_star=True, read_match_grade=True, read_encounter_icons=True,
+)}
 LINEUP = model.Lineup((model.CORE,), (model.CORE, "花火", "星期日", "昔涟", "知更鸟", model.BACK_LEAD),
                       (model.BACK_LEAD, "白露", "星期日", "赛飞儿", "万敌", "寒鸦", "风堇", model.EVERNIGHT, "千冶·刃", "知更鸟·晴歌",
                        "符玄", "藿藿"),
                       ((model.CORE, 3), (model.BACK_LEAD, 2), ("白露", 2), ("花火", 2), ("星期日", 2),
                        ("万敌", 2), ("赛飞儿", 2), ("寒鸦", 2), ("风堇", 2), ("昔涟", 2),
                        ("千冶·刃", 2), ("知更鸟", 2)),
-                      frozenset((*model.FRONT_SUPPORT, "昔涟")), a820=True)
+                      frozenset((*model.FRONT_SUPPORT, "昔涟")), dancers=(model.CORE, "花火", model.EVERNIGHT))
 
 # 超频模式沿用连击运营。这份配置随 A820 安装，可以单独使用。
 OVERCLOCK_LINEUP = model.Lineup((model.CORE,),
@@ -39,6 +99,35 @@ OVERCLOCK_LINEUP = model.Lineup((model.CORE,),
 MODE_PROFILES = {"overclock": ("连击那刻夏", OVERCLOCK_LINEUP, frozenset((model.CORE, "昔涟", model.BACK_LEAD)))}
 
 
+A820_LOW_HP = 50
+A820_CRITICAL_HP = 35
+A820_INTEREST_CAPS = {"利息上调": 100, "开源节流": 90}
+A820_COSTS = model.COSTS | {"景元": 1, "万敌": 2, "赛飞儿": 3, "风堇": 4, "昔涟": 4, "千冶·刃": 4}
+A820_GARDEN_GAIN = 34
+A820_GARDEN_RESERVES = frozenset(("万敌", "赛飞儿"))
+A820_LATE_TRANSITIONS = {"风堇": ("万敌", "长夜月"), "寒鸦": ("白露",),
+                         "昔涟": ("知更鸟·晴歌", "赛飞儿"), "千冶·刃": ("知更鸟·晴歌", "赛飞儿")}
+A820_EARLY_FRONT_DAMAGE = frozenset({
+    "火花", "长夜月", model.CORE, "波提欧", "桂乃芬", "景元", "托帕&账账", "瓦尔特",
+    "绯英", "海瑟音", "万敌", "大黑塔", "流萤", "云璃", "银狼LV.999", "遐蝶", "飞霄", "椒丘", "镜流",
+})
+A820_SEATING = (
+    ((model.CORE, model.BACK_LEAD, "星期日", "花火"), ("白露",)),
+    ((model.CORE, "知更鸟", "花火", "星期日"), (model.BACK_LEAD, "白露", "知更鸟·晴歌")),
+    ((model.CORE, "花火", "知更鸟", "昔涟"), (model.BACK_LEAD, "寒鸦", "星期日", "风堇", "千冶·刃")),
+)
+
+
+@dataclass(frozen=True)
+class A820Board(model.Board):
+    """标准模式私有推算。公共读盘和交易核实始终使用原始棋盘。"""
+    interest_bank: int = 0
+    recent_damage: int = 0
+    interest_cap: int = model.INTEREST_CAP
+    transition_interest_floor: int | None = None
+    replaced_transitions: frozenset[str] = frozenset()
+    cyrene_perpetual_ready: bool = False
+
 
 def _a820_opening_lead(board: model.Board) -> bool:
     return board.stage.startswith("1-") and board.capacity <= 5
@@ -46,12 +135,12 @@ def _a820_opening_lead(board: model.Board) -> bool:
 
 def _a820_guide_rows(board: model.Board) -> tuple[tuple[str, ...], tuple[str, ...]]:
     phase = 2 if board.capacity >= 8 else 0 if _a820_opening_lead(board) else 1
-    return model.A820_SEATING[phase]
+    return A820_SEATING[phase]
 
 
 def _a820_sunday_to_rear(board: model.Board, front: tuple[model.Slot, ...], rear: tuple[model.Slot, ...],
                          candidates: tuple[model.Slot, ...], spare: model.Slot | None) -> tuple[model.Move, ...]:
-    if not board.a820 or board.capacity < 7 or not board.core_ready:
+    if board.capacity < 7 or not board.core_ready:
         return ()
     if any(not slot.occupied and not slot.blocked for slot in front):
         return ()
@@ -68,11 +157,11 @@ def _a820_sunday_to_rear(board: model.Board, front: tuple[model.Slot, ...], rear
         return ((sunday, target),)
     if board.used < board.capacity or spare is None:
         return ()
-    protected = set(board.lineup.preferences) | model.COMBO_MEMBERS | model.A820_GIANTS | model.A820_GARDEN | board.sustain | model.SPECIAL
+    protected = set(board.lineup.preferences) | model.COMBO_MEMBERS | A820_GIANTS | A820_GARDEN | board.sustain | model.SPECIAL
     field = {slot.unit.name for slot in board.field if slot.unit}
-    second_healer = (board.healers - (set(board.lineup.preferences) | model.COMBO_MEMBERS | model.A820_GIANTS | model.A820_GARDEN)
+    second_healer = (board.healers - (set(board.lineup.preferences) | model.COMBO_MEMBERS | A820_GIANTS | A820_GARDEN)
                      if cyrene_ready and "白露" in field and len(field & model.COMBO_MEMBERS) >= 4
-                     and len(field & model.A820_GIANTS) >= 2 else frozenset())
+                     and len(field & A820_GIANTS) >= 2 else frozenset())
     disposable = [s for s in rear if s.unit and s.unit.equipment == 0
                   and (s.unit.name not in protected or s.unit.name in second_healer)
                   and formation.can_move(board, s, spare) and formation.can_move(board, sunday, formation._empty(s))]
@@ -82,12 +171,12 @@ def _a820_sunday_to_rear(board: model.Board, front: tuple[model.Slot, ...], rear
 
 def _a820_guide_formation_ready(board: model.Board, field: set[str]) -> bool:
     return (board.core_ready and len(field & model.COMBO_MEMBERS) >= 4
-            and len(field & model.A820_GIANTS) >= 2 and bool(field & board.healers))
+            and len(field & A820_GIANTS) >= 2 and bool(field & board.healers))
 
 
 def _a820_finish_guide_formation(board: model.Board, field: Set[str]) -> tuple[model.Slot, model.Slot] | None:
-    if (not board.a820 or board.used != 9 or board.capacity < 9 or not board.core_ready
-            or field != (model.A820_ENDGAME - {"千冶·刃"}) | {model.EVERNIGHT}):
+    if (board.used != 9 or board.capacity < 9 or not board.core_ready
+            or field != (A820_ENDGAME - {"千冶·刃"}) | {model.EVERNIGHT}):
         return None
     rear = [slot for slot in board.field if slot.zone == "back" and slot.unit and not slot.blocked]
     healer = next((slot.unit for slot in rear if slot.unit.name == "风堇"), None)
@@ -108,28 +197,28 @@ def _a820_guide_can_drop_garden(board: model.Board, newcomer: str, after: set[st
 
 def _a820_can_bench_geared_transition(board: model.Board, newcomer: str, victim: str, after: set[str]) -> bool:
     return (board.capacity >= 8 and newcomer in {"昔涟", "千冶·刃", "风堇"}
-            and victim in model.A820_GARDEN_RESERVES and _a820_guide_formation_ready(board, after))
+            and victim in A820_GARDEN_RESERVES and _a820_guide_formation_ready(board, after))
 
 
 def _a820_hanya_replaces_bailu(board: model.Board, after: Set[str]) -> bool:
-    if (not board.a820 or board.capacity < 7 or "风堇" not in after or "寒鸦" not in after
+    if (board.capacity < 7 or "风堇" not in after or "寒鸦" not in after
             or not _a820_guide_formation_ready(board, after)):
         return False
     return any(slot.unit and slot.unit.name == "风堇"
                and ((slot.unit.stars or 0) >= 2 or (slot.unit.equipment or 0) > 0
-                    or board.hp is not None and board.hp > model.A820_CRITICAL_HP)
+                    or board.hp is not None and board.hp > A820_CRITICAL_HP)
                for slot in board.field)
 
 
 def _a820_late_replacement(board: model.Board, source: model.Unit, victim: model.Unit, field: set[str], after: set[str]) -> int:
     """Prefer a confirmed handoff from an expendable unit to its endgame role."""
-    transitions = model.A820_LATE_TRANSITIONS.get(source.name, ())
-    if (source.name not in model.A820_ENDGAME
+    transitions = A820_LATE_TRANSITIONS.get(source.name, ())
+    if (source.name not in A820_ENDGAME
             or (victim.equipment != 0
                 and not _a820_can_bench_geared_transition(board, source.name, victim.name, after))
             or not board.core_ready and (board.capacity < 5 or victim.is_output)
             or len(after & model.COMBO_MEMBERS) // 2 < len(field & model.COMBO_MEMBERS) // 2
-            or (len(field & model.A820_GARDEN) >= 3 > len(after & model.A820_GARDEN)
+            or (len(field & A820_GARDEN) >= 3 > len(after & A820_GARDEN)
                 and not _a820_guide_can_drop_garden(board, source.name, after))):
         return 0
     if (source.name == "寒鸦" and victim.name == "白露"
@@ -159,7 +248,7 @@ def _a820_deployment(board: model.Board, *, overflow=False) -> tuple[model.Move,
     field_names = {slot.unit.name for slot in board.field if slot.unit}
     combo_count = len(field_names & model.COMBO_MEMBERS)
     guide_ready = _a820_guide_formation_ready(board, field_names)
-    two_giants = len(field_names & model.A820_GIANTS) == 2
+    two_giants = len(field_names & A820_GIANTS) == 2
     prevent_competition = not overflow and board.core_ready and bool(
         field_names & {"寒鸦", "星期日", model.BACK_LEAD}
     )
@@ -230,17 +319,17 @@ def _a820_deployment(board: model.Board, *, overflow=False) -> tuple[model.Move,
                     continue
                 score = formation.slot_priority(board, source.unit, zone)
                 score += _a820_formation_gain(field_names, field_names | {source.unit.name})
-                score += 40 * (source.unit.name in model.A820_ENDGAME)
+                score += 40 * (source.unit.name in A820_ENDGAME)
                 score += 24 * (source.unit.name in (guide_front if zone == "front" else guide_back))
                 if combo_count == 3 and source.unit.name in model.COMBO_MEMBERS:
                     score += 42
-                    score += 12 * (source.unit.name in model.A820_GUIDE_COMBO)
+                    score += 12 * (source.unit.name in A820_GUIDE_COMBO)
                 if zone == "front":
                     score += 100 if board.front_count == 0 else 18 if board.front_count == 1 and board.capacity >= 4 else 0
                     if need_output and source in bench_outputs:
                         score += 120
                 if not sustain_count and source.unit.name in board.sustain:
-                    emergency = board.hp is not None and board.hp <= model.A820_CRITICAL_HP
+                    emergency = board.hp is not None and board.hp <= A820_CRITICAL_HP
                     score += 30 if emergency else 15
                     if emergency and source.unit.name in board.healers:
                         score += 35
@@ -290,8 +379,8 @@ def _a820_deployment(board: model.Board, *, overflow=False) -> tuple[model.Move,
                                   and _a820_guide_formation_ready(board, next_members))
                 if source.unit.name != board.core:
                     robin_handoff = unit.name == "知更鸟" and source.unit.name == model.BACK_LEAD and not board.core_ready
-                    if (unit.name in model.A820_ENDGAME and not (robin_handoff or cyrene_handoff or need_output and adds_output)
-                            or (source.unit.name in model.A820_ENDGAME | {"白露"} and unit.equipment != 0
+                    if (unit.name in A820_ENDGAME and not (robin_handoff or cyrene_handoff or need_output and adds_output)
+                            or (source.unit.name in A820_ENDGAME | {"白露"} and unit.equipment != 0
                                 and not _a820_can_bench_geared_transition(board, source.unit.name, unit.name,
                                                                           next_members))):
                         continue
@@ -312,7 +401,7 @@ def _a820_deployment(board: model.Board, *, overflow=False) -> tuple[model.Move,
                         continue
                 if unit.name in board.healers and source.unit.name not in board.healers and heal_count <= 1:
                     continue
-                if (guide_ready and source.unit.name in model.A820_GARDEN - model.A820_ENDGAME and unit.name in board.healers
+                if (guide_ready and source.unit.name in A820_GARDEN - A820_ENDGAME and unit.name in board.healers
                         and ((unit.stars or 0) > (source.unit.stars or 0)
                              or (unit.equipment or 0) > (source.unit.equipment or 0))):
                     continue
@@ -324,10 +413,10 @@ def _a820_deployment(board: model.Board, *, overflow=False) -> tuple[model.Move,
                 after_combo = combo_count + (source.unit.name in model.COMBO_MEMBERS) - (unit.name in model.COMBO_MEMBERS)
                 rescue = (source.unit.name in board.sustain and unit.name not in board.sustain
                           and sustain_count < minimum_sustain and board.hp is not None
-                          and board.hp <= model.A820_CRITICAL_HP)
+                          and board.hp <= A820_CRITICAL_HP)
                 if not rescue and after_combo // 2 < combo_count // 2:
                     continue
-                if two_giants and not rescue and unit.name in model.A820_GIANTS and source.unit.name not in model.A820_GIANTS:
+                if two_giants and not rescue and unit.name in A820_GIANTS and source.unit.name not in A820_GIANTS:
                     continue
                 combo_delta = 42 * (after_combo // 2 > combo_count // 2)
                 surplus_combo = after_combo >= 4 and combo_count > after_combo
@@ -335,18 +424,18 @@ def _a820_deployment(board: model.Board, *, overflow=False) -> tuple[model.Move,
                     combo_delta -= 30
                 if source.unit.name == "寒鸦" and unit.name not in model.COMBO_MEMBERS:
                     combo_delta += 12
-                if after_combo >= 4 > combo_count and source.unit.name in model.A820_GUIDE_COMBO:
+                if after_combo >= 4 > combo_count and source.unit.name in A820_GUIDE_COMBO:
                     combo_delta += 24
-                garden_lost = len(field_names & model.A820_GARDEN) >= 3 > len(next_members & model.A820_GARDEN)
+                garden_lost = len(field_names & A820_GARDEN) >= 3 > len(next_members & A820_GARDEN)
                 if garden_lost:
                     if _a820_guide_can_drop_garden(board, source.unit.name, next_members):
-                        combo_delta += model.A820_GARDEN_GAIN
+                        combo_delta += A820_GARDEN_GAIN
                     elif not rescue and after_combo // 2 <= combo_count // 2:
                         continue
                 combo_delta += _a820_formation_gain(field_names, next_members)
                 if cyrene_handoff:
                     combo_delta += 60
-                if source.unit.name in model.A820_ENDGAME and unit.name not in model.A820_ENDGAME:
+                if source.unit.name in A820_ENDGAME and unit.name not in A820_ENDGAME:
                     combo_delta += 30
                 combo_delta += _a820_late_replacement(board, source.unit, unit, field_names, next_members)
                 survival_gain = 28 if source.unit.name in board.sustain and sustain_count < minimum_sustain else 0
@@ -364,7 +453,7 @@ def _a820_deployment(board: model.Board, *, overflow=False) -> tuple[model.Move,
 
 
 def _a820_can_unlock_late_shop(board: model.Board) -> bool:
-    if (not board.a820 or board.level not in (7, 8) or not board.core_ready or board.hp is None
+    if (board.level not in (7, 8) or not board.core_ready or board.hp is None
             or board.used != board.capacity or not board.has_bench_space):
         return False
     plane, node, final = model._progress(board)
@@ -380,12 +469,12 @@ def _a820_can_unlock_late_shop(board: model.Board) -> bool:
     missing = ({"寒鸦", "风堇", "昔涟"} | ({"千冶·刃"} if board.level == 8 or final else set()))
     missing -= held | board.rejected_recruits
     return any(not s.occupied and not s.blocked and s.zone != "bench"
-               and any(model.A820_LATE_RECRUITS[name][s.zone == "back"] for name in missing) for s in board.slots)
+               and any(A820_LATE_RECRUITS[name][s.zone == "back"] for name in missing) for s in board.slots)
 
 
 def a820_late_shop_interest_floor(board: model.Board) -> int | None:
-    if (not board.a820 or board.level not in (7, 8) or not board.core_ready
-            or board.used != board.capacity or board.hp is None or board.hp <= model.A820_CRITICAL_HP):
+    if (board.level not in (7, 8) or not board.core_ready
+            or board.used != board.capacity or board.hp is None or board.hp <= A820_CRITICAL_HP):
         return None
     plane, node, final = model._progress(board)
     if final or plane < 2 or plane == 2 and (board.level != 7 or node < 4):
@@ -416,7 +505,7 @@ def _a820_opening_expansion_floor(board: model.Board) -> int | None:
     if not a820_under_pressure(board):
         return None
     if (next_combo // 2 > combo // 2
-            or len(deployed & model.A820_GARDEN) >= 3 > len(field & model.A820_GARDEN)
+            or len(deployed & A820_GARDEN) >= 3 > len(field & A820_GARDEN)
             or len(deployed & board.sustain) >= 2 > len(field & board.sustain)):
         return 10 if board.hp is not None and board.hp <= 40 or board.recent_damage >= 16 else 20
     return None
@@ -446,7 +535,7 @@ def _a820_experience_reserve(board: model.Board) -> int:
                     and _a820_formation_gain(field, after) <= 0):
                 return max(min(reserve, 2 * model.INTEREST_STEP), _a820_spend_for_strength(board, reserve))
     if board.core_ready and board.level is not None and board.level < 9 and shop_rules._valuable_expansion(board):
-        if board.hp is not None and board.hp <= model.A820_CRITICAL_HP:
+        if board.hp is not None and board.hp <= A820_CRITICAL_HP:
             return 0
         current = {s.unit.name for s in board.field if s.unit}
         projected = formation.deployment(replace(board, capacity=board.capacity + 1))
@@ -466,7 +555,7 @@ def a820_interest_reserve(board: model.Board) -> int:
     if board.gold is None or board.stage == board.final_node or not board.front_count:
         return 0
     reserve = min(board.interest_cap, max(board.interest_bank, model.interest_tier(board.gold, board.interest_cap)))
-    if board.hp is not None and board.hp <= model.A820_CRITICAL_HP:
+    if board.hp is not None and board.hp <= A820_CRITICAL_HP:
         return 0
     if board.transition_interest_floor is not None:
         return min(reserve, board.transition_interest_floor)
@@ -493,7 +582,7 @@ def _a820_spend_for_strength(board: model.Board, reserve: int) -> int:
 
 
 def a820_under_pressure(board: model.Board) -> bool:
-    return board.recent_damage >= 8 or board.hp is not None and board.hp <= model.A820_LOW_HP
+    return board.recent_damage >= 8 or board.hp is not None and board.hp <= A820_LOW_HP
 
 
 def a820_garden_score(name: str, *, board: model.Board | None, stage: str | None, hp: int | None,
@@ -501,12 +590,12 @@ def a820_garden_score(name: str, *, board: model.Board | None, stage: str | None
     plane, _, node = (stage or "").partition("-")
     last_node = {"1": 9, "2": 7, "3": 7}.get(plane)
     remaining = last_node - int(node) + 7 * (3 - int(plane)) if last_node and node.isdecimal() else 0
-    urgent = hp is not None and hp <= model.A820_LOW_HP or board is not None and a820_under_pressure(board)
-    critical = hp is not None and hp <= model.A820_CRITICAL_HP
+    urgent = hp is not None and hp <= A820_LOW_HP or board is not None and a820_under_pressure(board)
+    critical = hp is not None and hp <= A820_CRITICAL_HP
     field = {slot.unit.name for slot in board.field if slot.unit and not slot.blocked} if board else set()
     starts_slow = not field or not {model.CORE, "星期日", "花火"} <= field
     sustain = bool(field & model.HIGH_SUSTAIN)
-    partner = model.A820_GARDEN_COMPANIONS.get(name)
+    partner = A820_GARDEN_COMPANIONS.get(name)
     on_field = partner in field
     if name == "金币":
         crosses_interest = gold is not None and model.interest_tier(gold + 3) > model.interest_tier(gold)
@@ -549,7 +638,7 @@ def a820_reward_recruit_score(board: model.Board | None, name: str, *, front=Fal
     if name in model.SPECIAL:
         return -1
     if board is None:
-        return 155 if name == model.CORE else 110 if name in model.A820_ENDGAME else 45 if front else 20
+        return 155 if name == model.CORE else 110 if name in A820_ENDGAME else 45 if front else 20
     field = {slot.unit.name for slot in board.field if slot.unit}
     copies = model._owned(board, name)
     if name == model.CORE:
@@ -557,7 +646,7 @@ def a820_reward_recruit_score(board: model.Board | None, name: str, *, front=Fal
         if not copies or missing == 1 or not board.core_upgraded:
             return 155
         return 86 if missing is not None else 4
-    if name in model.A820_ENDGAME:
+    if name in A820_ENDGAME:
         if copies:
             return 125 if model._merge_ready(copies) and name in field else 48 if shop_rules._needs_copy(board, name, 2, copies) else 5
         if name in model.COMBO_MEMBERS and len(field & model.COMBO_MEMBERS) == 3:
@@ -567,7 +656,7 @@ def a820_reward_recruit_score(board: model.Board | None, name: str, *, front=Fal
         if (name == "千冶·刃" and board.core_ready and board.stage.startswith(("2-", "3-"))
                 and len(field & model.COMBO_MEMBERS) >= 4 and field & board.healers):
             return 139
-        return 115 + model.A820_COSTS[name] * 3
+        return 115 + A820_COSTS[name] * 3
     if (name in board.healers and not field & board.healers) or front and not board.front_count:
         return 105
     if name == "白露" and name not in field and len(field & model.COMBO_MEMBERS) == 3:
@@ -581,7 +670,7 @@ def a820_investment_score(name: str, board: model.Board | None, stage: str, inve
     opening = stage.startswith("1-")
     late = stage.startswith("3-")
     urgent = board is not None and a820_under_pressure(board)
-    critical = board is not None and board.hp is not None and board.hp <= model.A820_CRITICAL_HP
+    critical = board is not None and board.hp is not None and board.hp <= A820_CRITICAL_HP
     field = {s.unit.name for s in board.field if s.unit} if board else set()
     ready = bool(board and board.core_ready)
     equipment = max((s.unit.equipment or 0 for s in board.field if s.unit and s.unit.name == model.CORE), default=0) if board else 0
@@ -590,8 +679,8 @@ def a820_investment_score(name: str, board: model.Board | None, stage: str, inve
     dream_partner = "花火" in field
     projector_grants = {"人才激励": 1, "人才激励+": 1, "星星相印": 1, "小复制": 2, "小复制+": 2,
                         "临时工合约": 8, "实习生培养计划": 1}
-    if board is None and opening and name in model.A820_ENVIRONMENT_SCORES:
-        return model.A820_ENVIRONMENT_SCORES[name]
+    if board is None and opening and name in A820_ENVIRONMENT_SCORES:
+        return A820_ENVIRONMENT_SCORES[name]
     if name.startswith("公司军火更新"):
         protected = {"轮滑鞋", "折叠小刀", "生命之花", "光能电池", "和平手枪", "量产型装甲", "红钻",
                      "反螺旋舞步", "火力风暴潮", "梦境交织星徽", "蓄能帆", "电磁弹射器", "永动机", "痛觉阻断芯片"}
@@ -627,11 +716,11 @@ def a820_investment_score(name: str, board: model.Board | None, stage: str, inve
         if name == "免战牌":
             return 81 if urgent and not late else 69 if adds_unit else 49 if not late else 30
         return 57 if adds_unit else 44 if not late else 35 if board and board.level == 8 else 19
-    if name in model.A820_INTEREST_CAPS:
+    if name in A820_INTEREST_CAPS:
         current_cap = max(board.interest_cap if board else model.INTEREST_CAP,
-                          max((model.A820_INTEREST_CAPS.get(effect, model.INTEREST_CAP) for effect in taken),
+                          max((A820_INTEREST_CAPS.get(effect, model.INTEREST_CAP) for effect in taken),
                               default=model.INTEREST_CAP))
-        new_cap = model.A820_INTEREST_CAPS[name]
+        new_cap = A820_INTEREST_CAPS[name]
         grant = 25 if name == "利息上调" else 10
         funded = (board.gold or 0) + grant if board else grant
         extra_tiers = max(0, model.interest_tier(funded, new_cap) - current_cap) // model.INTEREST_STEP
@@ -645,9 +734,9 @@ def a820_investment_score(name: str, board: model.Board | None, stage: str, inve
     if name in {"连击星徽", "连击星徽套组"}:
         return (52 if not ready or len(field & model.COMBO_MEMBERS) == 3 else 26) + 8 * name.endswith("套组")
     if name in {"奇兽花园星徽", "奇兽花园星徽套组"}:
-        return (46 if not ready or len(field & model.A820_GARDEN) == 2 else 23) + 8 * name.endswith("套组")
+        return (46 if not ready or len(field & A820_GARDEN) == 2 else 23) + 8 * name.endswith("套组")
     if name == "小小巨人星徽":
-        return 41 if model.BACK_LEAD not in field or len(field & model.A820_GIANTS) == 1 else 19
+        return 41 if model.BACK_LEAD not in field or len(field & A820_GIANTS) == 1 else 19
     if name == "治疗星徽":
         return 45 if urgent or not field & model.HEALERS else 22
     hp = board.hp if board else None
@@ -687,7 +776,7 @@ def a820_investment_score(name: str, board: model.Board | None, stage: str, inve
 
 
 def a820_halo_score(name: str | None, target: model.Unit | None, board: model.Board | None, gold: int | None) -> int | None:
-    if name in model.A820_UNSAFE_HALOS:
+    if name in A820_UNSAFE_HALOS:
         return 0
     if target is None:
         return None
@@ -698,13 +787,13 @@ def a820_halo_score(name: str | None, target: model.Unit | None, board: model.Bo
     urgent = board is not None and a820_under_pressure(board)
     opening = board is None or board.stage.startswith("1-")
     field = tuple(s.unit for s in board.field if s.unit) if board else ()
-    one_cost = sum(2 if unit.stars == 3 else 1 for unit in field if (unit.cost or model.A820_COSTS.get(unit.name)) == 1)
+    one_cost = sum(2 if unit.stars == 3 else 1 for unit in field if (unit.cost or A820_COSTS.get(unit.name)) == 1)
     combo = sum(unit.name in model.COMBO_MEMBERS for unit in field)
-    cost = target.cost or model.A820_COSTS.get(target.name)
+    cost = target.cost or A820_COSTS.get(target.name)
     gears = target.equipment or 0
     field_names = {unit.name for unit in field}
-    active_traits = sum((combo >= 2, len(field_names & model.A820_GIANTS) >= 2,
-                         len(field_names & model.A820_GARDEN) >= 3, {"昔涟", "风堇"} <= field_names))
+    active_traits = sum((combo >= 2, len(field_names & A820_GIANTS) >= 2,
+                         len(field_names & A820_GARDEN) >= 3, {"昔涟", "风堇"} <= field_names))
     level = board.level if board and board.level is not None else 3
     return {
         "一瞬提拔": (88 if target.stars in (1, 2) else 75) if cost == 1 and (target.stars or 0) < 4 else 0,
@@ -720,7 +809,7 @@ def a820_halo_score(name: str | None, target: model.Unit | None, board: model.Bo
         "虚弱猎手": min(90, 42 + 8 * (cost or 0) + 16 * urgent),
         "天可汗": min(90, 51 + 6 * active_traits + 7 * core),
         "遇强则强": 79 if core else 62 if carry else 24,
-        "邀请函": 70 if core and combo == 3 else 52 if core or target.name in model.A820_ENDGAME else 24,
+        "邀请函": 70 if core and combo == 3 else 52 if core or target.name in A820_ENDGAME else 24,
         "终结精英": 58 if carry else 19, "幸运勇者": 60 if carry else 15,
         "终结火铳": 57 if carry else 33,
         "天选幸运儿": 68 if core else 55 if carry else 18, "五冕之王": 52 if carry else 12,
@@ -746,8 +835,8 @@ def a820_halo_score(name: str | None, target: model.Unit | None, board: model.Bo
 
 
 def _a820_formation_gain(before: set[str], after: set[str]) -> int:
-    return (model.A820_GARDEN_GAIN * ((len(after & model.A820_GARDEN) >= 3) - (len(before & model.A820_GARDEN) >= 3))
-            + 12 * ((len(after & model.A820_GIANTS) >= 2) - (len(before & model.A820_GIANTS) >= 2)))
+    return (A820_GARDEN_GAIN * ((len(after & A820_GARDEN) >= 3) - (len(before & A820_GARDEN) >= 3))
+            + 12 * ((len(after & A820_GIANTS) >= 2) - (len(before & A820_GIANTS) >= 2)))
 
 
 def _a820_anaxa_missing(board: model.Board, copies: tuple[model.Slot, ...]) -> int | None:
@@ -762,14 +851,14 @@ def _a820_anaxa_missing(board: model.Board, copies: tuple[model.Slot, ...]) -> i
 
 
 def a820_projector_target(board: model.Board, charges: int | None, *, max_cost: int | None = 1) -> model.Slot | None:
-    if not (board.a820 and charges and board.empty_bench):
+    if not (charges and board.empty_bench):
         return None
     final = board.stage == board.final_node
     candidates = []
     for slot in board.field:
         unit = slot.unit
-        if (slot.blocked or not unit or unit.name not in model.A820_ENDGAME | {"白露"} or unit.stars not in (1, 2)
-                or max_cost is not None and model.A820_COSTS[unit.name] > max_cost
+        if (slot.blocked or not unit or unit.name not in A820_ENDGAME | {"白露"} or unit.stars not in (1, 2)
+                or max_cost is not None and A820_COSTS[unit.name] > max_cost
                 or unit.name == board.core and slot.zone != "front"):
             continue
         if any(s.blocked and s.unit and s.unit.name == unit.name for s in board.slots):
@@ -786,12 +875,12 @@ def a820_projector_target(board: model.Board, charges: int | None, *, max_cost: 
             continue
         if 0 < missing <= charges:
             initial_core = unit.name == board.core and unit.stars == 1
-            candidates.append((initial_core, unit.stars, unit.name == board.core, -missing, model.A820_COSTS[unit.name], slot))
+            candidates.append((initial_core, unit.stars, unit.name == board.core, -missing, A820_COSTS[unit.name], slot))
     return max(candidates, key=lambda option: option[:-1])[-1] if candidates else None
 
 
 def _a820_anaxa_two_star_pair(board: model.Board, copies: tuple[model.Slot, ...]) -> bool:
-    return (board.a820 and _a820_anaxa_missing(board, copies) is not None
+    return (_a820_anaxa_missing(board, copies) is not None
             and sum(slot.unit.stars == 2 for slot in copies) == 2)
 
 
@@ -816,13 +905,13 @@ def _a820_immediate_synergy(board: model.Board, unit: model.Unit, field: set[str
 
 
 def _a820_needs_field_unit(board: model.Board) -> bool:
-    return (board.a820 and board.used < board.capacity and formation._open_field_count(board) < board.capacity - board.used
+    return (board.used < board.capacity and formation._open_field_count(board) < board.capacity - board.used
             and any(s.zone != "bench" and not s.occupied and not s.blocked for s in board.slots))
 
 
 def _a820_defer_garden_recruit(board: model.Board, unit: model.Unit, field: set[str], expansion_ready: bool) -> bool:
-    return (unit.name in model.A820_GARDEN_RESERVES and unit.name not in field
-            and board.hp is not None and board.hp <= model.A820_CRITICAL_HP and board.used >= board.capacity
+    return (unit.name in A820_GARDEN_RESERVES and unit.name not in field
+            and board.hp is not None and board.hp <= A820_CRITICAL_HP and board.used >= board.capacity
             and not expansion_ready and not _a820_immediate_synergy(board, unit, field))
 
 
@@ -841,7 +930,7 @@ def _a820_recruit_plan(board: model.Board, unit: model.Unit) -> tuple[model.Move
             break
         if any(source == recruit for source, _ in moves):
             return (*plan, *moves)
-        if unit.name not in model.A820_LATE_RECRUITS and any(
+        if unit.name not in A820_LATE_RECRUITS and any(
                 source.zone == "bench" or target.zone == "bench" for source, target in moves):
             break
         for source, target in moves:
@@ -873,7 +962,7 @@ def _a820_late_recruit_value(board: model.Board, unit: model.Unit, field: set[st
     if closes_combo:
         return 113
     if name == "风堇":
-        return 114 if any(target.zone == "bench" and source.unit.name in model.A820_LATE_TRANSITIONS[name]
+        return 114 if any(target.zone == "bench" and source.unit.name in A820_LATE_TRANSITIONS[name]
                           for source, target in plan) or _a820_needs_field_unit(board) else 106
     if name == "昔涟" and "风堇" in field:
         return 113
@@ -883,15 +972,15 @@ def _a820_late_recruit_value(board: model.Board, unit: model.Unit, field: set[st
 
 
 def _a820_retired_transition(board: model.Board, name: str, field: set[str]) -> bool:
-    if name in board.replaced_transitions and name not in field and name not in model.A820_ENDGAME:
+    if name in board.replaced_transitions and name not in field and name not in A820_ENDGAME:
         if _a820_needs_field_unit(board):
             return False
         if name in model.COMBO_MEMBERS and len(field & model.COMBO_MEMBERS) < 4:
             return False
-        if name in model.A820_GARDEN and len(field & model.A820_GARDEN) < 3:
+        if name in A820_GARDEN and len(field & A820_GARDEN) < 3:
             if not _a820_guide_formation_ready(board, field):
                 return False
-        if name in model.A820_GIANTS and len(field & model.A820_GIANTS) < 2:
+        if name in A820_GIANTS and len(field & A820_GIANTS) < 2:
             return False
         if name in board.sustain and (not field & board.healers
                                       or a820_under_pressure(board) and len(field & board.sustain) < 2
@@ -901,9 +990,9 @@ def _a820_retired_transition(board: model.Board, name: str, field: set[str]) -> 
     if board.capacity < 7 or name in field or "风堇" not in field:
         return False
     if name == "万敌":
-        return len(field & model.A820_GARDEN) >= 3
+        return len(field & A820_GARDEN) >= 3
     if name == model.EVERNIGHT:
-        return (len(field & model.A820_GARDEN) >= 3 and len(field & board.sustain) >= 2
+        return (len(field & A820_GARDEN) >= 3 and len(field & board.sustain) >= 2
                 or board.used == board.capacity and _a820_hanya_replaces_bailu(board, field))
     if name == "知更鸟·晴歌":
         return (board.capacity >= 8 and {"昔涟", "花火", "星期日"} <= set(field)
@@ -916,7 +1005,7 @@ def _a820_retired_transition(board: model.Board, name: str, field: set[str]) -> 
 def _a820_redundant_shielder(board: model.Board, name: str, field: set[str]) -> bool:
     return (name in board.sustain - board.healers and name not in field and board.used >= board.capacity
             and len(field & board.sustain) >= 2 and bool(field & board.healers)
-            and not (name in model.A820_GIANTS and len(field & model.A820_GIANTS) in (1, 3, 5)))
+            and not (name in A820_GIANTS and len(field & A820_GIANTS) in (1, 3, 5)))
 
 
 def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experience_price: int | None,
@@ -926,12 +1015,12 @@ def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experien
             skipped[offer] = reason
 
     lineup = board.lineup
-    plane, node, final = model._progress(board)
+    plane, _, final = model._progress(board)
     field = {slot.unit.name for slot in board.field if slot.unit}
     sustain = len(field & board.sustain)
     deployed_healer = bool(field & board.healers)
     urgent = a820_under_pressure(board)
-    critical = board.hp is not None and board.hp <= model.A820_CRITICAL_HP
+    critical = board.hp is not None and board.hp <= A820_CRITICAL_HP
     open_bench = len(board.empty_bench)
     can_deploy = board.used < board.capacity or open_bench >= 2
     targets = dict(lineup.stars)
@@ -958,7 +1047,7 @@ def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experien
     fill_now = _a820_needs_field_unit(board)
     for offer in offers:
         name = offer.name
-        base_cost = model.A820_COSTS.get(name)
+        base_cost = A820_COSTS.get(name)
         expected = base_cost * 3 if base_cost is not None and offer.stars == 2 else base_cost
         if name in model.SPECIAL:
             skip(offer, "特殊角色")
@@ -1000,7 +1089,7 @@ def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experien
         unit = shop_rules._potential_offer(board, offer)
         fits_field = fill_now and any(s.zone != "bench" and not s.occupied and not s.blocked
                                       and formation._can_deploy_to(board, unit, s.zone) for s in board.slots)
-        if name in model.A820_ENDGAME and name != board.core and not copies and not final:
+        if name in A820_ENDGAME and name != board.core and not copies and not final:
             # A natural first copy has value across nodes, even if this board has no spare field seat.
             if opening_front_cost and not formation._can_deploy_to(board, unit, "front"):
                 if offer.cost > board.gold - opening_front_cost:
@@ -1028,7 +1117,7 @@ def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experien
                 choices.append((value, -offer.cost, -offer.column, offer))
                 continue
         if ((plane >= 2 or board.used >= board.capacity)
-                and name not in model.A820_ENDGAME and not copies
+                and name not in A820_ENDGAME and not copies
                 and not fits_field
                 and not can_field(unit, offer.cost)):
             skip(offer, "过渡牌无法上场，当前格位和金币留给有效补位")
@@ -1041,7 +1130,7 @@ def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experien
                                                     expand and board.gold - offer.cost >= level_budget):
             skip(offer, "残血满编，奇兽候补当前无法上场")
             continue
-        late_recruit = name in model.A820_LATE_RECRUITS and not copies
+        late_recruit = name in A820_LATE_RECRUITS and not copies
         late_expansion = False
         if late_recruit:
             value = _a820_late_recruit_value(board, unit, field)
@@ -1066,12 +1155,12 @@ def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experien
             if reason := shop_rules._copy_block_reason(board, name, target, copies):
                 skip(offer, reason)
                 continue
-            if (name in model.A820_GARDEN_RESERVES and not merging
+            if (name in A820_GARDEN_RESERVES and not merging
                     and _a820_guide_formation_ready(board, field)):
                 skip(offer, "攻略羁绊已齐，过渡奇兽只考虑立即升星")
                 continue
             core_two = name == board.core and not board.core_upgraded
-            if (name in model.A820_ENDGAME and name != board.core
+            if (name in A820_ENDGAME and name != board.core
                     and name not in field and not merging):
                 skip(offer, "已留首张终阵牌，上阵前暂缓买入无法立即合星的副本")
                 continue
@@ -1126,7 +1215,7 @@ def _a820_purchase(board: model.Board, offers: tuple[model.Offer, ...], experien
             elif fits_field and (preferred or offer.cost <= 3 or urgent or final):
                 value = 90 + min(6, offer.stars * 2 + int(preferred) * 4)
             elif preferred:
-                if (plane == 1 and name in model.A820_GARDEN_RESERVES
+                if (plane == 1 and name in A820_GARDEN_RESERVES
                         and (not board.core_ready or len(field & model.COMBO_MEMBERS) < 4)):
                     skip(offer, "开局连击未成型，暂缓买入不能即时凑羁绊的奇兽候补")
                     continue
@@ -1190,7 +1279,7 @@ def _a820_refresh(board: model.Board, price: int, refreshes: int, experience_pri
     if board.gold is None or price < 0 or (not board.has_bench_space and not shop_rules.has_merge_pair(board)):
         return False
     plane, node, final = model._progress(board)
-    critical = board.hp is not None and board.hp <= model.A820_CRITICAL_HP
+    critical = board.hp is not None and board.hp <= A820_CRITICAL_HP
     pressure = shop_rules._quality_pressure(board)
     targets = board.lineup.stars
     field = {slot.unit.name for slot in board.field if slot.unit}
@@ -1213,25 +1302,25 @@ def _a820_refresh(board: model.Board, price: int, refreshes: int, experience_pri
         copies = model._owned(board, name)
         if banking_for_eight and name != board.core and (name not in field or not model._merge_ready(copies)):
             continue
-        if (name in model.A820_GARDEN_RESERVES
+        if (name in A820_GARDEN_RESERVES
                 and _a820_defer_garden_recruit(board, model.Unit(name, name == "万敌", True), field, expansion_ready)):
             continue
-        if (price > 0 and plane == 1 and name in model.A820_GARDEN_RESERVES and not copies
+        if (price > 0 and plane == 1 and name in A820_GARDEN_RESERVES and not copies
                 and board.used >= board.capacity and (not board.core_ready or len(field & model.COMBO_MEMBERS) < 4)
                 and not _a820_immediate_synergy(board, model.Unit(name, False, True, stars=1, equipment=0), field)):
             continue
         if (price > 0 and critical and board.used >= board.capacity and not copies
-                and name != board.core and name not in model.A820_LATE_RECRUITS):
+                and name != board.core and name not in A820_LATE_RECRUITS):
             unit = model.Unit(name, name in board.lineup.front, name in board.lineup.back, stars=1, equipment=0)
             if not _a820_recruit_plan(board, unit):
                 continue
         if (price > 0 and board.level is not None and board.level < 4
-                and model.A820_COSTS.get(name) in (2, 3)):
+                and A820_COSTS.get(name) in (2, 3)):
             continue
         if (price > 0 and name == "知更鸟" and not copies
                 and not _a820_recruit_plan(board, model.Unit(name, True, False, stars=1, equipment=0))):
             continue
-        if name in model.A820_LATE_RECRUITS:
+        if name in A820_LATE_RECRUITS:
             if price > 0 and (board.level is None or board.level < (
                     7 if final or a820_under_pressure(board) else 8)):
                 continue
@@ -1239,7 +1328,7 @@ def _a820_refresh(board: model.Board, price: int, refreshes: int, experience_pri
                 if not model._merge_ready(copies) or name not in field:
                     continue
             else:
-                unit = model.Unit(name, *model.A820_LATE_RECRUITS[name], stars=1, equipment=0)
+                unit = model.Unit(name, *A820_LATE_RECRUITS[name], stars=1, equipment=0)
                 if not _a820_late_recruit_value(board, unit, field):
                     continue
         can_buy = (open_bench >= 2 or model._merge_ready(copies) or not copies and board.used < board.capacity
@@ -1252,10 +1341,10 @@ def _a820_refresh(board: model.Board, price: int, refreshes: int, experience_pri
     wallet = replace(board, gold=board.gold - price)
     candidates = {name for name, _ in needed}
     if fill_now:
-        candidates.update(model.A820_ENDGAME)
+        candidates.update(A820_ENDGAME)
     affordable = []
     for name in sorted(candidates):
-        cost = model.A820_COSTS.get(name)
+        cost = A820_COSTS.get(name)
         if cost is None or cost > wallet.gold:
             continue
         if price and board.level is not None and ((cost >= 4 and board.level < 7)
@@ -1278,7 +1367,7 @@ def _a820_refresh(board: model.Board, price: int, refreshes: int, experience_pri
         # 首领前和中后期都为能立即补齐四连击的牌保留一笔有上限的搜索预算。
         spendable = board.gold - price - _a820_spend_for_strength(board, a820_interest_reserve(board))
         for name, copies in needed:
-            if name not in model.COMBO_MEMBERS or copies or model.A820_COSTS.get(name, board.gold) > spendable:
+            if name not in model.COMBO_MEMBERS or copies or A820_COSTS.get(name, board.gold) > spendable:
                 continue
             unit = model.Unit(name, name in board.lineup.front, name in board.lineup.back, stars=1, equipment=0)
             if _a820_immediate_synergy(board, unit, field):
@@ -1295,10 +1384,10 @@ def _a820_refresh(board: model.Board, price: int, refreshes: int, experience_pri
     limit = 12 if (final or critical) and fill_now else 8 if final or critical else 5 if urgent or need_core else 3 if fill_now else 2
     if refreshes >= limit:
         return False
-    purchase_budget = min(model.A820_COSTS[name] for name in affordable)
+    purchase_budget = min(A820_COSTS[name] for name in affordable)
     if fill_now:
         purchase_budget = max(purchase_budget, 2)
-    elif not (need_core or urgent) and any(name in model.A820_LATE_RECRUITS for name, _ in needed):
+    elif not (need_core or urgent) and any(name in A820_LATE_RECRUITS for name, _ in needed):
         purchase_budget = max(4, purchase_budget)
     reserve = a820_interest_reserve(board)
     if need_core or fill_now:
@@ -1310,7 +1399,7 @@ def _a820_refresh(board: model.Board, price: int, refreshes: int, experience_pri
 
 
 def a820_preparation_sales(board: model.Board, *, experience_price: int | None = None) -> tuple[tuple[model.Slot, str], ...]:
-    if (not board.a820 or board.gold is None or not board.front_output_count
+    if (board.gold is None or not board.front_output_count
             or any(slot.unit is None and not slot.blocked for slot in board.field)):
         return ()
     field = {slot.unit.name: slot.unit for slot in board.field if slot.unit is not None}
@@ -1321,7 +1410,7 @@ def a820_preparation_sales(board: model.Board, *, experience_price: int | None =
     stable = board.core_ready and full_with_healing
     tight_bench = len(board.empty_bench) < 2 and (board.used >= board.capacity or not formation._open_field_count(board))
     combo_count = len(field.keys() & model.COMBO_MEMBERS)
-    giants_count = len(field.keys() & model.A820_GIANTS)
+    giants_count = len(field.keys() & A820_GIANTS)
     mature_roster = stable and board.capacity >= 6 and not board.stage.startswith("1-")
     can_replace_reserve_healers = mature_roster and len(field.keys() & board.sustain) >= 2
     ready_reserves = set()
@@ -1357,12 +1446,12 @@ def a820_preparation_sales(board: model.Board, *, experience_price: int | None =
             if active.stars == 3:
                 candidates.append((slot, "主力已三星，回收多余副本"))
             continue
-        if not active and unit.name in model.A820_ENDGAME:
+        if not active and unit.name in A820_ENDGAME:
             continue
         if guide_handoff and unit.name == model.EVERNIGHT and unit.stars == 1:
             candidates.append((slot, "出售长夜月的闲置副本，为终阵换位腾格"))
             continue
-        if unit.name == model.EVERNIGHT and (unit.stars == 1 or final) and model.A820_ENDGAME <= field.keys():
+        if unit.name == model.EVERNIGHT and (unit.stars == 1 or final) and A820_ENDGAME <= field.keys():
             candidates.append((slot, "终阵已齐，回收退场的长夜月"))
             continue
         if not active and unit.name == "万敌" and stable and _a820_guide_formation_ready(board, field.keys()):
@@ -1370,8 +1459,8 @@ def a820_preparation_sales(board: model.Board, *, experience_price: int | None =
             continue
         obsolete = (not active and unit.name not in protected and unit.name not in board.sustain
                     and not (unit.name in model.COMBO_MEMBERS and combo_count < 4)
-                    and not (unit.name in model.A820_GIANTS and giants_count < 2)
-                    and not (unit.name in model.A820_GARDEN and len(field.keys() & model.A820_GARDEN) < 3)
+                    and not (unit.name in A820_GIANTS and giants_count < 2)
+                    and not (unit.name in A820_GARDEN and len(field.keys() & A820_GARDEN) < 3)
                     and (final or not _a820_rail_transition(board, unit.name, field.keys())))
         if _a820_retired_transition(board, unit.name, field.keys()) and (unit.stars == 1 or stable):
             candidates.append((slot, "终阵已接替该过渡位"))
@@ -1389,7 +1478,7 @@ def a820_preparation_sales(board: model.Board, *, experience_price: int | None =
         if replaced_healer and not active and unit.name in board.healers and unit.name not in protected:
             interest_candidates.append((slot, "治疗位已接替，出售可抬升本轮利息"))
         if (unit.stars == 2 and obsolete and stable and board.stage.startswith(("2-", "3-"))
-                and board.hp is not None and not a820_under_pressure(board) and (unit.cost or unit.name in model.A820_COSTS)):
+                and board.hp is not None and not a820_under_pressure(board) and (unit.cost or unit.name in A820_COSTS)):
             interest_candidates.append((slot, "确认无终阵用途的二星过渡牌，出售可抬升本轮利息"))
         if unit.stars != 1:
             continue
@@ -1406,7 +1495,7 @@ def a820_preparation_sales(board: model.Board, *, experience_price: int | None =
             candidates.append((slot, "已凑齐过渡阵容，晴歌暂无上场位置"))
     def proceeds(entry):
         unit = entry[0].unit
-        return unit.cost or model.A820_COSTS.get(unit.name, 1)
+        return unit.cost or A820_COSTS.get(unit.name, 1)
 
     # 仅出售足以跨档的最少额外候补。实际每笔仍按游戏报价和余额回执核对。
     projected_gold = board.gold + sum(map(proceeds, candidates))
@@ -1438,105 +1527,103 @@ def _a820_summeretto_redundant(board: model.Board, deployed) -> bool:
 
 
 def _a820_emblem_members(board: model.Board, options, item, members) -> set[str]:
-    from tasks.weekly.currency_wars_strategies import _equipment as gear
     return ({slot.unit.name for slot in board.field if slot.unit and slot.unit.name in members}
             | {o.slot.unit.name for o in options if o.slot.zone != "bench" and item in o.worn})
 
 
 def _a820_unfinished_guide_loadout(board: model.Board, options, stock: Counter):
-    from tasks.weekly.currency_wars_strategies import _equipment as gear
     loadouts = {o.slot.unit.name: o.worn for o in options if o.slot.zone != "bench"}
     full_cards = {s.unit.name for s in board.field if s.unit and s.unit.equipment == 3 and s.unit.name not in loadouts}
     worn = {role: Counter(items) for role, items in loadouts.items()}
     remaining = stock.copy()
     finished = board.stage == board.final_node
-    for role, item in gear.A820_GUIDE_LOADOUT:
+    for role, item in A820_GUIDE_LOADOUT:
         loadout = worn.get(role, Counter())
         if loadout[item]:
             loadout[item] -= 1
             continue
         if role in full_cards or len(loadouts.get(role, ())) >= 3 or finished and role not in worn:
             continue
-        if item == gear.DREAM_EMBLEM and not (stock[gear.RED_DIAMOND] or stock[gear.DREAM_EMBLEM]):
+        if item == model.DREAM_EMBLEM and not (stock[model.RED_DIAMOND] or stock[model.DREAM_EMBLEM]):
             continue
         if remaining[item]:
             remaining[item] -= 1
             yield role, item, Counter({item: 1})
-        elif not finished or not gear.A820_GUIDE_RECIPES[item] - stock:
-            yield role, item, gear.A820_GUIDE_RECIPES[item]
+        elif not finished or not A820_GUIDE_RECIPES[item] - stock:
+            yield role, item, A820_GUIDE_RECIPES[item]
 
 
-def a820_equipment_score(board: model.Board, option: EquipmentOption, *, emblem_counts=None) -> int:
-    from tasks.weekly.currency_wars_strategies import _equipment as gear
+def a820_equipment_score(board: model.Board, option: model.EquipmentOption, *, emblem_counts=None) -> int:
     name, zone = option.slot.unit.name, option.slot.zone
     item, parts = option.action.name, option.action.ingredients
     worn = set(option.worn)
     final = board.stage == board.final_node
     pressure = a820_under_pressure(board) or final
-    critical = board.hp is not None and board.hp <= gear.A820_CRITICAL_HP
+    critical = board.hp is not None and board.hp <= A820_CRITICAL_HP
     main = name == board.core and zone == "front"
     if item is None or len(option.worn) >= 3:
         return 0
-    if parts and (len(parts) != 2 or gear.A820_RECIPES.get(frozenset(parts)) != item):
+    if parts and (option.action.recipe_conflict or item not in A820_CRAFT_TARGETS
+                  or model.recipe_result(parts) != item):
         return 0
     if zone == "bench":
         return 151 if name == "昔涟" and item == "永动机" and parts and item not in worn else 0
-    if item == gear.DREAM_EMBLEM:
+    if item == model.DREAM_EMBLEM:
         return 200 if main and item not in worn else 0
-    if item == gear.ROASTED_SWEET_POTATO:
+    if item == model.ROASTED_SWEET_POTATO:
         support = ("花火", "星期日", "刻律德菈", "风堇")
         if name in support and item not in worn and (name != "刻律德菈" or zone == "back"):
             return 148 - 4 * support.index(name) - 12 * len(option.worn)
         return 0
-    if item in gear.A820_EMBLEMS or item == "治疗星徽":
-        members, thresholds = (board.healers, (2, 4, 6)) if item == "治疗星徽" else gear.A820_EMBLEMS[item]
+    if item in A820_EMBLEMS or item == "治疗星徽":
+        members, thresholds = (board.healers, (2, 4, 6)) if item == "治疗星徽" else A820_EMBLEMS[item]
         count = (emblem_counts[item] if emblem_counts is not None else
                  len({s.unit.name for s in board.field if s.unit and s.unit.name in members}))
         if main or item in worn or name in members or (name == "刻律德菈" and zone != "back"):
             return 0
         if count + 1 in thresholds or item == "治疗星徽" and pressure and count == 0:
-            stable_support = name in gear.A820_UTILITY and name != "昔涟"
+            stable_support = name in A820_UTILITY and name != "昔涟"
             if item == "奇兽花园星徽" and name == "千冶·刃" and zone == "back":
                 return 159 - 7 * len(option.worn)
             return (175 if item == "连击星徽" else 151) + (6 if stable_support else 0) - 9 * len(option.worn)
         return 0
-    if item in gear.BASIC:
+    if item in model.BASIC:
         if main and not worn and (pressure or final) and item in {"折叠小刀", "幸运星", "量产型装甲"}:
             return 43
         return 0
-    if item == gear.PRIVILEGED_PROPELLER:
+    if item == model.PRIVILEGED_PROPELLER:
         if item in worn:
             return 0
         if main:
-            damage = worn.intersection((*gear.A820_CORE_GEAR, *gear.A820_BACKUP_DAMAGE))
+            damage = worn.intersection((*A820_CORE_GEAR, *A820_BACKUP_DAMAGE))
             return 151 if critical or final or len(option.worn) <= 1 and not damage else 0
         if name in ("刻律德菈", "寒鸦", "花火") and (name != "刻律德菈" or zone == "back"):
             return 123 - 18 * len(option.worn)
         return 0
     if main:
-        if item in gear.A820_CORE_GEAR and item not in worn:
-            return 164 - 8 * gear.A820_CORE_GEAR.index(item)
-        if (item == "火力风暴潮" and worn.issuperset(gear.A820_CORE_GEAR) and gear.DREAM_EMBLEM not in worn
+        if item in A820_CORE_GEAR and item not in worn:
+            return 164 - 8 * A820_CORE_GEAR.index(item)
+        if (item == "火力风暴潮" and worn.issuperset(A820_CORE_GEAR) and model.DREAM_EMBLEM not in worn
                 and (critical or final or board.stage.startswith("3-"))):
             return 134
-        if item not in worn and item in gear.A820_BACKUP_DAMAGE:
+        if item not in worn and item in A820_BACKUP_DAMAGE:
             if len(option.worn) >= 2 and not (critical or final):
                 return 0
-            if not worn.intersection((*gear.A820_CORE_GEAR, *gear.A820_BACKUP_DAMAGE)):
+            if not worn.intersection((*A820_CORE_GEAR, *A820_BACKUP_DAMAGE)):
                 return 136 if pressure or final else 121
             if final:
                 return 104
         return 0
     if name == "昔涟" and item == "永动机" and item not in worn:
         return 151
-    if name in gear.A820_TEMP_OUTPUTS and zone == "front" and item in (*gear.A820_CORE_GEAR, *gear.A820_BACKUP_DAMAGE):
+    if name in A820_TEMP_OUTPUTS and zone == "front" and item in (*A820_CORE_GEAR, *A820_BACKUP_DAMAGE):
         main_available = any(u.name == board.core for u in board.units)
         return 110 if not worn and not main_available and (pressure or option.slot.unit.stars in (2, 3)) else 0
-    if (zone == "front" and option.slot.unit.is_output and not worn and not parts and item in gear.A820_BACKUP_DAMAGE
+    if (zone == "front" and option.slot.unit.is_output and not worn and not parts and item in A820_BACKUP_DAMAGE
             and not any(u.name == board.core for u in board.units) and (critical or option.slot.unit.stars in (2, 3))):
         return 105
     repeat_wind_chip = name == "风堇" and item == "痛觉阻断芯片" and option.worn.count(item) < 2
-    if name in board.sustain and item in gear.A820_VANGUARD_GEAR and (item not in worn or repeat_wind_chip):
+    if name in board.sustain and item in A820_VANGUARD_GEAR and (item not in worn or repeat_wind_chip):
         if name == "真珠" and (parts or not (final or critical and not any(
                 s.unit and s.unit.name in board.sustain - {name} for s in board.field))):
             return 0
@@ -1545,10 +1632,10 @@ def a820_equipment_score(board: model.Board, option: EquipmentOption, *, emblem_
             return 0
         preferred = {"痛觉阻断芯片": 12, "绝对热量": 11, "很硬的甲": 10, "光能盾牌": 7}.get(item, 0)
         return (103 if pressure else 88) + preferred + (8 if name == "风堇" else 0) - 18 * len(option.worn)
-    utility = gear.A820_UTILITY.get(name, ())
+    utility = A820_UTILITY.get(name, ())
     if item == "动能激发剑" and item not in worn and name == "花火" and zone == "front":
         return 139 - 25 * len(option.worn)
-    if utility and item in gear.A820_TEAM_STARTUP and item not in worn and (name != "刻律德菈" or zone == "back"):
+    if utility and item in A820_TEAM_STARTUP and item not in worn and (name != "刻律德菈" or zone == "back"):
         return 110 - 25 * len(option.worn)
     if name == "刻律德菈" and zone != "back" or item not in utility or item in worn:
         return 0
@@ -1559,7 +1646,6 @@ def a820_equipment_score(board: model.Board, option: EquipmentOption, *, emblem_
 
 def a820_reforge_target(board: model.Board, inventory, options, *, upgraded=False):
     """只熔炼可核对的背包散件或闲置进阶装。"""
-    from tasks.weekly.currency_wars_strategies import _equipment as gear
     counts = Counter(name for _, name in inventory)
     if not options:
         return None
@@ -1570,26 +1656,26 @@ def a820_reforge_target(board: model.Board, inventory, options, *, upgraded=Fals
     if worn is None and not core_full:
         return None
     unknown_worn = worn is not None and None in worn
-    combo_count = len(_a820_emblem_members(board, options, "连击星徽", gear.COMBO_MEMBERS))
+    combo_count = len(_a820_emblem_members(board, options, "连击星徽", model.COMBO_MEMBERS))
     if (worn is not None and not unknown_worn and len(worn) < 3 and None not in counts
-            and gear.DREAM_EMBLEM not in worn and not counts[gear.DREAM_EMBLEM] and not counts[gear.RED_DIAMOND]
-            and counts["生命之花"] and counts[gear.BLUE_DIAMOND] > (combo_count < 4)
+            and model.DREAM_EMBLEM not in worn and not counts[model.DREAM_EMBLEM] and not counts[model.RED_DIAMOND]
+            and counts["生命之花"] and counts[model.BLUE_DIAMOND] > (combo_count < 4)
             and any(slot.zone == "front" and slot.unit and slot.unit.name == "花火" for slot in board.field)):
-        return next(entry for entry in inventory if entry[1] == gear.BLUE_DIAMOND)
-    needs_damage = worn is not None and not unknown_worn and len(worn) < 3 and not set(worn).issuperset(gear.A820_CORE_GEAR)
-    needs_support = any(not o.worn and o.slot.unit.name in (board.sustain | gear.A820_UTILITY.keys()) for o in options)
+        return next(entry for entry in inventory if entry[1] == model.BLUE_DIAMOND)
+    needs_damage = worn is not None and not unknown_worn and len(worn) < 3 and not set(worn).issuperset(A820_CORE_GEAR)
+    needs_support = any(not o.worn and o.slot.unit.name in (board.sustain | A820_UTILITY.keys()) for o in options)
     if not (needs_damage or needs_support):
         return None
-    protect = {gear.RED_DIAMOND, gear.DREAM_EMBLEM, gear.PRIVILEGED_PROPELLER, *gear.A820_CORE_GEAR, *gear.A820_BACKUP_DAMAGE,
+    protect = {model.RED_DIAMOND, model.DREAM_EMBLEM, model.PRIVILEGED_PROPELLER, *A820_CORE_GEAR, *A820_BACKUP_DAMAGE,
                "永动机", "电磁弹射器"}
-    protect |= gear.A820_VANGUARD_GEAR | gear.A820_TEAM_STARTUP | gear.A820_EMBLEMS.keys() | {"治疗星徽"}
-    advanced = set(gear.A820_RECIPES.values()) - {gear.DREAM_EMBLEM}
+    protect |= A820_VANGUARD_GEAR | A820_TEAM_STARTUP | A820_EMBLEMS.keys() | {"治疗星徽"}
+    advanced = set(A820_CRAFT_TARGETS) - {model.DREAM_EMBLEM}
     keep = Counter({"轮滑鞋": 1, "折叠小刀": 1, "生命之花": 1, "光能电池": 2})
     if needs_damage:
-        keep |= sum((recipe for name, recipe in gear.A820_CORE_RECIPES.items() if name not in worn and not counts[name]),
+        keep |= sum((recipe for name, recipe in A820_CORE_RECIPES.items() if name not in worn and not counts[name]),
                     Counter())
     keep |= sum((parts for _, _, parts in _a820_unfinished_guide_loadout(board, options, counts)), Counter())
-    if needs_damage and "反螺旋舞步" not in worn and counts[gear.RED_DIAMOND] and gear.DREAM_EMBLEM not in worn:
+    if needs_damage and "反螺旋舞步" not in worn and counts[model.RED_DIAMOND] and model.DREAM_EMBLEM not in worn:
         keep["生命之花"] += 1
     urgent = a820_under_pressure(board) or board.stage == board.final_node or upgraded
     if not urgent and board.stage.startswith("1-"):
@@ -1600,67 +1686,63 @@ def a820_reforge_target(board: model.Board, inventory, options, *, upgraded=Fals
         return next(entry for entry in inventory if entry[1] == "永动机")
     if not urgent:
         keep["量产型装甲"] = max(1, keep["量产型装甲"])
-        nearly_ready = needs_damage and bool(set(worn) & {gear.DREAM_EMBLEM, *gear.A820_CORE_GEAR}) and any(
+        nearly_ready = needs_damage and bool(set(worn) & {model.DREAM_EMBLEM, *A820_CORE_GEAR}) and any(
             name not in worn and not counts[name] and sum((recipe - counts).values()) == 1
-            for name, recipe in gear.A820_CORE_RECIPES.items()
+            for name, recipe in A820_CORE_RECIPES.items()
         )
         if not nearly_ready:
             keep["以太钻头"] = max(1, keep["以太钻头"])
-    for option in gear.equipment_order(board, options, inventory=counts):
+    for option in equipment_order(board, options, inventory=counts):
         if option.action.ingredients:
             keep |= Counter(option.action.ingredients)
-        elif option.action.name in gear.BASIC:
+        elif option.action.name in model.BASIC:
             keep |= Counter({option.action.name: 1})
         else:
             protect.add(option.action.name)
     spare = [(point, item) for point, item in inventory if item not in protect and counts[item] > keep[item]
-             and (item in gear.BASIC or item in advanced and (not upgraded or not counts.keys() & gear.BASIC))]
+             and (item in model.BASIC or item in advanced and (not upgraded or not counts.keys() & model.BASIC))]
     opening_core_repair = (bool(board.stage and board.stage.startswith("1-")) and a820_under_pressure(board)
                            and needs_damage and worn == ()
-                           and any(sum((recipe - counts).values()) == 1 for recipe in gear.A820_CORE_RECIPES.values()))
+                           and any(sum((recipe - counts).values()) == 1 for recipe in A820_CORE_RECIPES.values()))
     if None in counts or unknown_worn:
         # 装备读不全时，只动确认有重复的散件，并保留已知配方所需数量。
         # 第一位面承压且主力空装时，允许熔掉一件明确未被任何攻略配方保留的散件。
         spare = [(point, item) for point, item in spare
-                 if item in gear.BASIC and (counts[item] > 1 or opening_core_repair)]
-    return max(spare, key=lambda entry: (entry[1] in gear.BASIC if upgraded else entry[1] not in gear.BASIC,
+                 if item in model.BASIC and (counts[item] > 1 or opening_core_repair)]
+    return max(spare, key=lambda entry: (entry[1] in model.BASIC if upgraded else entry[1] not in model.BASIC,
                                         counts[entry[1]] - keep[entry[1]]), default=None)
 
 
 def a820_inventory_options(inventory, loadouts):
     """从实际在背包里的装备和已核对的配方生成选择。"""
-    from tasks.weekly.currency_wars_strategies import _equipment as gear
     counts = Counter(inventory)
-    actions = [gear.Equipment(name) for name in counts if name]
-    for parts, name in gear.A820_RECIPES.items():
-        pair = tuple(sorted(parts)) if len(parts) == 2 else tuple(parts) * 2
-        if not Counter(pair) - counts:
-            actions.append(gear.Equipment(name, pair))
-    return tuple(gear.EquipmentOption(slot, action, worn) for slot, worn in loadouts.items() for action in actions)
+    actions = [model.Equipment(name) for name in counts if name]
+    for parts, name in model.craftable_recipes(counts, A820_CRAFT_TARGETS):
+        actions.append(model.Equipment(name, tuple(sorted(parts))))
+    return tuple(model.EquipmentOption(slot, action, worn) for slot, worn in loadouts.items() for action in actions)
 
 
 def a820_reward_score(name, inventory, loadout):
-    """Compare a reward against the same recipes reserved during equipment planning."""
-    from tasks.weekly.currency_wars_strategies import _equipment as gear
+    """按全队装备计划预留的配方给奖励评分。"""
     stock = Counter(inventory)
-    has_dream = gear.DREAM_EMBLEM in loadout or stock[gear.DREAM_EMBLEM]
-    if not has_dream and (name == gear.DREAM_EMBLEM or name == "生命之花" and stock[gear.RED_DIAMOND] and not stock[name]):
+    has_dream = model.DREAM_EMBLEM in loadout or stock[model.DREAM_EMBLEM]
+    if not has_dream and (name == model.DREAM_EMBLEM or name == "生命之花" and stock[model.RED_DIAMOND] and not stock[name]):
         return 170
-    if name == gear.RED_DIAMOND and stock["生命之花"] and not (has_dream or stock[name]):
+    if name == model.RED_DIAMOND and stock["生命之花"] and not (has_dream or stock[name]):
         return 155
-    if name in gear.A820_CORE_GEAR and name not in loadout and not stock[name]:
+    if name in A820_CORE_GEAR and name not in loadout and not stock[name]:
         return 145
     if name in {"永动机", "电磁弹射器", "蓄能帆", "痛觉阻断芯片"}:
         required = 2 if name == "痛觉阻断芯片" else 1
         return 120 - 15 * stock[name] if stock[name] < required else 0
-    if name == gear.PRIVILEGED_PROPELLER and not stock[name] and name not in loadout:
+    if name == model.PRIVILEGED_PROPELLER and not stock[name] and name not in loadout:
         return 18
-    if name not in gear.BASIC:
+    if name not in model.BASIC:
         return 0
 
-    missing = [recipe for item, recipe in gear.A820_CORE_RECIPES.items() if item not in loadout and not stock[item]]
+    missing = [recipe for item, recipe in A820_CORE_RECIPES.items() if item not in loadout and not stock[item]]
     recipe_stock = stock.copy()
-    if not has_dream and stock[gear.RED_DIAMOND] and stock["生命之花"]:
+    if not has_dream and stock[model.RED_DIAMOND] and stock["生命之花"]:
         recipe_stock["生命之花"] -= 1
     together = sum(missing, Counter())
     after = recipe_stock + Counter({name: 1})
@@ -1672,787 +1754,34 @@ def a820_reward_score(name, inventory, loadout):
         return 112
     if name == "光能电池" and stock[name] < 2 and not stock["永动机"]:
         return 102 if stock[name] else 83
-    return max(1, 50 - gear.A820_COMPONENT_ORDER.index(name) - 9 * recipe_stock[name])
+    return max(1, 50 - A820_COMPONENT_ORDER.index(name) - 9 * recipe_stock[name])
 
 
-class AnaxaA820Runner(StrategyRunner):
-    def _a820_resume_from_live_board(self, frame):
-        # 关闭已确认的预览，再从游戏的存档入口重新核对模式。
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        if self._a820_node_result_ready(frame):
-            engine.log.info("A820 已确认节点结算，继续核对原货币战争存档")
-            frame = self._result_page(frame)
-        saved_stage = frame.stage
-        for _ in range(4):
-            if saved_stage and frame.stage != saved_stage:
-                break
-            if frame.page == engine.Page.INVENTORY_CRAFT:
-                frame = self._close_inventory_craft(frame)
-            elif frame.page == engine.Page.HALO:
-                frame = self._return_halo_board(frame)
-            elif self._a820_final_fortune_reward(frame):
-                frame = self._choose_a820_fortune_reward(frame)
-            elif self._a820_saved_reveal_ready(frame):
-                frame = self._play_step(frame)
-            elif frame.page == engine.Page.SHOP and frame.stage:
-                engine.log.info(f"{frame.stage} A820 续局前收起商店")
-                frame = self._close_shop(frame)
-            elif self._a820_choice_board_return(frame) is not None:
-                frame = self._click_to(
-                    frame, self._a820_choice_board_return,
-                    lambda f: f.page in (engine.Page.BOARD, engine.Page.PREP_COLLAPSED) and f.stage
-                    and saved_stage in (None, f.stage) and f.capacity,
-                    "未确认从节点选择返回当前备战界面", seconds=8, attempts=1,
-                )
-            elif self._a820_garden_board_return(frame) is not None:
-                frame = self._click_to(
-                    frame, self._a820_garden_board_return,
-                    lambda f: f.page in (engine.Page.BOARD, engine.Page.PREP_COLLAPSED) and f.stage == saved_stage and f.capacity,
-                    "未确认收起奇兽花园，保留当前招募选项", seconds=8, attempts=1,
-                )
-            elif frame.page == engine.Page.PREP_COLLAPSED:
-                frame = self._click_to(
-                    frame, lambda f: (55, 65) if f.page == engine.Page.PREP_COLLAPSED and f.stage == saved_stage else None,
-                    self._native_exit_prompt, "未确认收起弹层后的保存进度提示，保留当前对局",
-                    seconds=8, attempts=1,
-                )
-            elif frame.page == engine.Page.BOARD and frame.stage and frame.capacity:
-                stage, capacity = frame.stage, frame.capacity
-                frame = self._action(
-                    frame, lambda f: () if f.page == engine.Page.BOARD and f.stage == stage and f.capacity == capacity else None,
-                    self._send_recovery_escape,
-                    lambda f: self._native_exit_prompt(f) or f.page == engine.Page.SHOP and f.stage == stage,
-                    "未确认货币战争保存进度提示", seconds=6, attempts=1,
-                )
-            else:
-                break
-        if not self._native_exit_prompt(frame):
-            raise engine.CurrencyWarsUnavailable("未确认暂时离开按钮所在的局内提示，保留当前现场")
-
-        def temporary_leave(f):
-            if self._native_exit_prompt(f):
-                button = f.find("暂时离开", area=(977, 696, 1364, 790))
-                return engine.ui.point(f.enabled_button(button))
-            return None
-
-        def returned(f):
-            return f.page in (engine.Page.HOME, engine.Page.MODES) or self._at_world_entry(f)
-
-        frame = self._click_to(frame, temporary_leave, returned, "未确认暂时离开后的货币战争存档入口",
-                               seconds=20, attempts=1)
-        if frame.page != engine.Page.MODES:
-            frame = self._mode_menu(self._homepage(frame), resume_match=True)
-        return self._resume_saved_match(frame)
-
-    @staticmethod
-    def _a820_final_fortune_reward(frame):
-        # 3-7 只出现在标准博弈，超频博弈最后一关为 3-5。
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        return frame.page == engine.Page.CHOICE and frame.choice == engine.ui.FORTUNE_REWARD and frame.stage == engine.BOSS_STAGES["normal"][-1]
-
-    @staticmethod
-    def _a820_saved_reveal_ready(frame):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        return (frame.page == engine.Page.REVEAL and
-                (frame.stage and frame.reveal_kind == "奇遇说明"
-                 or frame.reveal_button() and frame.has("强敌来袭", area=(845, 330, 1350, 500))))
-
-    @staticmethod
-    def _a820_choice_board_return(frame):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        if frame.page == engine.Page.CHOICE and frame.choice in ("补给阶段", "遭遇节点"):
-            return engine.ui.point(frame.find("返回备战界面", area=(1620, 30, 1920, 104)))
-        return None
-
-    @staticmethod
-    def _a820_garden_board_return(frame):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        if frame.page == engine.Page.GARDEN and frame.stage:
-            area = (377, 509, 610, 570)
-            if fold := frame.find("收起", area=area, contains=True):
-                return engine.ui.point(fold)
-            if frame.read_local(area) == "收起":
-                return 498, 536
-        return None
-
-    @staticmethod
-    def _a820_node_result_ready(frame):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        return (frame.page == engine.Page.NODE_RESULT and frame.has("小队生命值", area=(550, 460, 1000, 620), contains=True)
-                and frame.find("继续挑战", area=engine.ui.RESULT_BUTTON) is not None)
-
-    def _a820_equip_team(self, frame, board):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        attempted_reforge = False
-        unavailable_inventory_actions = set()
-        candidates = sorted((slot for slot in board.field if slot.unit and slot.unit.name not in model.SPECIAL),
-                            key=lambda slot: formation.slot_priority(board, slot.unit, slot.zone), reverse=True)
-        reserve_cyrene = None
-        if not any(slot.unit.name == "昔涟" for slot in candidates):
-            reserve_cyrene = next((slot for slot in board.slots if slot.zone == "bench" and not slot.blocked
-                                   and slot.unit and slot.unit.name == "昔涟"), None)
-        for _ in range(12):
-            inventory_frame = frame
-            inventory = frame.inventory_equipment()
-            if not inventory and not frame.good_fortune_tokens:
-                break
-            available = tuple(name for _, name in inventory)
-            prepare_cyrene = (reserve_cyrene is not None and available.count("光能电池") >= 2
-                              and "永动机" not in available)
-            furnace = None if attempted_reforge else frame.reforge_tool()
-            # 单独的简易材料留给后续奖励配对。
-            if (board.stage != board.final_node and len(available) == 1 and available[0] in engine.BASIC
-                    and furnace is None and not (frame.good_fortune_tokens or a820_under_pressure(board))):
-                break
-
-            loadouts = {}
-            for slot in (*candidates, reserve_cyrene) if prepare_cyrene else candidates:
-                if not frame.slot_occupied(slot.point):
-                    continue
-                stage = frame.stage
-                frame = self._open_equipment(frame, slot, keep_full_detail=True)
-                if frame.page not in (engine.Page.EQUIPMENT, engine.Page.DETAIL):
-                    if frame.page != engine.Page.BOARD:
-                        return frame
-                    continue
-                worn = frame.equipped_names()
-                loadouts[slot] = worn
-                if slot.zone == "front" and slot.unit.name == board.core:
-                    self.a820_core_loadout = worn
-                    if engine.DREAM_EMBLEM in worn:
-                        self.a820_dream_equipped = True
-                frame = self._return_from_equipment(frame)
-                if frame.page != engine.Page.BOARD or frame.stage != stage:
-                    return frame
-
-            self.a820_worn_gear.update((slot.unit.name, worn) for slot, worn in loadouts.items() if slot.zone != "bench")
-            planned = a820_inventory_options(available, loadouts)
-            reforge = (a820_reforge_target(board, inventory, planned, upgraded="升级锅炉" in self.a820_investments)
-                       if furnace is not None and inventory_frame.reforge_charges else None)
-            choices = self._a820_visible_equipment(board, available, planned,
-                                                  inventory_skips=unavailable_inventory_actions,
-                                                  dream_reforge=bool(reforge and reforge[1] == engine.BLUE_DIAMOND))
-            if not choices and frame.good_fortune_tokens:
-                exchanged = self._a820_use_good_fortune_token(frame, board, available, loadouts)
-                if exchanged is not None:
-                    frame = exchanged
-                    if frame.page != engine.Page.BOARD or frame.stage != board.stage:
-                        return frame
-                    continue
-
-            applied = False
-            inventory_changed = False
-            for choice in choices:
-                key = self._a820_inventory_action_key(choice)
-                if key in unavailable_inventory_actions:
-                    continue
-                parts = "＋".join(choice.action.ingredients or ())
-                plan = f"{parts} → {choice.action.name}" if parts else choice.action.name
-                engine.log.info(f"{board.stage} A820 攻略配装，{choice.slot.unit.name}，{plan}")
-                frame, applied = self._a820_inventory_action(frame, board, choice)
-                if not applied:
-                    unavailable_inventory_actions.add(key)
-                elif not choice.action.ingredients and choice.slot.zone != "bench":
-                    self.a820_worn_gear[choice.slot.unit.name] = (*choice.worn, choice.action.name)
-                if frame.page != engine.Page.BOARD or self.equipment_deferred_stage == board.stage:
-                    return frame
-                if applied:
-                    break
-                if frame.inventory_equipment() != inventory:
-                    inventory_changed = True
-                    break
-            if inventory_changed:
-                continue
-            if not applied and reforge is not None and frame.inventory_equipment() == inventory:
-                attempted_reforge = True
-                frame, applied = self._a820_reforge(frame, board, reforge)
-                if frame.page != engine.Page.BOARD or self.equipment_deferred_stage == board.stage:
-                    return frame
-            if not applied:
-                break
-        return frame
-
-    def _a820_use_good_fortune_token(self, frame, board, inventory, loadouts):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        key = board.stage, "好运令牌"
-        tokens = frame.good_fortune_tokens
-        if not tokens or key in self.deferred_operations:
-            return None
-        # These pairs were observed in the character-specific reward pools.
-        compatible = (("那刻夏", "火力风暴潮"), ("昔涟", "永动机"),
-                      ("花火", "蓄能帆"), ("风堇", "痛觉阻断芯片"))
-        desired = engine.Counter(engine.A820_GUIDE_LOADOUT)
-        stock = engine.Counter(inventory)
-        slots = {slot.unit.name: slot for slot in loadouts if slot.zone != "bench"}
-
-        def missing(role, item):
-            slot = slots.get(role)
-            worn = loadouts.get(slot, ())
-            return (slot is None or len(worn) < 3) and worn.count(item) + stock[item] < desired[role, item]
-
-        for role, item in compatible:
-            target = slots.get(role)
-            if target is not None and missing(role, item):
-                break
-        else:
-            return None
-        portrait = frame.slot_mark(target.point)
-
-        def positions(f):
-            if (f.page == engine.Page.BOARD and f.stage == board.stage and f.good_fortune_tokens == tokens
-                    and f.slot_portrait_matches(target.point, portrait)):
-                return tokens[0], target.point
-            return None
-
-        def reward(f):
-            return (f.page == engine.Page.CHOICE and f.choice in (engine.ui.FORTUNE_REWARD, engine.ui.EQUIPMENT_REWARD)
-                    and f.stage in (None, board.stage))
-
-        self.deferred_operations.add(key)
-        frame = self._drag_to(frame, positions, reward, "未确认好运令牌的装备选择", seconds=8, attempts=1)
-
-        planned = ((role, item), *(pair for pair in desired if pair != (role, item) and missing(*pair)))
-        for recipient, equipment in planned:
-            if frame.find(equipment, area=engine.ui.ITEM_CARD_NAMES):
-                break
-        else:
-            if frame.choice == engine.ui.FORTUNE_REWARD and board.stage == board.final_node:
-                return self._choose_a820_fortune_reward(frame, previous_count=len(tokens))
-            raise engine.CurrencyWarsPageBlocked(frame, f"{role}的好运令牌候选未识别到仍缺的攻略装备，保留装备选择")
-
-        def reward_choice(f, _):
-            option = f.find(equipment, area=engine.ui.ITEM_CARD_NAMES) if reward(f) else None
-            if option and f.choice == engine.ui.FORTUNE_REWARD:
-                return engine.ui.Label(equipment, (option.point[0], 220))
-            return option
-
-        def received(f):
-            return (f.page == engine.Page.BOARD and f.stage == board.stage and len(f.good_fortune_tokens) < len(tokens)
-                    and engine.Counter(name for _, name in f.inventory_equipment())[equipment] > stock[equipment])
-
-        frame = self._choose_single(frame, reward_choice, lambda f: engine.ui.point(f.choice_confirm()), received,
-                                    f"未确认好运令牌扣除和{equipment}入包", seconds=10)
-        engine.log.info(f"{board.stage} A820 好运令牌 {len(tokens)} → {len(frame.good_fortune_tokens)}，"
-                 f"对{role}使用，获得{recipient}用{equipment}")
-        return frame
-
-    @staticmethod
-    def _a820_inventory_action_key(option):
-        # 配方先在背包生成，换穿戴目标不会改变合成预览。
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        return (None if option.action.ingredients else option.slot), option.action
-
-    @staticmethod
-    def _a820_visible_equipment(board, available, planned, *, inventory_skips, dream_reforge=False):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        stock = engine.Counter(available)
-        choices = []
-        reserved = engine.Counter()
-        for option in engine.equipment_order(board, planned, inventory=available, dream_reforge=dream_reforge):
-            spending = engine.Counter(option.action.ingredients or (option.action.name,))
-            if spending + reserved - stock:
-                continue
-            if AnaxaA820Runner._a820_inventory_action_key(option) not in inventory_skips:
-                choices.append(option)
-            elif (option.slot.unit.name == board.core and option.action.name in (*engine.A820_CORE_GEAR, engine.DREAM_EMBLEM)
-                  or option.slot.unit.name == "昔涟" and option.action.name == "永动机"):
-                reserved += spending
-        return choices
-
-    def _a820_inventory_action(self, frame, board, option, *, reverse_recipe=False):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        slot, action = option.slot, option.action
-        stock = frame.inventory_equipment()
-        before = engine.Counter(name for _, name in stock)
-        worn_count = frame.card_equipment(slot)
-        portrait = frame.slot_mark(slot.point)
-        spending = engine.Counter(action.ingredients or (action.name,))
-        if spending - before or (not action.ingredients and (
-                len(option.worn) >= 3 or action.name in engine.BASIC and (option.worn or worn_count != 0))):
-            engine.log.debug(f"{board.stage} A820 当前装备位或材料有变化，重读前跳过{slot.unit.name}的{action.name}")
-            return frame, False
-        verify_details = not action.ingredients
-
-        points = []
-        needed = spending.copy()
-        for point, name in stock:
-            if needed[name]:
-                points.append(point)
-                needed[name] -= 1
-        if action.ingredients:
-            source, destination = points
-            if source[0] != destination[0]:
-                # 拖动右列材料时，游戏可能把目标吸附到右列同一行。跨列先从左列取材料。
-                source, destination = sorted(points, reverse=reverse_recipe)
-            elif reverse_recipe:
-                source, destination = destination, source
-        else:
-            source, destination = points[0], slot.point
-        expected_stock = before - spending
-        if action.ingredients:
-            expected_stock[action.name] += 1
-        full_craft = bool(action.ingredients) and len(stock) == 12 and None not in before
-        previous = None
-
-        def same_board(f):
-            return (f.page == engine.Page.BOARD and f.stage == board.stage and f.capacity == (board.used, board.capacity)
-                    and f.slot_occupied(slot.point) and f.slot_portrait_matches(slot.point, portrait))
-
-        def locate(f):
-            if (same_board(f) and f.inventory_equipment() == stock
-                    and (action.ingredients or f.card_equipment(slot) == worn_count)):
-                return source, destination
-            return None
-
-        def matches_stock(state):
-            if state == expected_stock:
-                return True
-            if not full_craft or state is None or state.total() != len(stock) or expected_stock - state:
-                return False
-            # 合成消耗两个可见格并产出一个格，满包时可能补入原来被挤出显示区域的装备。
-            revealed = state - expected_stock
-            return revealed.total() == 1 and not revealed.keys() & (spending.keys() | {None, action.name})
-
-        def receipt(f):
-            nonlocal previous
-            if f.page in engine.PREP_OVERLAYS:
-                return True
-            state = engine.Counter(name for _, name in f.inventory_equipment()) if same_board(f) else None
-            confirmed = state == previous and matches_stock(state)
-            previous = state
-            return confirmed
-
-        try:
-            frame = self._drag_to(
-                frame, locate, lambda f: (action.ingredients and f.page == engine.Page.INVENTORY_CRAFT
-                                           and f.stage == board.stage) or receipt(f),
-                f"未确认背包操作 {action.name}", seconds=4, attempts=1,
-            )
-            if frame.page == engine.Page.INVENTORY_CRAFT:
-                def confirmed_recipe(f):
-                    if f.page != engine.Page.INVENTORY_CRAFT or f.stage != board.stage or not f.inventory_craft_prompt:
-                        return None
-                    _, point, recipe = f.inventory_craft_prompt
-                    # 鼠标可能遮住一格。成品加任一材料，或完整配方，均可复核已验证的拖放。
-                    visible_parts = engine.Counter(part for part in recipe.ingredients if part)
-                    result = recipe.name or engine.ui.A820_RECIPES.get(frozenset(recipe.ingredients))
-                    if result == action.name and not (visible_parts - spending) and (
-                            visible_parts == spending or recipe.name == result and visible_parts):
-                        return point
-                    return None
-
-                if confirmed_recipe(frame) is None and frame.inventory_craft_prompt:
-                    _, _, recipe = frame.inventory_craft_prompt
-                    frame = self._close_inventory_craft(frame)
-                    observed = "、".join(part or "待识别" for part in recipe.ingredients)
-                    engine.log.warning(f"{board.stage} A820 已取消{action.name}合成，预览 {observed} → {recipe.name or '待识别'}")
-                    if ((source[0] != destination[0] or source[0] == 1767) and not reverse_recipe and same_board(frame)
-                            and frame.inventory_equipment() == stock):
-                        return self._a820_inventory_action(frame, board, option, reverse_recipe=True)
-                    return frame, False
-                if confirmed_recipe(frame) is None:
-                    return self._close_inventory_craft(frame), False
-                frame = self._click_to(frame, confirmed_recipe, receipt, f"未确认背包合成{action.name}扣料",
-                                       seconds=5, attempts=1)
-        except engine.CurrencyWarsActionUnready:
-            return self._recover_equipment_menu(board.stage), False
-        except engine.CurrencyWarsReceiptTimeout:
-            frame = self._recover_equipment_menu(board.stage)
-            recovered_stock = engine.Counter(name for _, name in frame.inventory_equipment()) if same_board(frame) else None
-            if action.ingredients and recovered_stock == before - spending + engine.Counter({None: 1}):
-                engine.log.warning(f"{board.stage} A820 {action.name}材料已经扣除，成品待识别，继续核对其他配装")
-                return frame, False
-            if action.ingredients and matches_stock(recovered_stock) and not receipt(frame):
-                settled = self._wait(receipt, 3)
-                if settled is None:
-                    recovered_stock = None
-                else:
-                    frame = settled
-            if not matches_stock(recovered_stock):
-                if (not same_board(frame) or frame.inventory_equipment() != stock
-                        or not action.ingredients and frame.card_equipment(slot) != worn_count):
-                    self.equipment_deferred_stage = board.stage
-                    engine.log.warning(f"{board.stage} A820 背包装备 {action.name} 回执待确认，本节点暂停装备操作")
-                return frame, False
-        if frame.page != engine.Page.BOARD:
-            self.equipment_deferred_stage = board.stage
-            return frame, False
-        if action.ingredients:
-            engine.log.info(f"{board.stage} A820 已在背包合成{action.name}")
-        else:
-            if verify_details:
-                expected = engine.Counter(name for name in option.worn if name)
-                expected[action.name] += 1
-
-                def confirmed(f):
-                    if f.page != engine.Page.DETAIL or f.stage != board.stage or f.employee_name(local=True) != slot.unit.name:
-                        return False
-                    equipped = f.equipped_names()
-                    return len(equipped) == len(option.worn) + 1 and not expected - engine.Counter(equipped)
-
-                verified = False
-                try:
-                    detail = self._open_detail(frame, slot, check_portrait=True)
-                    if detail.page == engine.Page.DETAIL:
-                        if not confirmed(detail):
-                            fresh = self._wait(lambda f: confirmed(f) or f.page in engine.PREP_OVERLAYS, 3)
-                            if fresh is not None:
-                                detail = fresh
-                        verified = confirmed(detail)
-                    frame = self._close_detail(detail) if detail.page == engine.Page.DETAIL else detail
-                except engine.CurrencyWarsRecoverable:
-                    frame = self._recover_equipment_menu(board.stage)
-                if not verified:
-                    self.equipment_deferred_stage = board.stage
-                    engine.log.warning(f"{board.stage} A820 {slot.unit.name}的{action.name}已离开背包，详情未确认穿戴")
-                    return frame, False
-            if slot.unit.name == board.core and action.name == engine.DREAM_EMBLEM:
-                self.a820_dream_equipped = True
-            engine.log.info(f"{slot.unit.name}的装备已更新（{action.name}）")
-        return frame, True
-
-    def _a820_apply_projector(self, frame, board):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        plan = next(((name, charges, target) for name, ceiling, _, charges in frame.employee_projectors
-                     if (target := a820_projector_target(board, charges, max_cost=ceiling)) is not None), None)
-        if plan is None or board.gold is None:
-            return None
-        name, charges, target = plan
-        portrait = frame.slot_mark(target.point)
-        previous = False
-
-        def tool_state(f):
-            return next(((point, count) for tool, _, point, count in f.employee_projectors if tool == name), (None, 0))
-
-        def same_board(f):
-            return (f.page == engine.Page.BOARD and f.stage == board.stage and f.capacity == (board.used, board.capacity)
-                    and f.gold == board.gold and f.slot_portrait_matches(target.point, portrait))
-
-        def positions(f):
-            point, count = tool_state(f)
-            if (same_board(f) and point and count == charges
-                    and self._card_stars(f, target) == target.unit.stars
-                    and any(not f.slot_occupied(slot.point) for slot in board.empty_bench)):
-                return point, target.point
-            return None
-
-        def receipt(f):
-            nonlocal previous
-            if f.page in engine.PREP_OVERLAYS:
-                return True
-            copied = (same_board(f) and tool_state(f)[1] == charges - 1 and (
-                (self._card_stars(f, target) or 0) > target.unit.stars
-                or any(f.slot_occupied(slot.point) and f.deployed_copy(slot, (target,)) == target
-                       for slot in board.empty_bench)))
-            confirmed = previous and copied
-            previous = copied
-            return confirmed
-
-        updated = self._drag_to(frame, positions, receipt, f"未确认{name}复制{target.unit.name}", seconds=8, attempts=1)
-        if updated.page == engine.Page.BOARD:
-            self.slot_cache.clear()
-            engine.log.info(f"{board.stage} A820 {name} {charges} → {tool_state(updated)[1]} 次，已确认{target.unit.name}到账")
-        else:
-            self.deferred_operations.add((board.stage, "投影仪"))
-        return updated
-
-    def _a820_reforge(self, frame, board, target):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        point, item = target
-        inventory = frame.inventory_equipment()
-        original = engine.Counter(name for _, name in inventory)
-        charges = frame.reforge_charges
-        if charges is None or charges < 1:
-            engine.log.info(f"{board.stage} A820 冶金炉次数待核对，保留{item}")
-            return frame, False
-        previous = None
-
-        def locate(f):
-            tool = f.reforge_tool()
-            if (tool and f.stage == board.stage and f.capacity == (board.used, board.capacity)
-                    and f.reforge_charges == charges and f.inventory_equipment() == inventory
-                    and target in inventory and max(abs(a - b) for a, b in zip(tool, point)) > 55):
-                return tool, point
-            return None
-
-        def receipt(f):
-            nonlocal previous
-            if f.page in engine.PREP_OVERLAYS:
-                return True
-            if f.page != engine.Page.BOARD or f.stage != board.stage or f.capacity != (board.used, board.capacity):
-                previous = None
-                return False
-            current = engine.Counter(name for _, name in f.inventory_equipment())
-            state = current, f.reforge_charges
-            stable = state == previous
-            previous = state
-            return (stable and state[1] == charges - 1 and original - current == engine.Counter({item: 1})
-                    and sum((current - original).values()) == 1)
-
-        try:
-            frame = self._drag_to(frame, locate, receipt, f"未确认冶金炉重铸{item}", seconds=5, attempts=1)
-        except engine.CurrencyWarsActionUnready:
-            return self._recover_equipment_menu(board.stage), False
-        except engine.CurrencyWarsReceiptTimeout:
-            self.equipment_deferred_stage = board.stage
-            frame = self._recover_equipment_menu(board.stage)
-            if frame.page == engine.Page.BOARD and frame.stage == board.stage and frame.capacity == (board.used, board.capacity):
-                current = engine.Counter(name for _, name in frame.inventory_equipment())
-                if frame.reforge_charges == charges - 1 and original - current == engine.Counter({item: 1}):
-                    engine.log.warning(f"{board.stage} A820 冶金炉已扣次 {charges} → {frame.reforge_charges}，"
-                                f"已收走{item}，新装备待核对")
-                else:
-                    engine.log.warning(f"{board.stage} A820 冶金炉重铸{item}回执待确认，本节点暂停装备操作")
-            return frame, False
-        if frame.page != engine.Page.BOARD:
-            self.equipment_deferred_stage = board.stage
-            return frame, False
-        result = next(iter(engine.Counter(name for _, name in frame.inventory_equipment()) - original))
-        engine.log.info(f"{board.stage} A820 冶金炉 {charges} → {frame.reforge_charges} 次，{item} → {result or '待识别装备'}")
-        return frame, True
-
-    def _a820_equipment_reward_score(self, item):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        deployed = {slot.unit.name for slot in self.last_board.field if slot.unit} if self.last_board else set()
-        worn = engine.Counter((role, name) for role in deployed for name in self.a820_worn_gear.get(role, ()))
-        covered = tuple(name for (role, name), required in engine.Counter(engine.A820_GUIDE_LOADOUT).items()
-                        if role != model.CORE for _ in range(min(worn[role, name], required)))
-        return a820_reward_score(item, (*self.a820_inventory, *covered), self.a820_core_loadout)
-
-    def _a820_supply_order(self, frame, layout):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        ranked = []
-        cards = frame.supply_cards(layout)
-        # Preserve selectable cards whose OCR missed the name, after the ranked cards.
-        by_column = {card[0].point[0]: card for card in cards}
-        for x in layout:
-            if frame.supply_card_selected(x):
-                continue
-            label, item, front = by_column.get(x, (engine.ui.Label("补给卡片", (x, 566)), "", False))
-            score = a820_reward_recruit_score(self.last_board, label.text, front=front)
-            if score < 0:
-                continue
-            if label.text == "补给卡片":
-                score = 0
-            if item:
-                score += self._a820_equipment_reward_score(item) // 3
-            ranked.append((score, label, item))
-        return sorted(ranked, key=lambda entry: (-entry[0], entry[1].point[0]))
-
-    def _a820_halo(self, frame):
-        from tasks.weekly.currency_wars_strategies import _workflow as engine
-        if self.halo_candidate is None:
-            return self._return_halo_board(frame)
-        frame = self._select_halo_target(frame)
-        if frame.page != engine.Page.HALO:
-            if frame.page not in (engine.Page.HALO_DETAIL, engine.Page.HALO_REPLACE):
-                self.halo_candidate = None
-            return frame
-        selection = self.halo_candidate
-        target, _ = selection.cards[0]
-
-        if not any(frame.halo_effect_texts()):
-            frame = self._wait(lambda f: f.page == engine.Page.HALO and any(f.halo_effect_texts()), 3) or frame
-        stage = selection.stage
-        board = self.last_board
-        if (board is None or board.stage != stage) and selection.board is not None:
-            # 从存档返回光环预览时，只读过前台。沿用预览棋盘已核对的血量和人口。
-            board = selection.board
-            engine.log.info(f"{stage} A820 主角光环续局核对，生命 {board.hp}，金币 {frame.halo_gold}，"
-                     f"部署 {board.used}/{board.capacity}")
-        full = board is not None and board.stage == stage and board.used >= board.capacity
-        critical_health = (board is not None and board.stage == stage and board.hp is not None
-                           and board.hp <= model.A820_CRITICAL_HP)
-
-        def allowed_effects(f, *, allow_difficulty=False):
-            return tuple(index for index, lines in enumerate(f.halo_effect_texts()) if lines
-                         and (not f.halo_uses_extra_capacity(index) or board is not None
-                              and board.stage == stage and not full)
-                         and not any(risk in "".join(lines) for risk in engine.ui.HALO_RISKS)
-                         and (allow_difficulty or "敌人难度" not in "".join(lines))
-                         and a820_halo_score(f.halo_title(index), target.unit, board, f.halo_gold) != 0)
-
-        def choose_effect(f, indices, *, difficulty=0):
-            return f.halo_effect(allow_support=True, allowed=indices, max_difficulty=difficulty,
-                                 effect_priority=lambda name: a820_halo_score(
-                                     name, target.unit, board, f.halo_gold))
-
-        def strong_difficulty_cards(f):
-            if (board is None or board.stage != stage or board.hp is None or board.hp < 65
-                    or not board.core_ready or target.unit is None or target.unit.name != board.core):
-                return ()
-            return tuple(index for index in allowed_effects(f, allow_difficulty=True) if (
-                a820_halo_score(f.halo_title(index), target.unit, board, f.halo_gold) or 0) >= 80)
-
-        def difficulty_fallback(f):
-            candidates = allowed_effects(f, allow_difficulty=True)
-            healthy = (board is not None and board.stage == stage and board.hp is not None
-                       and board.hp > model.A820_CRITICAL_HP)
-            strong = strong_difficulty_cards(f)
-            for limit in range(1, 6 if strong else 4 if healthy else 2):
-                choice = choose_effect(f, candidates if limit <= 3 else strong, difficulty=limit)
-                if choice is not None and choice[0] >= 200:
-                    return choice, limit
-            if critical_health and not f.halo_skip():
-                boots = tuple(i for i in candidates if f.halo_title(i) == "靴履收藏家"
-                              and "反重力皮靴改件" in "".join(f.halo_effect_texts()[i]))
-                for limit in (2, 3):
-                    if choice := choose_effect(f, boots, difficulty=limit):
-                        return choice, limit
-            return None
-
-        allowed = allowed_effects(frame)
-        retry_refresh = (stage, "光环刷新") not in self.deferred_operations
-        effect = choose_effect(frame, allowed)
-        paid_key = stage, "光环付费刷新"
-        tried_lower_difficulty = False
-        paid_refresh_verified = False
-        for attempt in range(8):
-            if not retry_refresh or effect and effect[0] >= 720:
-                break
-            refresh = frame.halo_refresh_status()
-            backup_effect = effect
-            if backup_effect is None and (fallback := difficulty_fallback(frame)):
-                backup_effect = fallback[0]
-            must_find_halo = not allowed and backup_effect is None and not frame.halo_skip()
-            index = 1 - backup_effect[1] if backup_effect else attempt % 2
-            if refresh is None or not frame.halo_title(index):
-                break
-            cost, remaining = refresh
-            if attempt >= 3 and not must_find_halo and cost > 0:
-                break
-            gold = frame.halo_gold
-            reserve = 0
-            if cost > 0 and gold is not None:
-                lower_difficulty = (
-                    stage == "1-9" and paid_refresh_verified and not tried_lower_difficulty
-                    and effect is None and backup_effect is not None
-                    and cost == 1 and gold >= 20
-                    and model.interest_tier(gold, board.interest_cap if board else model.INTEREST_CAP)
-                    == model.interest_tier(gold - cost, board.interest_cap if board else model.INTEREST_CAP)
-                )
-                reserve = 4 if board is not None and board.core_ready else 7
-                if board is not None:
-                    reserve = max(reserve, a820_interest_reserve(engine.replace(board, gold=gold)))
-                critical_backup = effect is not None and effect[0] <= 200 and critical_health
-                weak_core = (effect is not None and effect[0] < 450 and target.unit is not None
-                             and target.unit.name == model.CORE and board is not None and board.core_ready)
-                if (effect and not (critical_backup or weak_core)
-                        or paid_key in self.deferred_operations and not (must_find_halo or lower_difficulty)):
-                    break
-                if cost == 1 and (must_find_halo or critical_health and effect is None and not frame.halo_skip()):
-                    reserve = 0
-                if lower_difficulty:
-                    reserve = min(reserve, gold - cost)
-                    tried_lower_difficulty = True
-                    engine.log.info(f"{stage} A820 保留升难度备选，预计 {gold} → {gold - cost} 金，刷新另一张")
-            if remaining == 0 or gold is None or cost > 0 and gold - cost < reserve:
-                break
-            try:
-                frame = self._refresh_halo(frame, refresh, index)
-            except engine.CurrencyWarsRecoverable as error:
-                if isinstance(error, engine.CurrencyWarsReceiptTimeout):
-                    self.deferred_operations.add((stage, "光环刷新"))
-                    if cost > 0:
-                        self.deferred_operations.add(paid_key)
-                frame = self._expect(
-                    lambda f: f.page in engine.PLAY_PAGES - {engine.Page.HALO_DETAIL},
-                    7, "光环刷新后未确认当前页面",
-                )
-                engine.log.warning(f"暂停光环刷新，读取实际卡片和现有前台：{error}")
-                if frame.page != engine.Page.HALO:
-                    self.halo_candidate = None
-                    return frame
-                allowed = allowed_effects(frame)
-                effect = choose_effect(frame, allowed)
-                break
-            if cost > 0:
-                self.deferred_operations.add(paid_key)
-                paid_refresh_verified = frame.halo_gold == gold - cost
-            allowed = allowed_effects(frame)
-            effect = choose_effect(frame, allowed)
-
-        def advanced(f):
-            return f.page in engine.PLAY_PAGES - {engine.Page.HALO} and (f.page != engine.Page.BOARD or not f.halo_preview())
-
-        if effect is None and frame.halo_skip():
-            try:
-                frame = self._click_to(frame, lambda f: engine.ui.point(f.halo_skip()), advanced,
-                                       "跳过主角光环后未确认转场", seconds=8, attempts=1)
-            except engine.CurrencyWarsRecoverable as error:
-                frame = self._expect(lambda f: f.page == engine.Page.HALO or advanced(f),
-                                     5, "跳过光环后未识别当前界面")
-                if frame.page == engine.Page.HALO:
-                    engine.log.warning(f"跳过光环未推进，尝试选择光环：{error}")
-            if frame.page != engine.Page.HALO:
-                if frame.page != engine.Page.HALO_REPLACE:
-                    self.halo_candidate = None
-                return frame
-        if not allowed:
-            fallback = difficulty_fallback(frame)
-            if fallback is None:
-                names = "、".join(frame.halo_title(i) or "待识别" for i in (0, 1))
-                raise engine.CurrencyWarsPageBlocked(frame, f"两张主角光环仍无法安全选择（{names}）")
-            effect, limit = fallback
-            allowed = (effect[1],)
-            engine.log.info(f"{stage} A820 无常规光环，采用可确认的难度 +{limit} 备选")
-
-        def option(f, attempt):
-            if not selection.same_face(f):
-                return None
-            if effect is not None:
-                _, index, title = effect
-                current = f.halo_title_label(index)
-                return current if current is not None and current.text == title.text else None
-            choices = tuple(label for label in f.halo_fallbacks() if label.point[0] < 960 and 0 in allowed
-                            or label.point[0] > 960 and 1 in allowed)
-            return choices[attempt % len(choices)] if choices else None
-
-        def confirm(f):
-            return engine.ui.point(f.find("确认", area=engine.ui.HALO_CONFIRM)) or (969, 954)
-
-        updated = self._choose_single(
-            frame, option, confirm, advanced, "主角光环点选并确认后未转场",
-            can_confirm=lambda f, _: (selection.same_face(f) and (
-                effect is None or f.halo_title(effect[1]) == effect[2].text)),
-        )
-        if (effect is not None and target.unit is not None and updated.page != engine.Page.HALO_REPLACE
-                and advanced(updated)):
-            title = effect[2].text
-            engine.log.info(f"{stage} A820 主角光环已确认：{target.unit.name}获得「{title}」")
-            if title == "富翁的梦泡":
-                self.a820_interest_halo = target.unit.name
-        return self._settle_halo_confirmation(updated)
-
-
-def equipment_order(board: model.Board, options: tuple[EquipmentOption, ...], *, inventory=None,
-                    dream_reforge=False) -> tuple[EquipmentOption, ...]:
+def equipment_order(board: model.Board, options: tuple[model.EquipmentOption, ...], *, inventory=None,
+                    dream_reforge=False) -> tuple[model.EquipmentOption, ...]:
     """优先执行当前收益最大的配方，给其它角色保留能形成关键装备的材料。"""
-    from tasks.weekly.currency_wars_strategies import _equipment as gear
-    emblem_counts = ({item: len(_a820_emblem_members(board, options, item, members))
-                      for item, (members, _) in {**gear.A820_EMBLEMS, "治疗星徽": (board.healers, ())}.items()}
-                     if board.a820 else {})
-    ranks = [(a820_equipment_score(board, option, emblem_counts=emblem_counts) if board.a820 else
-              gear.equipment_score(board, option), option, Counter(part for part in option.action.ingredients if part))
-             for option in options]
-    counts = Counter(inventory) if board.a820 and inventory is not None else None
+    emblem_counts = {item: len(_a820_emblem_members(board, options, item, members))
+                     for item, (members, _) in {**A820_EMBLEMS, "治疗星徽": (board.healers, ())}.items()}
+    ranks = [(a820_equipment_score(board, option, emblem_counts=emblem_counts), option,
+              Counter(part for part in option.action.ingredients if part)) for option in options]
+    counts = Counter(inventory) if inventory is not None else None
     use_dream = counts is not None
     if use_dream:
         verified = {o.slot.unit.name: Counter(o.worn) for o in options if o.slot.zone != "bench"}
-        targets = Counter(gear.A820_GUIDE_LOADOUT)
+        targets = Counter(A820_GUIDE_LOADOUT)
         guide_complete = all(verified.get(role, Counter())[item] >= count
                              for (role, item), count in targets.items())
         guide_plan = tuple(_a820_unfinished_guide_loadout(board, options, counts))
         main_worn = next((o.worn for o in options if o.slot.unit.name == board.core and o.slot.zone == "front"), ())
-        has_emblem = gear.DREAM_EMBLEM in main_worn
-        hold_flower = len(main_worn) < 3 and not has_emblem and counts[gear.RED_DIAMOND] > 0 and not counts[gear.DREAM_EMBLEM]
-        dream_recipe = Counter((gear.RED_DIAMOND, "生命之花"))
-        preserve_slot = not has_emblem and (counts[gear.DREAM_EMBLEM] > 0 or hold_flower and (
+        has_emblem = model.DREAM_EMBLEM in main_worn
+        hold_flower = len(main_worn) < 3 and not has_emblem and counts[model.RED_DIAMOND] > 0 and not counts[model.DREAM_EMBLEM]
+        dream_recipe = A820_GUIDE_RECIPES[model.DREAM_EMBLEM]
+        preserve_slot = not has_emblem and (counts[model.DREAM_EMBLEM] > 0 or hold_flower and (
             counts["生命之花"] > 0 or board.stage != board.final_node))
         final = board.stage == board.final_node
-        equipped_damage = bool(set(main_worn).intersection((*gear.A820_CORE_GEAR, *gear.A820_BACKUP_DAMAGE, gear.PRIVILEGED_PROPELLER)))
-        core_pending = len(main_worn) < 3 and not set(gear.A820_CORE_GEAR) <= set(main_worn)
-        core_materials = sum((recipe for item, recipe in gear.A820_CORE_RECIPES.items()
+        equipped_damage = bool(set(main_worn).intersection((*A820_CORE_GEAR, *A820_BACKUP_DAMAGE, model.PRIVILEGED_PROPELLER)))
+        core_pending = len(main_worn) < 3 and not set(A820_CORE_GEAR) <= set(main_worn)
+        core_materials = sum((recipe for item, recipe in A820_CORE_RECIPES.items()
                               if core_pending and item not in main_worn and not counts[item]), Counter())
         cyrene_worn = next((o.worn for o in options if o.slot.unit.name == "昔涟"), ())
         cyrene_owned = any(unit.name == "昔涟" for unit in board.units)
@@ -2487,23 +1816,23 @@ def equipment_order(board: model.Board, options: tuple[EquipmentOption, ...], *,
                 if (role, item) == (option.slot.unit.name, option.action.name):
                     guide_choice = True
                     break
-                if (role == option.slot.unit.name == board.core and item in gear.A820_CORE_GEAR
-                        and option.action.name in gear.A820_CORE_GEAR and parts - counts):
+                if (role == option.slot.unit.name == board.core and item in A820_CORE_GEAR
+                        and option.action.name in A820_CORE_GEAR and parts - counts):
                     continue
                 reserve += parts
             if any(counts[part] < spending[part] + reserve[part] for part in spending.keys() & reserve.keys()):
                 continue
-            if option.action.name == gear.DREAM_EMBLEM:
+            if option.action.name == model.DREAM_EMBLEM:
                 if option.action.ingredients:
-                    if counts[gear.DREAM_EMBLEM] or materials != dream_recipe:
+                    if counts[model.DREAM_EMBLEM] or materials != dream_recipe:
                         continue
-                elif not counts[gear.DREAM_EMBLEM]:
+                elif not counts[model.DREAM_EMBLEM]:
                     continue
             else:
                 flower_cost = spending["生命之花"]
                 if hold_flower and flower_cost >= counts["生命之花"] > 0:
                     continue
-                if hold_flower and spending[gear.RED_DIAMOND] >= counts[gear.RED_DIAMOND]:
+                if hold_flower and spending[model.RED_DIAMOND] >= counts[model.RED_DIAMOND]:
                     continue
                 if (dream_reforge and flower_cost >= counts["生命之花"] > 0
                         and (equipped_damage or option.slot.unit.name != board.core)):
@@ -2512,7 +1841,7 @@ def equipment_order(board: model.Board, options: tuple[EquipmentOption, ...], *,
                     continue
                 if dream_reforge and equipped_damage and option.slot.unit.name == board.core and len(option.worn) >= 2:
                     continue
-                if (core_pending and not final and option.action.name in gear.BASIC
+                if (core_pending and not final and option.action.name in model.BASIC
                         and counts[option.action.name] <= core_materials[option.action.name]):
                     continue
                 if option.slot.unit.name != board.core and core_pending:
@@ -2531,14 +1860,10 @@ def equipment_order(board: model.Board, options: tuple[EquipmentOption, ...], *,
         # 有冲突时给缺少功能的角色优先。收益相近时优先穿现成装备，保留材料组合。
         marginal = score - max(0, conflict - score + 8) // 2
         core_first = (use_dream and core_pending and option.slot.unit.name == board.core
-                      and option.action.name in (*gear.A820_CORE_GEAR, *gear.A820_BACKUP_DAMAGE, gear.PRIVILEGED_PROPELLER, gear.DREAM_EMBLEM))
+                      and option.action.name in (*A820_CORE_GEAR, *A820_BACKUP_DAMAGE, model.PRIVILEGED_PROPELLER, model.DREAM_EMBLEM))
         choices.append((core_first, use_dream and guide_choice, marginal, score, option))
     choices.sort(key=lambda item: item[:4], reverse=True)
     return tuple(option for _, _, _, _, option in choices)
-
-
-deployment = _a820_deployment
-equipment_score = a820_equipment_score
 
 
 def slot_priority(board: model.Board, unit: model.Unit, zone: model.Zone) -> int:
@@ -2580,7 +1905,7 @@ def _zone_allowed(board: model.Board, unit: model.Unit, zone: model.Zone) -> boo
 def _open_seat(board: model.Board, unit: model.Unit, row: tuple[model.Slot, ...]) -> model.Slot | None:
     open_slots = tuple((slot for slot in row if not slot.occupied and (not slot.blocked)))
     if not open_slots:
-        return next(iter(open_slots), None)
+        return None
     zone = open_slots[0].zone
     (front_order, back_order) = _a820_guide_rows(board)
     order = front_order if zone == 'front' else back_order
@@ -2592,16 +1917,13 @@ def _open_seat(board: model.Board, unit: model.Unit, row: tuple[model.Slot, ...]
 
 
 def _can_expand(board: model.Board, price: int | None) -> bool:
-    if board.stage in ('1-1', '1-2', '1-3') and (board.hp is None or board.hp > model.A820_CRITICAL_HP):
+    if board.stage in ('1-1', '1-2', '1-3') and (board.hp is None or board.hp > A820_CRITICAL_HP):
         return False
     return price == 4 and board.level is not None and (board.level < 10) and (board.front_count > 0) and (board.used == board.capacity) and (formation._open_field_count(replace(board, capacity=board.capacity + 1)) > 0 or _a820_can_unlock_late_shop(board))
 
 
-_experience_reserve = _a820_experience_reserve
-
-
 def should_probe_exp(board: model.Board, price: int | None) -> bool:
-    return board.exp is None and _can_expand(board, price) and (board.gold is not None) and (formation._open_field_count(replace(board, capacity=board.capacity + 1)) > 0) and (board.gold >= price + _experience_reserve(board))
+    return board.exp is None and _can_expand(board, price) and (board.gold is not None) and (formation._open_field_count(replace(board, capacity=board.capacity + 1)) > 0) and (board.gold >= price + _a820_experience_reserve(board))
 
 
 def merge_purchase(board: model.Board, offer: model.Offer) -> bool:
@@ -2638,11 +1960,9 @@ def _quality_pressure(board: model.Board) -> int:
     if not board.core_ready:
         return 3
     field = {slot.unit.name: slot.unit for slot in board.field if slot.unit}
-    (plane, node, _) = model._progress(board)
-    core = field.get(board.core)
     if not field.keys() & board.healers:
         return 3
-    if board.hp is not None and board.hp <= model.A820_LOW_HP and (board.capacity >= 6):
+    if board.hp is not None and board.hp <= A820_LOW_HP and (board.capacity >= 6):
         if len(field.keys() & board.sustain) < 2:
             return 3
     if any((unit.name in {'白露', model.BACK_LEAD, '寒鸦', '星期日'} and unit.stars == 1 and model._merge_ready(model._owned(board, unit.name)) for unit in field.values())):
@@ -2654,13 +1974,7 @@ def _quality_pressure(board: model.Board) -> int:
 
 def _potential_offer(board: model.Board, offer: model.Offer) -> model.Unit:
     lineup = board.lineup
-    return model.Unit(offer.name, offer.front or offer.name in lineup.front, offer.back if offer.back is not None else offer.name in lineup.back or not offer.front, offer.stars, output=board.stage.startswith('1-') and offer.name in model.A820_EARLY_FRONT_DAMAGE, equipment=0)
-
-
-_high_purchase = _a820_purchase
-
-
-_high_refresh = _a820_refresh
+    return model.Unit(offer.name, offer.front or offer.name in lineup.front, offer.back if offer.back is not None else offer.name in lineup.back or not offer.front, offer.stars, output=board.stage.startswith('1-') and offer.name in A820_EARLY_FRONT_DAMAGE, equipment=0)
 
 
 def should_make_shop_space(board: model.Board, *, kept: dict[model.Slot, str] | None=None) -> bool:
@@ -2678,7 +1992,7 @@ def should_make_shop_space(board: model.Board, *, kept: dict[model.Slot, str] | 
     if not board.core_ready and empty == 0:
         return board.gold >= model.COSTS.get(board.core, 1)
     (plane, _, final) = model._progress(board)
-    rescue = board.hp is not None and board.hp <= model.A820_LOW_HP and (_quality_pressure(board) >= 3)
+    rescue = board.hp is not None and board.hp <= A820_LOW_HP and (_quality_pressure(board) >= 3)
     if plane < 2 and (not rescue) or board.gold < (2 if final or rescue else 7):
         return False
     for (name, target) in board.lineup.stars:
@@ -2687,22 +2001,678 @@ def should_make_shop_space(board: model.Board, *, kept: dict[model.Slot, str] | 
             return True
     if empty == 0:
         freed = replace(board, slots=tuple((formation._empty(slot) if slot == spare else slot for slot in board.slots)))
-        return bool(deployment(freed))
+        return bool(_a820_deployment(freed))
     return False
 
 
-def on_experience_credit(runner, board, updated):
-    from module.logger import log
-    from tasks.weekly.currency_wars_ui import Page
+# 只给标准模式注入这套规则。超频、局内攻略和其他阵容沿用各自的声明。
+LINEUP = replace(LINEUP, rules=model.LineupRules.bind(
+    A820Board, deployment=_a820_deployment, slot_priority=slot_priority, zone_allowed=_zone_allowed,
+    open_seat=_open_seat, can_expand=_can_expand, experience_reserve=_a820_experience_reserve,
+    should_probe_exp=should_probe_exp, merge_purchase=merge_purchase, has_merge_pair=has_merge_pair,
+    high_target=_high_target, quality_pressure=_quality_pressure, potential_offer=_potential_offer,
+    high_purchase=_a820_purchase, high_refresh=_a820_refresh, should_make_shop_space=should_make_shop_space,
+    equipment_score=a820_equipment_score, equipment_order=equipment_order,
+))
 
-    floor = a820_late_shop_interest_floor(board)
-    if (floor is not None and updated.page == Page.BOARD and updated.stage == board.stage
-            and updated.level == board.level + 1 and updated.capacity is not None
-            and updated.capacity[1] > board.capacity):
-        remaining = model.interest_tier(max(0, updated.gold - 6), board.interest_cap)
-        reserve = min(a820_interest_reserve(board), max(floor, remaining))
-        runner.a820_transition_interest_floors[board.stage] = reserve
-        log.info(f"{board.stage} A820 已确认升 {updated.level}，留 {reserve} 金恢复利息，其余用于填格和终阵")
+
+class AnaxaA820Strategy(model.StrategyNotifications):
+    """标准博弈的单局运营。所有预算和历史都只接受快照或已核实的回执。"""
+    display_name = DISPLAY_NAME
+    track_battle_health = track_supply = sync_bench_equipment = True
+    allow_partial_shop = require_free_supply_button = True
+    allow_dual_output = True
+    restore_halo_preview_first = True
+    acquired_basic_counts = ()
+    reforgeable_items = frozenset()
+    equipment_focus = None
+
+    def __init__(self, strategy_id="s2_anaxa_a820"):
+        self.strategy_id = strategy_id
+        self.lineup = LINEUP
+        self.cores = LINEUP.cores
+        self.reset_match()
+
+    def reset_match(self):
+        self.paid_refreshes = Counter()
+        self.free_refreshes = Counter()
+        self.refresh_batches = set()
+        self.interest_banks = {}
+        self.transition_interest_floors = {}
+        self.exp_per_plane = {}
+        self.rejected_recruits = {}
+        self.replaced_transitions = set()
+        self.investments = set()
+        self.interest_halo = None
+        self.last_health = None
+        self.closed_shop = None
+        self.garden_recruits = Counter()
+        self.inventory = ()
+        self.applied_events = set()
+        self.reforged = set()
+        self.tokens_used = set()
+        self.paid_halo_refreshes = Counter()
+        self.lower_difficulty_tried = set()
+
+    def record_dialog(self, receipt: model.DialogReceipt):
+        if (not receipt.departed or not receipt.confirmation_sent or not receipt.selected
+                or receipt.event_id in self.applied_events):
+            return
+        if receipt.page == model.Page.CHOICE and receipt.title in ("请选择投资策略", "投资策略"):
+            self.investments.update(name for name in receipt.selected if name)
+        elif receipt.page == model.Page.GARDEN and len(receipt.selected) == 1:
+            name = receipt.selected[0]
+            if name == "自由之角" and receipt.released:
+                self.garden_recruits.clear()
+            elif name in A820_GARDEN_COMPANIONS and receipt.recruited == (name,):
+                self.garden_recruits[name] += 1
+            else:
+                return
+        else:
+            return
+        self.applied_events.add(receipt.event_id)
+
+    def event_board(self, board, stage, hp):
+        current = self.decision_board(board)
+        if current is None or not stage:
+            return current
+        health = self.last_health
+        damage = 0
+        if health and health.next_stage == stage and board.stage in (health.source_stage, stage):
+            damage = max(0, health.hp_before - health.hp_after)
+        return replace(current, hp=hp if hp is not None else board.hp, recent_damage=damage)
+
+    def record_battle_health(self, health):
+        if (health.source_stage and health.next_stage and health.source_stage != health.next_stage
+                and health.hp_before is not None and health.hp_after is not None):
+            self.last_health = health
+
+    def record_refresh(self, receipt: model.RefreshReceipt):
+        if receipt.automatic and receipt.changed:
+            if self.closed_shop and self.closed_shop[0] == receipt.stage:
+                self.closed_shop = None
+            return
+        key = receipt.stage, receipt.original_batch
+        if not receipt.confirmed or key in self.refresh_batches:
+            return
+        self.refresh_batches.add(key)
+        counts = self.free_refreshes if receipt.free else self.paid_refreshes
+        counts[receipt.stage] += 1
+
+    def record_experience(self, receipt: model.ExperienceReceipt):
+        before = receipt.before
+        if (not before or before.stage != receipt.stage or not receipt.dispatched
+                or before.gold is None or receipt.gold_after is None or not receipt.actual_cost
+                or receipt.actual_cost < 0 or receipt.gold_after < 0
+                or before.gold - receipt.gold_after != receipt.actual_cost):
+            return
+        if receipt.gain is not None and 4 <= receipt.gain <= 8:
+            self.exp_per_plane[before.stage.partition("-")[0]] = receipt.gain
+        if (receipt.page != model.Page.BOARD or before.level is None or receipt.level != before.level + 1
+                or receipt.capacity is None or receipt.capacity <= before.capacity):
+            return
+        board = self.decision_board(before)
+        floor = a820_late_shop_interest_floor(board)
+        if floor is not None:
+            remaining = model.interest_tier(max(0, receipt.gold_after - 6), board.interest_cap)
+            self.transition_interest_floors[board.stage] = min(a820_interest_reserve(board), max(floor, remaining))
+
+    def record_deployment(self, stage, move, withdrawn, *, rejected):
+        source, target = move
+        if source.zone != "bench" or target.zone == "bench" or not source.unit:
+            return
+        name = source.unit.name
+        if rejected:
+            self.rejected_recruits.setdefault(stage, set()).add(name)
+        elif (withdrawn and withdrawn.unit and name in A820_ENDGAME
+              and withdrawn.unit.name not in A820_ENDGAME):
+            self.replaced_transitions.add(withdrawn.unit.name)
+
+    def observe_inventory(self, inventory, worn_gear):
+        self.inventory = tuple(inventory)
+
+    def decision_board(self, board):
+        if board is None:
+            return None
+        stage = board.stage
+        hp = self.last_health
+        damage = max(0, hp.hp_before - hp.hp_after) if hp and hp.next_stage == stage else 0
+        cap = max((A820_INTEREST_CAPS.get(name, model.INTEREST_CAP)
+                   for name in self.investments), default=model.INTEREST_CAP)
+        if any(s.unit and s.unit.has_halo and s.unit.name == self.interest_halo for s in board.field):
+            cap = max(cap, 80)
+        bank = self.interest_banks.get(stage, 0)
+        if board.gold is not None:
+            bank = self.interest_banks[stage] = max(bank, model.interest_tier(board.gold, cap))
+        raw = board if isinstance(board, A820Board) else A820Board(**vars(board))
+        return replace(raw, lineup=self.lineup, interest_cap=cap, interest_bank=bank,
+                       recent_damage=damage, transition_interest_floor=self.transition_interest_floors.get(stage),
+                       exp_per_purchase=self.exp_per_plane.get(stage.partition("-")[0], board.exp_per_purchase),
+                       replaced_transitions=frozenset(self.replaced_transitions),
+                       rejected_recruits=frozenset(self.rejected_recruits.get(stage, ())),
+                       cyrene_perpetual_ready="永动机" in self.inventory)
+
+    def prioritize_minerals(self, board):
+        return False
+
+    def open_box_for_space(self, board):
+        return True
+
+    def equipment_restrictions(self):
+        return {}
+
+    def consume_decision_trace(self):
+        return None
+
+    def is_inherited_equipment(self, name, item):
+        return False
+
+    def decide_blade_restore(self, slot, item, remaining, before, after):
+        return None
+
+    def should_read_equipment(self, slot, inventory):
+        if not slot.unit or slot.unit.name in model.SPECIAL or slot.fixed_partner or slot.blocked:
+            return False
+        return slot.zone != "bench" or (slot.unit.name == "昔涟" and inventory.count("光能电池") >= 2
+                                        and "永动机" not in inventory)
+
+    @staticmethod
+    def _loadouts(board, worn_gear):
+        # 原格、身份和星级由公共层核实。件数缺读不能当作空装。
+        worn = dict(worn_gear)
+        return {slot: worn.get(slot.point, ()) for slot in board.slots
+                if slot.occupied and slot.unit and slot.unit.stars in (1, 2, 3)
+                and not slot.blocked and not slot.fixed_partner and slot.unit.name not in model.SPECIAL
+                and slot.unit.equipment == len(worn.get(slot.point, ())) and all(worn.get(slot.point, ()))}
+
+    def record_equipment_progress(self, receipt: model.EquipmentReceipt):
+        if isinstance(receipt.action, model.ReforgeItemAction):
+            self.reforged.add(receipt.stage)
+        elif isinstance(receipt.action, model.UseConsumableAction) and receipt.action.item == model.FORTUNE_TOKEN:
+            self.tokens_used.add(receipt.stage)
+
+    @staticmethod
+    def _token_rewards(loadouts, stock, role=None):
+        targets = Counter(A820_GUIDE_LOADOUT)
+        slots = {s.unit.name: s for s in loadouts if s.zone != "bench"}
+
+        def missing(owner, item):
+            worn = loadouts.get(slots.get(owner), ())
+            return len(worn) < 3 and worn.count(item) + stock[item] < targets[owner, item]
+
+        compatible = (("那刻夏", "火力风暴潮"), ("昔涟", "永动机"), ("花火", "蓄能帆"), ("风堇", "痛觉阻断芯片"))
+        for owner, item in compatible:
+            if owner in slots and (role is None or role == owner) and missing(owner, item):
+                return slots[owner], (item, *(other for name, other in targets if other != item and missing(name, other)))
+        return None, ()
+
+    def decide_inventory_equip(self, state: model.InventoryEquipSnapshot) -> model.InventoryEquipAction:
+        stop = model.SkipEquipAction()
+        if not state.mode_confirmed or state.mode != "normal":
+            return stop
+        board = self.decision_board(state.board)
+        layout = tuple((c.point, c.item) for c in state.inventory_cells if c.occupied)
+        stock = Counter(name for _, name in layout)
+        if (any(not point for point, _ in layout) or len(dict(layout)) != len(layout)
+                or Counter(state.inventory) != Counter(n for _, n in layout if n)):
+            return stop
+        tokens = tuple(t.point for t in state.consumables if t.name == model.FORTUNE_TOKEN and t.charges != 0)
+        furnace = (state.furnace and not state.reforge_deferred and board.stage not in self.reforged
+                   and (state.reforge_charges or 0) > 0)
+        if (board.stage != board.final_node and len(layout) == 1 and layout[0][1] in model.BASIC
+                and not (furnace or tokens or a820_under_pressure(board))):
+            return stop
+        known = self._loadouts(board, state.worn_gear)
+        field = sorted((s for s in known if s.zone != "bench"),
+                       key=lambda s: slot_priority(board, s.unit, s.zone), reverse=True)
+        if not any(s.unit.name == "昔涟" for s in field):
+            field.extend(s for s in known if s.zone == "bench" and self.should_read_equipment(s, state.inventory))
+        loadouts = {s: known[s] for s in field}
+        options = a820_inventory_options(state.inventory, loadouts)
+        reforge = (a820_reforge_target(board, layout, options, upgraded="升级锅炉" in self.investments)
+                   if furnace else None)
+        reserved = Counter()
+        for choice in equipment_order(board, options, inventory=state.inventory,
+                                      dream_reforge=bool(reforge and reforge[1] == model.BLUE_DIAMOND)):
+            item, parts = choice.action.name, choice.action.ingredients
+            spending = Counter(parts or (item,))
+            if spending + reserved - stock:
+                continue
+            needed = spending.copy()
+            points = []
+            for point, name in layout:
+                if needed[name]:
+                    points.append(point)
+                    needed[name] -= 1
+            if parts:
+                if item not in A820_CRAFT_TARGETS or model.recipe_result(parts) != item:
+                    continue
+                action = model.CraftEquipmentAction(parts, item, tuple(points),
+                    allow_reverse_once=points[0][0] != points[1][0] or any(p[0] > points[0][0] for p, _ in layout),
+                    require_exact_product=True)
+            else:
+                action = model.EquipInventoryItemAction(choice.slot, item, points[0], expected_worn=choice.worn,
+                    allow_retry_once=False, emblem=item.endswith("星徽"), verify_detail=True)
+            if action.key not in state.unavailable_actions:
+                return action
+            if (choice.slot.unit.name == board.core and item in (*A820_CORE_GEAR, model.DREAM_EMBLEM)
+                    or choice.slot.unit.name == "昔涟" and item == "永动机"):
+                reserved += spending
+        if tokens and model.FORTUNE_TOKEN not in state.deferred_ops and state.stage not in self.tokens_used:
+            target, _ = self._token_rewards(loadouts, stock)
+            if target:
+                return model.UseConsumableAction(model.FORTUNE_TOKEN, target, tokens[0], token_points=tokens)
+        if reforge:
+            point, name = reforge
+            action = model.ReforgeItemAction(name, source_cell=point, furnace=state.furnace,
+                                             expected_charges=state.reforge_charges)
+            if action.key not in state.unavailable_actions and stock[name] > reserved[name]:
+                return action
+        return stop
+
+    def halo_review(self, stage):
+        return None
+
+    def allow_halo_skip(self, stage):
+        return True
+
+    def allow_halo_replacement(self, stage, target, previous=None):
+        return False
+
+    def decide_halo_target(self, state: model.HaloTargetSnapshot):
+        board = state.board
+        excluded = state.assigned_points | state.unknown_assignment_points | state.excluded
+
+        def available(s):
+            return (s.zone == "front" and s.occupied and not s.blocked and not s.fixed_partner
+                    and s.point not in excluded and (not s.unit or not s.unit.has_halo))
+
+        named = tuple(s for s in state.candidates if s.unit and available(s))
+        if named:
+            target = max(named, key=lambda s: (
+                board.core_ready and board.is_core(s.unit.name),
+                board.core_ready and s.unit.name in {"花火", "星期日", "知更鸟", "昔涟"},
+                s.unit.is_output and ((s.unit.stars or 0) >= 2 or board.is_core(s.unit.name)),
+                slot_priority(board, s.unit, "front")))
+            return model.SelectHaloTargetAction(target, target_first=True,
+                position_candidates=(target, *(s for s in named if s != target)))
+        anonymous = tuple(s for s in state.fallback_unidentified if not s.unit and available(s))
+        if anonymous:
+            return model.SelectHaloTargetAction(anonymous[0], target_first=True, allow_anonymous=True,
+                                                position_candidates=anonymous)
+
+    def record_halo_selection(self, stage, target, title):
+        if title == "富翁的梦泡" and target.unit:
+            self.interest_halo = target.unit.name
+
+    def record_halo_refresh(self, state, action):
+        if state.refresh_price:
+            self.paid_halo_refreshes[state.stage] += 1
+            if action.reduce_difficulty:
+                self.lower_difficulty_tried.add(state.stage)
+
+    def probe_halo_option(self, state):
+        return self.decide_halo_option(state)
+
+    def decide_halo_option(self, state: model.HaloSnapshot):
+        target, stage, gold = state.target, state.stage, state.gold
+        if (not state.target_verified or not target or target.zone != "front" or state.target_assigned is not False
+                or target.point in state.assigned_points | state.excluded or target.unit and target.unit.has_halo):
+            return model.SkipHaloAction()
+        board = self.decision_board(state.board) if state.board and state.board.stage == stage else None
+        hp = board.hp if board else None
+        critical = hp is not None and hp <= A820_CRITICAL_HP
+        strong = (hp is not None and hp >= 65 and board.core_ready and target.unit and target.unit.name == board.core)
+        safe, ordinary, harder = [], [], []
+        for card in state.options:
+            text, difficulty, extra = card.effect_text, card.difficulty, card.extra_capacity
+            if (not card.title or not text or card.unknown or difficulty is None or extra is None
+                    or card.uses_extra_capacity and not extra or extra and (not board or board.used + extra > board.capacity)
+                    or any(risk in text for risk in model.HALO_RISKS)):
+                continue
+            priority = a820_halo_score(card.title, target.unit, board, gold)
+            if priority == 0:
+                continue
+            score = priority * 10 - difficulty if priority is not None else (
+                halo_effect_score(card, support=True, limit=5) or 0)
+            if not difficulty:
+                safe.append(card)
+                if score:
+                    ordinary.append((score, card))
+            elif (difficulty <= (1 if critical or hp is None else 3)
+                  or strong and difficulty <= 5 and (priority or 0) >= 80
+                  or critical and not state.can_skip and difficulty <= 3 and card.title == "靴履收藏家"
+                  and "反重力皮靴改件" in text):
+                if score >= 200:
+                    harder.append((difficulty, -score, card))
+        best = max(ordinary, key=lambda x: x[0], default=None)
+        backup = best[1] if best else min(harder, key=lambda x: x[:2])[2] if harder else None
+        forced = not safe and not backup and not state.can_skip
+        index = 1 - backup.index if backup else state.attempt_round % 2
+        cost, remaining = state.refresh_price, state.refresh_remaining
+        if (state.attempt_round < min(8, state.refresh_limit) and (not best or best[0] < 720)
+                and cost in (0, 1, 2) and gold is not None and gold >= cost
+                and ((remaining or 0) > 0 or cost == 2 and remaining is None)
+                and any(c.index == index and c.title for c in state.options)):
+            if not cost:
+                return model.RefreshHaloAction(index)
+            paid = self.paid_halo_refreshes[stage] or state.refresh_spent
+            cap = board.interest_cap if board else model.INTEREST_CAP
+            lower = bool(stage == "1-9" and paid and stage not in self.lower_difficulty_tried
+                         and not best and backup and cost == 1 and gold >= 20
+                         and model.interest_tier(gold, cap) == model.interest_tier(gold - cost, cap))
+            weak = best and (critical and best[0] <= 200 or best[0] < 450 and target.unit
+                             and target.unit.name == model.CORE and board and board.core_ready)
+            reserve = 4 if board and board.core_ready else 7
+            if board:
+                reserve = max(reserve, a820_interest_reserve(replace(board, gold=gold)))
+            if cost == 1 and (forced or critical and not best and not state.can_skip):
+                reserve = 0
+            if ((state.attempt_round < 3 or forced) and (not best or weak)
+                    and (not paid or forced or lower) and (lower or gold - cost >= reserve)):
+                return model.RefreshHaloAction(index, reduce_difficulty=lower)
+        if not best and state.can_skip:
+            return model.SkipHaloAction()
+        chosen = best[1] if best else safe[0] if safe else backup
+        return model.SelectHaloOptionAction(chosen.index, target) if chosen else model.SkipHaloAction()
+
+    def _investment(self, state, board, inventory):
+        environment = state.title == "投资环境"
+        excluded = (*guide.INVESTMENT_BLACKLIST, "买断制", "好运来", "分解万物", *guide.INVESTMENT_RESTRICTIONS)
+        cards = {c.index: c for c in state.cards}
+        groups = state.groups or tuple((i,) for i in cards)
+        allowed, scores, ranked, catalog = [], {}, [], []
+        for group in groups:
+            if not group or any(i not in cards for i in group):
+                continue
+            entries = tuple(cards[i] for i in group)
+            if any(word in re.sub(r"\s+", "", c.title + c.effect_text).replace("!", "！")
+                   for c in entries for word in excluded):
+                continue
+            allowed.append(group)
+            effects, costs, known = [], [], 0
+            for c in entries:
+                value = a820_investment_score(c.title, None if environment else board,
+                                              state.stage or "1-1", inventory, self.investments)
+                if value is not None:
+                    known += value
+                    continue
+                effects.append(c.effect_text)
+                if environment or c.title not in guide.INVESTMENT_WHITELIST:
+                    costs.append(c.effect_text)
+            effect = "。".join(effects)
+            cost_text = re.sub(r"敌人难度(?:降低|[-－−])[1-9]\d*", "", "。".join(costs).replace("已损失小队生命值", ""))
+            result = guide.investment_score(effect, cost_text, known_score=known, lineup=self.lineup,
+                                            stage=state.stage, board=board, priorities=self.lineup.preferences)
+            if result is None:
+                continue
+            score, restricted = result
+            scores[group] = score
+            if score > 0 or not environment and all(c.title in guide.INVESTMENT_WHITELIST for c in entries):
+                ranked.append((score, group))
+            if (state.catalog_first and not restricted and any(c.uncollected and c.title for c in entries)
+                    and not re.search(r"从商店中移除|交换[^。；]{0,24}(?:生命值|金币)|移除[^。；]{0,24}角色", effect)):
+                catalog.append((score, group))
+        chosen = max(catalog or ranked, key=lambda row: row[0], default=(0, None))[1]
+        if not environment and state.refresh_available and cards and all(c.title for c in cards.values()):
+            counts = dict(state.investment_refresh_counts)
+            for group in state.refreshable_groups:
+                if (counts.get(group) == 1 and group != chosen and (not chosen or
+                        max(scores.values(), default=0) < 65 and scores.get(group, 0) < 45)):
+                    return model.RefreshDialogAction((group,))
+        chosen = chosen or next((g for i in (1, 0, 2) for g in allowed if i in g), None)
+        return model.SelectDialogIndicesAction(chosen) if chosen else model.SkipDialogAction()
+
+    def _garden(self, state, board, cards):
+        hp = state.hp if state.hp is not None else board.hp if board else None
+        gold = state.gold if state.gold is not None else board.gold if board else None
+        benefits = ("降低敌人属性", "初始能量提升", "免费刷新", "行动提前", "幸运一击率提升", "幸运一击伤害提升",
+                    *guide.SAFE_BENEFITS, "获得更多", "获得额外")
+        ranked = []
+        for card in cards:
+            text = card.effect_text
+            if not text and re.fullmatch(r"第\d+项", card.title):
+                continue
+            score = a820_garden_score(card.title, board=board, stage=state.stage, hp=hp, gold=gold,
+                                      copies=self.garden_recruits[card.title])
+            if score is None:
+                default = len(benefits) if re.search(r"我方(?:小队|全体|前台|后台)[^，。！？]{1,20}(?:提升|提高|增加)\d", text) else 24
+                score = 26 - next((i for i, word in enumerate(benefits) if word in text), default)
+            risky = (score < 0 or any(word in text for word in guide.EVENT_RISKS) or bool(re.search(
+                r"(?:敌人|敌方(?:小队|全体|目标)?)(?:获得|提高|提升|增加)|交换.{0,12}(?:生命|金币)|花园里的奇美拉们都获得了自由", text)))
+            if card.title == "严酷恶魔" and score > 0:
+                risky = False
+            ranked.append((risky, -score, card.index, card))
+        return min(ranked, default=(None, None, None, None), key=lambda row: row[:3])[3]
+
+    @staticmethod
+    def _reward_assets(state, loadouts):
+        # 待到账只参与本批连续选奖，不写入实物库存。穿戴仅抵扣对应角色目标。
+        stock = (*state.inventory_items, *state.pending_reward_items)
+        equipped = Counter((s.unit.name, item) for s, worn in loadouts.items() if s.zone != "bench" for item in worn)
+        covered = (equipped & Counter(A820_GUIDE_LOADOUT)).elements()
+        others = tuple(item for owner, item in covered if owner != model.CORE)
+        core = next((worn for s, worn in loadouts.items() if s.zone == "front" and s.unit.name == model.CORE), ())
+        return (*stock, *others), core
+
+    @staticmethod
+    def allows_reward_resume(title, stage, mode):
+        return title == model.FORTUNE_TOKEN and mode == "normal" and stage == model.BOSS_STAGES["normal"][-1]
+
+    def decide_dialog(self, state: model.DialogSnapshot) -> model.DialogAction:
+        title = state.title
+        cards = tuple(c for c in state.cards if c.index not in state.attempted_indices)
+        board = self.event_board(state.board, state.stage, state.hp)
+        loadouts = self._loadouts(board, state.worn_gear) if board else {}
+        inventory, core = self._reward_assets(state, loadouts)
+
+        def reward(item):
+            return a820_reward_score(item, inventory, core)
+
+        if title in ("投资环境", "请选择投资策略", "投资策略"):
+            return self._investment(state, board, (*inventory, *core))
+        if state.page == model.Page.GARDEN:
+            chosen = self._garden(state, board, cards)
+        elif title == "补给阶段":
+            ranked = []
+            for card in cards:
+                if card.selected:
+                    continue
+                score = a820_reward_recruit_score(board, card.title, front=card.supply_front)
+                if score < 0:
+                    continue
+                if not card.title or card.title in ("补给卡片", "角色未辨认"):
+                    score = 0
+                if card.supply_item:
+                    score += reward(card.supply_item) // 3
+                ranked.append((score, card))
+            if (state.refresh_available and state.refresh_remaining != 0 and ranked and len(ranked) == len(state.cards)
+                    and all(0 < score < 90 and card.title and card.title != "角色未辨认" for score, card in ranked)):
+                return model.RefreshDialogAction()
+            chosen = max(ranked, key=lambda row: (row[0], -row[1].index), default=(0, None))[1]
+        elif title == "遭遇节点":
+            levels = []
+            for card in cards:
+                match = re.fullmatch(r"遭遇其([一二三四五六七八九1-9])(?:（难度标记）)?", card.title)
+                if match:
+                    level = int(match[1]) if match[1].isdecimal() else "一二三四五六七八九".index(match[1]) + 1
+                    levels.append((level, card.index, card))
+            if (len(levels) == 2 and min(levels)[0] > 1 and state.stage and state.refresh_available
+                    and not state.refreshes_used and (state.refresh_remaining or 0) > 0):
+                return model.RefreshEncounterAction(state.stage, state.cards, state.refresh_remaining)
+            if levels and (len(levels) == 2 or min(levels)[0] == 1):
+                chosen = min(levels)[2]
+            else:
+                chosen = next((c for c in cards if c.title in ("普通遭遇", "普通挑战", "稳妥迎战")), None)
+        elif title in ("员工招募书", "员工聘用书", "专家邀请函"):
+            chosen = max((c for c in cards if c.title and c.title not in model.SPECIAL),
+                         key=lambda c: (a820_reward_recruit_score(board, c.title), -c.index), default=None)
+        elif title == model.FORTUNE_TOKEN or state.consumable_item == model.FORTUNE_TOKEN:
+            final = state.stage == model.BOSS_STAGES["normal"][-1] and state.mode == "normal"
+            if state.resuming and not self.allows_reward_resume(title, state.stage, state.mode):
+                return model.SkipDialogAction()
+            priorities = ()
+            if state.consumable_item == model.FORTUNE_TOKEN:
+                slot, priorities = self._token_rewards(loadouts, Counter(state.inventory_items), state.consumable_target)
+                if not slot or slot != state.consumable_slot:
+                    return model.SkipDialogAction()
+            if title == model.FORTUNE_TOKEN and (not state.consumable_item or final):
+                priorities += tuple(item for _, item in A820_GUIDE_LOADOUT if reward(item) > 0)
+                if final:
+                    priorities += ("信心注入器", "流星飞翼", "胜利之旗", "武器大师")
+            chosen = next((c for name in priorities for c in cards if c.title == name), None)
+            if chosen:
+                return model.SelectDialogIndicesAction((chosen.index,), verify_inventory_gain=True)
+        elif title == "星徽秘典":
+            order = A820_EMBLEM_PREFERENCES
+            chosen = min((c for c in cards if c.title.endswith("星徽")),
+                         key=lambda c: (order.index(c.title) if c.title in order else len(order), c.index), default=None)
+        elif title in model.ITEM_CHOICES:
+            order = (*self.lineup.preferences, *A820_SUPPLY_ITEMS)
+            chosen = min((c for c in cards if c.title), key=lambda c: (
+                -reward(c.title), order.index(c.title) if c.title in order else len(order), c.index), default=None)
+        elif state.page == model.Page.TREASURY and state.claim_point:
+            return model.ClickDialogPointAction(state.claim_point, "领取宝库")
+        elif re.fullmatch(r"[1-5]费聘用书", title):
+            order = self.lineup.preferences
+            chosen = min(cards, key=lambda c: (c.title in model.SPECIAL,
+                         order.index(c.title) if c.title in order else len(order),
+                         c.title not in model.SUSTAIN, c.index), default=None)
+        else:
+            return lineup_event(state, self.lineup)
+        return model.SelectDialogIndicesAction((chosen.index,)) if chosen else model.SkipDialogAction()
+
+    def battle_roster(self, board, worn_gear):
+        return tuple(s.unit.name for s in board.field if s.unit)
+
+    def decide_battle(self, board, failed_moves, *, can_retry, returned_to_prep=False):
+        blocked = "" if board.front_count and board.used <= board.capacity else "出战前未确认前台或部署人数不符"
+        return model.BattlePlan(self.lineup, blocked=blocked, summary=f"{board.stage} A820 已核对出战阵容")
+
+    @staticmethod
+    def _experience(board, price, deferred, *, overflow=False):
+        if "经验" in deferred or not price or board.experience_price(price) != price:
+            return None
+        probe = board.exp is None
+        if probe:
+            if "经验探买" in deferred or not should_probe_exp(board, price):
+                return None
+        elif not shop_rules.should_buy_exp(board, price):
+            return None
+        count = 1 if probe else board.purchases_to_level
+        action = model.OverflowBuyExpAction if overflow else model.BuyExpAction
+        return action(count, probe, quoted_price=price, budget=count * price, max_gain=8)
+
+    @staticmethod
+    def _shop_key(board, refreshes):
+        return board.stage, board.slots, board.level, board.capacity, board.gold, refreshes
+
+    def decide_shop(self, state: model.ShopSnapshot) -> model.ShopAction:
+        board = self.decision_board(state.board)
+        key = self._shop_key(board, state.refreshes_used)
+        if board.gold is None or state.rail_catalog is not None:
+            self.closed_shop = key
+            return model.CloseShopAction()
+        offers = tuple(o for o in state.offers if o.column not in state.unavailable_columns)
+        if offer := _a820_purchase(board, offers, state.experience_cost, None):
+            return model.BuyShopOfferAction(offer, merge_purchase(board, offer))
+        # 缺栏时先复读。即使重读次数耗尽，也不刷新掉未确认的首张终阵牌。
+        if state.unknown_columns and not state.allow_partial:
+            return model.CloseShopAction()
+        protect = any(o.name in A820_ENDGAME and o.cost > board.gold
+                      and not model._owned(board, o.name) for o in state.offers)
+        price = state.refresh_price
+        counts = self.paid_refreshes if price else self.free_refreshes
+        if (not protect and not state.unknown_columns and price is not None and price <= board.gold
+                and _a820_refresh(board, price, counts[board.stage], state.experience_cost)):
+            return model.RefreshShopAction()
+        self.closed_shop = key
+        return model.CloseShopAction()
+
+    def decide_overflow(self, state: model.OverflowSnapshot) -> model.OverflowAction:
+        board = self.decision_board(state.board)
+        moves = _a820_deployment(board, overflow=True)
+        if moves and _move_plan(moves, state.failed_moves):
+            return model.OverflowMoveAction(*moves[0])
+        if not state.optional and (exp := self._experience(board, state.experience_cost, state.deferred_ops, overflow=True)):
+            return exp
+        choices = shop_rules.disposable_bench(board)
+        deployed = {s.unit.name for s in board.field if s.unit}
+        protected = model.SPECIAL | set(board.cores) | {"昔涟", "砂金·戏浪"} | (A820_ENDGAME - deployed)
+        if board.stage == board.final_node and board.front_count and board.used == board.capacity:
+            choices += tuple(s for s in board.slots if s.zone == "bench" and s.unit and s.unit.stars == 1)
+        if state.visual_slots:
+            choices += shop_rules.overflow_reserves(board)
+        for slot in choices:
+            if (slot.zone == "bench" and slot.occupied and slot.unit and not slot.blocked and not slot.fixed_partner
+                    and slot.point not in state.blocked_points and slot.unit.stars in (1, 2)
+                    and slot.unit.name not in protected and not slot.unit.has_halo and slot.unit.equipment == 0
+                    and board.gold is not None):
+                return model.OverflowSellAction(slot, minimum_price=1)
+        return model.OverflowAbortAction("未确认可上场、扩容或安全出售的候补，保留棋盘")
+
+    def decide_prep(self, state: model.PrepSnapshot) -> model.PrepAction:
+        if not state.mode_confirmed or state.mode != "normal":
+            return model.BlockPrepAction("标准博弈模式未确认，保留当前对局")
+        if state.halo_preview:
+            return model.EnterHaloAction()
+        if (state.rewards.can_open_box or state.has_uncollected_rewards) and "武装箱" not in state.deferred_ops:
+            return model.CollectRewardsAction("box")
+        if state.rewards.can_collect_minerals and "晶矿" not in state.deferred_ops:
+            return model.CollectRewardsAction("minerals")
+        self.observe_inventory(state.inventory_items, state.worn_gear)
+        board = self.decision_board(state.board)
+        stage, deferred = board.stage, state.deferred_ops
+        if "部署" not in deferred and (plan := _move_plan(_a820_deployment(board), state.failed_moves)):
+            return plan
+        if board.gold is not None and "投影仪" not in deferred:
+            for name, ceiling in zip(model.PROJECTORS, (1, 3, None)):
+                tools = tuple(t for t in state.consumables if t.name == name)
+                if name in deferred or len(tools) != 1:
+                    continue
+                if target := a820_projector_target(board, tools[0].charges, max_cost=ceiling):
+                    return model.UseConsumableAction(name, target, tools[0].point, expected_charges=tools[0].charges)
+        if (board.has_bench_space and state.disassembly_tool_ready and state.wrench_point and state.wrench_charges
+                and "拆装" not in deferred):
+            for source in board.field:
+                if (not source.unit or not source.unit.removable_equipment
+                        or f"拆装:{source.point}" in deferred or f"已拆装:{source.unit.name}" in deferred):
+                    continue
+                target = formation.stronger_bench_copy(board, source, preserve_gear=False)
+                if target and target.unit.equipment is not None and target.unit.equipment < source.unit.equipment:
+                    return model.DisassembleAction(source, target, purpose="upgrade", tool_point=state.wrench_point)
+        price = state.experience_cost
+        if "备战腾位" not in deferred:
+            for slot, _ in a820_preparation_sales(board, experience_price=price):
+                if slot.point not in state.blocked_sales and not slot.fixed_partner:
+                    return model.SellUnitAction(slot, minimum_price=1, as_three_star_spare=board.is_core(slot.unit.name))
+        if ("商店" not in deferred and board.gold is not None and (board.has_bench_space or has_merge_pair(board))
+                and self.closed_shop != self._shop_key(board, state.refreshes_used)):
+            return model.OpenShopAction()
+        if exp := self._experience(board, price, deferred):
+            return exp
+        if "部署" not in deferred and (move := formation.anaxa_front_fallback(board)):
+            if move[0].unit.name not in board.rejected_recruits and (plan := _move_plan((move,), state.failed_moves)):
+                return plan
+        if not state.equip_done and "配装" not in deferred and (not state.fast_mode or stage in model.BOSS_STAGES["normal"]):
+            return model.RunEquipAction()
+        if state.advance_text == "选择主角":
+            return model.EnterHaloAction()
+        return model.AdvanceBoardAction()
+
+
+def create_strategy(binding: model.StrategyBinding):
+    if binding.mode == "overclock":
+        title, lineup, focus = MODE_PROFILES["overclock"]
+        return AnaxaServalPolicy(binding.strategy_id, title, lineup, focus)
+    if binding.mode == "normal":
+        return AnaxaA820Strategy(binding.strategy_id)
+    raise ValueError("未识别的博弈模式")
+
+
+class AnaxaA820Runner(RecommendedEquipmentRunner):
+    three_star_spare_only = frozenset((model.CORE,))
 
 
 RUNNER = AnaxaA820Runner
+AUTONOMOUS_STRATEGY = create_strategy

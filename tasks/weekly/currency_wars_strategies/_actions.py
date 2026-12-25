@@ -11,7 +11,9 @@ from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars_driver import Page
 from tasks.weekly.currency_wars_s2_card_catalog import S2_HALOS
 from tasks.weekly.currency_wars_io import CurrencyWarsActionUnready, CurrencyWarsRecoverable
-from tasks.weekly.currency_wars_strategies._facts import employee_name, owned, recipe_matches
+from tasks.weekly.currency_wars_strategies._facts import (
+    employee_name, owned, recipe_cells_match, recipe_matches, recommendation_matches,
+)
 from tasks.weekly.currency_wars_strategies._workflow import (
     AUTONOMOUS_CRAFT_SECONDS, IDENTITY_STABLE_DIFF, PREP_OVERLAYS, SlotReadUnready,
     CurrencyWarsReceiptTimeout, CurrencyWarsUnavailable, SlotIdentity, _PendingEquipment, synthesis_drop_point,
@@ -112,6 +114,94 @@ class AutonomousActions:
                 log.debug(f"配装复核 {slot.point}星级缺读，已核对肖像、身份和持牌{history}")
                 return True
         return self._equipment_block(f"目标格{slot.point}星级预期{slot.unit.stars}，实读{stars or '缺读'}")
+
+    def _apply_recommendation(self, frame, state, action, original):
+        """推荐面板遮住背包，打开前核对原棋盘，打开后逐帧复核同一角色、推荐格和材料。"""
+        option = action.option
+        slot, item = option.slot, option.action
+        board = state.board
+        if (option not in state.options or not option.executable or not action.expected_item
+                or action.expected_item != item.name or not all(option.worn)
+                or not recommendation_matches(item, state.inventory)
+                or slot not in board.field or not slot.unit or slot.blocked or slot.fixed_partner):
+            raise CurrencyWarsUnavailable("推荐配装未获本轮具体角色、候选和产物授权")
+        result = "未派发"
+        worn = ()
+
+        def receipt(current):
+            return current, cw.RecommendationReceipt(board.stage, action, result, worn)
+
+        visual = self.anonymous_slots
+        if visual:
+            if (frame.page != Page.EQUIPMENT or not self._visual_cards.matches(original, board, slot)
+                    or original.inventory_equipment() != state.inventory
+                    or original.card_equipment(slot) != len(option.worn)):
+                raise CurrencyWarsUnavailable("匿名推荐配装缺少原格、肖像或装备证据")
+        else:
+            if (not self._equipment_board(frame, board) or frame.inventory_equipment() != state.inventory
+                    or not frame.slot_occupied(slot.point)
+                    or not frame.slot_portrait_matches(slot.point, original.slot_mark(slot.point))
+                    or frame.card_equipment(slot) != len(option.worn)):
+                return receipt(frame)
+            frame = self._open_equipment(frame, slot)
+            if frame.page != Page.EQUIPMENT:
+                return receipt(frame)
+        portrait = frame.slot_mark(ui.DETAIL_PORTRAIT) if visual else None
+
+        def same_owner(f):
+            if visual:
+                return f.slot_portrait_matches(ui.DETAIL_PORTRAIT, portrait)
+            return f.employee_name(local=True) == slot.unit.name
+
+        sent = False
+
+        def locate(f):
+            if (f.page != Page.EQUIPMENT or f.stage not in (None, board.stage)
+                    or not same_owner(f) or f.equipment_full() or f.equipment_refused()
+                    or f.equipped_names() != option.worn):
+                return None
+            verb = "合成" if item.ingredients else "穿戴"
+            matches = [b.point for b in f.equipment_actions() if b.text == verb and f.equipment_option(b) == item]
+            return (matches[0],) if len(matches) == 1 else None
+
+        def send(f, button, *, mark_sent):
+            def dispatched(dispatched_at=None):
+                nonlocal sent
+                mark_sent(dispatched_at)
+                sent = True
+            return self._tap(f, button, mark_sent=dispatched)
+
+        def changed(f):
+            nonlocal result, worn
+            if not sent:
+                # 旧授权在第一次观测到变化时立即失效，不能等原图标再次出现。
+                return locate(f) is None
+            if f.page not in (Page.EQUIPMENT, Page.DETAIL):
+                return f.page == Page.BOARD or f.page in PREP_OVERLAYS
+            if f.stage not in (None, board.stage) or not same_owner(f):
+                return False
+            if f.equipment_refused():
+                result = "已拒绝"
+                return True
+            after = f.equipped_names()
+            if (Counter(after) == Counter((*option.worn, action.expected_item))
+                    and f.equipment_changed(frame)):
+                result, worn = "已穿戴", after
+                return True
+            return False
+
+        if locate(frame):
+            try:
+                updated = self._action(frame, locate, send, changed, "推荐配装后未确认原角色穿戴指定产物",
+                                       seconds=7, attempts=1, require_same_points=True)
+            except CurrencyWarsRecoverable:
+                updated = self.frame or frame
+            if sent and result == "未派发":
+                result = "待核实"
+            frame = updated
+        if result != "待核实" and frame.page in (Page.EQUIPMENT, Page.DETAIL):
+            frame = self._return_from_equipment(frame)
+        return receipt(frame)
 
     def _drag_disassembly(self, frame, board, action):
         source, target, tool = action.slot, action.replacement, action.tool_point
@@ -228,12 +318,23 @@ class AutonomousActions:
 
     @staticmethod
     def _craft_receipt(stage, action, before, after, confirmed):
-        if not confirmed or not action.result:
+        if not confirmed or not action.result or cw.recipe_result(action.ingredients) != action.result:
             return None
         parts = Counter(action.ingredients)
-        if len(action.ingredients) != 2 or not all(action.ingredients) or parts - before:
+        if parts - before:
             return None
         consumed, gained = before - after, after - before
+        # 星徽必须同时核实两件材料的扣除和唯一产物。普通进阶装备仍按实际返料和变宝为废结算。
+        if action.require_exact_product or action.result in cw.S2_EMBLEM_RECIPES.values():
+            if consumed != parts or gained[action.result] != 1:
+                return None
+            # 满包合成后，原先超出可见范围的一件装备可能补入空格。不能把它记为第二件产物。
+            revealed = gained - Counter((action.result,))
+            if revealed and not (action.require_exact_product and before.total() == after.total() == 12
+                                 and None not in before and revealed.total() == 1
+                                 and not revealed.keys() & (parts.keys() | {None, action.result})):
+                return None
+            return cw.EquipmentReceipt(stage, action, action.ingredients, (action.result,))
         if gained[action.result] == 1:
             return cw.EquipmentReceipt(stage, action, tuple((consumed & parts).elements()), (action.result,))
         if (gained == Counter({"垃圾袋": 1}) and 1 <= consumed.total() <= 2 and consumed <= parts):
@@ -244,15 +345,15 @@ class AutonomousActions:
         if frame.page != Page.INVENTORY_CRAFT or not frame.inventory_craft_buttons:
             return None
         prompt = getattr(frame, "inventory_craft_prompt", None)
-        product = prompt[2].name if prompt else None
-        observed = prompt[2].ingredients if prompt else ()
-        parts = Counter(action.ingredients)
-        visible = Counter(item for item in observed if item)
-        if product not in (None, action.result) or visible - parts:
-            return None
-        if visible == parts or product == action.result and visible:
-            return frame.inventory_craft_buttons[1]
-        if recipe_matches(action.ingredients, getattr(frame, 'synthesis_materials', ())):
+        if prompt:
+            recipe = prompt[2]
+            if (recipe.recipe_conflict or recipe.name not in (None, action.result)
+                    or Counter(n for n in recipe.ingredients if n) - Counter(action.ingredients)):
+                return None
+            if recipe.confirms_recipe(action.ingredients, action.result):
+                return frame.inventory_craft_buttons[1]
+        if (cw.recipe_result(action.ingredients) == action.result and action.result
+                and recipe_matches(action.ingredients, getattr(frame, "synthesis_materials", ()))):
             return frame.inventory_craft_buttons[1]
 
     @staticmethod
@@ -260,6 +361,8 @@ class AutonomousActions:
         furnace = frame.smelting_furnace
         if not action.furnace or not ui.same_tool_slot(action.furnace, furnace):
             return f"冶金炉格预期{action.furnace}，实读{furnace}"
+        if action.expected_charges is not None and charges != action.expected_charges:
+            return f"冶金炉余次与授权不符，授权{action.expected_charges}，实读{charges}"
         if frame.reforge_charges != charges:
             return f"冶金炉余次变化，预期{charges}，实读{frame.reforge_charges}"
         if charges is None:
@@ -280,11 +383,17 @@ class AutonomousActions:
         before = Counter(n for _, n in layout)
         if craft:
             points = action.source_cells
-            if not any(table.get(pair) == action.result for table in (cw.S2_RECIPES, cw.S2_EMBLEM_RECIPES)
-                       for pair in (action.ingredients, action.ingredients[::-1])):
+            if len(action.ingredients) != 2 or not all(action.ingredients):
+                raise CurrencyWarsActionUnready("合成材料未读全，未派发合成")
+            try:
+                product = cw.recipe_result(action.ingredients)
+            except cw.RecipeConflict as error:
+                raise CurrencyWarsUnavailable(str(error)) from error
+            if product is None:
+                raise CurrencyWarsActionUnready(f"公共配方未收录{action.ingredients}，未派发合成")
+            if product != action.result:
                 raise CurrencyWarsActionUnready("材料与目标成品不符合公共配方，未派发合成")
-            if (len(points) != 2 or len(set(points)) != 2 or not action.result
-                    or not recipe_matches(action.ingredients, tuple(dict(layout).get(p) for p in points))):
+            if not recipe_cells_match(action.ingredients, points, layout):
                 raise CurrencyWarsActionUnready("合成缺少两个独立且匹配配方的实物格")
             start, end = sorted(points)
         else:
@@ -310,15 +419,24 @@ class AutonomousActions:
             after = Counter(n for _, n in self._inventory_equipment(f))
             if craft:
                 receipt = self._craft_receipt(stage, action, before, after, current.confirmed)
-                stable = previous is not None and previous is not f
-                previous = f if receipt and receipt.gained == (action.result,) else None
+                stable = (previous is not None and previous[0] is not f
+                          and (not action.require_exact_product or previous[1] == after))
+                previous = (f, after) if receipt and receipt.gained == (action.result,) else None
                 if receipt and (stable or receipt.gained != (action.result,)):
                     return receipt
                 return None
             if (before - after != Counter((action.item,))
                     or charges is not None and f.reforge_charges != charges - 1):
+                previous = None
                 return None
             added = after - before
+            if action.expected_charges is not None:
+                # 升级炉可能跨品质产出。严格核实实际入包名称，不能按原材料预测结果。
+                stable = previous is not None and previous[0] is not f and previous[1] == after
+                previous = f, after
+                if stable and added.total() == 1 and all(added):
+                    return cw.EquipmentReceipt(stage, action, (action.item,), tuple(added))
+                return None
             if diamond:
                 if added == Counter((diamond,)):
                     return cw.EquipmentReceipt(stage, action, (action.item,), (diamond,))
@@ -376,7 +494,7 @@ class AutonomousActions:
             if updated.page == Page.INVENTORY_CRAFT:
                 prompt = getattr(updated, "inventory_craft_prompt", None)
                 observed = prompt[2].ingredients if prompt else getattr(updated, "synthesis_materials", ())
-                mismatch = (prompt and prompt[2].name not in (None, action.result)
+                mismatch = (prompt and (prompt[2].recipe_conflict or prompt[2].name not in (None, action.result))
                             or Counter(n for n in observed if n) - Counter(action.ingredients))
                 if not mismatch:
                     try:
@@ -547,6 +665,15 @@ class AutonomousActions:
                 return updated, cw.EmblemResult.REFUSED, "新拒绝提示且原格未变"
             if not sent:
                 raise CurrencyWarsActionUnready("目标变化，未派发穿戴")
+            if action.verify_detail:
+                equipped = replace(slot, unit=replace(slot.unit, equipment=count + 1))
+                try:
+                    updated, actual = self._inspect_slot_gear(updated, equipped)
+                except (CurrencyWarsRecoverable, CurrencyWarsUnavailable) as error:
+                    return self.frame, cw.EmblemResult.UNKNOWN, error
+                if (not actual or Counter(actual) != Counter((*worn, item))
+                        or not self._same_equipment_owner(updated, board, slot, face)):
+                    return updated, cw.EmblemResult.UNKNOWN, "物品已扣除但原角色详情未核实新增装备"
             return updated, cw.EmblemResult.APPLIED, "精确扣件与目标状态均已核实"
 
     def _inspect_worn_halo(self, frame, owner, request):
@@ -554,17 +681,6 @@ class AutonomousActions:
         if request.expected and actual != request.expected:
             raise CurrencyWarsUnavailable(f"{request.owner}光环替换未核实，预期{request.expected}，实读{actual}")
         return frame, actual
-
-    def _open_halo_selection(self, frame):
-        return self._click_to(
-            frame, lambda f: ui.point(f.find("返回主角选择", area=ui.TEA_RETURN)
-                                      or f.find("选择主角", area=ui.BOARD_FIGHT)),
-            lambda f: f.page == Page.HALO, "未打开主角光环", seconds=18,
-        )
-
-    def _skip_halo(self, frame, advanced):
-        return self._click_to(frame, lambda f: ui.point(f.halo_skip()), advanced,
-                              "跳过主角光环后未确认转场", seconds=8, attempts=1)
 
     def _apply_halo_option(self, frame, stage, target, index, title, *, allow_replace, advanced):
         """返回最新页面与是否已派发词条确认。替换授权和离页后的记录由调度方处理。"""
@@ -621,9 +737,31 @@ class AutonomousActions:
                 return True
         return False
 
+    def _anonymous_reserve(self, board, slot):
+        evidence = slot.evidence
+        return bool(board and board.lineup is None and slot.zone == "bench" and slot in board.slots
+                    and evidence and evidence.matches(board.stage, slot) and evidence.copies_checked
+                    and slot.unit.equipment == 0 and not slot.unit.has_halo
+                    and slot.unit.name not in cw.SPECIAL and not board.is_core(slot.unit.name)
+                    and slot.unit.name not in self.autonomous_strategy.cores)
+
     def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
                       allow_equipped=False, inherit_to=None, as_three_star_spare=False,
-                      sale_action=None, board=None):
+                      sale_action=None, board=None, anonymous=None):
+        visual = self.anonymous_slots
+        if anonymous is not None or visual:
+            if (not visual or self.autonomous_strategy is None or identified or minimum_price is not None or allow_equipped or inherit_to
+                    or as_three_star_spare or sale_action or not anonymous or anonymous != slot.evidence
+                    or not self._anonymous_reserve(board, slot)
+                    or (board.stage, slot.point) in self.reserve_sales
+                    or (board.stage, slot.point) in self.default_sale_skips):
+                raise CurrencyWarsUnavailable("匿名卡位缺少普通出售所需的原格证据或超出权限，已取消出售")
+            if not self._visual_cards.matches(frame, board, slot, copies=True):
+                raise CurrencyWarsActionUnready("匿名候补的肖像、星级、费用、装备或同副本已变化，取消出售")
+            return super()._sell_reserve(frame, slot, visual_board=board)
+        if self.autonomous_strategy is None and not (sale_action or as_three_star_spare):
+            return super()._sell_reserve(frame, slot, identified=identified, minimum_price=minimum_price,
+                                          allow_equipped=allow_equipped, inherit_to=inherit_to)
         if (frame.stage, slot.point) not in self.reserve_sales and inherit_to and (
                 not allow_equipped or not slot.unit or slot.unit.has_halo
                 or frame.assigned_halo(slot.point)):
@@ -648,4 +786,4 @@ class AutonomousActions:
                 return fresh, False
             frame = fresh
         return self._force_sell_reserve(frame, slot, minimum_price=minimum_price, inheritance=(inherit_to, gear),
-                                        require_empty=not allow_equipped)
+                                        require_empty=not allow_equipped, board=board)

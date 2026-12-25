@@ -749,8 +749,9 @@ def test_currency_wars_entry_recovers_svarog_modification_before_preparation(
 
 
 @pytest.mark.parametrize("action", ("currencywars", "currencywarsloop", "currencywarstemp", "main"))
-def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
-        runner, currency_wars_game, action):
+@pytest.mark.parametrize("lost_input", (False, True))
+def test_currency_wars_entry_selects_one_of_four_supply_cards_without_resending(
+        runner, currency_wars_game, action, lost_input):
     state = currency_wars_game
     preparation = state.capture_board
     task_auto = currency_wars.io.auto
@@ -764,7 +765,6 @@ def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
         draw.rectangle((x - 133, 293, x + 133, 595), fill=(18, 17, 19))
         draw.rectangle((x - 126, 301, x + 126, 587), fill=(86, 93, 130))
     selected = {}
-    lost_inputs = set()
     confirmed = set()
     supply_clicks = []
     views = {}
@@ -780,7 +780,7 @@ def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
                 border.line((x - 129, 778, x + 129, 778), fill="white", width=3)
             views[cards] = Frame(view, (
                 Label("补给阶段", (960, 155)), Label("1-1", (470, 76)),
-                Label(f"已选择{len(cards)}/2", (1692, 924)), Label("确认", confirm),
+                Label(f"已选择{len(cards)}/1", (1692, 924)), Label("确认", confirm),
             ))
         return views[cards]
 
@@ -791,14 +791,13 @@ def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
         supply_clicks.append((match, point))
         cards = selected[match]
         if point == confirm:
-            if len(cards) == 2:
+            if len(cards) == 1:
                 confirmed.add(match)
             return True
         x = next((x for x in centers if abs(x - point[0]) < 125 and 320 <= point[1] <= 780), None)
         if x is None:
             return False
-        if len(cards) == 1 and match not in lost_inputs:
-            lost_inputs.add(match)
+        if lost_input:
             return False
         cards.symmetric_difference_update((x,))
         return True
@@ -807,7 +806,7 @@ def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
     task_auto.click_element_with_pos.side_effect = click
     if action == "currencywarstemp":
         state.page = "board"
-    if action == "currencywarsloop":
+    if action == "currencywarsloop" and not lost_input:
         def stop_after_two(task_id, success, duration):
             assert task_id == "currencywarsloop" and success
             if state.completed == 2:
@@ -818,13 +817,20 @@ def test_currency_wars_entry_selects_two_of_four_supply_cards_after_lost_input(
     record = run_currency_wars_cli(runner, action)
 
     expected = 2 if action == "currencywarsloop" else 1
-    assert state.completed == expected, record
     state.factory.assert_called_once_with()
-    assert confirmed == lost_inputs == set(range(expected))
+    if lost_input:
+        # 不报告派发时刻的后端返回 False 也不能证明输入没送到，禁止重复点卡或出战。
+        assert len(supply_clicks) == 1 and supply_clicks[0][1][0] in centers
+        assert not confirmed and not state.completed and not state.later_steps
+        assert ("board", (1818, 750)) not in state.clicks
+        assert record["status"] == "failed" and "补给点卡" in record["error"], record
+        return
+    assert state.completed == expected, record
+    assert confirmed == set(range(expected))
     for match in range(expected):
-        first, second, retry, submitted = [point for n, point in supply_clicks if n == match]
-        assert first != second and retry == second and submitted == confirm
-        assert selected[match] == {first[0], second[0]}
+        first, submitted = [point for n, point in supply_clicks if n == match]
+        assert first[0] in centers and submitted == confirm
+        assert selected[match] == {first[0]}
     assert state.clicks.count(("board", (1818, 750))) == expected
     assert record["status"] == ("stopped" if action == "currencywarsloop" else "success")
     if action == "main":
@@ -860,9 +866,9 @@ def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recov
         role_x = x + (44 if deployed else 36)
         draw.rectangle((role_x - 3, y - 54, role_x + 3, y - 48), fill="white")
         if flashing:
-            x, y = front
-            # 只在目标空格中心注入闪动。人数、来源肖像和卡框持续可辨认。
-            draw.rectangle((x - 19, y - 9, x + 19, y + 9), fill=(70, 65, 109))
+            # 自主调位核对来源肖像及目标是否空闲。让来源肖像在两帧间变化，保持人数与占位可辨。
+            draw.rectangle((x - 24, y - 23, x, y + 17), fill=(85, 45, 30))
+            draw.rectangle((x + 1, y - 23, x + 24, y + 17), fill=(238, 190, 155))
         return Frame(image, (*labels, Label("1/3" if deployed else "0/3", (960, 259))))
 
     before = preparation()
@@ -872,22 +878,22 @@ def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recov
                                   Label("输出", (1825, 274)), Label("能量", (1490, 364))))
     assert before.page == flashing.page == after.page == Page.BOARD and detail.page == Page.DETAIL
     assert before.slot_occupied(bench) and not before.slot_occupied(front) and not flashing.slot_occupied(front)
-    assert not flashing.same_control(front, before, front)
+    assert flashing.slot_occupied(bench) and not flashing.same_control(bench, before, bench)
     assert after.slot_occupied(front) and not after.slot_occupied(bench)
     capture_count = 0
     detail_open = False
     recovered = set()
     unattempted = set()
     deployed = []
-    recover_default_board = currency_wars.StrategyRunner._recover_default_board
+    recover_preparation = currency_wars.StrategyRunner._recover_preparation
 
-    def recover_board(war, stage, operation, error):
-        if operation == "上阵" and isinstance(error, currency_wars.CurrencyWarsActionUnready):
+    def recover_board(war, stage, operation, error, **kwargs):
+        if operation == "部署" and isinstance(error, currency_wars.CurrencyWarsActionUnready):
             assert "已尝试 0 次" in str(error)
             unattempted.add(state.completed)
             if restores_picture:
                 recovered.add(state.completed)
-        return recover_default_board(war, stage, operation, error)
+        return recover_preparation(war, stage, operation, error, **kwargs)
 
     def capture_board():
         nonlocal capture_count
@@ -917,7 +923,7 @@ def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recov
         deployed.append(state.completed)
         return True
 
-    monkeypatch.setattr(currency_wars.StrategyRunner, "_recover_default_board", recover_board)
+    monkeypatch.setattr(currency_wars.StrategyRunner, "_recover_preparation", recover_board)
     monkeypatch.setattr(currency_wars, "TASK_SECONDS", 150)
     state.capture_board = capture_board
     task_auto.click_element_with_pos.side_effect = click
@@ -937,7 +943,7 @@ def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recov
     state.factory.assert_called_once_with()
     if restores_picture:
         expected = 2 if action == "currencywarsloop" else 1
-        assert state.completed == expected
+        assert state.completed == expected, record
         assert deployed == list(range(expected)) and recovered == unattempted == set(deployed)
         assert task_auto.drag_mouse.call_count == expected
         assert state.clicks.count(("board", (1818, 750))) == expected
@@ -946,13 +952,13 @@ def test_currency_wars_entry_rechecks_unattempted_deployment_after_picture_recov
         if action == "main":
             assert state.later_steps == ["日常领奖", "每日实训"]
     else:
-        assert unattempted == {0} and not deployed and not recovered
+        assert unattempted == {0} and not deployed and not recovered, record
         task_auto.drag_mouse.assert_not_called()
         assert state.completed == 0 and state.later_steps == []
         assert ("board", (1818, 750)) not in state.clicks
         assert (record["status"], record["reason"], record["exit_code"]) == (
             "failed", "currencywars_unavailable", EXIT_FAILED)
-        assert "备战" in record["error"] and state.now < currency_wars.TASK_SECONDS
+        assert "未确认前台角色" in record["error"] and state.now < currency_wars.TASK_SECONDS
 
 
 @pytest.mark.parametrize("action", ("currencywars", "currencywarsloop", "currencywarstemp", "main"))
@@ -3285,7 +3291,9 @@ def test_currency_wars_stop_during_cdp_drag_releases_at_the_current_position(
     automation.take_screenshot = MagicMock(return_value=True)
     automation.mouse_drag = backend.mouse_drag
     currency_wars.io.auto.drag_mouse.side_effect = automation.drag_mouse
-    monkeypatch.setattr(currency_wars.StrategyRunner, "_prepare", lambda self, frame: self._drag(frame, (750, 400), (900, 400)))
+    default_runner = currency_wars.load_strategy(currency_wars.cfg.currencywars_strategy).RUNNER
+    monkeypatch.setattr(default_runner, "_run_autonomous_prepare",
+                        lambda self, frame: self._drag(frame, (750, 400), (900, 400)))
 
     record = run_currency_wars_cli(runner, action)
 

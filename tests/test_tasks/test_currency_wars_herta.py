@@ -176,7 +176,7 @@ def test_phase2_herta_capture_uses_strict_card_cost_and_no_extra_reads(monkeypat
     assert task.frame_options == ui.FrameOptions(strict_card_cost=True)
     frame = task._capture()
     assert reads == [1] and calls == [((image, labels), {"options": task.frame_options})]
-    assert frame.review_names and not frame.a820
+    assert frame.review_names and not frame.options.local_shop_names
     assert frame.strict_card_cost
     assert frame.labels[0].text == "(标题)" and frame.number(ui.WHOLE, 99, badge=True) == 12
     task.frame_options = ui.FrameOptions(preserve_fullwidth_parentheses=True)
@@ -278,7 +278,7 @@ def test_cached_shop_star_evidence_requires_current_batch_and_is_private_to_run(
     ("default", "normal", False, False), ("s2_anaxa_high", "normal", True, False),
     ("s2_firefly_hanya", "normal", False, False), ("s2_serval_hanya", "normal", True, False),
 ])
-def test_capture_sets_a820_from_the_active_lineup(strategy_id, mode, has_lineup, a820, monkeypatch):
+def test_capture_sets_recognition_options_from_the_active_mode(strategy_id, mode, has_lineup, a820, monkeypatch):
     task = CurrencyWars()
     task.configured_strategy = strategy_id
     selected = task._set_strategy_for_mode(mode)
@@ -287,13 +287,10 @@ def test_capture_sets_a820_from_the_active_lineup(strategy_id, mode, has_lineup,
         ocr_result=(),
     ))
     frame = task._capture()
-    assert type(frame) is ui.Frame and frame.a820 is a820
+    assert type(frame) is ui.Frame and bool(frame.options.local_shop_names) is a820
     assert selected == strategy_id
     assert (task.lineup is not None) is has_lineup
-    if strategy_id in (HIGH_HERTA, "s2_firefly_hanya"):
-        assert task.autonomous_strategy.strategy_id == strategy_id
-    else:
-        assert task.autonomous_strategy is None
+    assert task.autonomous_strategy.strategy_id == strategy_id
 
 
 def test_s2_ui_detects_craft_collapsed_board_inventory_and_supply_alias(monkeypatch):
@@ -322,23 +319,23 @@ def test_s2_ui_does_not_inherit_a820_exclusive_recognition(monkeypatch):
         return ((area[0] + area[2]) // 2, (area[1] + area[3]) // 2)
 
     image = Image.new("RGB", (1920, 1080))
-    for a820 in (False, True):
+    for options in (ui.FrameOptions(), load_strategy("s2_anaxa_a820").MODE_FRAME_OPTIONS["normal"]):
         fortune = ui.Frame(image, (
             ui.Label(ui.FORTUNE_REWARD, center(ui.EQUIPMENT_REWARD_TITLE)),
             ui.Label("请选择1个", center(ui.ITEM_SELECTION)),
         ))
-        fortune.a820 = a820
+        fortune.options = options
         assert fortune.choice == ui.FORTUNE_REWARD
 
         investment = ui.Frame(image, ())
-        investment.a820 = a820
+        investment.options = options
         investment.__dict__["choice"] = "投资策略"
         title = ui.Label("本金充裕+", (450, 390))
         monkeypatch.setattr(investment, "investment_card_texts", lambda _: (title,))
         assert investment.investment_card_title(0) is None
 
         shop = ui.Frame(image, (ui.Label("??", (440, 306)),))
-        shop.a820 = a820
+        shop.options = options
         monkeypatch.setattr(shop, "shop_slot_empty", lambda col: col != 0)
         monkeypatch.setattr(shop, "read_local", lambda _, recognition_only=False, **kw: "2" if recognition_only else "花火")
         assert tuple(offer.name for offer in shop.offers) == ("花火",)
@@ -360,7 +357,7 @@ def test_s2_equipment_option_uses_extended_recipe_lookup(monkeypatch):
     assert frame.equipment_option(button).name == "永动机"
 
 
-def test_a820_keeps_the_legacy_emblem_recipe_without_exposing_it_to_herta(monkeypatch):
+def test_dream_recipe_is_visible_to_both_paths_without_granting_herta_a_craft(monkeypatch):
     monkeypatch.setattr(ui, "equipment_name", lambda area, **_: {
         (1058, 626, 1080, 648): cw.RED_DIAMOND,
         (1058, 663, 1080, 685): "生命之花",
@@ -370,8 +367,10 @@ def test_a820_keeps_the_legacy_emblem_recipe_without_exposing_it_to_herta(monkey
     monkeypatch.setattr(frame, "_visible_privileged_equipment", lambda x, y: None)
     monkeypatch.setattr(frame, "crop", lambda area: area)
     button = ui.Label("合成", (1030, 710))
-    assert frame.equipment_option(button).name is None
-    frame.a820 = True
+    # H03 旧普通路径缺少这条配方。统一识别后，授权仍由大黑塔原目标决定。
+    assert frame.equipment_option(button).name == cw.DREAM_EMBLEM
+    assert cw.DREAM_EMBLEM not in herta.EMBLEM_INGREDIENTS
+    frame.options = load_strategy("s2_anaxa_a820").MODE_FRAME_OPTIONS["normal"]
     assert frame.equipment_option(button).name == cw.DREAM_EMBLEM
 
 
@@ -6386,7 +6385,7 @@ def test_saved_match_reuses_state_and_new_match_resets_it(monkeypatch):
     assert task.autonomous_strategy.formation_reached and task.autonomous_strategy.opening_search_done
     task.configured_strategy = "default"
     task._set_strategy_for_mode("normal")
-    assert task.autonomous_strategy is None
+    assert task.autonomous_strategy.strategy_id == "default"
 
 
 def test_autonomous_star_read_separates_glow(monkeypatch):
@@ -7729,12 +7728,13 @@ def test_hard_step_limit_and_dynamic_guide_restore(monkeypatch):
     with pytest.raises(runtime.CurrencyWarsUnavailable, match=rf"达到 {limit} 步操作上限"):
         task._autonomous_step(task.frame)
 
-    fresh = cw.Lineup(("花火",), ("花火",), (), (), frozenset())
-    module = SimpleNamespace(read_and_build_lineup=lambda *a: (fresh, {"title": "测试攻略"}))
+    fresh = cw.Lineup(("花火",), ("花火", "流萤"), ("白露", "寒鸦"), (), frozenset())
+    data = cw.GuideInput(fresh, "测试攻略", "", (), "局内推荐攻略第一条", True)
+    module = SimpleNamespace(read_and_build_lineup=lambda *a: data)
     monkeypatch.setitem(sys.modules, "dynamic_guide", module)
     monkeypatch.setattr(task, "_observe", lambda: task.frame)
     task._apply_inmatch_guide(task.frame)
-    assert task.autonomous_strategy is None and task.lineup is fresh
+    assert task.autonomous_strategy.guide is data and task.lineup is fresh
     task._reset_match_state()
     assert task.autonomous_strategy.strategy_id == HIGH_HERTA and task.lineup is None
 

@@ -1,4 +1,7 @@
-"""大黑塔、流萤的共享事实和操作边界。"""
+"""S2 各策略的共享事实和操作边界。"""
+
+import ast
+from pathlib import Path
 
 from dataclasses import replace
 from unittest.mock import Mock
@@ -123,3 +126,63 @@ def test_summary_keeps_trade_separate_and_does_not_merge_recovery_clicks(monkeyp
     assert "金币15→15" in summary and "出售 15→23金" in summary
     assert "待核实=输入#1.3 未退出角色详情" in summary and "最后页面=角色详情" in summary
     assert not events.last_trade and not events.pending_inputs
+
+
+def test_a820_private_rules_are_absent_from_public_execution_and_runner():
+    weekly = Path(cw.__file__).parent
+    strategies = weekly / "currency_wars_strategies"
+    for path in (Path(cw.__file__), Path(ui.__file__), *strategies.glob("_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        assert "a820" not in ast.dump(tree).lower(), path.name
+
+    source = ast.parse((strategies / "s2_anaxa_a820.py").read_text(encoding="utf-8"))
+    runner = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "AnaxaA820Runner")
+    assert all(isinstance(n, ast.Assign) for n in runner.body)
+    for node in ast.walk(source):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            assert node.name not in {"_prepare", "_equip_team", "_halo", "_capture", "_play_step",
+                                     "_use_autonomous_consumable", "_choose", "_run_autonomous_dialog"}
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [n.name.split(".")[0] for n in node.names] if isinstance(node, ast.Import) else [
+                node.module.split(".")[0]]
+            assert set(modules) <= {"__future__", "collections", "dataclasses", "re", "tasks"}
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            assert name not in {"open", "read_text", "write_text", "sleep", "get_value", "_drag_to",
+                                "_capture", "_click_to", "_observe", "perform_ocr", "_tap", "_wait"}
+
+
+BUILTINS = ("default", "s2_anaxa_high", "s2_serval_hanya", "s2_anaxa_a820", "s2_herta_high", "s2_firefly_hanya")
+
+
+@pytest.mark.parametrize("name", (*BUILTINS, "_default_policy", "_guide_policy", "_guide_strategy",
+                                  "_anaxa_serval_policy", "_formation", "_equipment", "_shop", "_s2_policy"))
+def test_pure_strategy_boundaries(name):
+    source = Path(cw.__file__).parent / "currency_wars_strategies" / f"{name}.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    if name in BUILTINS:
+        declarations = {t.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                        for t in node.targets if isinstance(t, ast.Name)}
+        assert "AUTONOMOUS_STRATEGY" in declarations
+        runner = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                      and node.name == declarations["RUNNER"].id)
+        assert all(isinstance(n, (ast.Assign, ast.Pass)) or isinstance(n, ast.Expr)
+                   and isinstance(n.value, ast.Constant) for n in runner.body)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                path = ((node.module or "") + "." if isinstance(node, ast.ImportFrom) else "") + alias.name
+                if path.endswith(("._autonomous.RecommendedEquipmentRunner", "._autonomous.AutonomousRunner")):
+                    assert name in BUILTINS
+                    continue
+                assert path.split(".")[0] in {"tasks", "typing", "collections", "itertools", "re", "heapq",
+                                              "__future__", "dataclasses", "random", "functools"}, path
+                assert not set(path.split(".")) & {*BUILTINS, "_actions", "_workflow", "_autonomous",
+                                                    "currency_wars_ui", "currency_wars_io", "currency_wars",
+                                                    "currency_wars_catalog"}, path
+        if isinstance(node, ast.Call):
+            call = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            # 大黑塔的局部函数 click 仅构造 SelectDialogPointAction。
+            assert not (call == "click" and isinstance(node.func, ast.Attribute))
+            assert call not in {"open", "read_text", "write_text", "get_value", "sleep", "__import__",
+                                "drag_mouse", "_capture", "_observe", "perform_ocr", "_tap", "_wait", "_click_to"}

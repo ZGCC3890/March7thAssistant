@@ -1,75 +1,15 @@
 """根据全队职责和可见配方分配货币战争装备。"""
 
 from collections import Counter
-from tasks.weekly.currency_wars_driver import (
-    BASIC, BLUE_DIAMOND, DAMAGE, DEFENSE, DREAM_EMBLEM, ITEMS, OPENING, PRIVILEGED_PROPELLER, RED_DIAMOND,
-    ROASTED_SWEET_POTATO, S2_RECIPES, SPEED, SUPPORT, Board, Equipment, EquipmentOption, Slot,
-)
 
-from tasks.weekly.currency_wars_catalog import load_strategy
 from tasks.weekly.currency_wars_driver import (
-    A820_CRITICAL_HP, A820_GARDEN, A820_GIANTS, COMBO_MEMBERS,
+    DAMAGE, DEFENSE, ITEMS, OPENING, SPEED, SUPPORT, Board, EquipmentOption,
 )
 from tasks.weekly.currency_wars_strategies._formation import _zone_allowed
-from tasks.weekly.currency_wars_catalog import decision
-
-
-A820_EMBLEMS = {
-    "连击星徽": (COMBO_MEMBERS, (2, 4, 6, 8)),
-    "奇兽花园星徽": (A820_GARDEN, (3,)),
-    "小小巨人星徽": (A820_GIANTS, (2, 4, 6)),
-}
-RECIPES = {frozenset(parts): name for parts, name in {
-    ("轮滑鞋", "轮滑鞋"): "反重力皮靴",
-    ("折叠小刀", "轮滑鞋"): "火力风暴潮",
-    ("和平手枪", "轮滑鞋"): "电磁弹射器",
-    ("生命之花", "轮滑鞋"): "反螺旋舞步",
-    ("以太钻头", "轮滑鞋"): "光速螺旋桨",
-    ("光能电池", "轮滑鞋"): "星航履",
-    ("幸运星", "轮滑鞋"): "追逐星辰",
-    ("量产型装甲", "轮滑鞋"): "流星飞翼",
-    ("光能电池", "和平手枪"): "蓄能帆",
-    ("和平手枪", "生命之花"): "掩体生成枪",
-    ("生命之花", "生命之花"): "生命之环",
-    ("生命之花", "量产型装甲"): "痛觉阻断芯片",
-    ("折叠小刀", "量产型装甲"): "信心注入器",
-    ("幸运星", "折叠小刀"): "高周波电锯",
-    ("和平手枪", "折叠小刀"): "武器大师",
-}.items()}
-A820_RECIPES = {frozenset(parts): name for parts, name in S2_RECIPES.items()} | {frozenset(parts): name for parts, name in {
-    (RED_DIAMOND, "生命之花"): DREAM_EMBLEM,
-    (RED_DIAMOND, "轮滑鞋"): "奇兽花园星徽",
-    (RED_DIAMOND, "幸运星"): "小小巨人星徽",
-    (BLUE_DIAMOND, "折叠小刀"): "连击星徽",
-}.items()}
-A820_CORE_GEAR = ("火力风暴潮", "反螺旋舞步")
-A820_CORE_RECIPES = {item: Counter(parts) for parts, item in A820_RECIPES.items() if item in A820_CORE_GEAR}
-A820_GUIDE_LOADOUT = (
-    ("那刻夏", DREAM_EMBLEM), ("那刻夏", A820_CORE_GEAR[0]), ("那刻夏", A820_CORE_GEAR[1]),
-    ("昔涟", "永动机"), ("刻律德菈", "电磁弹射器"), ("花火", "蓄能帆"),
-    ("风堇", "痛觉阻断芯片"), ("风堇", "痛觉阻断芯片"),
-)
-A820_GUIDE_RECIPES = {name: Counter(tuple(parts) if len(parts) == 2 else tuple(parts) * 2)
-                      for parts, name in A820_RECIPES.items() if any(name == item for _, item in A820_GUIDE_LOADOUT)}
-A820_COMPONENT_ORDER = ("轮滑鞋", "生命之花", "折叠小刀", "光能电池", "量产型装甲", "和平手枪", "幸运星", "以太钻头")
-A820_BACKUP_DAMAGE = {"高周波电锯", "冷笑话引擎", "碎星斩舰刀", "战场进化手册", "杀红眼", "光速螺旋桨", "追逐星辰"}
-A820_TEMP_OUTPUTS = {"瓦尔特", "景元"}
-A820_VANGUARD_GEAR = {"痛觉阻断芯片", "生命之环", "掩体生成枪", "很硬的甲", "光能盾牌", "绝对热量"}
-A820_TEAM_STARTUP = {"动能激发剑", "流星飞翼"}
-A820_UTILITY = {
-    "刻律德菈": ("电磁弹射器", "蓄能帆", "星航履", "反重力皮靴", "胜利之旗"),
-    "花火": ("蓄能帆", "反重力皮靴", "星航履", "电磁弹射器", "胜利之旗"),
-    "昔涟": ("永动机", "蓄能帆", "星航履", "反重力皮靴"),
-    "星期日": ("蓄能帆", "星航履", "反重力皮靴", "胜利之旗"),
-    "寒鸦": ("蓄能帆", "反重力皮靴", "星航履", "胜利之旗"),
-    "知更鸟": ("蓄能帆", "星航履", "反重力皮靴", "胜利之旗"),
-    "知更鸟·晴歌": ("蓄能帆", "星航履", "胜利之旗"),
-    "千冶·刃": ("胜利之旗", "蓄能帆", "星航履", "反重力皮靴"),
-}
 
 
 def equipment_score(board: Board, option: EquipmentOption) -> int:
-    handler = decision(board, "equipment_score")
+    handler = board.rules.equipment_score
     if handler is not None:
         return handler(board, option)
     unit = option.slot.unit
@@ -127,12 +67,11 @@ def equipment_score(board: Board, option: EquipmentOption) -> int:
     return score
 
 
-def equipment_order(board: Board, options: tuple[EquipmentOption, ...], *, inventory=None,
-                    dream_reforge=False) -> tuple[EquipmentOption, ...]:
+def equipment_order(board: Board, options: tuple[EquipmentOption, ...], *, inventory=None) -> tuple[EquipmentOption, ...]:
     """优先执行当前收益最大的配方，给其它角色保留能形成关键装备的材料。"""
-    handler = decision(board, "equipment_order")
+    handler = board.rules.equipment_order
     if handler is not None:
-        return handler(board, options, inventory=inventory, dream_reforge=dream_reforge)
+        return handler(board, options, inventory=inventory)
     ranks = [(equipment_score(board, option), option, Counter(part for part in option.action.ingredients if part))
              for option in options]
     choices = []

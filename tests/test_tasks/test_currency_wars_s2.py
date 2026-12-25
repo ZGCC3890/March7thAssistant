@@ -18,10 +18,12 @@ from module.automation.input_base import begin_input_dispatch
 from module.screen.screen import Screen
 from tasks.weekly.currency_wars_strategies import _workflow as task
 from tasks.weekly.currency_wars_strategies import _facts as facts
+from tasks.weekly.currency_wars_strategies import _anaxa_serval_policy as lineup_policy
 from tasks.weekly.currency_wars_catalog import HIGH_HERTA
 from tasks.weekly import currency_wars_catalog as registry
 from tasks.weekly import currency_wars_driver as model
 from tasks.weekly.currency_wars_strategies import _formation as formation
+from tasks.weekly.currency_wars_strategies import _default_policy as visual_policy
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly import currency_wars_s2_card_catalog as s2_catalog
@@ -656,8 +658,6 @@ def world(monkeypatch, request):
     monkeypatch.setattr(weekly_reward_mod, "save_error_screenshot", Mock())
     monkeypatch.setattr(task.io, "time", task.time)
     module = registry.load_strategy(key)
-    if key in (registry.HIGH_SERVAL, registry.HIGH_ANAXA):
-        monkeypatch.setattr(module, "cfg", cfg)
     war = module.RUNNER()
     war.mode = "normal"
     if key == registry.HIGH_FIREFLY:
@@ -666,6 +666,28 @@ def world(monkeypatch, request):
         assert isinstance(war.autonomous_strategy, module.FireflyAutonomousStrategy)
         assert war.lineup is war.equipment_focus is None
     return SimpleNamespace(war=war, auto=fake_auto, cfg=cfg, now=now)
+
+
+def advance_test_board(world, frame):
+    # 这些页面流程用例跳过读盘，出战仍须有同节点的人口证据。
+    team = board(slot("front", 0, CORE), stage=frame.stage, used=1, capacity=3, lineup=world.war.lineup)
+    frame.__dict__["capacity"] = (team.used, team.capacity)
+    world.war.last_board = team
+    return world.war._advance_board(frame, frame.board_advance)
+
+
+def mock_lineup_board(monkeypatch, world, team, *frames):
+    """模拟读盘同样保留本节点棋盘，供公共执行器出战前交叉核对。"""
+    def read(frame, **kwargs):
+        current = replace(team, gold=frame.gold if frame.gold is not None else team.gold, lineup=world.war.lineup)
+        world.war.last_board = current
+        return frame, current
+
+    for frame in frames:
+        frame.__dict__["capacity"] = (team.used, team.capacity)
+        monkeypatch.setattr(frame, "slots", lambda: team.slots)
+        monkeypatch.setattr(frame, "field_slots", lambda: tuple(s for s in team.slots if s.zone != "bench"))
+    monkeypatch.setattr(world.war, "_read_board", read)
 
 
 def drive(monkeypatch, world, initial, on_click=None, after_capture=None):
@@ -744,7 +766,8 @@ def test_inventory_craft_controls_work_while_stage_and_pixels_flicker(monkeypatc
         assert world.war._recover_equipment_menu(stage) is result
         world.auto.drag_mouse.assert_not_called()
     elif operation == "cancel_a820":
-        world.war.lineup = SimpleNamespace(a820=True)
+        world.war.configured_strategy = registry.A820_ANAXA
+        world.war._set_strategy_for_mode("normal", confirmed=True)
         assert world.war._close_inventory_craft(missing) is result
         world.auto.drag_mouse.assert_not_called()
     else:
@@ -1887,36 +1910,42 @@ def test_high_lineup_stops_cyclic_replacements_and_keeps_preparing(monkeypatch, 
     world.cfg.currencywars_strategy = registry.HIGH_ANAXA
     world.cfg.currencywars_type = "overclock"
 
-    def drag(f, team, source, target):
+    def drag(f, team, source, target, *, action):
         nonlocal current
         moves.append((source.unit.name, target.zone, target.index))
         current = apply_deployment(team, (source, target))
-        if source.unit.name == tribbie.name:
-            # 注入不同区域的星级识别冲突，让真实策略在两套阵容间反复换位。
+        if target.zone == "back":
+            # 在连续调位已完成时注入两套阵容间的星级冲突。暂存中变星会触发公共层的身份保护。
             current = replace(current, slots=tuple(
                 replace(s, unit=replace(tribbie, stars=3 if s.zone == "bench" else 1))
                 if s.unit and s.unit.name == tribbie.name else s for s in current.slots
             ))
         return f
 
-    def shop(f, team, refreshes, **_):
+    def shop(f, team):
         shops.append(team)
-        return f, refreshes, False
+        world.war.shop_catalog = model.ShopCatalog(team.stage, (), None, 0)
+        return f
 
-    def buy_exp(f, team, _):
+    def buy_exp(f, team, _, *, action):
         nonlocal current
         assert team == initial
         current = replace(team, capacity=4, gold=team.gold - 4)
         return f
 
     monkeypatch.setattr(world.war, "_settle_board", lambda f: f)
-    monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
-    monkeypatch.setattr(world.war, "_read_board", lambda f: (f, current))
+    def read_board(f):
+        world.war.last_board = current
+        f.capacity = (current.used, current.capacity)
+        f.slots = lambda: current.slots
+        f.field_slots = lambda: tuple(s for s in current.slots if s.zone != "bench")
+        return f, current
+
+    monkeypatch.setattr(world.war, "_read_board", read_board)
     monkeypatch.setattr(world.war, "_move", drag)
-    monkeypatch.setattr(world.war, "_shop", shop)
-    monkeypatch.setattr(world.war, "_can_buy_exp", lambda team, _: expand and team.capacity == 3)
+    monkeypatch.setattr(world.war, "_run_autonomous_shop", shop)
+    monkeypatch.setattr(lineup_policy, "should_buy_exp", lambda team, _: expand and team.capacity == 3)
     monkeypatch.setattr(world.war, "_buy_exp", buy_exp)
-    monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     routes = {(frame, fight): won, (won, (960, 899)): lobby}
     state = drive(monkeypatch, world, frame, lambda s, point: setattr(s, "frame", routes[s.frame, point]))
@@ -1937,10 +1966,10 @@ def test_default_deployment_prioritizes_cost_then_stars_and_keeps_one_legal_fron
     front_candidate = slot("bench", 1, replace(FILLER, cost=2, stars=2))
     weaker = slot("bench", 2, replace(FILLER, name="其他角色", cost=2, stars=1))
     current = board(front, back, weaker, front_candidate, strongest, used=0)
-    assert formation.default_deployment(current, {}, set()) == (front_candidate, front)
+    assert visual_policy.default_deployment(current, {}, set()) == (front_candidate, front)
     current = apply_deployment(current, (front_candidate, front))
-    assert formation.default_deployment(current, {}, set()) == (strongest, back)
-    assert formation.default_deployment(current, {}, {(strongest.point, "back")}) == (weaker, back)
+    assert visual_policy.default_deployment(current, {}, set()) == (strongest, back)
+    assert visual_policy.default_deployment(current, {}, {(strongest.point, "back")}) == (weaker, back)
 
 
 def test_default_deployment_uses_one_for_unreadable_cost_or_stars():
@@ -1949,9 +1978,9 @@ def test_default_deployment_uses_one_for_unreadable_cost_or_stars():
     missing_cost = slot("bench", 1, replace(FILLER, stars=3))
     missing_stars = slot("bench", 2, replace(FILLER, cost=2, stars=None))
     current = board(target, missing, missing_cost, missing_stars, used=0)
-    assert formation.default_deployment(current, {}, set()) == (missing_stars, target)
-    assert formation.default_deployment(current, {}, {(missing_stars.point, "front")}) == (missing_cost, target)
-    assert formation.default_priority(missing) == (1, 1)
+    assert visual_policy.default_deployment(current, {}, set()) == (missing_stars, target)
+    assert visual_policy.default_deployment(current, {}, {(missing_stars.point, "front")}) == (missing_cost, target)
+    assert visual_policy.default_priority(missing) == (1, 1)
 
 
 @pytest.mark.parametrize("zone,y", (("front", ui.FRONT_Y), ("back", ui.BACK_Y), ("bench", ui.BENCH_Y)))
@@ -1983,7 +2012,7 @@ def test_default_replacement_requires_confirmed_improvement(
     incoming = slot("bench", 3, replace(FILLER, cost=incoming_cost, stars=incoming_stars, equipment=0))
     team = board(slot("front", 0, replace(CORE, equipment=1)), outgoing, incoming,
                  used=2, capacity=2)
-    assert formation.default_deployment(team, {}, set()) == ((incoming, outgoing) if replaces else None)
+    assert visual_policy.default_deployment(team, {}, set()) == ((incoming, outgoing) if replaces else None)
 
 
 @pytest.mark.parametrize(("left", "right"), (
@@ -2008,7 +2037,7 @@ def test_default_same_copy_upgrade_uses_confirmed_stars_without_requiring_cost(
     outgoing = slot("back", 0, replace(BAILU, stars=outgoing_stars, equipment=0))
     incoming = slot("bench", 0, replace(BAILU, stars=incoming_stars, equipment=0))
     team = board(slot("front", 0, replace(CORE, equipment=1)), outgoing, incoming, used=2, capacity=2)
-    assert formation.default_deployment(team, {incoming: outgoing}, set()) == ((incoming, outgoing) if replaces else None)
+    assert visual_policy.default_deployment(team, {incoming: outgoing}, set()) == ((incoming, outgoing) if replaces else None)
 
 
 @pytest.mark.parametrize(("incoming_cost", "outgoing_cost", "incoming_stars", "outgoing_stars", "same_copy", "surplus"), (
@@ -2025,10 +2054,10 @@ def test_default_surplus_keeps_unconfirmed_replacements_at_full_capacity(
                                         cost=incoming_cost, stars=incoming_stars, equipment=0))
     team = board(*field, outgoing, incoming, used=10, capacity=10)
     copies = {incoming: outgoing} if same_copy else {}
-    assert formation.default_deployment(team, copies, set()) is None
-    assert formation.default_surplus(team, copies) == ((incoming,) if surplus else ())
+    assert visual_policy.default_deployment(team, copies, set()) is None
+    assert visual_policy.default_surplus(team, copies) == ((incoming,) if surplus else ())
     # 真正需要腾备战位时仍沿用原来的候补降级顺序，不堵住奖励派发。
-    assert formation.default_surplus(team, copies, make_space=True) == (incoming,)
+    assert visual_policy.default_surplus(team, copies, make_space=True) == (incoming,)
 
 
 @pytest.mark.parametrize("used,limit", ((9, 8), (9, 9)))
@@ -2071,15 +2100,18 @@ def test_default_replaces_lower_stars_and_preserves_equipped_and_halo_slots():
     high = slot("bench", 0, replace(CORE, stars=3, equipment=0))
     extra = slot("bench", 1, replace(BAILU, equipment=0))
     current = board(locked_front, equipped_front, low, high, extra, used=3)
-    assert formation.default_deployment(current, {high: low}, set()) == (high, low)
-    assert formation.default_deployment(current, {high: locked_front}, set()) is None
-    assert formation.default_surplus(current, {high: low}) == (extra,)
+    assert visual_policy.default_deployment(current, {high: low}, set()) == (high, low)
+    assert visual_policy.default_deployment(current, {high: locked_front}, set()) is None
+    assert visual_policy.default_surplus(current, {high: low}) == (extra,)
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 @pytest.mark.parametrize("mascot_count", (1, 2))
 def test_default_replaces_a_character_without_dragging_peppy(monkeypatch, world, mascot_count):
-    world.war.default_strategy = True
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
+    fighting = battle(True)
+    monkeypatch.setattr(world.war, "_advance_autonomous_board", lambda f: fighting)
     count = 6 + mascot_count
     centers = tuple(round(960 + (i - (count - 1) / 2) * 142) for i in range(count))
     mascot_points = tuple((x, ui.BACK_Y) for x in centers[-mascot_count:])
@@ -2129,7 +2161,7 @@ def test_default_replaces_a_character_without_dragging_peppy(monkeypatch, world,
         return True
 
     world.auto.drag_mouse.side_effect = drag
-    assert world.war._prepare_default_team(before) is after
+    assert world.war._run_autonomous_prepare(before) is fighting and state.frame is after
     assert world.auto.drag_mouse.call_count == 2
     assert state.clicks == []
 
@@ -2140,9 +2172,9 @@ def test_default_sells_surplus_but_keeps_a_candidate_for_the_next_level():
     possible = slot("bench", 1, replace(BAILU, equipment=0))
     spare = slot("back", 0)
     current = board(field, spare, copy, possible, used=3, capacity=3)
-    assert formation.default_surplus(current, {copy: field}) == (copy,)
-    assert formation.default_surplus(current, {copy: field}, make_space=True) == (copy, possible)
-    assert formation.default_surplus(replace(current, used=10, capacity=10), {copy: field}) == (copy, possible)
+    assert visual_policy.default_surplus(current, {copy: field}) == (copy,)
+    assert visual_policy.default_surplus(current, {copy: field}, make_space=True) == (copy, possible)
+    assert visual_policy.default_surplus(replace(current, used=10, capacity=10), {copy: field}) == (copy, possible)
 
 
 def test_default_dual_role_leaves_the_only_front_slot_for_the_front_only_card():
@@ -2151,12 +2183,13 @@ def test_default_dual_role_leaves_the_only_front_slot_for_the_front_only_card():
     flex = slot("bench", 0, replace(FILLER, stars=3))
     fixed = slot("bench", 1, CORE)
     current = board(slot("front", 0, FILLER), front, back, flex, fixed, used=1)
-    assert formation.default_deployment(current, {}, set()) == (flex, back)
+    assert visual_policy.default_deployment(current, {}, set()) == (flex, back)
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_default_preparation_uses_only_visual_deployment_and_keeps_playing_on_sale_failure(monkeypatch, world):
-    world.war.default_strategy = True
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
     first = slot("front", 0, FILLER)
     target = slot("back", 0)
     candidate = slot("bench", 0, replace(BAILU, stars=2, equipment=0))
@@ -2169,65 +2202,89 @@ def test_default_preparation_uses_only_visual_deployment_and_keeps_playing_on_sa
     for f, b in ((before, current), (after, prepared)):
         monkeypatch.setattr(f, "slots", lambda b=b: b.slots)
         monkeypatch.setattr(f, "deployed_copy", lambda s, _: first if s is surplus else None)
+        f.__dict__["capacity"] = b.used, b.capacity
+        monkeypatch.setattr(f, "slot_mark", lambda p: np.random.default_rng(p).integers(0, 255, (61, 60, 3), dtype=np.uint8))
+        monkeypatch.setattr(f, "slot_portrait_matches", lambda *_: True)
     monkeypatch.setattr(world.war, "_settle_board", lambda f: f)
     monkeypatch.setattr(world.war, "_gather", lambda f: f)
     monkeypatch.setattr(world.war, "_read_default_board", lambda f, **_: (f, current if f == before else prepared))
     shop = Mock(side_effect=AssertionError("默认策略不应访问商店"))
     detail_scan = Mock(side_effect=AssertionError("部署不应逐张读取详情"))
     monkeypatch.setattr(world.war, "_shop", shop)
-    monkeypatch.setattr(world.war, "_read_board", detail_scan)
-    sale = Mock(side_effect=task.CurrencyWarsReceiptTimeout("出售未回执"))
+    monkeypatch.setattr(world.war, "_open_detail", detail_scan)
+    sale = Mock(side_effect=task.CurrencyWarsActionUnready("出售前原格变化"))
     monkeypatch.setattr(world.war, "_sell_reserve", sale)
     state = drive(monkeypatch, world, before, lambda s, _: setattr(s, "frame", fighting))
 
-    def moved(f, b, source, destination, *, named=True):
-        assert f is before and b is current and (source, destination) == (candidate, target)
+    def moved(f, b, source, destination, *, action):
+        assert f is before and (source.point, destination) == (candidate.point, target)
         # 默认阵容按卡位命名，移动时不能与姓名缓存比对。
-        assert not named
+        assert action.source.evidence.matches(b.stage, source) and not action.allow_core_withdrawal
         state.frame = world.war.frame = after
         return after
 
     monkeypatch.setattr(world.war, "_move", moved)
     monkeypatch.setattr(after, "inventory_items", lambda: ())
-    assert world.war._prepare(before) is fighting
-    sale.assert_called_once_with(after, surplus)
+    assert world.war._run_autonomous_prepare(before) is fighting
+    sale.assert_called_once()
+    assert sale.call_args.args[1].point == surplus.point
+    assert sale.call_args.kwargs["anonymous"].deployed_copy == first.point
     assert state.clicks == [(Page.BOARD, (1818, 748))]
     assert state.keys == []
     shop.assert_not_called()
     detail_scan.assert_not_called()
 
 
+def _visual_slot_frames(monkeypatch, frame, team):
+    units = {s.point: s.unit for s in team.slots if s.unit}
+    marks = {point: np.random.default_rng((unit.cost or 0, unit.stars)).integers(0, 255, (61, 60, 3), dtype=np.uint8)
+             for point, unit in units.items()}
+    monkeypatch.setattr(frame, "slot_mark", lambda p: marks[p])
+    monkeypatch.setattr(frame, "slot_portrait_matches", lambda p, mark: p in marks and np.array_equal(marks[p], mark))
+    monkeypatch.setattr(frame, "card_cost", lambda s: units[s.point].cost)
+    monkeypatch.setattr(frame, "card_equipment", lambda s: units[s.point].equipment)
+    monkeypatch.setattr(frame, "card_stars", lambda s, **_: units[s.point].stars)
+
+
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_default_does_not_try_the_other_row_after_the_game_rejects_a_duplicate(monkeypatch, world):
-    world.war.default_strategy = True
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
     front, back = slot("front", 1), slot("back", 0)
     fielded = slot("front", 0, FILLER)
     duplicate = slot("bench", 0, replace(FILLER, name="备战席第 1 格角色", stars=3))
-    candidate = slot("bench", 1, CORE)
+    candidate = slot("bench", 1, replace(CORE, name="备战席第 2 格角色"))
     current = board(fielded, front, back, duplicate, candidate, used=1)
     before = page(Page.BOARD, stage=current.stage, capacity=(1, 3))
     refused = page(Page.BOARD, ("无法上阵同名角色", 960, 328), stage=current.stage, capacity=(1, 3))
-    confirmed = page(Page.CHOICE)
     for f in (before, refused):
+        _visual_slot_frames(monkeypatch, f, current)
         monkeypatch.setattr(f, "slot_occupied", lambda p: p in {s.point for s in current.slots if s.occupied})
         monkeypatch.setattr(f, "deployed_copy", lambda *_: None)
         monkeypatch.setattr(f, "card_stars", lambda s, **kw: s.unit.stars if s.unit else None)
     state = drive(monkeypatch, world, before)
-    world.auto.drag_mouse.side_effect = lambda *args, **kwargs: setattr(
-        state, "frame", refused if state.frame is before else confirmed) or True
+    world.auto.drag_mouse.side_effect = lambda *args, **kwargs: setattr(state, "frame", refused) or True
     monkeypatch.setattr(world.war, "_read_default_board", lambda f, **kw: (f, current))
-    assert world.war._prepare_default_team(before) is confirmed
-    assert world.auto.drag_mouse.call_count == 2
-    assert (current.stage, duplicate.point, "front") in world.war.default_deployment_skips
-    assert (current.stage, duplicate.point, "back") in world.war.default_deployment_skips
+    monkeypatch.setattr(world.war, "_recover_preparation", lambda *args, **kwargs: state.frame)
+    policy = world.war.autonomous_strategy
+    _, team = world.war._read_board(before)
+    action = policy.decide_prep(model.PrepSnapshot(team))
+    assert action.source.point == duplicate.point
+    assert world.war._execute_autonomous_prep(before, team, action) is refused
+    world.auto.drag_mouse.assert_called_once()
+    _, updated = world.war._read_board(refused)
+    assert policy.decide_prep(model.PrepSnapshot(updated)).source.point == candidate.point
+    assert (current.stage, duplicate.point) in policy.duplicates
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_default_deployment_keeps_a_skip_when_input_was_sent_without_receipt(monkeypatch, world):
-    world.war.default_strategy = True
-    source, target = slot("bench", 0, CORE), slot("front", 0)
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
+    source, target = slot("bench", 0, replace(CORE, name="备战席第 1 格角色")), slot("front", 0)
     team = board(source, target, stage="1-1", used=0)
     before = page(Page.BOARD, stage=team.stage, capacity=(team.used, team.capacity))
+    _visual_slot_frames(monkeypatch, before, team)
     monkeypatch.setattr(before, "slot_occupied", lambda p: p == source.point)
     monkeypatch.setattr(before, "deployed_copy", lambda *_: None)
     monkeypatch.setattr(before, "card_stars", lambda s, **_: s.unit.stars if s.unit else None)
@@ -2235,20 +2292,24 @@ def test_default_deployment_keeps_a_skip_when_input_was_sent_without_receipt(mon
     drive(monkeypatch, world, before)
     world.auto.drag_mouse.return_value = True
 
-    assert world.war._prepare_default_team(before, deploy_only=True) is before
-    attempts = world.auto.drag_mouse.call_count
-    assert attempts > 0
-    assert (team.stage, source.point, target.zone) in world.war.default_deployment_skips
-    assert world.war._prepare_default_team(before, deploy_only=True) is before
-    assert world.auto.drag_mouse.call_count == attempts
+    monkeypatch.setattr(world.war, "_recover_preparation", lambda *args, **kwargs: before)
+    policy = world.war.autonomous_strategy
+    _, observed = world.war._read_board(before)
+    action = policy.decide_prep(model.PrepSnapshot(observed))
+    assert (action.source.point, action.target.point) == (source.point, target.point)
+    assert world.war._execute_autonomous_prep(before, observed, action) is before
+    world.auto.drag_mouse.assert_called_once()
+    assert (team.stage, source.point) in policy.duplicates
+    assert not isinstance(policy.decide_prep(model.PrepSnapshot(observed)), model.MoveUnitAction)
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
-@pytest.mark.parametrize("restore_sent", (False, True))
-def test_default_replacement_rechecks_a_parked_front_after_zero_input_restore(monkeypatch, world, restore_sent):
-    world.war.default_strategy = True
+@pytest.mark.parametrize(("restore_sent", "same_face"), [(False, True), (True, True), (True, False)])
+def test_default_replacement_rechecks_a_parked_front_after_restore(monkeypatch, world, restore_sent, same_face):
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
     outgoing = slot("front", 0, replace(FILLER, back=False, cost=1, equipment=0))
-    incoming = slot("bench", 0, replace(CORE, cost=4))
+    incoming = slot("bench", 0, replace(CORE, name="备战席第 1 格角色", cost=4))
     spare = slot("bench", 1)
     original = board(outgoing, incoming, spare, stage="1-1", used=1, capacity=1)
     parked = apply_deployment(original, (outgoing, spare))
@@ -2258,19 +2319,14 @@ def test_default_replacement_rechecks_a_parked_front_after_zero_input_restore(mo
     restored = apply_deployment(restorable, (stored, restorable.slots[0]))
 
     def frame_of(team, *, unstable=False):
-        image = CANVAS.copy()
-        visible = next(s for s in team.slots if s.unit is outgoing.unit)
-        x, y = visible.point
-        draw = ImageDraw.Draw(image)
-        draw.rectangle((x - 20, y - 25, x + 12, y + 18), fill=(190, 155, 50))
-        draw.rectangle((x - 15, y - 10, x + 21, y + 8), fill=(65, 179, 147))
-        frame = Frame(image, ())
+        frame = Frame(CANVAS.copy(), ())
         frame.__dict__.update(page=Page.BOARD, stage=team.stage, capacity=(team.used, team.capacity), gold=0)
+        _visual_slot_frames(monkeypatch, frame, team)
         monkeypatch.setattr(frame, "slot_occupied", lambda p: any(s.point == p and s.occupied for s in team.slots))
         monkeypatch.setattr(frame, "deployed_copy", lambda *_: None)
-        monkeypatch.setattr(frame, "card_equipment", lambda s: s.unit.equipment)
-        monkeypatch.setattr(frame, "card_stars", lambda s, **_: (
-            4 if unstable and (s.point == incoming.point or not restore_sent) else s.unit.stars))
+        if unstable:
+            frame.card_stars = lambda s, **_: 4 if s.point == incoming.point or (
+                not restore_sent and s.point == spare.point and s.unit) else outgoing.unit.stars
         return frame
 
     before = frame_of(original)
@@ -2297,42 +2353,61 @@ def test_default_replacement_rechecks_a_parked_front_after_zero_input_restore(mo
         return True
 
     world.auto.drag_mouse.side_effect = drag
-    assert world.war._prepare_default_team(before) is middle
-    assert drags[0] == (outgoing.point, spare.point)
-    assert ((original.stage, spare.point, "front") in world.war.default_deployment_skips) is restore_sent
+    _, observed = world.war._read_board(before)
+    action = world.war.autonomous_strategy.decide_prep(model.PrepSnapshot(observed))
+    assert action.hold_step and action.remaining[0][0].point == incoming.point
+    assert world.war._execute_autonomous_prep(before, observed, action) is middle
+    assert drags == [(outgoing.point, spare.point)]
 
-    state.frame = ready
-    attempts = len(drags)
-    if restore_sent:
-        assert world.war._prepare_default_team(world.war._observe(), deploy_only=True) is ready
-        assert len(drags) == attempts
+    # 接替者被锁定，回场前星级波动时可重读，回场已派发时只能等待同一笔回执。
+    teams[middle] = restorable
+    _, actual = world.war._read_board(middle)
+
+    def recover(stage, operation, error, **kwargs):
+        assert isinstance(error, task.CurrencyWarsReceiptTimeout if restore_sent else task.CurrencyWarsActionUnready)
+        assert len(drags) == (2 if restore_sent else 1)
+        state.frame = after if restore_sent else ready
+        return world.war._observe()
+
+    monkeypatch.setattr(world.war, "_recover_preparation", recover)
+    if same_face:
+        assert world.war._resume_deployment(middle, actual) is after
+        assert world.war.held_deployment is None
     else:
-        assert attempts == 1
-        assert world.war._prepare_default_team(world.war._observe(), deploy_only=True) is after
-        assert drags == [(outgoing.point, spare.point), (spare.point, outgoing.point)]
+        # 同费同星的新角色占了原位。不能沿用原编号，也不能再拖一次。
+        other = np.random.default_rng(100).integers(0, 255, (61, 60, 3), dtype=np.uint8)
+        mark = after.slot_mark
+        after.slot_mark = lambda p: other if p == outgoing.point else mark(p)
+        after.slot_portrait_matches = lambda p, face: np.array_equal(after.slot_mark(p), face)
+        with pytest.raises(task.CurrencyWarsUnavailable, match="无法核实落点或回场"):
+            world.war._resume_deployment(middle, actual)
+        assert world.war.held_deployment is not None
+    assert drags == [(outgoing.point, spare.point), (spare.point, outgoing.point)]
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
-def test_default_equipment_visits_each_card_once_by_cost_then_stars_across_both_rows(monkeypatch, world):
-    world.war.default_strategy = True
+def test_default_equipment_visits_each_card_once_by_cost_then_stars_across_both_rows(world):
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
+    policy = world.war.autonomous_strategy
     low = slot("front", 0, FILLER)
     high = slot("back", 0, replace(BAILU, cost=4, stars=1))
     mid = slot("front", 1, replace(CORE, cost=3, stars=3))
     reserve = slot("bench", 0, replace(CER, stars=4))
     full = slot("back", 1, replace(CER, stars=4, equipment=3))
     current = board(low, mid, high, reserve, full)
-    screen = page(Page.BOARD, stage=current.stage)
-    monkeypatch.setattr(screen, "inventory_items", lambda: ((1844, 240),))
-    equip = Mock(return_value=(screen, True))
-    monkeypatch.setattr(world.war, "_equip_once", equip)
-    assert world.war._equip_board(screen, current) is screen
-    assert world.war._equip_board(screen, current) is screen
-    assert [call.args[1] for call in equip.call_args_list] == [high, mid, low]
+    state = model.PrepSnapshot(current, inventory_layout=(((1844, 240), None),))
+    for chosen in (high, mid, low):
+        assert policy.decide_prep(state) == model.ScanRecommendationsAction((chosen,))
+    assert policy.decide_prep(state) == model.AdvanceBoardAction()
+    following = replace(state, board=replace(current, stage="1-4"))
+    assert policy.decide_prep(following) == model.ScanRecommendationsAction((high,))
+    policy.reset_match()
+    assert policy.decide_prep(state) == model.ScanRecommendationsAction((high,))
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_default_opening_waits_for_free_supplies_and_never_clicks_fight_with_an_empty_front(monkeypatch, world):
-    world.war.default_strategy = True
     stage = "1-1"
     message = Frame(CANVAS, labels(("提示", 960, 410), ("前台区域无角色，无法出战", 960, 525), ("确认", 977, 672)))
     initial = page(Page.BOARD, ("出战", 1818, 748), stage=stage, capacity=(0, 3), gold=3)
@@ -2571,14 +2646,14 @@ def test_default_opening_restart_settles_once_and_plays_the_new_match(monkeypatc
     monkeypatch.setattr(world.war, "_gather", lambda f: f)
     monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
     if outcome == "later_board":
-        prepare = world.war._prepare
+        prepare = world.war._run_autonomous_prepare
 
         def stuck_preparation(f):
             if f is blocked:
                 raise task.CurrencyWarsActionUnready("无法完成备战")
             return prepare(f)
 
-        monkeypatch.setattr(world.war, "_prepare", stuck_preparation)
+        monkeypatch.setattr(world.war, "_run_autonomous_prepare", stuck_preparation)
     on_result = Mock()
     monkeypatch.setattr(world.war, "_on_match_result", on_result)
     reward_checks = []
@@ -2625,30 +2700,40 @@ def test_default_opening_restart_settles_once_and_plays_the_new_match(monkeypatc
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_default_sale_uses_slot_receipt_without_role_name_or_exact_refund(monkeypatch, world):
-    world.war.default_strategy = True
-    tile = slot("bench", 1, FILLER)
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
+    tile = slot("bench", 1, replace(FILLER, name="备战席第 2 格角色", equipment=0, cost=1))
     stage = "1-4"
-    before = page(Page.BOARD, stage=stage, gold=None)
+    before = page(Page.BOARD, stage=stage, gold=None, capacity=(0, 3))
     detail = page(Page.DETAIL, ("出售", 1770, 917), stage=stage)
     after = page(Page.BOARD, stage=stage, gold=42)
     monkeypatch.setattr(before, "slot_occupied", lambda point: point == tile.point)
     state = drive(monkeypatch, world, before, lambda s, p: setattr(s, "frame", detail if p == tile.point else after))
-    assert world.war._sell_reserve(before, tile) == (after, True)
+    portrait = np.random.default_rng(3).integers(0, 255, (61, 60, 3), dtype=np.uint8)
+    monkeypatch.setattr(before, "slot_mark", lambda _: portrait)
+    monkeypatch.setattr(before, "slot_portrait_matches", lambda p, m: np.array_equal(m, portrait))
+    monkeypatch.setattr(before, "card_cost", lambda _: 1)
+    monkeypatch.setattr(before, "card_stars", lambda *_, **kw: 1)
+    monkeypatch.setattr(before, "card_equipment", lambda _: 0)
+    team = board(tile, stage=stage, used=0, gold=None)
+    team = world.war._visual_cards.observe(before, team, bench_only=False)
+    action = world.war.autonomous_strategy.decide_prep(model.PrepSnapshot(team))
+    assert action.anonymous == team.slots[0].evidence
+    assert world.war._execute_autonomous_prep(before, team, action) is after
     assert state.clicks == [(Page.BOARD, tile.point), (Page.DETAIL, (1770, 917))]
     assert world.war.preparation_progress == 1
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_default_exp_batches_do_not_repeat_after_an_intervening_choice(monkeypatch, world):
-    world.war.default_strategy = True
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
     first = slot("front", 0, FILLER)
     reserve = slot("bench", 1, BAILU)
-    current = board(first, reserve, slot("back", 0), used=3, gold=24, exp=(0, 16))
+    current = board(first, reserve, slot("back", 0), used=3, level=5, gold=24, exp=(0, 16))
     before = page(Page.BOARD, ("购买经验", 298, 863), stage=current.stage, gold=24, level=5,
                   capacity=(3, 3), experience_cost=4, experience=(0, 16))
     choice = page(Page.GARDEN, stage=current.stage)
-    monkeypatch.setattr(before, "deployed_copy", lambda *_: None)
-    monkeypatch.setattr(world.war, "_read_default_board", lambda f, **kw: (f, current))
     state = drive(monkeypatch, world, before)
 
     def press(key):
@@ -2656,15 +2741,15 @@ def test_default_exp_batches_do_not_repeat_after_an_intervening_choice(monkeypat
         state.frame = choice
 
     world.auto.press_key.side_effect = press
-    assert world.war._prepare_default_team(before) is choice
-    state.frame = before
-    assert world.war._prepare_default_team(before) is before
-    assert state.keys == ["f"] * model.experience_purchases(current.exp)
+    action = world.war.autonomous_strategy.decide_prep(model.PrepSnapshot(current, experience_cost=4))
+    assert action.times == model.experience_purchases(current.exp)
+    with pytest.raises(task.CurrencyWarsUnavailable, match="经验.*待核"):
+        world.war._execute_autonomous_prep(before, current, action)
+    assert state.frame is choice and state.keys == ["f"]
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_default_closes_shop_opened_by_the_game_without_waiting_for_fight(monkeypatch, world):
-    world.war.default_strategy = True
     stage = "1-4"
     ready = page(Page.BOARD, ("出战", 1818, 748), stage=stage)
     opened = page(Page.SHOP, ("收起", 1624, 980), stage=stage)
@@ -2721,7 +2806,7 @@ def test_old_strategy_is_saved_and_used_on_start(monkeypatch, tmp_path, world, l
         assert config.currencywars_rank_difficulty == "highest"
         return entered
 
-    def play(frame):
+    def play(frame, *, resume_current=False):
         assert frame is entered
         assert world.war.lineup is registry.load_strategy(registry.HIGH_ANAXA).LINEUP
         world.war.result = True
@@ -2738,7 +2823,7 @@ def test_legacy_migration_write_failure_still_uses_high_anaxa(monkeypatch, world
     lobby = home()
     monkeypatch.setattr(world.war, "_observe", lambda: lobby)
     monkeypatch.setattr(world.war, "_launch", lambda f, resume: f)
-    monkeypatch.setattr(world.war, "_play", lambda f: setattr(world.war, "result", True) or f)
+    monkeypatch.setattr(world.war, "_play", lambda f, **_: setattr(world.war, "result", True) or f)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000, 18000), False))
 
     assert world.war.start() is True
@@ -2908,7 +2993,7 @@ def test_native_network_prompt_does_not_trigger_input_over_the_shop(monkeypatch,
         return world.war._observe()
 
     monkeypatch.setattr(world.war, "_capture", capture)
-    monkeypatch.setattr(world.war, "_prepare", fight)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", fight)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000, 18000), False))
     world.auto.click_element_with_pos.side_effect = click
 
@@ -2998,7 +3083,7 @@ def test_saved_match_resumes_in_its_own_mode_using_configured_strategy(monkeypat
 
     world.auto.press_key.side_effect = press
 
-    def play(frame):
+    def play(frame, *, resume_current=False):
         assert frame is ready
         assert world.war.mode == "overclock"
         assert world.war.lineup == registry.load_strategy(registry.HIGH_ANAXA).LINEUP
@@ -3077,7 +3162,7 @@ def test_a820_start_without_takeover_does_not_leave_live_board(monkeypatch, worl
     state = drive(monkeypatch, world, frame)
     live_resume = Mock()
     play = Mock()
-    monkeypatch.setattr(world.war, "_a820_resume_from_live_board", live_resume)
+    monkeypatch.setattr(world.war, "_resume_from_live_board", live_resume)
     monkeypatch.setattr(world.war, "_play", play)
 
     assert world.war.start(resume=False) is False
@@ -3144,7 +3229,7 @@ def test_old_match_settles_before_weekly_run_starts_a_new_match(monkeypatch, wor
     on_match_result = Mock()
     monkeypatch.setattr(world.war, "_on_match_result", on_match_result)
 
-    def play(frame):
+    def play(frame, *, resume_current=False):
         assert frame is ready and world.war.mode == "normal"
         assert world.war.result is None
         events.append("played")
@@ -3213,7 +3298,7 @@ def test_old_match_settlement_keeps_restart_intent(monkeypatch, world, outcome):
             state.frame = fresh
 
     state = drive(monkeypatch, world, ongoing, click, capture)
-    monkeypatch.setattr(world.war, "_prepare", lambda f: setattr(state, "frame", result) or result)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", lambda f: setattr(state, "frame", result) or result)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000, 18000), False))
     expected = [(Page.MODES, (1397, 961)), (Page.END_MATCH_CONFIRM, (980, 743))]
     if outcome == "old_result":
@@ -3361,7 +3446,7 @@ def test_overclock_starts_on_its_rank_page_and_chooses_lowest(monkeypatch, world
 
     state = drive(monkeypatch, world, upper, lambda s, p: setattr(
         s, "frame", floor if p == (960, 845) else ready))
-    monkeypatch.setattr(world.war, "_play", lambda f: setattr(world.war, "result", f is ready) or home())
+    monkeypatch.setattr(world.war, "_play", lambda f, **_: setattr(world.war, "result", f is ready) or home())
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000, 18000), False))
     assert world.war.start()
     assert state.clicks == [(Page.RANK, (960, 845))] * task.LOWEST_RANK_CLICK_BATCH + [(Page.RANK, (1680, 965))]
@@ -3456,7 +3541,7 @@ def test_task_entry_keeps_running_after_unreadable_enemy_number(monkeypatch, wor
     ready = page(Page.BOARD)
     state = drive(monkeypatch, world, ready if entry == "takeover" else initial,
                   lambda s, _: setattr(s, "frame", ready))
-    monkeypatch.setattr(world.war, "_play", lambda f: setattr(world.war, "result", f is ready) or home())
+    monkeypatch.setattr(world.war, "_play", lambda f, **_: setattr(world.war, "result", f is ready) or home())
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (0 if f is initial else 18000, 18000), False))
     monkeypatch.setattr(world.war, "_homepage", lambda f, **kw: f)
     assert world.war.start(loop=entry == "loop", resume=entry == "takeover", weekly=entry == "full")
@@ -3687,7 +3772,7 @@ def test_emblem_book_takes_the_dreamscape_emblem_for_anaxa(monkeypatch, world, a
     monkeypatch.setattr(frame, "inventory_items", lambda: ())
     monkeypatch.setattr(ready, "inventory_items", lambda: ((1844, 248),))
     world.war.lineup = registry.load_strategy(registry.HIGH_ANAXA).LINEUP if anaxa else None
-    world.war.default_strategy = not anaxa
+    world.war.frame_options = replace(world.war.frame_options, anonymous_slots=not anaxa)
     state = drive(monkeypatch, world, frame, lambda s, _: setattr(s, "frame", ready))
     assert world.war._choose(frame) is ready
     assert state.clicks == [(Page.CHOICE, (594, 335) if anaxa else (885, 335))]
@@ -3836,6 +3921,7 @@ def test_exclusive_endorsement_equipment_reward_resumes_preparation(monkeypatch,
         return result
 
     monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     world.cfg.currencywars_time_limit = 1
 
@@ -3941,7 +4027,7 @@ def test_shop_refresh_verifies_the_catalog_and_accepts_variable_credits(
         with pytest.raises(task.CurrencyWarsError, match="已尝试 1 次"):
             world.war._shop(first, team, used)
     assert state.clicks == [(Page.SHOP, button)]
-    assert world.war.stage_refreshes[stage] == used + 1
+    assert world.war.stage_refreshes.get(stage) == (used + 1 if accepted else None)
     assert ((stage, "商店") in world.war.deferred_operations) is not accepted
 
 
@@ -3995,7 +4081,7 @@ def test_shop_refresh_records_only_dispatched_input(monkeypatch, world, fault):
             world.war._refresh_shop(before, 2, 0, stage)
     sent = fault in ("transient", "reply_lost")
     assert state.clicks == ([(Page.SHOP, point)] if sent else [])
-    assert world.war.stage_refreshes.get(stage, 0) == int(sent)
+    assert world.war.stage_refreshes.get(stage, 0) == int(fault == "transient")
     assert ((stage, "商店") in world.war.deferred_operations) == (fault == "reply_lost")
 
 
@@ -4025,9 +4111,9 @@ def test_shop_retry_keeps_refresh_budget_after_a_recognition_failure(monkeypatch
     shops[0].__dict__["offers"] = ()
     monkeypatch.setattr(shops[1], "texts", read_row)
     # 是否继续刷新交给策略自身的用例，这里只核对识别失败后本节点的刷新次数不丢。
-    monkeypatch.setattr(world.war.shop_rules, "should_refresh", lambda team, price, refreshes, **_: refreshes < 2)
+    monkeypatch.setattr(lineup_policy, "should_refresh", lambda team, price, refreshes, **_: refreshes < 2)
     monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
-    monkeypatch.setattr(world.war, "_read_board", lambda f: (f, replace(team, gold=f.gold)))
+    mock_lineup_board(monkeypatch, world, team, *boards)
     monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
     lobby = home()
     result = page(Page.MATCH_RESULT, ("对局胜利", 960, 233), ("返回货币战争", 960, 899))
@@ -4055,7 +4141,7 @@ def test_shop_pending_refresh_is_kept_after_stop(monkeypatch, world):
     state = drive(monkeypatch, world, shop, input_refresh)
     with pytest.raises(RunStopRequested):
         world.war._refresh_shop(shop, 2, 0, stage)
-    assert world.war.stage_refreshes[stage] == 1
+    assert stage not in world.war.stage_refreshes
     assert (stage, "商店") in world.war.deferred_operations
     assert state.clicks == [(Page.SHOP, button)]
 
@@ -4479,7 +4565,7 @@ def test_weekly_matches_use_one_deadline_and_stop_after_three_launches(monkeypat
     drive(monkeypatch, world, frame)
     launch_deadlines = []
     monkeypatch.setattr(world.war, "_launch", lambda f, r: launch_deadlines.append(world.war.deadline) or f)
-    monkeypatch.setattr(world.war, "_play", lambda f: setattr(world.war, "result", True) or f)
+    monkeypatch.setattr(world.war, "_play", lambda f, **_: setattr(world.war, "result", True) or f)
     scores = iter((0, 6000, 12000, 18000))
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (next(scores), 18000), False))
     assert world.war.start(weekly=True)
@@ -4493,7 +4579,7 @@ def test_elapsed_first_weekly_match_cannot_reset_total_deadline(monkeypatch, wor
     monkeypatch.setattr(world.war, "_launch", launch)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (0, 18000), False))
 
-    def play(f):
+    def play(f, *, resume_current=False):
         world.now[0] = task.TASK_SECONDS
         return f
 
@@ -4519,7 +4605,7 @@ def test_currency_wars_time_limit_zero_runs_without_a_deadline(monkeypatch, worl
     world.cfg.currencywars_time_limit = 0
     deadlines = []
     monkeypatch.setattr(world.war, "_launch", lambda f, r: deadlines.append(world.war.deadline) or f)
-    monkeypatch.setattr(world.war, "_play", lambda f: setattr(world.war, "result", True) or f)
+    monkeypatch.setattr(world.war, "_play", lambda f, **_: setattr(world.war, "result", True) or f)
     scores = iter((0, 18000))
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (next(scores), 18000), False))
 
@@ -4705,6 +4791,7 @@ def test_play_replans_from_fresh_frames_after_local_failures(monkeypatch, world,
     "loss_after_failed_abandon", "fight_confirm", "already_open_exit",
     "failed_escape", "late_shop", "board_advanced",
 ))
+@pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_stuck_preparation_respects_late_original_match_updates(monkeypatch, world, transition):
     stage = "3-7"
     blocked = page(Page.BOARD, ("出战", 1818, 751), stage=stage, capacity=(1, 3))
@@ -4788,7 +4875,7 @@ def test_stuck_preparation_respects_late_original_match_updates(monkeypatch, wor
     launched = Mock(return_value=lobby)
     rewards = Mock(side_effect=lambda f: (f, (18000, 18000), False))
     monkeypatch.setattr(world.war, "_capture", lambda: state.frame)
-    monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "_advance_existing_team", advance_existing_team)
     monkeypatch.setattr(world.war, "_on_match_result", on_result)
     monkeypatch.setattr(world.war, "_enter_with_recovery", launched)
@@ -4857,6 +4944,7 @@ def test_preexisting_in_match_exit_prompt_is_cancelled_after_blocked_choice(monk
     monkeypatch.setattr(world.war, "_capture", lambda: state.frame)
     monkeypatch.setattr(world.war, "_choose", choose)
     monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "_enter_with_recovery", launched)
     monkeypatch.setattr(world.war, "_check_weekly_reward", rewards)
     world.auto.press_key.side_effect = press
@@ -5093,6 +5181,7 @@ def test_takeover_reopens_normal_preparation_when_no_existing_employee_can_fight
 
 
 @pytest.mark.parametrize("over_capacity", (False, True))
+@pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_takeover_bounds_unplayable_preparation_and_keeps_the_board(monkeypatch, world, over_capacity):
     stage = "1-1"
     cells = (slot("front", 0, occupied=over_capacity), slot("back", 0, occupied=over_capacity))
@@ -5115,10 +5204,11 @@ def test_takeover_bounds_unplayable_preparation_and_keeps_the_board(monkeypatch,
 
 
 @pytest.mark.parametrize("recovers", (True, False))
+@pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_takeover_rechecks_zero_input_deployment_after_the_first_fallback(monkeypatch, world, recovers):
     stage = "1-1"
     fight = (1818, 751)
-    source, target, rear = slot("bench", 0, CORE), slot("front", 0), slot("back", 0)
+    source, target, rear = slot("bench", 0, replace(CORE, name="备战席第 1 格角色")), slot("front", 0), slot("back", 0)
     team = board(target, rear, source, stage=stage, gold=0, used=0)
     deployed = apply_deployment(team, (source, target))
 
@@ -5140,19 +5230,22 @@ def test_takeover_rechecks_zero_input_deployment_after_the_first_fallback(monkey
     won = page(Page.MATCH_RESULT, ("对局胜利", 960, 233), ("返回货币战争", 960, 899))
     recovered = False
     misses = []
-    recover = world.war._recover_default_board
+    # 明确模拟来源格在两帧之间消失，保证拖动前无法连续确认。
+    monkeypatch.setattr(flickering, "slot_occupied", lambda p: False)
+    recover = world.war._recover_preparation
 
-    def recover_board(stage, operation, error):
+    def recover_board(stage, operation, error, **kwargs):
         nonlocal recovered
-        if operation == "上阵":
+        if operation == "部署":
             assert isinstance(error, task.CurrencyWarsActionUnready)
-            assert "已尝试 0 次" in str(error)
+            world.auto.drag_mouse.assert_not_called()
             misses.append(error)
             recovered = recovers
-        return recover(stage, operation, error)
+        return recover(stage, operation, error, **kwargs)
 
     def read_team(frame, **_):
-        return frame, deployed if frame is ready else team
+        world.war.last_board = deployed if frame is ready else team
+        return frame, world.war.last_board
 
     def capture(state):
         if state.frame in (still, flickering):
@@ -5164,7 +5257,7 @@ def test_takeover_rechecks_zero_input_deployment_after_the_first_fallback(monkey
     monkeypatch.setattr(world.war, "_read_default_board", read_team)
     monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
     monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
-    monkeypatch.setattr(world.war, "_recover_default_board", recover_board)
+    monkeypatch.setattr(world.war, "_recover_preparation", recover_board)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     monkeypatch.setattr(task, "TASK_SECONDS", 90)
     routes = {(ready, fight): fighting, (won, (960, 899)): lobby}
@@ -5260,7 +5353,7 @@ def test_red_dot_claims_weekly_reward_and_records_full_score(monkeypatch, world,
             state.frame = result
             return result
 
-        monkeypatch.setattr(world.war, "_prepare", finish_battle)
+        monkeypatch.setattr(world.war, "_run_autonomous_prepare", finish_battle)
         if entry != "resume":
             monkeypatch.setattr(world.war, "_launch", lambda f, _r: setattr(state, "frame", ready) or ready)
 
@@ -5357,15 +5450,16 @@ def test_reward_fatal_and_stop_errors_propagate(monkeypatch, world):
 def test_flow_from_menu_to_weekly_reward_with_game_auto(monkeypatch, world):
     lobby = page(Page.HOME, ("开始货币战争", 1600, 972), ("积分", 381, 961), ("18000/18000", 353, 1000))
     weekly_page = page(Page.WEEKLY, ("18000/18000", 273, 740))
-    ready = page(Page.BOARD, ("出战", 1818, 748), stage="1-1")
+    ready = page(Page.BOARD, ("出战", 1818, 748), stage="1-1", capacity=(1, 3))
     off, on = battle(False), battle(True)
     intermediate = page(Page.NODE_RESULT, ("挑战结束", 960, 230), ("前往结算", 959, 895))
     result = page(Page.MATCH_RESULT, ("挑战成功", 959, 233), ("下一步", 960, 895))
     stats = page(Page.MATCH_RESULT, ("返回货币战争", 960, 895))
     monkeypatch.setattr(world.war, "_gather", lambda f: f)
     monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
-    monkeypatch.setattr(world.war, "_read_board", lambda f: (
-        f, board(slot("front", 0, CORE), stage=f.stage, gold=0, used=1, capacity=3)))
+    team = board(slot("front", 0, CORE), stage="1-1", gold=0, used=1, capacity=3,
+                 lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP)
+    mock_lineup_board(monkeypatch, world, team, ready)
     monkeypatch.setattr(ready, "number", lambda *a, **k: 4)
     routes = {
         (lobby, (1600, 972)): mode(("进入标准博弈", 1638, 960)),
@@ -5740,7 +5834,7 @@ def test_dangerous_affixes_all_selected_survive_enemy_sabotage_receipt(world, mo
         return board
 
     monkeypatch.setattr(war, "_choose_single", choose)
-    state = SimpleNamespace(stage=frame.stage, title=frame.choice)
+    state = model.DialogSnapshot(frame.page, frame.choice, frame.stage, groups=frame.investment_groups)
     assert war._submit_autonomous_investment(frame, state, model.SelectDialogIndicesAction((1,))) is board
     assert war.enemy_affixes.active is None
     assert not world.auto.press_key.called
@@ -5940,7 +6034,7 @@ def test_dangerous_affixes_reopen_twenty_times_through_owned_prompt_then_play(mo
         war._start_match_callback(page(Page.RANK, rank_affixes=4))()
         return initial
 
-    def play(frame):
+    def play(frame, *, resume_current=False):
         assert frame is initial
         if state.keys:
             war._reset_match_state()
@@ -6142,7 +6236,7 @@ def test_equipment_keeps_the_same_recipe_when_ocr_misses_it_or_reorders_the_row(
 
 @pytest.mark.parametrize("same_recipe", (True, False))
 def test_team_equipment_compares_recipe_pixels_and_only_recovers_before_input(monkeypatch, world, same_recipe):
-    from tasks.weekly.currency_wars_strategies._equipment import Equipment
+    from tasks.weekly.currency_wars_driver import Equipment
 
     target = slot("back", 0, CER)
     stage = "1-9"
@@ -6174,7 +6268,7 @@ def test_high_equipment_summary_counts_rescans_and_confirmed_updates(monkeypatch
     fight = ("出战", 1818, 750)
     employee = ("那刻夏", 1538, 230)
     recommendation = ("推荐", 1512, 818)
-    action = ("合成", 1170, 720)
+    action = ("穿戴", 1170, 720)
     ready = page(Page.BOARD, fight, stage=stage)
     rescanning = page(Page.BOARD, fight, stage=stage)
     detail = page(Page.DETAIL, employee, recommendation, stage=stage)
@@ -6183,13 +6277,24 @@ def test_high_equipment_summary_counts_rescans_and_confirmed_updates(monkeypatch
     equipped = page(Page.EQUIPMENT, employee, stage=stage)
     no_options = page(Page.EQUIPMENT, employee, stage=stage)
     battle = page(Page.BATTLE)
+    world.war.configured_strategy = registry.HIGH_ANAXA
+    world.war._set_strategy_for_mode("normal")
+    team = replace(team, gold=0, slots=(replace(target, unit=replace(target.unit, equipment=0)),))
+    mock_lineup_board(monkeypatch, world, team, ready, rescanning)
     for frame in (ready, rescanning):
-        monkeypatch.setattr(frame, "inventory_equipment", lambda: (((1844, 248), "生命之环"),))
         monkeypatch.setattr(frame, "slot_occupied", lambda point: point == target.point)
+        monkeypatch.setattr(frame, "slot_portrait_matches", lambda *args: True)
+        monkeypatch.setattr(frame, "card_equipment", lambda s, f=frame: int(f is rescanning))
+        monkeypatch.setattr(frame, "inventory_equipment", lambda f=frame:
+                            (((1844, 248), "火力风暴潮"), ((1844, 325), "电磁弹射器")) if f is ready
+                            else (((1844, 248), "电磁弹射器"),))
+    monkeypatch.setattr(menu, "equipment_option", lambda b: model.Equipment("火力风暴潮", cell=(1147, 656)))
+    for f in (equipped, no_options):
+        monkeypatch.setattr(f, "equipped_names", lambda: ("火力风暴潮",))
     monkeypatch.setattr(equipped, "equipment_changed", lambda before: before is menu)
-    monkeypatch.setattr(registry.load_strategy(world.cfg.currencywars_strategy), "perf_counter", Mock(side_effect=(10, 12.5)))
-    debug = Mock()
-    monkeypatch.setattr(task.log, "debug", debug)
+    receipts = []
+    policy = world.war.autonomous_strategy
+    monkeypatch.setattr(policy, "record_recommendation", receipts.append)
     routes = {
         (ready, target.point): detail,
         (detail, recommendation[1:]): menu,
@@ -6203,19 +6308,18 @@ def test_high_equipment_summary_counts_rescans_and_confirmed_updates(monkeypatch
     }
     state = drive(monkeypatch, world, ready, lambda s, p: setattr(s, "frame", routes[s.frame, p]))
 
-    assert world.war._finish_preparation(ready, team) is battle
-    # 唯一要看的推荐页正是首选，就地配装，不再关页重开；配装后下一轮照常复查。
+    assert world.war._run_autonomous_prepare(ready) is battle
+    # 扫描后重新核对原卡位和背包，重开同一角色的具体推荐格，只派发一次。
     assert state.clicks == [
+        (Page.BOARD, target.point), (Page.DETAIL, recommendation[1:]), (Page.EQUIPMENT, (12, 12)),
         (Page.BOARD, target.point), (Page.DETAIL, recommendation[1:]), (Page.EQUIPMENT, action[1:]),
         (Page.EQUIPMENT, (12, 12)), (Page.BOARD, target.point), (Page.DETAIL, recommendation[1:]),
         (Page.EQUIPMENT, (12, 12)), (Page.BOARD, fight[1:]),
     ]
-    messages = [call.args[0] for call in debug.call_args_list]
-    assert "2-4那刻夏的推荐页正是本轮首选，就地配装" in messages
-    assert [message for message in messages if "全队配装" in message] == [
-        "货币战争 标准博弈 2-4 全队配装扫描 2 轮（打开推荐页 2 次），确认装备更新或扣料 1 次，用时 2.50 秒",
-    ]
-
+    assert policy.equipment_rounds[stage] == 2
+    receipt, = receipts
+    assert receipt.action.expected_item == "火力风暴潮"
+    assert receipt.result == "已穿戴" and receipt.worn_after == ("火力风暴潮",)
 
 @pytest.mark.parametrize(("saved_mode", "configured_mode", "stage", "fast_mode", "scan"), [
     ("normal", "overclock", "2-7", True, True),
@@ -6243,7 +6347,13 @@ def test_high_fast_mode_only_checks_equipment_at_possible_boss_stages(
     world.cfg.currencywars_fast_mode = fast_mode
     monkeypatch.setattr(ready, "inventory_equipment", lambda: (((1844, 248), "生命之环"),))
     monkeypatch.setattr(ready, "slot_occupied", lambda point: point == target.point)
-    monkeypatch.setattr(world.war, "_read_board", lambda frame: (frame, team))
+    ready.slots = ready.field_slots = lambda: team.slots
+
+    def read_board(frame):
+        world.war.last_board = team
+        return frame, team
+
+    monkeypatch.setattr(world.war, "_read_board", read_board)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda frame: (frame, (18000, 18000), False))
 
     def win_battle(frame):
@@ -6461,7 +6571,11 @@ def test_svarog_modification_resumes_preparation_after_deployment_and_at_the_nex
     ready_next = preparation(after_node)
     teams = {initial: before, ready: deployed, ready_next: after_node}
     monkeypatch.setattr(world.war, "_read_default_board", lambda f, **_: (f, teams[f]))
-    monkeypatch.setattr(world.war, "_read_board", lambda f, **_: (f, teams[f]))
+    def read_board(f, **_):
+        world.war.last_board = teams[f]
+        return f, teams[f]
+
+    monkeypatch.setattr(world.war, "_read_board", read_board)
     monkeypatch.setattr(world.war, "_card_stars", lambda *_: clara.stars)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     monkeypatch.setattr(world.war, "_notify", Mock())
@@ -7348,6 +7462,7 @@ def test_rail_shop_recovers_through_the_task_entry(monkeypatch, world, entry, fa
 
     monkeypatch.setattr(world.war, "_capture", capture)
     monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "_check_weekly_reward",
                         lambda f: (f, (18000 if world.war.result else 15000, 18000), False))
     world.auto.click_element_with_pos.side_effect = click
@@ -7691,7 +7806,6 @@ def test_investment_catalog_falls_back_to_strategy_without_a_badge(world):
 @pytest.mark.parametrize("preset", (registry.DEFAULT_STRATEGY, registry.HIGH_ANAXA))
 @pytest.mark.parametrize("paired", (False, True))
 def test_uncollected_all_employee_promotion_is_not_selected(world, preset, paired):
-    world.war.default_strategy = preset == registry.DEFAULT_STRATEGY
     world.war.lineup = getattr(registry.load_strategy(preset), "LINEUP", None)
     effect = "场上的所有角色会永久升级成比自身高1费的随机角色，获得3个拆装扳手。"
     if paired:
@@ -7757,16 +7871,19 @@ def unscored_investment(*, title="请选择投资策略", paired=False, blacklis
 @pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
 def test_a820_unscored_investment_uses_available_card_and_records_only_after_confirmation(
         monkeypatch, world, title, paired, blacklisted, column):
-    world.war.lineup = registry.load_strategy(registry.A820_ANAXA).LINEUP
+    world.war.configured_strategy = registry.A820_ANAXA
+    world.war._set_strategy_for_mode("normal", confirmed=True)
     frame = unscored_investment(title=title, paired=paired, blacklisted=blacklisted)
     selected = enable_investment_confirm(unscored_investment(title=title, paired=paired, blacklisted=blacklisted))
     after = page(Page.BOARD, stage="3-2")
     point = frame.investment_card_point(column)
     confirm = frame.investment_confirm().point
-    assert world.war._choice_option(frame) is None
+    snapshot = world.war._autonomous_dialog_snapshot(frame)
+    group = next(group for group in frame.investment_groups if column in group)
+    assert world.war.autonomous_strategy.decide_dialog(snapshot).indices == group
 
     def click(state, target):
-        assert not world.war.a820_investments
+        assert not world.war.autonomous_strategy.investments
         if target == point:
             assert state.frame is frame
             state.frame = selected
@@ -7776,9 +7893,8 @@ def test_a820_unscored_investment_uses_available_card_and_records_only_after_con
 
     state = drive(monkeypatch, world, frame, click)
     assert world.war._choose(frame) is after
-    group = next(group for group in frame.investment_groups if column in group)
     expected = {frame.investment_titles()[index] for index in group} if title != "投资环境" else set()
-    assert world.war.a820_investments == expected
+    assert world.war.autonomous_strategy.investments == expected
     assert state.clicks == [(Page.CHOICE, point), (Page.CHOICE, confirm)]
     assert not state.keys
 
@@ -7819,7 +7935,7 @@ def test_a820_unscored_investment_recovers_through_task_entries(monkeypatch, wor
             state.failures += 1
             raise RuntimeError("投资卡 OCR 短暂失败")
 
-    def parse(*_):
+    def parse(*_, **kwargs):
         if state.frame.page == Page.CHOICE:
             state.reads += 1
             if (fault == "page" and state.reads == 1
@@ -7853,7 +7969,7 @@ def test_a820_unscored_investment_recovers_through_task_entries(monkeypatch, wor
                 state.frame = selected
         else:
             assert point == (960, 984) and current is selected
-            assert not world.war.a820_investments
+            assert not world.war.autonomous_strategy.investments
             if fault == "late_confirmation":
                 state.pending = world.now[0] + 1.2, result
             else:
@@ -7879,13 +7995,13 @@ def test_a820_unscored_investment_recovers_through_task_entries(monkeypatch, wor
     if fault in terminal:
         with pytest.raises(terminal[fault]):
             run()
-        assert world.war.result is None and not world.war.a820_investments
+        assert world.war.result is None and not world.war.autonomous_strategy.investments
         assert state.selections == (3 if fault == "disabled" else 0)
         assert (Page.CHOICE, (960, 984)) not in state.clicks
     else:
         assert run() and world.war.result is True and state.frame is lobby
-        assert world.war.a820_investments == {"人才大礼包++"}
-        assert state.selections == (2 if fault in ("lost_input", "titles") else 1)
+        assert world.war.autonomous_strategy.investments == {"人才大礼包++"}
+        assert state.selections == (2 if fault == "lost_input" else 1)
         assert state.clicks[-2:] == [(Page.CHOICE, (960, 984)), (Page.MATCH_RESULT, (960, 899))]
     assert world.now[0] == 60 if fault == "deadline" else world.now[0] < 60
     assert world.war.deadline is None
@@ -7896,7 +8012,8 @@ def test_a820_unscored_investment_recovers_through_task_entries(monkeypatch, wor
 
 @pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
 def test_a820_unscored_investment_preserves_the_scene_when_every_group_is_blacklisted(monkeypatch, world):
-    world.war.lineup = registry.load_strategy(registry.A820_ANAXA).LINEUP
+    world.war.configured_strategy = registry.A820_ANAXA
+    world.war._set_strategy_for_mode("normal", confirmed=True)
     frame = page(Page.CHOICE, *((name, x, 490) for name, x in zip(
         ("大扩招", "全员晋升", "奋斗协议"), ui.INVESTMENT_CENTERS)), choice="请选择投资策略")
     state = drive(monkeypatch, world, frame)
@@ -7904,7 +8021,7 @@ def test_a820_unscored_investment_preserves_the_scene_when_every_group_is_blackl
     with pytest.raises(task.CurrencyWarsPageBlocked, match="未确认可选投资或提交回执"):
         world.war._choose(frame)
     assert state.frame is frame and not state.clicks and not state.keys
-    assert not world.war.a820_investments
+    assert not world.war.autonomous_strategy.investments
     assert world.now[0] < 15
 
 
@@ -7913,7 +8030,8 @@ def test_a820_unscored_investment_preserves_the_scene_when_every_group_is_blackl
 @pytest.mark.parametrize("title,y", (("投资环境", 393), ("请选择投资策略", 490)))
 def test_default_always_selects_uncollected_investment_even_without_the_title(
         monkeypatch, world, configured, title, y):
-    world.war.default_strategy = True
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
     world.cfg.currencywars_investment_priority = configured
     option = page(Page.CHOICE, ("连击概念股", 460, y), ("获得简易装备", 460, y + 50),
                   ("确认", 960, 984), choice=title, uncollected_investment_columns={2})
@@ -8444,10 +8562,11 @@ def test_dragon_cleanse_removes_one_affix_and_resumes_the_same_node(
 
     def prepare(frame):
         assert frame is ready
-        return world.war._advance_board(frame, frame.board_advance)
+        return advance_test_board(world, frame)
 
     monkeypatch.setattr(world.war, "_capture", capture)
     monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     world.auto.click_element_with_pos.side_effect = click
 
@@ -8631,14 +8750,14 @@ def test_dragon_bond_recovers_to_preparation_through_the_task_entry(monkeypatch,
 
     def prepare(frame):
         if frame is before_move:
-            if default:
-                return world.war._prepare_default_team(frame, deploy_only=True)
-            return world.war._move(frame, team, source, destination)
+            action = model.MoveUnitAction(source, destination) if default else None
+            return world.war._move(frame, team, source, destination, action=action)
         assert frame is ready
-        return world.war._advance_board(frame, frame.board_advance)
+        return advance_test_board(world, frame)
 
     monkeypatch.setattr(world.war, "_capture", capture)
     monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "_check_weekly_reward",
                         lambda f: (f, (18000 if world.war.result else 15000, 18000), False))
     world.auto.click_element_with_pos.side_effect = click
@@ -9007,8 +9126,7 @@ def test_start_advances_counted_skip_without_spending_again_when_the_count_chang
     world.cfg.currencywars_strategy = "default"
     monkeypatch.setattr(world.war, "_settle_board", lambda f: f)
     monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
-    monkeypatch.setattr(world.war, "_prepare_default_team", lambda f: f)
-    monkeypatch.setattr(world.war, "_read_default_board", lambda f: (f, team))
+    monkeypatch.setattr(world.war, "_read_default_board", lambda f, **kw: (f, team))
     monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     receipt_at = None
@@ -9473,7 +9591,6 @@ def test_halo_reselects_after_the_previous_employee_is_retained(monkeypatch, wor
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_halo_sees_the_landed_portrait_even_if_the_caption_is_unreadable(monkeypatch, world):
-    world.war.default_strategy = True
     world.war.halo_candidate = halo_selection(slot("front", 0, CORE))
     effects = (("前台专家", 420, 436), ("获得40%伤害增幅", 420, 532))
     empty = page(Page.HALO, *effects)
@@ -9564,6 +9681,7 @@ def test_halo_recovers_from_an_ambiguous_portrait_in_the_same_run(monkeypatch, w
     monkeypatch.setattr(world.war, "_read_board", read_board)
     monkeypatch.setattr(world.war, "get_reward",
                         lambda f: (f, (18000 if world.war.result else 0, 18000), False))
+    monkeypatch.setattr(landed, "halo_effect_selected", lambda i: i == 0 and (Page.HALO, effect_point) in state.clicks)
     world.auto.drag_mouse.side_effect = drag
 
     if entry == "daily":
@@ -9677,9 +9795,9 @@ def test_halo_mentor_waits_through_intermediate_board_and_recovers_missing_input
     def prepare(frame):
         prepared.append(frame)
         if frame is before:
-            return world.war._enter_halo(frame, team)
+            return world.war._enter_autonomous_halo(frame, team)
         assert frame is ready
-        return world.war._advance_board(frame, frame.board_advance)
+        return advance_test_board(world, frame)
 
     def click(state, point):
         nonlocal reveal_at
@@ -9705,7 +9823,8 @@ def test_halo_mentor_waits_through_intermediate_board_and_recovers_missing_input
             state.frame = mentor
 
     state = drive(monkeypatch, world, lobby, click, capture)
-    monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(halo, "halo_effect_selected", lambda i: i == 0 and (Page.HALO, effect) in state.clicks)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (
         f, (18000 if world.war.result else 15000, 18000), False))
 
@@ -9762,10 +9881,11 @@ def test_second_halo_uses_occupied_front_slot_when_name_is_unreadable(monkeypatc
         state.frame = placed
         return True
 
+    monkeypatch.setattr(placed, "halo_effect_selected", lambda i: i == 0 and (Page.HALO, option) in state.clicks)
     world.auto.drag_mouse.side_effect = drag
     monkeypatch.setattr(world.war, "_settle_board", lambda f: f)
     monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
-    monkeypatch.setattr(world.war, "_read_board", lambda f, **_: (f, team))
+    mock_lineup_board(monkeypatch, world, team, before, ready)
     monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (
         f, (18000 if world.war.result else 15000, 18000), False))
@@ -9791,7 +9911,7 @@ def test_halo_mentor_takeover_confirms_an_existing_selection(monkeypatch, world)
     lobby = home()
     routes = {(frame, (1492, 493)): ready, (ready, (1818, 750)): result, (result, (962, 893)): lobby}
     state = drive(monkeypatch, world, frame, lambda s, p: setattr(s, "frame", routes[s.frame, p]))
-    monkeypatch.setattr(world.war, "_prepare", lambda f: world.war._advance_board(f, f.board_advance))
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", lambda f: advance_test_board(world, f))
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000, 18000), False))
 
     assert world.war.start(resume=True)
@@ -9891,11 +10011,12 @@ def test_full_bench_replans_when_shop_interrupts_a_sale_without_a_receipt(monkey
 def test_overflow_sale_without_receipt_continues_using_a_different_reserve(monkeypatch, world):
     stage = "3-3"
     jiaoqiu = slot("bench", 0, model.Unit("椒丘", False, True, 1, equipment=0))
-    spare = slot("bench", 1, FILLER)
+    spare = slot("bench", 1, replace(FILLER, equipment=0))
     team = board(slot("front", 0, CORE), jiaoqiu, spare, stage=stage, gold=12, used=1, capacity=1)
     initial = page(Page.BENCH_FULL, stage=stage, gold=12, capacity=(1, 1))
     uncertain = page(Page.BENCH_FULL, stage=stage, gold=None, capacity=(1, 1))
     for frame in (initial, uncertain):
+        monkeypatch.setattr(frame, "slots", lambda: team.slots)
         monkeypatch.setattr(frame, "slot_occupied", lambda p: p in (jiaoqiu.point, spare.point))
     first = page(Page.DETAIL, ("椒丘", 1538, 231), ("出售", 1768, 915), stage=stage)
     second = page(Page.DETAIL, ("瓦尔特", 1538, 231), ("出售", 1768, 915), stage=stage)
@@ -9911,7 +10032,7 @@ def test_overflow_sale_without_receipt_continues_using_a_different_reserve(monke
     }
     state = drive(monkeypatch, world, initial, lambda s, p: setattr(s, "frame", routes[s.frame, p]))
     monkeypatch.setattr(world.war, "_read_board", lambda f, **kwargs: (f, replace(team, gold=f.gold)))
-    monkeypatch.setattr(world.war, "_prepare", lambda _: setattr(state, "frame", result) or result)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", lambda _: setattr(state, "frame", result) or result)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000, 18000), False))
     assert world.war.start(resume=True)
     assert state.clicks == [
@@ -10024,16 +10145,16 @@ def test_high_strategy_buys_third_auxiliary_copy_before_population(high_lineup):
               exp=(0, 8), final_node="3-7")
     third = model.Offer("白露", 2, (601, 180), 0, back=True)
     unrelated = model.Offer("花火", 2, (846, 180), 1, front=True)
-    assert shop_rules.should_buy_exp(b, 4)
-    assert shop_rules.shop_purchase(b, (unrelated, third), experience_price=4) == third
+    assert lineup_policy.should_buy_exp(b, 4)
+    assert lineup_policy.shop_purchase(b, (unrelated, third), experience_price=4) == third
     full = replace(b, slots=tuple(s for s in b.slots if s != slot("bench", 1)))
-    assert shop_rules.has_merge_pair(full)
-    assert shop_rules.shop_purchase(full, (unrelated, third), experience_price=4) == third
-    assert shop_rules.shop_purchase(full, (replace(third, cost=5),)) is None
+    assert lineup_policy.has_merge_pair(full)
+    assert lineup_policy.shop_purchase(full, (unrelated, third), experience_price=4) == third
+    assert lineup_policy.shop_purchase(full, (replace(third, cost=5),)) is None
     merged = replace(rear, unit=replace(healer, stars=2))
     updated = replace(b, slots=(b.slots[0], merged, *b.slots[2:3], slot("bench", 0), *b.slots[4:]))
-    assert shop_rules.shop_purchase(updated, (third,)) is None
-    assert not shop_rules.has_merge_pair(updated)
+    assert lineup_policy.shop_purchase(updated, (third,)) is None
+    assert not lineup_policy.has_merge_pair(updated)
 
 
 @pytest.mark.parametrize("stars,gear,blocked,swap", [(2, 0, False, True), (None, 0, False, False),
@@ -10059,12 +10180,12 @@ def test_high_auxiliary_replacement_is_bounded_by_position_and_gear(world, high_
 def test_high_refresh_budgets_for_incomplete_team_after_two_star_core(high_lineup):
     b = board(slot("front", 0, CORE), slot("back", 0, CER), slot("bench", 0), slot("bench", 1),
               lineup=high_lineup, stage="2-5", used=2, capacity=2, level=10, gold=11, final_node="3-7")
-    assert shop_rules.should_refresh(b, 2, 2, experience_price=4)
-    assert not shop_rules.should_refresh(b, 2, 6, experience_price=4)
-    assert shop_rules.should_refresh(replace(b, gold=0), 0, 0)
-    assert not shop_rules.should_refresh(replace(b, gold=0), 2, 0)
-    assert shop_rules.should_refresh(replace(b, gold=4, hp=35, stage="3-7"), 2, 5)
-    assert not shop_rules.should_refresh(replace(b, gold=4, hp=90, stage="2-5"), 2, 0)
+    assert lineup_policy.should_refresh(b, 2, 2, experience_price=4)
+    assert not lineup_policy.should_refresh(b, 2, 6, experience_price=4)
+    assert lineup_policy.should_refresh(replace(b, gold=0), 0, 0)
+    assert not lineup_policy.should_refresh(replace(b, gold=0), 2, 0)
+    assert lineup_policy.should_refresh(replace(b, gold=4, hp=35, stage="3-7"), 2, 5)
+    assert not lineup_policy.should_refresh(replace(b, gold=4, hp=90, stage="2-5"), 2, 0)
 
 
 def test_critical_late_team_can_search_for_an_immediate_upgrade_before_population(high_lineup):
@@ -10076,10 +10197,10 @@ def test_critical_late_team_can_search_for_an_immediate_upgrade_before_populatio
               slot("bench", 2, one_star), slot("bench", 3, CER), slot("bench", 4), slot("bench", 5),
               lineup=high_lineup, stage="3-4", final_node="3-7", used=2, capacity=2, level=8,
               exp=(66, 72), gold=10, hp=22)
-    assert shop_rules.should_buy_exp(b, 4)
-    assert shop_rules.should_refresh(b, 2, 7, experience_price=4)
-    assert not shop_rules.should_refresh(b, 2, 8, experience_price=4)
-    assert not shop_rules.should_refresh(replace(b, stage="2-4"), 2, 0, experience_price=4)
+    assert lineup_policy.should_buy_exp(b, 4)
+    assert lineup_policy.should_refresh(b, 2, 7, experience_price=4)
+    assert not lineup_policy.should_refresh(b, 2, 8, experience_price=4)
+    assert not lineup_policy.should_refresh(replace(b, stage="2-4"), 2, 0, experience_price=4)
 
 
 def test_high_full_bench_makes_room_for_a_pending_support_and_future_merges(high_lineup):
@@ -10094,13 +10215,13 @@ def test_high_full_bench_makes_room_for_a_pending_support_and_future_merges(high
     bench = (support, disposable, slot("bench", 2, replace(spare, name="万敌")))
     b = board(front, healer, guard, *bench, lineup=high_lineup, stage="3-4", final_node="3-7",
               used=3, capacity=3, gold=18, hp=65)
-    assert shop_rules.should_make_shop_space(b)
-    assert not shop_rules.should_make_shop_space(replace(b, gold=1))
-    assert not shop_rules.should_make_shop_space(replace(b, lineup=None))
-    assert not shop_rules.should_make_shop_space(replace(b, slots=(front, healer, guard, support)))
+    assert lineup_policy.should_make_shop_space(b)
+    assert not lineup_policy.should_make_shop_space(replace(b, gold=1))
+    assert not lineup_policy.should_make_shop_space(replace(b, lineup=None))
+    assert not lineup_policy.should_make_shop_space(replace(b, slots=(front, healer, guard, support)))
     freed = replace(b, slots=(front, healer, guard, support, slot("bench", 1), slot("bench", 2)))
-    assert not shop_rules.should_make_shop_space(freed)
-    assert formation.deployment(freed)[0] == (guard, slot("bench", 1))
+    assert not lineup_policy.should_make_shop_space(freed)
+    assert lineup_policy.deployment(freed)[0] == (guard, slot("bench", 1))
 
 
 def test_high_moves_other_damage_away_from_auto_support_target(high_lineup):
@@ -10109,9 +10230,9 @@ def test_high_moves_other_damage_away_from_auto_support_target(high_lineup):
     rear = slot("back", 0, CER), slot("back", 1, BAILU), slot("back", 2)
     b = board(*front, *rear, slot("bench", 0), lineup=high_lineup, stage="2-4", used=4, capacity=5,
               final_node="3-7")
-    assert formation.deployment(b) == ((front[1], rear[2]),)
+    assert lineup_policy.deployment(b) == ((front[1], rear[2]),)
     # 前台空出的位置由攻略要求前期站前台的刻律德菈补上。
-    assert formation.deployment(apply_deployment(b, formation.deployment(b)[0])) == (
+    assert lineup_policy.deployment(apply_deployment(b, lineup_policy.deployment(b)[0])) == (
         (rear[0], replace(front[1], occupied=False, unit=None)),)
 
 
@@ -10128,9 +10249,9 @@ def test_anaxa_uses_evernight_to_fill_the_back_but_not_the_fourth_front_slot(sel
               lineup=getattr(registry.load_strategy(selected), "LINEUP", None), used=used, capacity=used + 1, stage="1-5")
     # 前台第四格由攻略要求前期站前台的刻律德菈补上；后台有空位时先让长夜月上场。
     expected = ((bench, rear),) if rear_open else ((b.slots[4], front[3]),)
-    assert formation.deployment(b) == expected
-    assert formation.deployment(b, overflow=True) == (((bench, rear),) if rear_open else ())
-    assert shop_rules.should_buy_exp(replace(b, capacity=used), 4) is rear_open
+    assert lineup_policy.deployment(b) == expected
+    assert lineup_policy.deployment(b, overflow=True) == (((bench, rear),) if rear_open else ())
+    assert lineup_policy.should_buy_exp(replace(b, capacity=used), 4) is rear_open
 
 
 @pytest.mark.parametrize("selected", (registry.HIGH_ANAXA,))
@@ -10141,7 +10262,7 @@ def test_anaxa_moves_existing_front_evernight_back_when_another_output_is_ready(
     target = slot("back", 1)
     b = board(source, other, slot("back", 0, BAILU), target, slot("bench", 0),
               lineup=getattr(registry.load_strategy(selected), "LINEUP", None), used=3, capacity=3)
-    assert formation.deployment(b) == (((source, target),) if other_output else ())
+    assert lineup_policy.deployment(b) == (((source, target),) if other_output else ())
 
 
 @pytest.mark.parametrize("selected", (registry.HIGH_ANAXA,))
@@ -10149,14 +10270,14 @@ def test_anaxa_can_still_purchase_evernight_for_backline_healing(selected):
     b = board(slot("front", 0, CORE), slot("back", 0), slot("bench", 0),
               lineup=getattr(registry.load_strategy(selected), "LINEUP", None), used=1, capacity=3)
     offer = model.Offer(EVERNIGHT.name, 3, (601, 194), 0, front=True, back=True)
-    assert shop_rules.shop_purchase(b, (offer,)) == offer
+    assert lineup_policy.shop_purchase(b, (offer,)) == offer
     assert EVERNIGHT.name in b.healers
 
 
 def test_default_can_still_deploy_dual_role_evernight_in_front():
     main, front, reserve = slot("front", 0, CORE), slot("front", 1), slot("bench", 0, EVERNIGHT)
     b = board(main, front, reserve, used=1, capacity=2)
-    assert formation.default_deployment(b, {}, set()) == (reserve, front)
+    assert visual_policy.default_deployment(b, {}, set()) == (reserve, front)
     assert formation.can_move(b, reserve, front)
 
 
@@ -10164,7 +10285,7 @@ def test_anaxa_front_fallback_prefers_another_confirmed_dual_role_character():
     front = slot("front", 0)
     support = slot("back", 1, model.Unit("星期日", True, True))
     b = board(front, slot("back", 0, EVERNIGHT), support, used=2, capacity=2)
-    assert formation.anaxa_front_fallback(b) == (support, front)
+    assert lineup_policy.anaxa_front_fallback(b) == (support, front)
 
 
 @pytest.mark.parametrize("selected", (registry.HIGH_ANAXA,))
@@ -10181,17 +10302,18 @@ def test_anaxa_checks_the_shop_before_frontline_evernight_fallback(monkeypatch, 
     state = drive(monkeypatch, world, frame, lambda s, point: setattr(s, "frame", routes[s.frame, point]))
     operations = []
 
-    def shop(f, team, refreshes, **_):
+    def shop(f, team):
         nonlocal current
         operations.append("商店")
         offer = model.Offer(CORE.name, 1, (601, 194), 0, front=True)
         if shop_has_core and team == initial:
             assert shop_rules.shop_purchase(team, (offer,)) == offer
             current = replace(team, slots=(front, rear, slot("bench", 0, CORE)), gold=team.gold - offer.cost)
-            return f, refreshes, True
-        return f, refreshes, False
+            return f
+        world.war.shop_catalog = model.ShopCatalog(team.stage, (), None, 0)
+        return f
 
-    def move(f, team, source, target):
+    def move(f, team, source, target, *, action):
         nonlocal current
         operations.append(source.unit.name)
         current = apply_deployment(team, (source, target))
@@ -10199,11 +10321,16 @@ def test_anaxa_checks_the_shop_before_frontline_evernight_fallback(monkeypatch, 
 
     initial = current
     monkeypatch.setattr(world.war, "_settle_board", lambda f: f)
-    monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
-    monkeypatch.setattr(world.war, "_read_board", lambda f: (f, current))
-    monkeypatch.setattr(world.war, "_shop", shop)
+    def read_board(f):
+        world.war.last_board = current
+        f.capacity = (current.used, current.capacity)
+        f.slots = lambda: current.slots
+        f.field_slots = lambda: tuple(s for s in current.slots if s.zone != "bench")
+        return f, current
+
+    monkeypatch.setattr(world.war, "_read_board", read_board)
+    monkeypatch.setattr(world.war, "_run_autonomous_shop", shop)
     monkeypatch.setattr(world.war, "_move", move)
-    monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
 
     assert world.war.start(resume=True)
@@ -10232,7 +10359,7 @@ def test_high_places_main_damage_in_first_front_slot_without_selling():
 
 
 def test_high_equipment_compares_speed_startup_and_material_conflict(high_lineup):
-    from tasks.weekly.currency_wars_strategies._equipment import Equipment, EquipmentOption, equipment_order
+    from tasks.weekly.currency_wars_driver import Equipment, EquipmentOption
 
     core = slot("front", 0, CORE)
     support = slot("back", 0, model.Unit("寒鸦", False, True, 2))
@@ -10241,11 +10368,11 @@ def test_high_equipment_compares_speed_startup_and_material_conflict(high_lineup
     main_dps = EquipmentOption(core, Equipment("火力风暴潮", ("折叠小刀", "轮滑鞋")), ("火力风暴潮",))
     boots = EquipmentOption(support, Equipment("反重力皮靴", ("轮滑鞋", "轮滑鞋")), ())
     damage_reducing = EquipmentOption(healer, Equipment("痛觉阻断芯片", ("生命之花", "量产型装甲")), ())
-    assert equipment_order(b, (main_dps, boots, damage_reducing))[0] == boots
-    assert equipment_order(replace(b, hp=37), (main_dps, boots, damage_reducing))[0] == damage_reducing
-    assert equipment_order(b, (main_dps, replace(boots, worn=("反重力皮靴",))))[0] == main_dps
+    assert lineup_policy.equipment_order(b, (main_dps, boots, damage_reducing))[0] == boots
+    assert lineup_policy.equipment_order(replace(b, hp=37), (main_dps, boots, damage_reducing))[0] == damage_reducing
+    assert lineup_policy.equipment_order(b, (main_dps, replace(boots, worn=("反重力皮靴",))))[0] == main_dps
     sail = replace(boots, action=Equipment("蓄能帆"), worn=("蓄能帆",))
-    assert equipment_order(b, (main_dps, sail)) == (main_dps,)
+    assert lineup_policy.equipment_order(b, (main_dps, sail)) == (main_dps,)
 
 
 def test_current_rank_does_not_use_enemy_difficulty_to_infer_tier():
@@ -10292,7 +10419,7 @@ def test_high_deploys_the_core_without_removing_the_only_backline_healer(high_li
     b = board(slot("front", 0, wan), slot("front", 1, moon), slot("front", 2),
               slot("back", 0, pearl), slot("back", 1), slot("bench", 0, CORE), slot("bench", 1),
               lineup=high_lineup, stage="1-1", used=3, capacity=3, final_node="3-7")
-    planned = formation.deployment(b)
+    planned = lineup_policy.deployment(b)
     assert planned[0] == (b.slots[0], b.slots[6])
     assert planned[1] == (b.slots[5], replace(b.slots[0], occupied=False, unit=None))
     for move in planned:
@@ -10703,14 +10830,14 @@ def test_high_budget_preserves_population_for_a_ready_key_support(high_lineup):
               slot("bench", 0, sunset), slot("bench", 1), slot("bench", 2),
               lineup=high_lineup, stage="1-7", gold=13, used=2, capacity=2, level=5,
               exp=(0, 8), final_node="3-7")
-    assert shop_rules.should_buy_exp(b, 4)
-    assert not shop_rules.should_refresh(b, 2, 0, experience_price=4)
-    assert shop_rules.should_refresh(b, 0, 0, experience_price=4)
+    assert lineup_policy.should_buy_exp(b, 4)
+    assert not lineup_policy.should_refresh(b, 2, 0, experience_price=4)
+    assert lineup_policy.should_refresh(b, 0, 0, experience_price=4)
     stranger = replace(b.slots[3], unit=model.Unit("托帕&账账", True, False, 1))
     no_support = replace(b, slots=(*b.slots[:3], stranger, *b.slots[4:]))
     no_support = replace(no_support, slots=(replace(no_support.slots[0], unit=replace(CORE, stars=1)),
                                           *no_support.slots[1:]))
-    assert shop_rules.should_refresh(no_support, 2, 0, experience_price=4)
+    assert lineup_policy.should_refresh(no_support, 2, 0, experience_price=4)
 
 
 @pytest.mark.parametrize(("stage", "expected"), (("1-3", False), ("1-4", True)))
@@ -10718,7 +10845,10 @@ def test_anaxa_buys_no_experience_before_1_4(stage, expected):
     """攻略：1-1 至 1-3 不买经验，1-4 起再按经验条升人口。"""
     b = board(slot("front", 0, CORE), slot("back", 0), slot("bench", 0, BAILU),
               lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP, stage=stage, used=1, capacity=1, level=3, exp=(0, 4), gold=20)
-    assert shop_rules.should_buy_exp(b, 4) is expected
+    assert lineup_policy.should_buy_exp(b, 4) is expected
+    policy = registry.load_strategy(registry.HIGH_ANAXA).AUTONOMOUS_STRATEGY()
+    action = policy.decide_prep(model.PrepSnapshot(b, experience_cost=4, deferred_ops=frozenset({"商店"})))
+    assert isinstance(action, model.BuyExpAction) is expected
 
 
 @pytest.mark.parametrize(("level", "hp", "bought"), ((8, 75, False), (9, 75, True), (8, 40, True)))
@@ -10728,7 +10858,10 @@ def test_anaxa_chases_a_three_star_core_only_from_level_9(level, hp, bought):
               lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP, stage="2-1", used=1, capacity=1, level=level, hp=hp)
     offer = model.Offer(CORE.name, 1, (470, 194), 0, front=True)
     skipped = {}
-    assert (shop_rules.shop_purchase(b, (offer,), skipped=skipped) == offer) is bought
+    assert (lineup_policy.shop_purchase(b, (offer,), skipped=skipped) == offer) is bought
+    policy = registry.load_strategy(registry.HIGH_ANAXA).AUTONOMOUS_STRATEGY()
+    action = policy.decide_shop(model.ShopSnapshot(b, None, (offer,)))
+    assert isinstance(action, model.BuyShopOfferAction) is bought
     assert (skipped.get(offer) == "已达到当前阶段星级目标") is not bought
 
 
@@ -10748,7 +10881,9 @@ def test_anaxa_refreshes_for_a_three_star_only_two_copies_short(bench, hp, refre
     b = board(*field, *spare, *(slot("bench", index) for index in range(len(bench), 4)),
               lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP, stage="3-3", used=6, capacity=6, level=9, exp=(0, 72),
               gold=40, hp=hp)
-    assert shop_rules.should_refresh(b, 2, 0, experience_price=4) is refresh
+    policy = registry.load_strategy(registry.HIGH_ANAXA).AUTONOMOUS_STRATEGY()
+    action = policy.decide_shop(model.ShopSnapshot(b, 2, (), experience_cost=4))
+    assert isinstance(action, model.RefreshShopAction) is refresh
 
 
 SPARKLE = model.Unit("花火", True, False, 1)
@@ -10798,11 +10933,11 @@ def test_anaxa_fills_an_empty_front_seat_from_the_back(second, lead, mover):
              slot("front", 3), *rear)
     full = board(*field, slot("bench", 0), slot("bench", 1), lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP,
                  stage="3-7", used=9, capacity=9, level=9, hp=34)
-    moves = formation.deployment(full)
+    moves = lineup_policy.deployment(full)
     assert [(source.unit.name, target) for source, target in moves] == ([(mover, field[3])] if mover else [])
     for move in moves:
         full = apply_deployment(full, move)
-    assert formation.deployment(full) == ()
+    assert lineup_policy.deployment(full) == ()
 
 
 def settle_deployment(current):
@@ -10831,7 +10966,7 @@ def test_anaxa_front_follows_the_guide_from_four_to_six_members():
               lineup=lineup, stage="1-3", used=4, capacity=4, level=4)
 
     # 星期日直接上前台，不先进后台再挪。
-    assert [(source.unit.name, target.zone) for source, target in formation.deployment(b)] == [
+    assert [(source.unit.name, target.zone) for source, target in lineup_policy.deployment(b)] == [
         ("知更鸟", "bench"), ("星期日", "front")]
     b = settle_deployment(b)
     assert zone_names(b, "front") == ["那刻夏", "刻律德菈", "星期日"] and zone_names(b, "back") == ["白露"]
@@ -10903,16 +11038,16 @@ def test_anaxa_stops_searching_once_the_core_sparkle_and_combo_are_in_place():
                     lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP, stage="2-3", used=6, capacity=6, level=6,
                     exp=(0, 36), gold=30)
     assert shop_rules.search_settled(settled)
-    assert not shop_rules.should_refresh(settled, 2, 0, experience_price=4)
-    assert not shop_rules.should_refresh(settled, 0, 0, experience_price=4)
+    assert not lineup_policy.should_refresh(settled, 2, 0, experience_price=4)
+    assert not lineup_policy.should_refresh(settled, 0, 0, experience_price=4)
     opened = replace(settled, capacity=7, slots=(*settled.slots, slot("back", 3)))
-    assert shop_rules.should_refresh(opened, 2, 0, experience_price=4)
-    assert shop_rules.should_refresh(replace(settled, level=9), 2, 0, experience_price=4)
+    assert lineup_policy.should_refresh(opened, 2, 0, experience_price=4)
+    assert lineup_policy.should_refresh(replace(settled, level=9), 2, 0, experience_price=4)
     no_sparkle = replace(settled, used=5, slots=(GUIDE_FIELD[0], slot("front", 1), *settled.slots[2:]))
     assert not shop_rules.search_settled(no_sparkle)
-    assert shop_rules.should_refresh(no_sparkle, 2, 0, experience_price=4)
+    assert lineup_policy.should_refresh(no_sparkle, 2, 0, experience_price=4)
     assert not shop_rules.search_settled(replace(settled, hp=40))
-    assert shop_rules.should_refresh(replace(settled, hp=40), 2, 0, experience_price=4)
+    assert lineup_policy.should_refresh(replace(settled, hp=40), 2, 0, experience_price=4)
 
 
 def test_anaxa_counts_a_one_star_core_as_settled_from_the_second_plane():
@@ -10920,12 +11055,12 @@ def test_anaxa_counts_a_one_star_core_as_settled_from_the_second_plane():
     b = board(slot("front", 0, replace(CORE, stars=1)), *GUIDE_FIELD[1:], *(slot("bench", index) for index in range(4)),
               lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP, stage="2-3", used=6, capacity=6, level=6, exp=(0, 36), gold=30)
     assert shop_rules.search_settled(b)
-    assert not shop_rules.should_refresh(b, 2, 0, experience_price=4)
+    assert not lineup_policy.should_refresh(b, 2, 0, experience_price=4)
     copy = model.Offer(CORE.name, 1, (470, 194), 0, front=True)
-    assert shop_rules.shop_purchase(b, (copy,), experience_price=4) == copy
+    assert lineup_policy.shop_purchase(b, (copy,), experience_price=4) == copy
     early = replace(b, stage="1-5")
     assert not shop_rules.search_settled(early)
-    assert shop_rules.should_refresh(early, 2, 0, experience_price=4)
+    assert lineup_policy.should_refresh(early, 2, 0, experience_price=4)
 
 
 @pytest.mark.parametrize(("core", "hp", "limit"), ((None, 75, 2), (replace(CORE, stars=1), 75, 6), (None, 40, 6)))
@@ -10934,17 +11069,17 @@ def test_anaxa_refreshes_at_most_twice_per_node_while_the_core_is_missing(core, 
     b = board(slot("front", 0, FILLER), slot("back", 0, CER), slot("back", 1, SUNDAY), slot("back", 2, BAILU),
               slot("bench", 0, core), slot("bench", 1), slot("bench", 2), lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP,
               stage="1-5", used=4, capacity=4, level=4, exp=(0, 16), gold=30, hp=hp)
-    assert shop_rules.should_refresh(b, 2, limit - 1, experience_price=4)
-    assert not shop_rules.should_refresh(b, 2, limit, experience_price=4)
+    assert lineup_policy.should_refresh(b, 2, limit - 1, experience_price=4)
+    assert not lineup_policy.should_refresh(b, 2, limit, experience_price=4)
 
 
 def test_anaxa_levels_up_once_settled_even_without_a_ready_bench_card():
     """停搜升级：到位后直接升人口，新开的位置再找关键辅助补上；没到位时仍要有能上场的候补才升。"""
     settled = board(*GUIDE_FIELD, slot("bench", 0), lineup=registry.load_strategy(registry.HIGH_ANAXA).LINEUP,
                     stage="2-3", used=6, capacity=6, level=6, exp=(28, 36), gold=30)
-    assert shop_rules.should_buy_exp(settled, 4)
+    assert lineup_policy.should_buy_exp(settled, 4)
     unsettled = replace(settled, slots=(GUIDE_FIELD[0], slot("front", 1, FILLER), *settled.slots[2:]))
-    assert not shop_rules.should_buy_exp(unsettled, 4)
+    assert not lineup_policy.should_buy_exp(unsettled, 4)
 
 
 def test_anaxa_buys_a_missing_key_support_on_sight_once_settled():
@@ -10956,7 +11091,7 @@ def test_anaxa_buys_a_missing_key_support_on_sight_once_settled():
     cyrene = model.Offer("昔涟", 4, (1280, 194), 3, front=True)
     deathless = model.Offer("不死途", 4, (1549, 194), 4, back=True)
     skipped = {}
-    assert shop_rules.shop_purchase(b, (deathless, cyrene), experience_price=4, skipped=skipped) == cyrene
+    assert lineup_policy.shop_purchase(b, (deathless, cyrene), experience_price=4, skipped=skipped) == cyrene
     assert skipped[deathless] == "已满编且候补较多，暂缓未设追星目标的角色"
 
 
@@ -10989,11 +11124,11 @@ def test_anaxa_fillers_skip_front_slots_the_core_guards(core_stars):
               stage="2-1", used=6, capacity=7, level=7, gold=20, hp=100)
     herta = model.Offer("大黑塔", 2, (742, 194), 1, front=True, back=False)
     skipped = {}
-    assert (shop_rules.shop_purchase(b, (herta,), skipped=skipped) == herta) is (core_stars == 1)
+    assert (lineup_policy.shop_purchase(b, (herta,), skipped=skipped) == herta) is (core_stars == 1)
     assert (skipped.get(herta) == "过渡角色没有可部署的空位") is (core_stars == 2)
     topaz = model.Offer("托帕&账账", 1, (473, 194), 0, back=True)
     skipped = {}
-    assert shop_rules.shop_purchase(replace(b, slots=(*b.slots, slot("back", 3))), (herta, topaz), skipped=skipped) == topaz
+    assert lineup_policy.shop_purchase(replace(b, slots=(*b.slots, slot("back", 3))), (herta, topaz), skipped=skipped) == topaz
     assert (skipped[herta] == "过渡角色没有可部署的空位") is (core_stars == 2)
 
 
@@ -11106,9 +11241,9 @@ def test_core_pair_can_use_the_last_bench_slot_when_an_ungeared_filler_can_make_
               slot("bench", 0, filler), slot("bench", 1),
               lineup=high_lineup, stage="1-5", gold=9, used=2, capacity=2)
     copy = model.Offer(CORE.name, 1, (500, 194), 0, True)
-    assert shop_rules.shop_purchase(b, (copy,)) == copy
+    assert lineup_policy.shop_purchase(b, (copy,)) == copy
     geared = replace(b, slots=(*b.slots[:2], replace(b.slots[2], unit=replace(filler, equipment=1)), b.slots[3]))
-    assert shop_rules.shop_purchase(geared, (copy,)) is None
+    assert lineup_policy.shop_purchase(geared, (copy,)) is None
 
 
 @pytest.mark.parametrize("debug_enabled", (False, True))
@@ -11209,7 +11344,7 @@ def test_herta_star_read_does_not_treat_an_off_center_surviving_star_as_one_star
     ImageDraw.Draw(covered).rectangle((x - 25, y + 26, x, y + 50), fill=(35, 30, 74))
     frame = Frame(covered, ())
     assert frame.card_stars(candidate, separate_glow=True) is None
-    frame.a820 = True
+    frame.options = registry.load_strategy(registry.A820_ANAXA).MODE_FRAME_OPTIONS["normal"]
     assert frame.card_stars(candidate, separate_glow=True) == 1
 
 
@@ -11244,8 +11379,9 @@ def test_high_candidates_use_their_own_core_and_live_catalog_cost(identifier, co
         actual = strategy._view(actual)
     else:
         assert not b.core_ready
-        assert shop_rules.shop_purchase(b, (candidate,)) == candidate
-        assert shop_rules.shop_purchase(b, (replace(candidate, cost=1),)) is None
+        policy = module.AUTONOMOUS_STRATEGY()
+        assert policy.decide_shop(model.ShopSnapshot(b, None, (candidate,))) == model.BuyShopOfferAction(candidate)
+        assert policy.decide_shop(model.ShopSnapshot(b, None, (replace(candidate, cost=1),))) == model.CloseShopAction()
     assert actual.core_ready
 
 
@@ -11267,9 +11403,9 @@ def test_high_reward_space_treats_off_roster_healers_as_ordinary_reserves(high_l
               slot("bench", 2, model.Unit("藿藿", False, True, 1, equipment=0)),
               lineup=high_lineup, stage="3-1", used=3, capacity=3)
     # 治疗多一个影响不大：阵容外的娜塔莎、藿藿不再留作生存候补，场上有几名治疗都可以腾位；风堇是阵容角色。
-    assert shop_rules.disposable_bench(b) == (b.slots[3], b.slots[5])
+    assert lineup_policy.disposable_bench(b) == (b.slots[3], b.slots[5])
     without_pearl = replace(b, slots=(*b.slots[:2], *b.slots[3:]), used=2)
-    assert shop_rules.disposable_bench(without_pearl) == (without_pearl.slots[2], without_pearl.slots[4])
+    assert lineup_policy.disposable_bench(without_pearl) == (without_pearl.slots[2], without_pearl.slots[4])
 
 
 @pytest.mark.parametrize("a820", [False, True])
@@ -11277,10 +11413,10 @@ def test_shop_and_recruitment_normalize_blade_aliases_without_changing_blade(a82
     names = ("干冶·刃", "千冶刃", "刃")
     expected = ("千冶·刃", "千冶·刃", "刃")
     recruit = Frame(CANVAS, labels(*((name, 485 + i * 269, 390) for i, name in enumerate(names))))
-    recruit.a820 = a820
+    recruit.options = registry.load_strategy(registry.A820_ANAXA).MODE_FRAME_OPTIONS["normal"] if a820 else ui.FrameOptions()
     assert tuple(card.text for card in recruit.recruitment_cards) == expected
     shop = Frame(CANVAS, labels(*((f"{name}4", 485 + i * 269, 310) for i, name in enumerate(names))))
-    shop.a820 = a820
+    shop.options = recruit.options
     assert tuple(card.name for card in shop.offers) == expected
 
 
@@ -11294,10 +11430,10 @@ def test_two_star_shop_offer_uses_displayed_quote_and_considers_existing_core(mo
     b = board(slot("front", 0, replace(CORE, stars=1, equipment=0)), slot("back", 0, BAILU),
               slot("bench", 0), slot("bench", 1), stage="3-2", used=2, capacity=2,
               gold=7, lineup=high_lineup, final_node="3-7")
-    assert shop_rules.shop_purchase(b, (offer,)) == offer
-    assert shop_rules.shop_purchase(b, (replace(offer, cost=1),)) is None
-    assert shop_rules.shop_purchase(replace(b, gold=2), (offer,)) is None
-    assert not shop_rules.merge_purchase(b, offer)
+    assert lineup_policy.shop_purchase(b, (offer,)) == offer
+    assert lineup_policy.shop_purchase(b, (replace(offer, cost=1),)) is None
+    assert lineup_policy.shop_purchase(replace(b, gold=2), (offer,)) is None
+    assert not lineup_policy.merge_purchase(b, offer)
     no_price = Frame(image, labels(("那刻夏", 1244, 310)))
     monkeypatch.setattr(no_price, "read_local", lambda *_args, **_kwargs: None)
     assert not no_price.offers
@@ -11326,9 +11462,10 @@ def test_wide_population_crop_only_overrides_when_board_matches(monkeypatch):
 
 
 def test_high_halo_can_spend_a_verified_paid_reroll_below_low_rank_reserve(monkeypatch, world, high_lineup):
-    world.war.lineup = high_lineup
+    world.war.configured_strategy = registry.HIGH_ANAXA
+    world.war._set_strategy_for_mode("normal")
     core = slot("front", 0, CORE)
-    world.war.halo_candidate = halo_selection(core)
+    world.war.halo_candidate = replace(halo_selection(core), board=board(core, stage="2-7", lineup=high_lineup))
     price = ("1刷新还剩8次", 960, 135)
     refresh = ("刷新", 471, 772)
     left = ("苦战寻宝", 420, 435)
@@ -11340,14 +11477,15 @@ def test_high_halo_can_spend_a_verified_paid_reroll_below_low_rank_reserve(monke
     rolled = page(Page.HALO, ("1刷新还剩7次", 960, 135), refresh, new, *fixed,
                   ("前台强度提高", 419, 506), halo_gold=3)
     confirm = ("确认", 970, 954)
-    selected = page(Page.HALO, new, *fixed, confirm, halo_gold=3)
+    selected = page(Page.HALO, new, *fixed, ("前台强度提高", 419, 506), confirm, halo_gold=3)
     after = page(Page.BOARD, stage="1-9")
     match_halo_at(monkeypatch, (before, rolled, selected), ui.HALO_TARGET)
     monkeypatch.setattr(selected, "halo_effect_selected", lambda i: i == 0)
     monkeypatch.setattr(selected, "enabled_button", lambda label: label)
     routes = {(before, refresh[1:]): rolled, (rolled, new[1:]): selected, (selected, confirm[1:]): after}
     state = drive(monkeypatch, world, before, lambda st, point: setattr(st, "frame", routes[st.frame, point]))
-    assert world.war._halo(before) is after
+    assert world.war._play_step(before) is rolled
+    assert world.war._play_step(rolled) is after
     assert [point for _, point in state.clicks] == [refresh[1:], new[1:], confirm[1:]]
 
 
@@ -11432,6 +11570,8 @@ def test_start_recovers_disassembly_only_on_an_unchanged_board(monkeypatch, worl
          ((1844, 248),) if outcome == "partial_transfer" else ()),
     ):
         monkeypatch.setattr(current, "disassembly_tool", lambda: wrench)
+        monkeypatch.setattr(current, "wrench_charges", lambda point: 1 if point == wrench else None)
+        monkeypatch.setattr(current, "inventory_equipment", lambda items=inventory: tuple((p, "幸运星") for p in items))
         monkeypatch.setattr(current, "slot_occupied", lambda _: True)
         monkeypatch.setattr(current, "slot_portrait_matches", lambda *_: True)
         monkeypatch.setattr(current, "card_stars", lambda s, **_: s.unit.stars)
@@ -11440,12 +11580,13 @@ def test_start_recovers_disassembly_only_on_an_unchanged_board(monkeypatch, worl
         # 卡面中心在动画中变化，肖像模板和格位仍然可辨认。
         monkeypatch.setattr(current, "same_control", lambda *_: False)
     world.cfg.currencywars_strategy = registry.HIGH_ANAXA
+    monkeypatch.setattr(world.war, "_equipment_skip_reason", lambda *args: "本例只核对拆装回执")
     monkeypatch.setattr(task, "TASK_SECONDS", 30)
     monkeypatch.setattr(world.war, "_settle_board", lambda f: f)
     monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
     monkeypatch.setattr(world.war, "_read_board", lambda f: (f, team))
-    monkeypatch.setattr(world.war, "_next_deployment", lambda b: None)
-    monkeypatch.setattr(world.war, "_shop", lambda f, *_a, **_kw: (f, 0, False))
+    monkeypatch.setattr(lineup_policy, "deployment", lambda b, **kw: ())
+    monkeypatch.setattr(lineup_policy.AnaxaServalPolicy, "_needs_shop", lambda *args: False)
     monkeypatch.setattr(world.war, "_stable_preparation", lambda *_: world.war.frame)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     finished = []
@@ -11461,7 +11602,7 @@ def test_start_recovers_disassembly_only_on_an_unchanged_board(monkeypatch, worl
 
     state = drive(monkeypatch, world, before, click, capture)
 
-    def finish(f, _):
+    def finish(f):
         finished.append(f)
         state.frame = won
         return won
@@ -11479,10 +11620,16 @@ def test_start_recovers_disassembly_only_on_an_unchanged_board(monkeypatch, worl
         return True
 
     world.auto.drag_mouse.side_effect = drag
-    monkeypatch.setattr(world.war, "_finish_preparation", finish)
-    assert world.war.start(resume=True)
+    monkeypatch.setattr(world.war, "_advance_autonomous_board", finish)
+    if outcome in ("retry", "delayed"):
+        assert world.war.start(resume=True)
+        assert finished == [received]
+    else:
+        # 公共执行器不把扳手、卡位或部分穿戴的变化当成完整拆装回执。
+        with pytest.raises(task.CurrencyWarsUnavailable, match="未核实装备回执"):
+            world.war.start(resume=True)
+        assert not finished
     assert world.auto.drag_mouse.call_count == (2 if outcome == "retry" else 1)
-    assert finished == [received if outcome in ("retry", "delayed") else changed]
 
 
 @pytest.mark.parametrize(("title", "fallback"), (
@@ -11666,7 +11813,7 @@ def test_shop_purchase_interrupted_by_supply_is_not_repeated_after_return(monkey
         return True
 
     monkeypatch.setattr(initial, "slots", lambda: units)
-    monkeypatch.setattr(world.war, "_read_board", lambda f: (f, team))
+    mock_lineup_board(monkeypatch, world, team, initial)
     monkeypatch.setattr(world.war, "_capture", lambda: state.frame)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     monkeypatch.setattr(world.war, "_notify", Mock())
@@ -11770,7 +11917,7 @@ def test_high_experience_interrupted_by_supply_is_not_repeated_after_return(monk
         return True
 
     monkeypatch.setattr(initial, "slots", lambda: units)
-    monkeypatch.setattr(world.war, "_read_board", lambda f: (f, team))
+    mock_lineup_board(monkeypatch, world, team, initial)
     monkeypatch.setattr(world.war, "_capture", lambda: state.frame)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     monkeypatch.setattr(world.war, "_notify", Mock())
@@ -11831,6 +11978,7 @@ def test_incomplete_replacement_can_put_back_the_verified_held_employee(monkeypa
 
 
 @pytest.mark.parametrize("eventual_settlement", (False, True))
+@pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_uncertain_transition_never_replays_and_budget_expiry_saves_evidence(monkeypatch, world, eventual_settlement):
     initial = page(Page.RANK)
     board_frame = page(Page.BOARD, stage="1-2")
@@ -11907,7 +12055,7 @@ def test_successive_standard_runs_follow_updated_rank_with_full_weekly_score(mon
         return state.frame
 
     state = drive(monkeypatch, world, lobby, click)
-    monkeypatch.setattr(world.war, "_prepare", finish_battle)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", finish_battle)
     monkeypatch.setattr(world.war, "_on_match_result", lambda f: settled.append(world.war.result))
     weekly = Mock(side_effect=lambda f: (f, (18000, 18000), False))
     monkeypatch.setattr(world.war, "get_reward", weekly)
@@ -12094,7 +12242,7 @@ def test_unreadable_first_frame_after_fight_input_never_sends_escape(monkeypatch
         initial = page(Page.CONFIRM_FIGHT, ("确认", *press_point), stage=stage)
     else:
         initial = page(Page.BOARD, (fight, *press_point), stage=stage)
-        monkeypatch.setattr(world.war, "_prepare", lambda f: world.war._advance_board(f, f.board_advance))
+        monkeypatch.setattr(world.war, "_run_autonomous_prepare", lambda f: advance_test_board(world, f))
     state = SimpleNamespace(frame=initial, clicks=[])
     monkeypatch.setattr(task, "MATCH_UNIDENTIFIED_SECONDS", 2)
     monkeypatch.setattr(world.war, "_capture", lambda: state.frame)
@@ -12166,6 +12314,7 @@ def test_new_front_marker_blocks_a_pending_drag(monkeypatch, world):
     ("extra_card", "出战", "restart"), ("extra_card", "出战", "fight_works"),
     ("missing_rows", "选择主角", "limit"), ("extra_card", "选择主角", "late_prompt"),
 ))
+@pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 def test_stalled_board_settles_old_match_before_entering_new_one(monkeypatch, world, fault, advance, outcome):
     blocked = issue_1398_board(monkeypatch, fault, advance)
     field = blocked.field_slots()
@@ -12183,7 +12332,7 @@ def test_stalled_board_settles_old_match_before_entering_new_one(monkeypatch, wo
     state = SimpleNamespace(frame=blocked, events=[], prompt_at=None)
     routes = {(prompt, (770, 743)): lost, (lost, (960, 899)): fresh, (fresh, (1638, 960)): ranks,
               (ranks, (1680, 965)): new, (new, (1818, 751)): won, (won, (960, 899)): lobby}
-    prepare = world.war._prepare
+    prepare = world.war._run_autonomous_prepare
 
     def click(point, *, press_duration):
         state.events.append((state.frame, point))
@@ -12200,7 +12349,7 @@ def test_stalled_board_settles_old_match_before_entering_new_one(monkeypatch, wo
         if outcome == "limit":  # 已识别并进入 1-1；之后这局也卡在同一节点。
             state.frame = blocked
             return blocked
-        return world.war._advance_board(f, f.board_advance)
+        return advance_test_board(world, f)
 
     def press(key):
         assert state.frame is blocked and key == "esc" and world.now[0] >= task.STALLED_LAYOUT_SECONDS
@@ -12216,7 +12365,7 @@ def test_stalled_board_settles_old_match_before_entering_new_one(monkeypatch, wo
 
     monkeypatch.setattr(world.war, "_capture", capture)
     monkeypatch.setattr(world.war, "_collect_preparation_rewards", lambda f: (f, True))
-    monkeypatch.setattr(world.war, "_prepare", prepare_match)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare_match)
     monkeypatch.setattr(world.war, "_check_weekly_reward", lambda f: (f, (18000, 18000), False))
     world.cfg.currencywars_type = "overclock"
     world.auto.click_element_with_pos.side_effect = click
@@ -12321,6 +12470,7 @@ def test_layout_recovers_after_two_unrelated_preparation_fallbacks(monkeypatch, 
 
     monkeypatch.setattr(world.war, "_capture", lambda: state.frame)
     monkeypatch.setattr(world.war, "_prepare", prepare)
+    monkeypatch.setattr(world.war, "_run_autonomous_prepare", prepare)
     monkeypatch.setattr(world.war, "_advance_existing_team", advance)
     restart = Mock(side_effect=AssertionError("棋盘已经恢复，不应进入弃局流程"))
     monkeypatch.setattr(world.war, "_restart_match", restart)
@@ -12709,6 +12859,21 @@ def stock(frame, *items, worn=None):
     return frame
 
 
+def scan_lineup_equipment(world, frame, team):
+    runner = world.war
+    runner.configured_strategy = registry.HIGH_ANAXA
+    runner._set_strategy_for_mode("normal")
+    observed = tuple(replace(s, unit=replace(s.unit, equipment=frame.card_equipment(s))) for s in team.slots)
+    team = replace(team, slots=observed, lineup=runner.lineup)
+    state = model.PrepSnapshot(team, inventory_layout=frame.inventory_equipment(),
+                               deferred_ops=frozenset({"商店", "部署", "经验"}))
+    action = runner.autonomous_strategy.decide_prep(state)
+    if isinstance(action, model.AdvanceBoardAction):
+        return frame
+    assert isinstance(action, model.ScanRecommendationsAction)
+    return runner._execute_autonomous_prep(frame, team, action)
+
+
 def test_anaxa_equipment_reopens_only_after_new_materials_arrive(monkeypatch, world):
     stage = "2-5"
     core, support, full = slot("front", 0, CORE), slot("back", 0, CER), slot("front", 1, FILLER)
@@ -12740,7 +12905,7 @@ def test_anaxa_equipment_reopens_only_after_new_materials_arrive(monkeypatch, wo
         opened.clear()
         current = screen(*items)
         state.frame = current
-        assert world.war._equip_board(current, team) is current
+        assert scan_lineup_equipment(world, current, team) is current
         assert opened == expected
     skips = [call.args[0] for call in debug.call_args_list if "配装跳过" in call.args[0]]
     assert skips[0] == "货币战争 标准博弈 2-5 配装跳过：瓦尔特（装备已满）"
@@ -13016,8 +13181,8 @@ def test_anaxa_node_reads_each_card_once_through_the_task_entry(monkeypatch, wor
 
 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
-def test_default_board_fallback_neither_checks_nor_writes_real_names(monkeypatch, world):
-    """连击那刻夏卡在出战前时会借用默认阵容补前台，默认棋盘按卡位命名，不能与姓名缓存比对或写入缓存。"""
+def test_anonymous_move_neither_checks_nor_writes_real_names(monkeypatch, world):
+    """匿名棋盘按卡位命名，移动后只作废旧的姓名缓存。"""
     placeholder = model.Unit("备战席第 1 格角色", True, True, 1)
     source, target = slot("bench", 0, placeholder), slot("front", 0)
     team = board(source, target, stage="1-1", used=0, capacity=1)
@@ -13031,7 +13196,7 @@ def test_default_board_fallback_neither_checks_nor_writes_real_names(monkeypatch
     state = drive(monkeypatch, world, before)
     world.auto.drag_mouse.side_effect = lambda *_, **__: setattr(state, "frame", after) or True
 
-    assert world.war._move(before, team, source, target, named=False) is after
+    assert world.war._move(before, team, source, target) is after
     assert world.auto.drag_mouse.call_count == 1
     assert ("bench", 0) not in world.war.slot_cache and ("front", 0) not in world.war.slot_cache
 
@@ -13304,17 +13469,11 @@ def test_anaxa_equipment_holds_other_units_until_the_final_node_or_low_hp(monkey
     monkeypatch.setattr(world.war, "_open_equipment", lambda f, s: opened.append(s.unit.name) or menu)
     monkeypatch.setattr(world.war, "_return_from_equipment", lambda f: frame)
     drive(monkeypatch, world, frame)
-    debug = Mock()
-    monkeypatch.setattr(task.log, "debug", debug)
     assert registry.load_strategy(registry.HIGH_ANAXA).EQUIPMENT_FOCUS == {"那刻夏", "昔涟", "刻律德菈"}
-    world.war.equipment_focus = registry.load_strategy(registry.HIGH_ANAXA).EQUIPMENT_FOCUS
-    world.war.lineup = registry.load_strategy(registry.HIGH_ANAXA).LINEUP
-
-    world.war._equip_board(frame, replace(team, lineup=world.war.lineup))
+    assert scan_lineup_equipment(world, frame, team) is frame
     assert sorted(opened) == expected
-    skips = " ".join(call.args[0] for call in debug.call_args_list if "配装跳过" in call.args[0])
-    assert ("瓦尔特（" in skips) is (reason is not None)
-    assert reason is None or f"瓦尔特（{reason}）" in skips
+    observed = replace(team, slots=(replace(core, unit=replace(CORE, equipment=core_worn)), support, other))
+    assert world.war.autonomous_strategy.equipment_waiting(observed, other) == reason
 
 
 def test_anaxa_equipment_moves_on_to_other_units_once_the_core_fills_up(monkeypatch, world):
@@ -13327,11 +13486,10 @@ def test_anaxa_equipment_moves_on_to_other_units_once_the_core_fills_up(monkeypa
     opened = []
     menu = page(Page.EQUIPMENT, stage=stage)
     monkeypatch.setattr(world.war, "_open_equipment", lambda f, s: opened.append(s.unit.name) or menu)
-    monkeypatch.setattr(world.war, "_return_from_equipment", lambda f: filled)
+    # 扫描中不提前消耗材料，等全队比较完才允许提交。
+    monkeypatch.setattr(world.war, "_return_from_equipment", lambda f: before if len(opened) == 1 else filled)
     drive(monkeypatch, world, before)
-    world.war.equipment_focus = registry.load_strategy(registry.HIGH_ANAXA).EQUIPMENT_FOCUS
-
-    assert world.war._equip_board(before, team) is filled
+    assert scan_lineup_equipment(world, before, team) is filled
     assert opened == ["那刻夏", "瓦尔特"]
 
 
@@ -13812,7 +13970,8 @@ def test_sold_reserve_forgets_the_slot_name(monkeypatch, world):
     ("高周波电锯", ("幸运星", "折叠小刀"), ("幸运星", "折叠小刀")),
 ))
 def test_a820_equipment_uses_available_backup_damage_in_final_battle(item, ingredients, inventory):
-    from tasks.weekly.currency_wars_strategies._equipment import Equipment, EquipmentOption, equipment_order
+    from tasks.weekly.currency_wars_driver import Equipment, EquipmentOption
+    from tasks.weekly.currency_wars_strategies._equipment import equipment_order
 
     carry = slot("front", 0, CORE)
     current = board(carry, stage="3-7", final_node="3-7", used=1, capacity=1,
@@ -13823,7 +13982,8 @@ def test_a820_equipment_uses_available_backup_damage_in_final_battle(item, ingre
 
 
 def test_a820_equipment_uses_combo_emblem_to_complete_four_combo():
-    from tasks.weekly.currency_wars_strategies._equipment import Equipment, EquipmentOption, equipment_order
+    from tasks.weekly.currency_wars_driver import Equipment, EquipmentOption
+    from tasks.weekly.currency_wars_strategies._equipment import equipment_order
 
     support = slot("front", 1, model.Unit("花火", True, True, 2, equipment=0))
     current = board(slot("front", 0, CORE), support, slot("back", 0, CER), slot("back", 1, BAILU),
@@ -13835,7 +13995,8 @@ def test_a820_equipment_uses_combo_emblem_to_complete_four_combo():
 
 
 def test_a820_equipment_still_caps_guide_items_and_reserves_core_materials():
-    from tasks.weekly.currency_wars_strategies._equipment import Equipment, EquipmentOption, equipment_order
+    from tasks.weekly.currency_wars_driver import Equipment, EquipmentOption
+    from tasks.weekly.currency_wars_strategies._equipment import equipment_order
 
     carry = slot("front", 0, replace(CORE, equipment=2))
     current = board(carry, stage="3-7", final_node="3-7", used=1, capacity=1,
@@ -13866,6 +14027,14 @@ def test_a820_expansion_checks_seating_after_the_population_increases(world, sta
     world.war.lineup = current.lineup
 
     assert world.war._can_buy_exp(current, 4)
+    world.war.configured_strategy = registry.A820_ANAXA
+    world.war._set_strategy_for_mode("normal", confirmed=True)
+    policy = world.war.autonomous_strategy
+    full = replace(current, slots=current.slots[:-1])
+    state = model.OverflowSnapshot(full.stage, full, experience_cost=4)
+    assert policy.decide_overflow(state) == model.OverflowBuyExpAction(
+        1, experience is None, quoted_price=4, budget=4, max_gain=8)
+    assert not isinstance(policy.decide_overflow(replace(state, optional=True)), model.OverflowBuyExpAction)
     expanded = replace(current, capacity=6, level=6)
     assert any(source.unit.name == "刻律德菈" and target.zone == "back"
                for source, target in formation.deployment(expanded))
@@ -13919,15 +14088,16 @@ def test_a820_strategy_follows_the_new_or_saved_match_mode(monkeypatch, world, e
     state = drive(monkeypatch, world, lobby,
                   lambda s, p: setattr(s, "frame", routes.get((s.frame, p), s.frame)))
 
-    def play(frame):
+    def play(frame, *, resume_current=False):
         assert frame is ready and world.war.mode == actual_mode
         assert world.war.lineup == registry.load_strategy(expected_strategy).LINEUP
         assert world.war.equipment_focus == getattr(registry.load_strategy(expected_strategy), "EQUIPMENT_FOCUS", None)
-        assert not world.war.default_strategy
-        captured = Frame(CANVAS, ())
+        assert not world.war.anonymous_slots
+        captured = Frame(CANVAS, (), options=world.war.frame_options)
         world.auto.screenshot, world.auto.ocr_result = CANVAS, ()
         monkeypatch.setattr(ui.Frame, "from_ocr", Mock(return_value=captured))
-        assert world.war._capture().a820 is (expected_strategy == registry.A820_ANAXA)
+        assert world.war._capture().options == world.war.frame_options
+        assert bool(world.war.frame_options.local_shop_names) is (expected_strategy == registry.A820_ANAXA)
         played.append(actual_mode)
         world.war.result = True
         state.frame = lobby
@@ -13956,6 +14126,7 @@ def test_a820_weekly_run_restores_a820_after_finishing_an_overclock_save(monkeyp
     ranks = page(Page.RANK, ("标准博弈", 154, 884), ("开始对局", 1680, 965), enemy_rank=1)
     ready = page(Page.BOARD, stage="1-1", capacity=(0, 3))
     played = []
+    policies = []
 
     def click(state, point):
         routes = {(lobby, (1600, 972)): fresh if played else saved,
@@ -13964,11 +14135,18 @@ def test_a820_weekly_run_restores_a820_after_finishing_an_overclock_save(monkeyp
 
     state = drive(monkeypatch, world, lobby, click)
 
-    def play(frame):
+    def play(frame, *, resume_current=False):
         expected_mode, expected_strategy = (("normal", registry.A820_ANAXA) if played else
                                             ("overclock", registry.HIGH_ANAXA))
         assert frame is ready and world.war.mode == expected_mode
         assert world.war.lineup == registry.load_strategy(expected_strategy).LINEUP
+        binding = world.war.binding
+        assert binding.requested_mode == "normal" and binding.confirmed and binding.actual_mode == expected_mode
+        if not played:
+            policies.append(world.war.autonomous_strategy)
+            policies[0].space_checks["1-1"] = 1
+        else:
+            assert not policies[0].space_checks and not world.war.autonomous_strategy.interest_banks
         played.append(expected_mode)
         world.war.result = True
         state.frame = lobby
@@ -13983,11 +14161,13 @@ def test_a820_weekly_run_restores_a820_after_finishing_an_overclock_save(monkeyp
 
 
 @pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
-def test_a820_live_takeover_checks_the_save_mode_before_using_the_strategy(monkeypatch, world):
+@pytest.mark.parametrize("requested, actual", [("normal", "overclock"), ("overclock", "normal")])
+def test_a820_live_takeover_checks_the_save_mode_before_using_the_strategy(monkeypatch, world, requested, actual):
+    world.cfg.currencywars_type = requested
     world.cfg.currencywars_strategy = registry.A820_ANAXA
     current = page(Page.BOARD, stage="1-6", capacity=(5, 5))
     prompt = active_match_exit_dialog()
-    saved = mode(("继续进度", 1692, 961), ("结束并结算", 1397, 961), ("超频博弈", 670, 155))
+    saved = mode(("继续进度", 1692, 961), ("结束并结算", 1397, 961), (ui.MODE_NAMES[actual], 670, 155))
     ready = page(Page.BOARD, stage="1-6", capacity=(5, 5))
     lobby = home()
     routes = {(prompt, (1188, 744)): saved, (saved, (1692, 961)): ready}
@@ -14000,9 +14180,12 @@ def test_a820_live_takeover_checks_the_save_mode_before_using_the_strategy(monke
         state.frame = prompt
         return True
 
-    def play(frame):
-        assert frame is ready and world.war.mode == "overclock"
-        assert world.war.lineup == registry.load_strategy(registry.HIGH_ANAXA).LINEUP
+    def play(frame, *, resume_current=False):
+        assert frame is ready and world.war.mode == actual
+        assert world.war.binding.requested_mode == requested and world.war.binding.actual_mode == actual
+        assert world.war.binding.confirmed and world.war.autonomous_strategy.lineup is world.war.lineup
+        module = registry.load_strategy(registry.A820_ANAXA)
+        assert world.war.lineup is (module.LINEUP if actual == "normal" else module.OVERCLOCK_LINEUP)
         world.war.result = True
         return lobby
 
@@ -14047,7 +14230,7 @@ def test_a820_overclock_fallback_keeps_existing_recovery_and_input_limits(
             return False
         return True
 
-    def parse(*_):
+    def parse(*_, **options):
         nonlocal parses, mode_reads
         parses += 1
         if fault == "page" and parses == 1:
@@ -14074,7 +14257,7 @@ def test_a820_overclock_fallback_keeps_existing_recovery_and_input_limits(
             state.frame = target
         return True
 
-    def play(frame):
+    def play(frame, *, resume_current=False):
         assert frame is ready and world.war.lineup == registry.load_strategy(registry.HIGH_ANAXA).LINEUP
         assert world.war.equipment_focus == registry.load_strategy(registry.HIGH_ANAXA).EQUIPMENT_FOCUS
         played.append(True)
@@ -14119,7 +14302,9 @@ def test_a820_overclock_fallback_keeps_existing_recovery_and_input_limits(
 
 @pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
 @pytest.mark.parametrize("action", ("resume", "restart"))
-def test_a820_unknown_saved_mode_never_resumes_or_settles(monkeypatch, world, action):
+@pytest.mark.parametrize("requested", ["normal", "overclock"])
+def test_a820_unknown_saved_mode_never_resumes_or_settles(monkeypatch, world, action, requested):
+    world.cfg.currencywars_type = requested
     world.cfg.currencywars_strategy = registry.A820_ANAXA
     world.cfg.currencywars_unfinished_match = action
     unknown = page(Page.MODES, ("继续进度", 1692, 961), ("结束并结算", 1397, 961),
@@ -14134,7 +14319,8 @@ def test_a820_unknown_saved_mode_never_resumes_or_settles(monkeypatch, world, ac
     play.assert_not_called()
 
 
-def recovered_supply_frame(centers, selected=(), *, read_count=True, read_borders=True, displayed_count=None):
+def recovered_supply_frame(centers, selected=(), *, read_count=True, read_borders=True, displayed_count=None,
+                           options=None):
     image = CANVAS.copy()
     draw = ImageDraw.Draw(image)
     for x in centers:
@@ -14146,7 +14332,7 @@ def recovered_supply_frame(centers, selected=(), *, read_count=True, read_border
     if read_count:
         count = len(selected) if displayed_count is None else displayed_count
         entries += ((f"已选择{count}/1", 1683, 924),)
-    return Frame(image, labels(*entries))
+    return Frame(image, labels(*entries), options=options)
 
 
 @pytest.mark.parametrize("centers", (ui.SUPPLY_CENTERS, ui.SUPPLY_FOUR_CENTERS))
@@ -14169,7 +14355,8 @@ def test_a820_supply_recovery_through_task_entries(monkeypatch, world, entry, fa
     centers = ui.SUPPLY_CENTERS
     lobby = home()
     saved = mode(("继续进度", 1692, 961), ("标准博弈", 670, 155))
-    supply = recovered_supply_frame(centers)
+    options = registry.load_strategy(registry.A820_ANAXA).MODE_FRAME_OPTIONS["normal"]
+    supply = recovered_supply_frame(centers, options=options)
     result = page(Page.MATCH_RESULT, ("对局胜利", 960, 233), ("返回货币战争", 960, 899))
     selected, cards = set(), []
     seeded = missed_border = False
@@ -14190,7 +14377,7 @@ def test_a820_supply_recovery_through_task_entries(monkeypatch, world, entry, fa
         borders = not (fault == "border_missed" and len(selected) == 1 and not missed_border)
         missed_border |= not borders
         state.frame = recovered_supply_frame(
-            centers, selected, read_count=not (fault == "count_late" and reads <= 3), read_borders=borders,
+            centers, selected, read_count=not (fault == "count_late" and reads <= 3), read_borders=borders, options=options,
             displayed_count=pending_count if fault == "receipt_late" and world.now[0] < pending_until else None,
         )
 
@@ -14360,7 +14547,7 @@ def test_default_swap_converges_through_task_entries(monkeypatch, world, entry, 
     world.auto.perform_ocr.side_effect = ocr
     world.auto.click_element_with_pos.side_effect = click
     world.auto.drag_mouse.side_effect = drag
-    monkeypatch.setattr(Frame, "from_ocr", lambda *_: state.frame)
+    monkeypatch.setattr(Frame, "from_ocr", lambda *_, **kw: state.frame)
     monkeypatch.setattr(world.war, "_gather", lambda f: f)
     monkeypatch.setattr(world.war, "_equip", lambda f, _: f)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000 if world.war.result else 0, 18000), False))
@@ -14398,7 +14585,10 @@ def test_default_swap_converges_through_task_entries(monkeypatch, world, entry, 
 @pytest.mark.parametrize("world", [registry.DEFAULT_STRATEGY], indirect=True)
 @pytest.mark.parametrize("change", ("unchanged", "brighter", "vacancy", "new_card", "upgrade", "next_stage", "new_match"))
 def test_default_swap_history_preserves_new_deployments(monkeypatch, world, change):
-    world.war.default_strategy = True
+    world.war.configured_strategy = registry.DEFAULT_STRATEGY
+    world.war._set_strategy_for_mode("normal")
+    fighting = battle(True)
+    monkeypatch.setattr(world.war, "_advance_autonomous_board", lambda f: fighting)
     outgoing, incoming, spare = (1031, ui.BACK_Y), ui.BENCH_POINTS[3], ui.BENCH_POINTS[4]
     cards = {(x, ui.FRONT_Y): "protected" for x in ui.FRONT_X}
     cards.update({(x, ui.BACK_Y): "protected" for x in (605, 747, 889, 1173)})
@@ -14425,7 +14615,7 @@ def test_default_swap_history_preserves_new_deployments(monkeypatch, world, chan
         return True
 
     world.auto.drag_mouse.side_effect = drag
-    world.war._prepare_default_team(before)
+    world.war._run_autonomous_prepare(before)
     assert drags == [("云璃", outgoing, spare), ("遐蝶", incoming, outgoing)]
     taken = state.frame.cards.copy()
     if change == "vacancy":
@@ -14446,7 +14636,7 @@ def test_default_swap_history_preserves_new_deployments(monkeypatch, world, chan
         image.paste(Image.fromarray(np.clip(mark + 30, 0, 255).astype(np.uint8)), (x - 30, y - 31))
         state.frame.image = image
 
-    world.war._prepare_default_team(state.frame)
+    world.war._run_autonomous_prepare(state.frame)
     expected_count = 2 if change in ("unchanged", "brighter") else 3 if change == "vacancy" else 4
     assert len(drags) == expected_count
     expected_name = ("遐蝶" if change in ("unchanged", "brighter") else
@@ -14814,7 +15004,8 @@ class TestPhase3A:
         if case in ("ok", "carry"):
             assert self.war._execute_autonomous_prep(first, team, action) is result
             self.policy.record_experience.assert_called_once_with(model.ExperienceReceipt(
-                team.stage, 4, 5, 1, result.level, *result.capacity, result.experience))
+                team.stage, 4, 5, 1, result.level, *result.capacity, result.experience,
+                before=replace(team, experience_surcharge=True), gold_after=15, gain=4, page=Page.BOARD))
             assert ((team.stage, "部署") in self.war.deferred_operations) == (case != "carry")
             assert self.war._experience_prices[team.stage, 4, True] == 5
         else:
@@ -15112,7 +15303,7 @@ class TestPhase3A:
         assert self.war.experience_top_ups[team.stage] == int(spent)
         assert self.war.shop_catalog is None
         self.policy.record_experience.assert_called_once_with(model.ExperienceReceipt(
-            team.stage, 4, 4, 1, 8, 8, 8, (8, 12)))
+            team.stage, 4, 4, 1, 8, 8, 8, (8, 12), before=team, gold_after=16, gain=4, page=Page.BOARD))
 
     @pytest.mark.parametrize("level,per,price,active,paid,allowed", [
         (9, 5, 4, True, 5, True), (8, 5, 4, False, 5, False),

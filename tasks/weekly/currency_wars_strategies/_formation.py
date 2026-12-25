@@ -1,16 +1,14 @@
 """按已识别的棋盘计算布阵和换位。"""
 
-from collections.abc import Set
 from dataclasses import replace
 
-from tasks.weekly.currency_wars_catalog import decision
 from tasks.weekly.currency_wars_driver import (
-    BACK_LEAD, Board, COMBO_SUPPORT, CORE, EVERNIGHT, Move, Offer, Point, SPECIAL, Slot, Unit, Zone,
+    BACK_LEAD, Board, COMBO_SUPPORT, CORE, EVERNIGHT, Move, SPECIAL, Slot, Unit, Zone,
 )
 
 
 def slot_priority(board: Board, unit: Unit, zone: Zone) -> int:
-    handler = decision(board, "slot_priority")
+    handler = board.rules.slot_priority
     if handler is not None:
         return handler(board, unit, zone)
     lineup = board.lineup
@@ -47,7 +45,7 @@ def _prefers_back(board: Board, name: str) -> bool:
 
 def _zone_allowed(board: Board, unit: Unit, zone: Zone) -> bool:
     """卡面标记是游戏推荐的站位，多数角色照推荐站；攻略有特殊要求的角色（lineup.guide_front）也能站前台。"""
-    handler = decision(board, "_zone_allowed")
+    handler = board.rules.zone_allowed
     if handler is not None:
         return handler(board, unit, zone)
     if _can_use_zone(unit, zone):
@@ -211,113 +209,11 @@ def _empty(slot: Slot) -> Slot:
 
 
 def _open_seat(board: Board, unit: Unit, row: tuple[Slot, ...]) -> Slot | None:
-    handler = decision(board, "_open_seat")
+    handler = board.rules.open_seat
     if handler is not None:
         return handler(board, unit, row)
     open_slots = tuple((slot for slot in row if not slot.occupied and (not slot.blocked)))
     return next(iter(open_slots), None)
-
-
-def default_priority(slot: Slot) -> tuple[int, int]:
-    return slot.unit.cost or 1, slot.unit.stars or 1
-
-
-def default_bench(board: Board) -> tuple[Slot, ...]:
-    return tuple(sorted((slot for slot in board.slots if slot.zone == "bench" and not slot.blocked
-                         and slot.unit and (slot.unit.front or slot.unit.back)),
-                        key=default_priority, reverse=True))
-
-
-def default_front_offer(board: Board, offers: tuple[Offer, ...]) -> Offer | None:
-    if board.gold is None or board.front_count or not board.has_bench_space:
-        return None
-    return min(
-        (offer for offer in offers if offer.front and offer.name not in SPECIAL and 0 < offer.cost <= board.gold),
-        key=lambda offer: (offer.cost, -offer.stars, offer.column), default=None,
-    )
-
-
-def _default_fits(source: Slot, zone: Zone) -> bool:
-    return zone == "front" and source.unit.front or zone == "back" and source.unit.back
-
-
-def _default_improvement(source: Slot, target: Slot, *, same_copy=False) -> bool | None:
-    """按已确认的数据比较强弱；漏读不作为换人或出售候补的依据。"""
-    if not same_copy:
-        if source.unit.cost is None or target.unit.cost is None:
-            return None
-        if source.unit.cost != target.unit.cost:
-            return source.unit.cost > target.unit.cost
-    if source.unit.stars is None or target.unit.stars is None:
-        return None
-    return source.unit.stars > target.unit.stars
-
-
-def default_deployment(board: Board, copies: dict[Slot, Slot], skipped: set[tuple[Point, Zone]],
-                       *, overflow=False, replaced: Set[tuple[Point, Point]] = frozenset()) -> Move | None:
-    """先补空位，再按费用和星级换掉较弱且没有装备的角色。"""
-    candidates = default_bench(board)
-    empty = {zone: next((slot for slot in board.slots if slot.zone == zone and not slot.occupied
-                         and not slot.blocked), None) for zone in ("front", "back")}
-
-    def fits(source, target):
-        return (_default_fits(source, target.zone) and (source.point, target.zone) not in skipped
-                and (target.zone == "front" or board.front_count > 0))
-
-    if board.used < board.capacity:
-        deployable = [slot for slot in candidates if slot not in copies]
-        for source in deployable:
-            choices = [target for target in empty.values() if target is not None and fits(source, target)]
-            if choices:
-                # 双站位卡给单站位候补留一个可用的空位。
-                target = min(choices, key=lambda target: sum(
-                    _default_fits(other, target.zone) and not (other.unit.front and other.unit.back)
-                    for other in deployable if other != source
-                ))
-                return source, target
-        if (overflow and board.stage == "1-1" and not board.front_count and board.used + 1 < board.capacity
-                and (target := empty["back"]) is not None):
-            # 开局腾备战位时可以先上一个后台角色，留出一个名额给前台。
-            source = next((s for s in deployable if s.unit.back and (s.point, "back") not in skipped), None)
-            if source is not None:
-                return source, target
-    if overflow or board.used > board.capacity:
-        return None
-    if not board.front_count and empty["front"] is not None:
-        for source in sorted((slot for slot in board.field if slot.unit), key=default_priority, reverse=True):
-            if fits(source, empty["front"]):
-                return source, empty["front"]
-    weaker = sorted((slot for slot in board.field if slot.unit
-                     and slot.unit.equipment == 0 and not slot.unit.has_halo),
-                    key=default_priority)
-    for source in candidates:
-        for target in weaker:
-            if (source.point, target.point) in replaced:
-                continue
-            copy = copies.get(source)
-            better = _default_improvement(source, target, same_copy=copy == target)
-            if better and (copy is None or copy == target) and fits(source, target):
-                return source, target
-    return None
-
-
-def default_surplus(board: Board, copies: dict[Slot, Slot], *, make_space=False) -> tuple[Slot, ...]:
-    open_zones = {slot.zone for slot in board.slots if slot.zone != "bench" and not slot.occupied and not slot.blocked}
-    can_expand = board.used < board.capacity or board.capacity < 10
-    saleable = tuple(sorted((slot for slot in default_bench(board) if slot.unit.equipment == 0), key=default_priority))
-
-    def surplus(slot):
-        if deployed := copies.get(slot):
-            return _default_improvement(slot, deployed, same_copy=True) is False
-        if can_expand and any(_default_fits(slot, zone) for zone in open_zones):
-            return False
-        # 满人口时，暂不能比较的候补仍可能在下一节点换入，不能因本轮漏读直接卖掉。
-        return not any(target.unit and target.unit.equipment == 0 and not target.unit.has_halo
-                       and _default_fits(slot, target.zone)
-                       and _default_improvement(slot, target) is not False for target in board.field)
-
-    extras = tuple(slot for slot in saleable if surplus(slot))
-    return (*extras, *(slot for slot in saleable if slot not in extras)) if make_space else extras
 
 
 def stronger_bench_copy(board: Board, deployed: Slot, *, preserve_gear=True) -> Slot | None:
@@ -393,7 +289,7 @@ def _back_lead_moves(board: Board, rear: tuple[Slot, ...], spare: Slot | None,
 
 def deployment(board: Board, *, overflow=False) -> tuple[Move, ...]:
     """返回逐步执行的移动方案，每一步都须用最新棋盘核验。"""
-    handler = decision(board, "deployment")
+    handler = board.rules.deployment
     if handler is not None:
         return handler(board, overflow=overflow)
     front = tuple(sorted((slot for slot in board.slots if slot.zone == "front"), key=lambda slot: slot.index))

@@ -23,10 +23,11 @@ from tasks.base.task_steps import FATAL_GAME_ERRORS
 from tasks.weekly import currency_wars_driver as cw
 from tasks.weekly import currency_wars_catalog as registry
 from tasks.weekly.currency_wars_strategies import _formation as formation
+from tasks.weekly.currency_wars_strategies import _default_policy as visual_policy
 from tasks.weekly.currency_wars_strategies import _guide_policy as guide
 from tasks.weekly.currency_wars_strategies import _selection as dialog_cards
 from tasks.weekly.currency_wars_strategies._facts import (
-    StarReview, copy_count, employee_name, field_names,
+    StarReview, copy_count, employee_name, field_names, recommendation_matches,
 )
 from tasks.weekly.currency_wars_strategies._run_log import RunLog, ShopReceipt, measured
 from tasks.weekly.currency_wars_strategies import _shop as shop_rules
@@ -35,19 +36,17 @@ from tasks.weekly.currency_wars_affixes import selected_affixes
 from tasks.weekly.currency_wars_s2_card_catalog import (
     normalize_catalog_name, resolve_environment, resolve_halo, resolve_investment,
 )
-from tasks.weekly.currency_wars_strategies._equipment import (
-    A820_CORE_GEAR, A820_GUIDE_LOADOUT, BASIC, BLUE_DIAMOND, DREAM_EMBLEM, EquipmentOption, equipment_order,
-)
+from tasks.weekly.currency_wars_strategies._equipment import EquipmentOption, equipment_order
 from tasks.weekly import currency_wars_ui as ui
 from tasks.weekly.currency_wars_io import (
-    CLICK_HOLD, CurrencyWarsActionUnready, CurrencyWarsBudgetExceeded, CurrencyWarsError,
+    CLICK_HOLD, CurrencyWarsActionUnready, CurrencyWarsBudgetExceeded as CurrencyWarsBudgetExceeded, CurrencyWarsError,
     CurrencyWarsReadTimeout, CurrencyWarsRecoverable, CurrencyWarsTerminalError,
 )
 from tasks.weekly.currency_wars_ui import Page
 from tasks.weekly.weekly_reward import claim_weekly_reward
 from utils.date import Date
 from utils.game_options import game_option_enabled
-from utils.pause import RunStopRequested, pause_ctl
+from utils.pause import RunStopRequested, pause_ctl as pause_ctl
 from utils.screenshot_util import save_error_screenshot
 
 
@@ -162,9 +161,7 @@ DIALOG_REVIEW_SECONDS = 60
 # 下一步先出现，词缀约两秒内从左向右陆续入场。
 INTRO_AFFIX_SETTLE_SECONDS = 2
 INTRO_AFFIX_INTERVAL = 0.5
-DEFAULT_PREPARE_LIMIT = 30
 DEFAULT_OPENING_RECRUITMENT = "开局招募"
-DEFAULT_HALO_REFRESHES = 2
 MAX_HALO_IDENTITY_RETRIES = 2
 HALO_FOLLOWUP_SECONDS = 3
 # 姓名缓存的肖像复核：卡面抬起、亮度或转场遮挡只影响缩略图时，归一化匹配仍能认出同一张卡。
@@ -324,6 +321,12 @@ def _same_moving_card(slot, original, *, allow_upgrade=False):
     if not slot or slot.blocked or not slot.occupied or not slot.unit or not original.unit:
         return False
     old, new = original.unit, slot.unit
+    if original.evidence or slot.evidence:
+        a, b = original.evidence, slot.evidence
+        return bool(a and b and a.portrait_matches and b.portrait_matches
+                    and a.stage == b.stage and a.portrait_id == b.portrait_id
+                    and old.stars == new.stars and old.equipment == new.equipment
+                    and (original.point != slot.point or old.cost == new.cost))
     return (employee_name(new.name) == employee_name(old.name) and new.move_stars is not None
             and (old.move_stars in (None, new.move_stars)
                  or allow_upgrade and old.stars is not None and new.stars is not None and new.stars > old.stars)
@@ -366,6 +369,9 @@ class HaloSelection:
     rear_points: tuple[tuple[int, int], ...] = ()
     target: cw.Slot | None = None
     strict_identity: bool = False
+    assigned_points: frozenset[cw.Point] = frozenset()
+    position_candidates: tuple[cw.Slot, ...] = ()
+    unknown_assignment_points: frozenset[cw.Point] = frozenset()
 
     def same_face(self, frame):
         return (self.selected_face is not None
@@ -449,14 +455,16 @@ def synthesis_drop_point(point):
 
 
 class StrategyRunner(io.CurrencyWarsIO):
-    """策略可复用的对局流程与失败恢复。"""
+    """共用生命周期、操作和失败恢复。未声明自主工厂的旧插件按阵容回调决策。"""
 
+    requires_autonomous_strategy = False
     formation = formation
     shop_rules = shop_rules
     include_large_reward_orbs = False
     expanded_inventory = False
     craft_confirmation_attempts = 2
     allow_partial_shop = False
+    free_refresh_only = False
     independent_three_star = None
     catalog_halos = False
     review_names = False
@@ -470,6 +478,9 @@ class StrategyRunner(io.CurrencyWarsIO):
     track_supply = False
     track_battle_health = False
     halo_target_first = False
+    front_only_halo = False
+    # 由弹窗自己的点选流程核对两次共舞选中、改装的免费报价和旧版单选布局。
+    inline_dialog_review = False
     allow_tea_menu_change = True
     decide_tea_menu = False
     same_star_equipped_names: frozenset[str] = frozenset()
@@ -478,9 +489,13 @@ class StrategyRunner(io.CurrencyWarsIO):
     supply_equipment_icons = ()
     track_enemy_affixes = False
 
-    def _strategy_rules(self):
-        lineup = vars(self).get("lineup")
-        return load_strategy(lineup.strategy_id) if lineup and lineup.strategy_id else None
+    @property
+    def anonymous_slots(self):
+        return bool(self.frame_options and self.frame_options.anonymous_slots)
+
+    @property
+    def autonomous_dialogs(self):
+        return self.autonomous_strategy is not None
 
     def _inventory_equipment(self, frame):
         if self.read_inventory_cells:
@@ -490,6 +505,12 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame.inventory_equipment()
 
     def __init__(self):
+        # 声明只覆盖感知项。交易、重试、特殊出售及道具许可仍逐次核实。
+        if self.frame_options is not None:
+            for capability in ("review_names", "verify_gear_icons", "read_inventory_cells", "verify_opening_cards"):
+                value = getattr(self.frame_options, capability)
+                if value is not None:
+                    setattr(self, capability, value)
         self._run_log = RunLog(self.tracked_employees, pending=self._unsettled_actions)
         self._selection_check = None
         self.autonomous_strategy: cw.AutonomousStrategy | None = None
@@ -513,6 +534,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.unidentified_since = None
         self.mode = None
         self.mode_confirmed = False
+        self.lowest_difficulty = False
         self._abandon_pending = False
         self._last_match_page = None
         self._battle_entry_stage = None
@@ -521,7 +543,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.result = None
         self._loop_matches = 0
         self.configured_strategy = None
-        self.default_strategy = False
+        self.binding: cw.StrategyBinding | None = None
+        self.requested_mode = None
+        self._match_id = 0
+        self.verify_saved_mode = False
         self.lineup = None
         self.last_board = None
         self.last_result_stage = None
@@ -533,6 +558,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.equipment_checks = {}
         # 开新局后在对局内读推荐攻略（按当前阵容动态推荐），首次备战页触发
         self._inmatch_guide_pending = False
+        self._guide_capabilities = None
         # 核心穿满三件前只给这些角色配装。None 表示不限。
         self.equipment_focus = None
         # 最近一次开始备战前移开指针的节点。
@@ -546,22 +572,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.tea_menu_fallback = None
         self.halo_excluded = set()
         self.stage_refreshes = {}
-        self.a820_paid_refreshes = {}
-        self.a820_garden_recruits = Counter()
-        self.a820_interest_banks = {}
-        self.a820_transition_interest_floors: dict[str, int] = {}
-        self.a820_match_grade = None
-        self.a820_exp_per_plane: dict[str, int] = {}
-        self.a820_investments: set[str] = set()
-        self.a820_inventory: tuple[str, ...] = ()
-        self.a820_core_loadout: tuple[str | None, ...] = ()
-        self.a820_worn_gear: dict[str, tuple[str | None, ...]] = {}
-        self.a820_dream_equipped = False
-        self.a820_interest_halo = None
-        self.a820_roles = {}
-        self.a820_rejected_recruits = {}
-        self.a820_replaced_transitions = set()
-        self.a820_last_fight = None
+        self.match_grade = None
+        self.unit_roles = {}
         self.deployment_stage = None
         self.deployment_moves = ()
         self.deployment_history = set()
@@ -572,9 +584,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.experience_top_ups: Counter[str] = Counter()
         self.disassembly_attempted = set()
         self.equipment_deferred_stage = None
-        self.default_equipment_attempted = set()
-        self.default_deployment_skips = set()
-        self.default_replacements = {}
         self.default_sale_skips = set()
         self.overflow_moves = set()
         self.reserve_sales = {}
@@ -609,7 +618,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                  f"版本={getattr(cfg, 'version', '未知')}，快速模式={getattr(cfg, 'currencywars_fast_mode', '未知')}，"
                  f"自动战斗检测={game_option_enabled(cfg, 'auto_battle_detect_enable')}")
 
-    def _capture_frame(self, frame_type, *, a820=False):
+    def _capture_frame(self, frame_type):
         observation = io.CurrencyWarsIO.read_screen()
         self._run_log.capture(observation)
         if self._run_log.timing["帧"] == 1:
@@ -623,7 +632,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             frame = frame_type.from_ocr(observation.image, observation.labels, options=self.frame_options)
         else:
             frame = frame_type.from_ocr(observation.image, observation.labels)
-        frame.a820 = a820
         # 独立实现的帧类沿用它声明的识别能力。
         if frame_type is ui.Frame:
             frame.review_names = self.review_names
@@ -652,8 +660,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                          before_drag=before_drag, mark_sent=mark_sent)
 
     def _capture(self):
-        a820 = bool(self.lineup and self.lineup.a820)
-        return self._capture_frame(ui.Frame, a820=a820)
+        return self._capture_frame(ui.Frame)
 
     def _observe(self, *, until=None):
         def check_time():
@@ -676,6 +683,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 with screenshot_retry_timeout(remaining):
                     frame = self._capture()
                 page = frame.page
+                # 与页面一起读取节点。识别抛错时整帧作废，仍受截图次数和操作时限约束。
+                stage = getattr(frame, "stage", None) if page in (Page.BOARD, Page.CONFIRM_FIGHT) else None
             except CurrencyWarsTerminalError:
                 raise
             except Exception as error:
@@ -685,7 +694,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 log.warning(f"货币战争截图或识别暂时失败，重新获取：{error}")
             else:
                 check_time()
-                if (self.lineup and self.lineup.a820 and page == Page.UNKNOWN
+                if (self.verify_saved_mode and page == Page.UNKNOWN
                         and frame.has("设备账号被强制下线", "账号已经在其它设备登录",
                                       area=(620, 480, 1300, 580), contains=True)):
                     self.frame = frame
@@ -714,7 +723,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if self.in_match and page in ACTIVE_PAGES:
                         self._last_match_page = page
                         if (page not in (Page.BOARD, Page.CONFIRM_FIGHT)
-                                or self._battle_entry_stage and frame.stage and frame.stage != self._battle_entry_stage):
+                                or self._battle_entry_stage and stage and stage != self._battle_entry_stage):
                             self._battle_entry_stage = None
                     elif self.in_match and page == Page.CONFLICT and frame.combat_buttons:
                         # 矛盾帧里的战斗控件足以阻止后续对不可读画面盲按 ESC。
@@ -722,9 +731,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if page == Page.MATCH_RESULT and self.result is None and (self.in_match or self.mode_confirmed):
                         # 结算动画可能在当前操作确认前翻页。结束旧存档时尚未发出开局或续局请求。
                         self._record_match_result(frame)
-                    if (page == Page.MATCH_RESULT and self.in_match and self.lineup and self.lineup.a820
+                    if (page == Page.MATCH_RESULT and self.in_match and self.frame_options
+                            and self.frame_options.read_match_grade
                             and not self._abandon_pending):
-                        self._record_a820_grade(frame)
+                        self._record_match_grade(frame)
                     return frame
                 else:
                     log.debug(f"货币战争暂未确认页面（{page.value}），重新获取")
@@ -878,7 +888,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                         dispatched = True
                         # 选择已派发。共舞第二张、确认及到账检查由各自的回执流程负责。
                         self._selection_check = None
-                        if self.autonomous_strategy is not None and context[0] in AUTONOMOUS_RECEIPT_PAGES:
+                        if self.autonomous_dialogs and context[0] in AUTONOMOUS_RECEIPT_PAGES:
                             self._unconfirmed_dialog = context
                         if receipt_seconds is not None and sent == attempts:
                             # 从最后一次实际输入开始限时，慢截图和迟到回执也计入预算。
@@ -978,7 +988,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             context = None
             if f.page in BOARD_PAGES and stage and f.stage == stage and f.capacity and not f.preparation_banner:
                 overflow = f.page == Page.BENCH_FULL
-                slots = f.bench_slots() if overflow else f.slots()
+                try:
+                    slots = f.bench_slots() if overflow else f.slots()
+                except CurrencyWarsReadTimeout:
+                    previous = None
+                    return False
                 if slots and (overflow or f.field_count_matches(slots)):
                     context = f.page, f.capacity, tuple((slot.point, slot.occupied, slot.blocked) for slot in slots)
             stable = context is not None and context == previous
@@ -1108,7 +1122,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return frame
         if frame.page in ACTIVE_PAGES:
             raise CurrencyWarsError("当前存在进行中的货币战争对局，请使用「货币战争中途接管」继续")
-        if self.lineup and self.lineup.a820 and self._at_world_entry(frame):
+        if self.verify_saved_mode and self._at_world_entry(frame):
             log.info("已确认朝露公馆的货币战争交互入口，直接进入")
 
             def interact(_, *, mark_sent):
@@ -1259,18 +1273,130 @@ class StrategyRunner(io.CurrencyWarsIO):
             f"未进入{name}职级页",
         )
 
+    def _resume_from_live_board(self, frame):
+        # 关闭已确认的预览，再从游戏的存档入口重新核对模式。
+        if (any(self._unsettled_actions()) or self.held_deployment or self.deployment_moves
+                or any(sale.forced for sale in self.reserve_sales.values())):
+            raise CurrencyWarsUnavailable("接管时仍有未核实的操作，保留当前对局")
+        if self._node_result_ready(frame):
+            log.info("已确认节点结算，继续核对原货币战争存档")
+            frame = self._result_page(frame)
+        saved_stage = frame.stage
+        for _ in range(4):
+            if saved_stage and frame.stage != saved_stage:
+                break
+            if frame.page == Page.INVENTORY_CRAFT:
+                frame = self._close_inventory_craft(frame)
+            elif frame.page == Page.HALO:
+                frame = self._return_halo_board(frame)
+            elif self._can_resume_reward(frame):
+                frame = self._run_autonomous_dialog(frame)
+            elif self._saved_reveal_ready(frame):
+                frame = self._play_step(frame)
+            elif frame.page == Page.SHOP and frame.stage:
+                log.info(f"{frame.stage} 续局前收起商店")
+                frame = self._close_shop(frame)
+            elif self._choice_board_return(frame) is not None:
+                frame = self._click_to(
+                    frame, self._choice_board_return,
+                    lambda f: f.page in (Page.BOARD, Page.PREP_COLLAPSED) and f.stage
+                    and saved_stage in (None, f.stage) and f.capacity,
+                    "未确认从节点选择返回当前备战界面", seconds=8, attempts=1,
+                )
+            elif self._garden_board_return(frame) is not None:
+                frame = self._click_to(
+                    frame, self._garden_board_return,
+                    lambda f: f.page in (Page.BOARD, Page.PREP_COLLAPSED) and f.stage == saved_stage and f.capacity,
+                    "未确认收起奇兽花园，保留当前招募选项", seconds=8, attempts=1,
+                )
+            elif frame.page == Page.PREP_COLLAPSED and saved_stage:
+                frame = self._click_to(
+                    frame, lambda f: (55, 65) if f.page == Page.PREP_COLLAPSED and f.stage == saved_stage else None,
+                    self._native_exit_prompt, "未确认收起弹层后的保存进度提示，保留当前对局",
+                    seconds=8, attempts=1,
+                )
+            elif frame.page == Page.BOARD and frame.stage and frame.capacity and not frame.combat_buttons:
+                stage, capacity = frame.stage, frame.capacity
+                frame = self._action(
+                    frame, lambda f: () if f.page == Page.BOARD and f.stage == stage
+                    and f.capacity == capacity and not f.combat_buttons else None,
+                    self._send_recovery_escape,
+                    lambda f: self._native_exit_prompt(f) or f.page == Page.SHOP and f.stage == stage,
+                    "未确认货币战争保存进度提示", seconds=6, attempts=1,
+                )
+            else:
+                break
+        if not self._native_exit_prompt(frame):
+            raise CurrencyWarsUnavailable("未确认暂时离开按钮所在的局内提示，保留当前现场")
+
+        def temporary_leave(f):
+            area = (977, 696, 1364, 790)
+            if (self._native_exit_prompt(f) and f.find("放弃并结算", "结束对局", area=ui.END_ACTIVE_MATCH_CONFIRM_BUTTON)
+                    and not f.find("放弃并结算", "结束对局", area=area)):
+                button = f.find("暂时离开", area=area)
+                return ui.point(f.enabled_button(button))
+            return None
+
+        def returned(f):
+            return f.page in (Page.HOME, Page.MODES) or self._at_world_entry(f)
+
+        if not temporary_leave(frame):
+            raise CurrencyWarsUnavailable("暂时离开和结束对局按钮未能区分，保留当前现场")
+        frame = self._click_to(frame, temporary_leave, returned, "未确认暂时离开后的货币战争存档入口",
+                               seconds=20, attempts=1)
+        if frame.page != Page.MODES:
+            frame = self._mode_menu(self._homepage(frame), resume_match=True)
+        return self._resume_saved_match(frame)
+
+    def _can_resume_reward(self, frame):
+        allow = getattr(self.autonomous_strategy, "allows_reward_resume", None)
+        return (self.autonomous_dialogs and frame.page == Page.CHOICE and frame.choice in ui.S2_REWARD_TOOLS
+                and allow is not None and allow(frame.choice, frame.stage, self.mode))
+
+    @staticmethod
+    def _saved_reveal_ready(frame):
+        return (frame.page == Page.REVEAL and
+                (frame.stage and frame.reveal_kind == "奇遇说明"
+                 or frame.reveal_button() and frame.has("强敌来袭", area=(845, 330, 1350, 500))))
+
+    @staticmethod
+    def _choice_board_return(frame):
+        if frame.page == Page.CHOICE and frame.choice in ("补给阶段", "遭遇节点"):
+            return ui.point(frame.find("返回备战界面", area=(1620, 30, 1920, 104)))
+        return None
+
+    @staticmethod
+    def _garden_board_return(frame):
+        if frame.page == Page.GARDEN and frame.stage:
+            area = (377, 509, 610, 570)
+            if fold := frame.find("收起", area=area, contains=True):
+                return ui.point(fold)
+            if frame.read_local(area) == "收起":
+                return 498, 536
+        return None
+
+    @staticmethod
+    def _node_result_ready(frame):
+        return (frame.page == Page.NODE_RESULT and frame.has("小队生命值", area=(550, 460, 1000, 620), contains=True)
+                and frame.find("继续挑战", area=ui.RESULT_BUTTON) is not None)
+
     def _resume_saved_match(self, frame, *, expected_mode=None):
         def resume_button(f, mode):
-            if f.page == Page.MODES and f.menu_mode is not None and (mode is None or f.menu_mode == mode):
+            if f.page == Page.MODES and f.menu_mode in ui.MODE_NAMES and (mode is None or f.menu_mode == mode):
                 return f.find(*ui.CONTINUE_MATCH, area=ui.BOTTOM_RIGHT)
 
         if resume_button(frame, expected_mode) is None:
-            frame = self._expect(
-                lambda f: resume_button(f, expected_mode) is not None, 10,
-                "入画奇航模式菜单没有可确认的续局入口，保留对局",
-            )
+            try:
+                frame = self._expect(
+                    lambda f: resume_button(f, expected_mode) is not None, 10,
+                    "入画奇航模式菜单没有可确认的续局入口，保留对局",
+                )
+            except CurrencyWarsReadTimeout as error:
+                if self.verify_saved_mode:
+                    raise CurrencyWarsUnavailable("未确认未完成对局的博弈模式或续局入口，已保留原存档") from error
+                raise
         mode = frame.menu_mode
-        self._set_strategy_for_mode(mode)
+        self._set_strategy_for_mode(mode, confirmed=True)
 
         def continue_match():
             self.mode = mode
@@ -1292,6 +1418,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             return self._press_key("esc", mark_sent=mark_sent)
 
     def _settle_saved_match(self, frame, *, current_match=False):
+        if self.verify_saved_mode and current_match and (not self.mode_confirmed or self.mode not in ui.MODE_NAMES):
+            raise CurrencyWarsUnavailable("局内模式未确认，禁止结束对局并保留现场")
+        if self.verify_saved_mode and not current_match and frame.page == Page.END_MATCH_CONFIRM:
+            raise CurrencyWarsUnavailable("未从存档入口核实模式，保留当前结算提示")
         log.info("结束未完成的货币战争对局并核对结算")
         confirmation_attempted = False
         continuation_context = None
@@ -1311,6 +1441,8 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def locate_confirmation(f):
             if current_match and (self.result is not None or not self._native_exit_prompt(f)):
+                return None
+            if self.verify_saved_mode and not current_match and self._native_exit_prompt(f):
                 return None
             button = f.end_match_confirm()
             return (button.point,) if button else None
@@ -1360,12 +1492,19 @@ class StrategyRunner(io.CurrencyWarsIO):
             if frame.page not in {Page.MODES, Page.END_MATCH_CONFIRM} | ACTIVE_PAGES:
                 frame = self._mode_menu(self._homepage(frame))
             if frame.page == Page.MODES and frame.unfinished_match:
+                saved_mode = frame.menu_mode
+                if self.verify_saved_mode and saved_mode not in ui.MODE_NAMES:
+                    raise CurrencyWarsUnavailable("存档模式未确认，已停止结算并保留原存档")
                 frame = self._click_to(
-                    frame, lambda f: ui.point(f.end_match_button()),
+                    frame, lambda f: ui.point(f.end_match_button())
+                    if not self.verify_saved_mode or (f.page == Page.MODES and f.unfinished_match
+                                                      and f.menu_mode == saved_mode) else None,
                     lambda f: f.page == Page.END_MATCH_CONFIRM or settled(f),
                     "未确认旧对局的结束提示", seconds=10, attempts=2,
                 )
             if frame.page == Page.END_MATCH_CONFIRM:
+                if not current_match and self.verify_saved_mode and self._native_exit_prompt(frame):
+                    raise CurrencyWarsUnavailable("存档入口与局内退出提示不符，停止结算")
                 try:
                     frame = self._action(
                         frame, locate_confirmation, confirm, confirmation_advanced,
@@ -1475,6 +1614,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         def start_match():
             self._start_match_sent = True
             self.mode_confirmed = True
+            self._set_strategy_for_mode(self.mode, confirmed=True)
             self._pending_affix_count = expected
 
         return start_match
@@ -1529,7 +1669,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise CurrencyWarsError("入画奇航模式菜单没有可确认的未完成对局")
         frame = self._rank_page(frame)
         if frame.page == Page.MODES:
-            if self.lineup and self.lineup.a820 and frame.menu_mode is None:
+            if self.verify_saved_mode and frame.menu_mode not in ui.MODE_NAMES:
                 raise CurrencyWarsUnavailable("未确认未完成对局的博弈模式，已保留原存档")
             action = cfg.get_value("currencywars_unfinished_match", "restart")
             if action != "restart":
@@ -1633,6 +1773,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._box_assets = None
         self._pending_equipment = None
         self._unsent_equipment = Counter()
+        self._recommendation_stage = None
         self._loadout_transfers: list[_LoadoutTransfer] = []
         self._pending_consumables = set()
         self._inventory_frame = None
@@ -1640,11 +1781,15 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._supply_assets = None
         self._pending_supply = []
         self._unconfirmed_dialog = None
+        self._dialog_sequence = 0
+        self._reward_events = []
+        self._recruit_events = []
         self._pending_reward_items = Counter()
         self._reward_inventory_before = None
         self._encounter_refreshes = set()
         self._reward_nodes = set()
         self._shop_batch_marks = {}
+        self._automatic_batches = Counter()
         self._experience_dispatches = Counter()
         self._experience_prices = {}
         self._experience_gains = {}
@@ -2129,7 +2274,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return updated
 
     def _card_stars(self, frame, slot):
-        if self.default_strategy or self.lineup or self.autonomous_strategy is not None:
+        if self.anonymous_slots or self.lineup or self.autonomous_strategy is not None:
             return frame.card_stars(slot, separate_glow=True)
         return frame.card_stars(slot)
 
@@ -2154,19 +2299,22 @@ class StrategyRunner(io.CurrencyWarsIO):
         if not slots:
             return frame, None
         scanned = []
+        options = self.frame_options or cw.FrameOptions()
         for slot in slots:
             if slot.occupied and not slot.blocked:
                 front, back = frame.card_role(slot)
                 stars = self._card_stars(frame, slot)
                 zone_name = {"front": "前台", "back": "后台", "bench": "备战席"}[slot.zone]
                 unit = cw.Unit(f"{zone_name}第 {slot.index + 1} 格角色", front, back, stars,
-                                     equipment=frame.card_equipment(slot),
-                                      has_halo=self._halo_field_slot(slot) and frame.assigned_halo(slot.point),
-                                     cost=frame.card_cost(slot))
+                               equipment=frame.card_equipment(slot) if options.read_equipment else None,
+                               has_halo=self._halo_field_slot(slot) and frame.assigned_halo(slot.point),
+                               cost=frame.card_cost(slot) if options.read_card_cost is not False else None)
                 slot = replace(slot, unit=unit)
             scanned.append(slot)
-        board = cw.Board(frame.stage, None, None, *frame.capacity, None, None, tuple(scanned))
-        if self.default_strategy and not bench_only:
+        board = cw.Board(frame.stage, getattr(frame, "gold", None), getattr(frame, "squad_health", None),
+                         *frame.capacity, getattr(frame, "level", None), getattr(frame, "experience", None),
+                         tuple(scanned))
+        if self.anonymous_slots and not bench_only:
             self.last_board = board
         return frame, board
 
@@ -2184,7 +2332,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         return None
 
     def _halo_field_slot(self, slot):
-        return slot.zone == "front" or self.autonomous_strategy is not None and slot.zone == "back"
+        return slot.zone == "front" or (self.autonomous_strategy is not None and slot.zone == "back"
+                                        and not self.front_only_halo)
 
     def _settle_identities(self, frame, slots, *, front_only=False, bench_only=False):
         """认过的卡位暂时对不上时先看新画面。收起商店等转场结束后，同一张卡不必重开详情。"""
@@ -2281,9 +2430,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         bought = None if front_only else self._purchased_slot(frame, slots)
         occupied, capacity = frame.capacity
         board_page = frame.page
-        a820 = bool(self.lineup and self.lineup.a820)
         autonomous = self.autonomous_strategy
         named = self.lineup is not None or autonomous is not None
+        options = self.frame_options or cw.FrameOptions()
         scanned = []
         sources = Counter()
         for slot in slots:
@@ -2316,7 +2465,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 name, output = bought[1], bought[2]
                 self.slot_cache[key] = SlotIdentity(portrait, name, output, mark.copy())
                 log.debug(f"{frame.stage}备战席第 {slot.index + 1} 格是刚买下的{name}，沿用商店里的姓名，不再打开详情")
-            elif front or back or a820 or autonomous is not None:
+            elif front or back or autonomous is not None:
                 try:
                     sources["详情"] += 1
                     detail = self._open_detail(frame, slot)
@@ -2347,7 +2496,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if frame.page != board_page:
                         return frame, None
                     partner = autonomous is not None and slot.zone == "back"
-                    name = Page.PARTNER_DETAIL if a820 or partner else None
+                    name = Page.PARTNER_DETAIL if options.reuse_detail_roles or partner else None
                     self.slot_cache[key] = SlotIdentity(portrait, name, False, mark.copy())
                     scanned.append(replace(slot, blocked=True, fixed_partner=partner) if name else slot)
                     continue
@@ -2359,13 +2508,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                 name = detail.employee_name(local=True) if not slot.blocked else None
                 if role := detail.find("前台", "后台", "前后台", area=ui.DETAIL_ROLE):
                     front, back = "前" in role.text, "后" in role.text
-                    if a820 and name:
-                        self.a820_roles[name] = front, back
+                    if options.reuse_detail_roles and name:
+                        self.unit_roles[name] = front, back
                 if name:
                     allow_dual = self.lineup is not None or autonomous is not None and autonomous.allow_dual_output
                     output = detail.employee_output(allow_dual=True) if allow_dual else detail.employee_output()
                     self.unit_outputs[name] = output
-                    if autonomous is not None and name not in cw.SPECIAL:
+                    if options.read_equipment and autonomous is not None and name not in cw.SPECIAL:
                         detail_gear = detail.equipped_names()
                 stage = frame.stage
                 # 关详情前本就会获取新帧。两次姓名一致才允许省去持牌纠正时的再次开关。
@@ -2405,17 +2554,17 @@ class StrategyRunner(io.CurrencyWarsIO):
             if not name:
                 scanned.append(slot)
                 continue
-            if a820:
-                front, back = (True, True) if name == cw.BACK_LEAD else self.a820_roles.get(name, (front, back))
-            equipped = frame.card_equipment(slot) if named or name == cw.CORE else None
+            if options.reuse_detail_roles:
+                front, back = self.unit_roles.get(name, (front, back))
+            equipped = frame.card_equipment(slot) if options.read_equipment and (named or name == cw.CORE) else None
             cost = None
-            if self.frame_options and self.frame_options.strict_card_cost:
+            if options.read_card_cost is not False and options.strict_card_cost:
                 cost = frame.card_cost(slot) if name in cw.VARIABLE_COST_EMPLOYEES else cw.s2_board_cost(name)
-            elif a820 and slot.zone == "bench":
+            elif options.read_card_cost or options.read_bench_cost and slot.zone == "bench":
                 cost = frame.card_cost(slot)
             unit = cw.Unit(name, front, back, stars, output, equipment=equipped, cost=cost)
             identified = replace(slot, unit=unit)
-            if autonomous is not None:
+            if autonomous is not None and options.read_equipment:
                 identity = self._cached_identity(frame, slot)
                 reads[slot.point] = slot, identity, detail_gear
             scanned.append(identified)
@@ -2436,28 +2585,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if board is None:
                     return frame, None
             board = self._experience_board(board, frame.experience_cost)
-        if a820:
-            damage = 0
-            if self.a820_last_fight is not None and hp is not None:
-                fight_stage, fight_hp = self.a820_last_fight
-                if board.stage != fight_stage:
-                    damage = max(0, fight_hp - hp)
-            cap = max((cw.A820_INTEREST_CAPS.get(name, cw.INTEREST_CAP)
-                       for name in self.a820_investments), default=cw.INTEREST_CAP)
-            if any(s.unit and s.unit.has_halo and s.unit.name == self.a820_interest_halo for s in board.field):
-                cap = max(cap, 80)
-            cyrene_perpetual_ready = any(name == "永动机" for _, name in self._inventory_equipment(frame))
-            board = replace(board, recent_damage=damage, interest_cap=cap, cyrene_perpetual_ready=cyrene_perpetual_ready,
-                            exp_per_purchase=self.a820_exp_per_plane.get(board.stage.partition("-")[0], 4),
-                            transition_interest_floor=self.a820_transition_interest_floors.get(board.stage),
-                            replaced_transitions=frozenset(self.a820_replaced_transitions),
-                            rejected_recruits=frozenset(self.a820_rejected_recruits.get(board.stage, ())))
         if not front_only and not bench_only:
-            if board.a820 and board.gold is not None:
-                bank = max(self.a820_interest_banks.get(board.stage, 0),
-                           cw.interest_tier(board.gold, board.interest_cap))
-                self.a820_interest_banks[board.stage] = bank
-                board = replace(board, interest_bank=bank)
             self.last_board = board
             if autonomous is None:
                 self._run_log.board(board, sources)
@@ -2638,11 +2766,31 @@ class StrategyRunner(io.CurrencyWarsIO):
                 and source.unit.stars is not None and source.unit.stars == successor.unit.stars
                 and source.unit.equipment == 0 and successor.unit.equipment in (1, 2, 3))
 
-    def _move(self, frame, board, source, destination, *, restore=False, replacement=None, named=True, action=None,
+    def _move(self, frame, board, source, destination, *, restore=False, replacement=None, action=None,
               refresh_blade=False, original_face=None):
         self._move_dispatched = False
         sends_to_bench = destination.zone == "bench"
         held = self.held_deployment
+        visual = bool(action and self.anonymous_slots)
+        if visual:
+            if (source, destination) != (action.source, action.target):
+                raise CurrencyWarsActionUnready("匿名移动原格或目标与本次授权不符")
+            if (action.allow_core_withdrawal or action.allow_same_star_equipped or action.halo_withdrawal
+                    or action.replacing_same_name or source not in board.slots or destination not in board.slots
+                    or destination.occupied or source.fixed_partner or destination.fixed_partner
+                    or not source.unit or source.unit.name in cw.SPECIAL or board.is_core(source.unit.name)):
+                raise CurrencyWarsActionUnready("匿名移动不能授予核心、特殊角色或带装换人许可")
+            if action.remaining or action.hold_step:
+                if (not action.hold_step or len(action.remaining) != 1 or not sends_to_bench
+                        or source.unit.equipment != 0 or source.unit.has_halo):
+                    raise CurrencyWarsActionUnready("匿名替换未绑定空装原卡与唯一接替者")
+                replacement, seat = action.remaining[0]
+                if (replacement not in board.slots or replacement.zone != "bench"
+                        or seat != replace(source, occupied=False, unit=None, evidence=None)
+                        or not self._visual_cards.matches(frame, board, source)
+                        or not self._visual_cards.matches(frame, board, replacement, copies=True)
+                        or replacement.evidence.deployed_copy not in (None, source.point)):
+                    raise CurrencyWarsActionUnready("匿名替换原卡、候补或同副本证据变化")
         handoff = action and (action.allow_same_star_equipped or action.halo_withdrawal is not None)
         if handoff and (restore or refresh_blade or original_face is not None or frame.page != Page.BOARD
                         or (source, destination) != (action.source, action.target)
@@ -2677,13 +2825,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                          or destination.point not in f.black_hole_slots | f.locked_bench_slots))
 
         landed = self.moved_identities.get((source.zone, source.index))
-        if named and not self.default_strategy and landed is not None and landed[0] == board.stage:
+        if not self.anonymous_slots and landed is not None and landed[0] == board.stage:
             settled = self._landed_card(frame, source)
             if action is not None and settled.page != frame.page and settled.page in MOVE_INTERRUPTS:
                 return settled
             frame = settled
         if action is None:
-            upgrade = self.formation.stronger_bench_copy(board, source) if sends_to_bench and not self.default_strategy else None
+            upgrade = self.formation.stronger_bench_copy(board, source) if sends_to_bench and not self.anonymous_slots else None
             next_move = self.deployment_moves[1:2]
             replacing_same_name = bool(upgrade and next_move and next_move[0][0] == upgrade
                                        and next_move[0][1].point == source.point)
@@ -2725,7 +2873,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             successor_portrait = frame.slot_mark(successor.point)
         replacement_portrait = frame.slot_mark(replacement.point) if replacement else None
         # 默认阵容的棋盘按卡位命名，不和读过详情的姓名缓存比对，移动后只作废两端的缓存。
-        for employee, mark in ((source, portrait), (upgrade, upgrade_portrait)) if named else ():
+        for employee, mark in ((source, portrait), (upgrade, upgrade_portrait)) if not self.anonymous_slots else ():
             if employee is None:
                 continue
             key = employee.zone, employee.index
@@ -2738,7 +2886,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.slot_cache.pop(key, None)
                 raise CurrencyWarsActionUnready(f"{employee.unit.name}移动前待核对的卡位肖像已变化")
         verify_stars = source.unit.stars is not None and (
-            self.default_strategy or (core or board.lineup is not None or action is not None) and any(
+            self.anonymous_slots or (core or board.lineup is not None or action is not None) and any(
                 unit.name == source.unit.name and unit.stars is not None and unit.stars != source.unit.stars
                 for unit in board.units)
         )
@@ -2761,7 +2909,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     f.card_equipment(source) != source.unit.equipment
                     or self._card_stars(f, source) != source.unit.stars):
                 return not_ready("带装接替者的星级或件数已变化")
-            if self.default_strategy and (f.preparation_banner or f.shop_open):
+            if self.anonymous_slots and (f.preparation_banner or f.shop_open):
                 return None
             if self._halo_field_slot(source) and (sends_to_bench or self.autonomous_strategy is not None):
                 source_has_halo = f.assigned_halo(source.point) or (
@@ -2782,6 +2930,16 @@ class StrategyRunner(io.CurrencyWarsIO):
             if ((withdraw_core or refresh_blade or original_face is not None)
                     and f.card_equipment(source) != source.unit.equipment):
                 return not_ready("核心撤回前装备数量与读盘不一致")
+            if visual and source.evidence and source.evidence.portrait_matches:
+                if held and held[0].point == destination.point and not restore:
+                    parked = next((s for s in board.slots if s.point == held[1].point), None)
+                    if not _same_moving_card(parked, held[0]) or not self._visual_cards.matches(f, board, parked):
+                        return not_ready("接替前未确认暂存角色仍在原备战格")
+                if not self._visual_cards.matches(f, board, source, copies=bool(
+                        held and held[0].point == destination.point and not restore)):
+                    return not_ready("匿名原格、肖像、费用、星级或穿戴已变化")
+                if replacement and not self._visual_cards.matches(f, board, replacement, copies=True):
+                    return not_ready("匿名候补或副本证据已变化")
             if replacement:
                 if (f.card_equipment(source) != 0 or not f.slot_occupied(replacement.point)
                         or replacement.point in f.locked_bench_slots
@@ -2803,7 +2961,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return not_ready("来源卡位肖像与读盘不一致")
             if handoff or verify_stars or source.unit.local_stars is not None or refresh_blade or original_face is not None:
                 stars = self._card_stars(f, source)
-                if stars != source.unit.move_stars and not (self.default_strategy and stars is None and not sent):
+                if stars != source.unit.move_stars and not (self.anonymous_slots and stars is None and not sent):
                     return not_ready("来源卡位星级与读盘不一致")
             last_blocker = None
             return source.point, destination.point
@@ -2818,6 +2976,12 @@ class StrategyRunner(io.CurrencyWarsIO):
             keeps_halo = self.autonomous_strategy is not None and source_has_halo and self._halo_field_slot(destination)
             if (restores_halo or keeps_halo) and not f.assigned_halo(destination.point):
                 return False
+            if visual and source.evidence and source.evidence.portrait_matches:
+                if not self._visual_cards.landed(f, source, destination, portrait):
+                    return False
+                if (source.unit.stars is not None and self._card_stars(f, destination) != source.unit.stars
+                        or source.unit.equipment is not None and f.card_equipment(destination) != source.unit.equipment):
+                    return False
             if not f.slot_occupied(source.point):
                 if original_face is not None:
                     return (f.slot_portrait_score(destination.point, original_face) >= IDENTITY_PORTRAIT_SCORE
@@ -2830,11 +2994,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return False
             # 原备战位可能马上被候补角色或占位图案填入。普通棋盘还要复核目标格的肖像。
             return (overflow_deploy or f.slot_portrait_matches(destination.point, portrait)
-                    or self.default_strategy and wanted != board.used and source.unit.stars is not None
+                    or self.anonymous_slots and wanted != board.used and source.unit.stars is not None
                     and self._card_stars(f, destination) == source.unit.stars)
 
         message = f"角色移动未确认（{source.unit.name}，{source.zone} → {destination.zone}）"
-        if self.default_strategy or (board.a820 or action is not None) and source.zone == "bench" and not sends_to_bench:
+        if self.anonymous_slots or action is not None and source.zone == "bench" and not sends_to_bench:
             page = frame.page
             can_duplicate = source.zone == "bench" and destination.zone != "bench"
 
@@ -2849,11 +3013,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             def rejected(f):
                 return can_duplicate and f.page == page and f.stage == board.stage and f.duplicate_deployment()
 
-            seconds = AUTONOMOUS_DEPLOY_SECONDS if action is not None else 5 if board.a820 else 3
+            seconds = AUTONOMOUS_DEPLOY_SECONDS if action is not None else 3
             try:
                 updated = self._action(frame, available, drag,
                                        lambda f: moved(f) or sent and rejected(f), message,
-                                       seconds=seconds, attempts=1 if board.a820 or action is not None else 2, track_control=False)
+                                       seconds=seconds, attempts=1 if action is not None else 2, track_control=False)
             except CurrencyWarsActionUnready as error:
                 if action is None:
                     raise
@@ -2873,21 +3037,26 @@ class StrategyRunner(io.CurrencyWarsIO):
         if updated.page not in (Page.BOARD, frame.page):
             return updated
         autonomous = self.autonomous_strategy is not None
-        landed_stars = self._card_stars(updated, destination) if autonomous else None
-        if not self.default_strategy:
-            self.slot_cache.pop((source.zone, source.index), None)
+        if visual:
+            self._visual_cards.transfer(updated, source, destination)
+        landed_stars = self._card_stars(updated, destination) if autonomous and not visual else None
+        for slot in (source, destination):
+            key = slot.zone, slot.index
+            self.slot_cache.pop(key, None)
+            if self.anonymous_slots:
+                self.moved_identities.pop(key, None)
+        if not self.anonymous_slots:
             before = cv2.resize(frame.slot_mark(source.point), (12, 12)).astype(np.int16)
             after = cv2.resize(updated.slot_mark(destination.point), (12, 12)).astype(np.int16)
             key = destination.zone, destination.index
-            self.slot_cache.pop(key, None)
             # 原位已空而目标格新占用，落下的就是拖动的这张卡。备战席和场上卡面大小不同，不必再比肖像。
-            if named and (not updated.slot_occupied(source.point) or np.abs(before - after).mean() < 32
-                          or updated.slot_portrait_matches(destination.point, portrait)):
+            if (not updated.slot_occupied(source.point) or np.abs(before - after).mean() < 32
+                    or updated.slot_portrait_matches(destination.point, portrait)):
                 entry = SlotIdentity(after, source.unit.name, source.unit.output,
                                      updated.slot_mark(destination.point).copy(), landed_stars)
                 self.slot_cache[key] = entry
                 self.moved_identities[key] = board.stage, entry
-        if autonomous and updated.stage == board.stage:
+        if autonomous and not visual and updated.stage == board.stage:
             self._record_landing(source, destination)
             if refresh_blade:
                 # 暂存可能退回第三件，不能让原来的三件缓存覆盖备战席实读数量。
@@ -2935,11 +3104,14 @@ class StrategyRunner(io.CurrencyWarsIO):
         return last_frame, last_box or box
 
     def _open_box(self, frame, box):
+        original_x = box.point[0]
         frame, box = self._settled_box(frame, box)
         if box is None:
             # 先到了其它备战弹层或节点已变化，交回主流程按新画面处理。
             return frame
         x = box.point[0]
+        if self.autonomous_strategy is not None and abs(x - original_x) > 46:
+            raise CurrencyWarsActionUnready("武装箱原格已变，取消本次开启")
         area = (x - 46, ui.BENCH_BOX[1], x + 46, ui.BENCH_BOX[3])
         slot = min(frame.bench_slots(), key=lambda s: abs(s.point[0] - x))
         portrait = frame.slot_mark(slot.point)
@@ -2971,6 +3143,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         return inventory, worn
 
     def _free_reward_slot(self, frame, *, optional=False, minimum_free=1):
+        if self.autonomous_strategy is not None:
+            return self._run_autonomous_overflow(frame, optional=optional)
         stage = frame.stage
         if (frame.page == Page.BOARD and (stage, "武装箱") not in self.deferred_operations
                 and (box := self._box_button(frame))):
@@ -2983,13 +3157,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return frame
             if frame.shop_open:
                 return self._close_shop(frame)
-        if self.default_strategy:
-            try:
-                return self._prepare_default_team(frame, make_space=True)
-            except CurrencyWarsBenchBlocked:
-                if not overflow:
-                    raise
-                return self._recover_overflow_board(self.frame or frame)
         slots = frame.slots() if overflow else ()
         field_confirmed = (slots and frame.capacity
                            and sum(slot.occupied for slot in slots if slot.zone != "bench") == frame.capacity[0])
@@ -3008,9 +3175,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             try:
                 return self._move(frame, board, *moves[0])
             except CurrencyWarsRecoverable as error:
-                if board.a820 and isinstance(error, CurrencyWarsDuplicateUnit):
-                    self._reject_a820_recruit(board, moves[0][0])
-                    return self.frame
                 if not overflow:
                     raise
                 self.overflow_moves.add((board.stage, moves[0][0].point))
@@ -3069,32 +3233,37 @@ class StrategyRunner(io.CurrencyWarsIO):
             and not slot.blocked and slot.unit.equipment == 0
         ), key=lambda slot: (board.is_core(known.get(slot.point)) if board else False,
                             known.get(slot.point) in preferred,
-                            *self.formation.default_priority(slot)))
+                            *visual_policy.default_priority(slot)))
         saleable = self._reserve_sale_candidates(frame, candidates)
         if not saleable:
             raise CurrencyWarsBenchBlocked("备战席暂未找到可腾出的候补卡位")
         return self._sell_for_space(frame, saleable[0])
 
     def _sell_for_space(self, frame, slot, *, identified=False, minimum_price=None,
-                        allow_equipped=False, inherit_to=None, as_three_star_spare=False, sale_action=None, board=None):
+                        allow_equipped=False, inherit_to=None, as_three_star_spare=False, sale_action=None, board=None,
+                        anonymous=None):
         stage, page = frame.stage, frame.page
         key = stage, slot.point
         previous = self.reserve_sales.get(key)
         options = {"allow_equipped": True, "inherit_to": inherit_to} if allow_equipped else {}
+        if anonymous is not None:
+            options["anonymous"] = anonymous
         if as_three_star_spare:
             options["as_three_star_spare"] = True
-        if sale_action is not None:
+        if sale_action is not None or board is not None:
             options.update(sale_action=sale_action, board=board)
         try:
             frame, sold = self._sell_reserve(frame, slot, identified=identified, minimum_price=minimum_price, **options)
         except CurrencyWarsRecoverable as error:
             if self.autonomous_strategy is not None:
                 self._invalidate_operation(stage, "出售", slot)
-            if sale_action is not None:
+            if sale_action is not None or board is not None and key in self.reserve_sales:
                 raise CurrencyWarsUnavailable(f"{stage} 出售{slot.unit.name}未核实，停止交易：{error}") from error
             if key not in self.reserve_sales:
                 self.default_sale_skips.add(key)
             return self._recover_preparation(stage, "备战腾位", error)
+        if anonymous and not sold and key in self.reserve_sales:
+            raise CurrencyWarsUnavailable(f"{stage} 匿名出售未核实原格变化，停止交易并保留现场")
         same_context = frame.page == page or allow_equipped and frame.page in BOARD_PAGES
         if not sold and self.reserve_sales.get(key) is previous and same_context and frame.stage == stage:
             self.default_sale_skips.add(key)
@@ -3134,7 +3303,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     @measured("领取奖励")
     def _gather(self, frame):
-        track_bench = self.default_strategy or self.autonomous_strategy is not None or bool(self.lineup and self.lineup.a820)
+        track_bench = self.anonymous_slots or self.autonomous_strategy is not None
         opening = track_bench and frame.stage == "1-1" and frame.capacity and frame.capacity[0] == 0
         stage = frame.stage
 
@@ -3253,7 +3422,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         updated, _ = self._free_slot_for_orbs(frame, stage)
         return updated
 
-    def _collect_orbs_first(self, frame, board):
+    def _collect_orbs_first(self, frame, board, *, points=None):
         stage = board.stage
         if (self.held_deployment or self.deployment_moves or self._pending_move_check
                 or self._pending_equipment or self._pending_consumables or self._unconfirmed_dialog):
@@ -3266,8 +3435,30 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._blocked_orb_space.pop(stage)
             self.blocked_orbs.pop(stage, None)
             self.deferred_operations.discard((stage, "晶矿"))
-        return ((stage, "晶矿") not in self.deferred_operations and self._orb_attempts[stage] < 18
-                and bool(self._preparation_orbs(frame, opening=stage == "1-1" and not board.used)))
+        if (stage, "晶矿") in self.deferred_operations or self._orb_attempts[stage] >= 18:
+            return False
+        if points is None:
+            points = self._preparation_orbs(frame, opening=stage == "1-1" and not board.used)
+        return bool(points)
+
+    def _reward_facts(self, frame, board, box, *, minerals=None, collectable=False, protected=()):
+        """只描述可见位置和操作条件。默认仅允许处理已定位的第一只箱子。"""
+        stage = board.stage
+        boxes = ()
+        available = False
+        if box is not None and frame.page == Page.BOARD:
+            buttons = [q for q in frame.texts(ui.BENCH_BOX) if q.text == "开启"]
+            bench = tuple(s for s in board.slots if s.zone == "bench")
+            boxes = tuple(s.point for s in bench if any(abs(s.point[0] - q.point[0]) <= 46 for q in buttons))
+            available = ((stage, "武装箱") not in self.deferred_operations and not self._pending_move_check
+                         and any(abs(s.point[0] - box.point[0]) <= 46 and s.point not in protected
+                                 and not s.blocked for s in bench))
+        return cw.RewardSnapshot(
+            mineral_points=minerals, blocked_minerals=tuple(self.blocked_orbs.get(stage, ())),
+            minerals_blocked=stage in self._blocked_orb_space, can_collect_minerals=collectable,
+            box_slots=boxes, can_open_box=available,
+            free_bench_points=tuple(s.point for s in board.empty_bench if s.point not in protected and s.point not in boxes),
+        )
 
     def _free_slot_for_orbs(self, frame, stage):
         """为装角色的晶矿腾出备战位。腾不出时若当前阵容可以出战，保留余下晶矿。返回新画面和是否结束收集。"""
@@ -3281,7 +3472,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         except CurrencyWarsBenchBlocked:
             frame = self.frame
             if not self._final_boss_ready(frame) and not (
-                    (self.default_strategy or self.autonomous_strategy is not None) and self._front_ready(frame, stage)):
+                    (self.anonymous_slots or self.autonomous_strategy is not None) and self._front_ready(frame, stage)):
                 raise
             log.info("当前阵容可以出战，余下晶矿未开采")
             return frame, True
@@ -3307,6 +3498,18 @@ class StrategyRunner(io.CurrencyWarsIO):
             "未确认收起商店", seconds=7, attempts=2,
         )
 
+    def _record_automatic_batch(self, stage, refreshes, gold_before, gold_after):
+        batch = refreshes + self._automatic_batches[stage]
+        self._automatic_batches[stage] += 1
+        self.autonomous_shop_unavailable.setdefault(stage, set()).clear()
+        self.autonomous_catalog_misses.pop((stage, refreshes), None)
+        self._shop_batch_marks.pop((stage, refreshes), None)
+        self.shop_catalog = None
+        self._run_log.count("自动换批")
+        if record := getattr(self.autonomous_strategy, "record_refresh", None):
+            record(cw.RefreshReceipt(stage, batch, None, gold_before, gold_after,
+                                     changed=True, dispatched=False, automatic=True))
+
     def _settle_shop(self, frame):
         previous = frame
         auto_refresh = frame.page == Page.SHOP and frame.shop_auto_refreshing
@@ -3325,15 +3528,22 @@ class StrategyRunner(io.CurrencyWarsIO):
             previous = f
             return ready
 
+        def finish(current):
+            stage = frame.stage or current.stage
+            if (auto_refresh and stage and current.page == Page.SHOP and current.stage in (None, stage)
+                    and current.shop_catalog_changed(frame)):
+                self._record_automatic_batch(stage, self.stage_refreshes.get(stage, 0), frame.gold, current.gold)
+            return current
+
         try:
-            return self._expect(settled, 8, "商店商品尚未稳定")
+            return finish(self._expect(settled, 8, "商店商品尚未稳定"))
         except CurrencyWarsReadTimeout:
             current = self.frame
             if current is None or current.page != Page.SHOP or not current.shop_auto_refreshing:
                 raise
         # 强制刷新期间商品每 4 秒一变，不读也不点，刷完再按常规核对。
         log.debug(f"{current.stage}商店正在强制刷新，刷完再读商品")
-        return self._expect(settled, SHOP_FORCED_REFRESH_SECONDS, "商店强制刷新后商品尚未稳定")
+        return finish(self._expect(settled, SHOP_FORCED_REFRESH_SECONDS, "商店强制刷新后商品尚未稳定"))
 
     def _open_rail_shop(self, frame, board, action):
         stage = board.stage
@@ -3478,14 +3688,19 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise CurrencyWarsUnavailable(f"{stage} {error}，已保留当前现场") from error
 
     def _refresh_shop(self, before, price, refreshes, stage):
+        batch = refreshes + self._automatic_batches[stage]
+        record = getattr(self.autonomous_strategy, "record_refresh", None)
         if (price is None or price < 0 or before.gold is None or before.gold < price
+                or self.free_refresh_only and (price != 0 or refreshes != 0)
                 or before.stage not in (None, stage) or before.page != Page.SHOP):
+            if record:
+                record(cw.RefreshReceipt(stage, batch, price, before.gold, None, changed=False, dispatched=False))
             raise CurrencyWarsActionUnready(f"{stage} 商店或刷新报价、余额不符")
         minimum_gold = before.gold - price
         previous = None
         pressed = False
         confirmed = False
-        labels = ("免费刷新",) if self.default_strategy else ui.SHOP_REFRESH_LABELS
+        labels = ("免费刷新",) if self.free_refresh_only else ui.SHOP_REFRESH_LABELS
         autonomous = self.autonomous_strategy is not None
         automatic = False
 
@@ -3495,6 +3710,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         def refresh_button(f):
             if pressed or not current_shop(f) or f.shop_auto_refreshing:
                 return None
+            if self.free_refresh_only and f.shop_refresh_price != 0:
+                raise CurrencyWarsActionUnready(f"{stage} 免费刷新报价已变化或缺失，取消本次刷新")
             if f.gold == before.gold and f.shop_refresh_price == price and not f.shop_catalog_changed(before):
                 if label := f.find(*labels, area=ui.SHOP_REFRESH):
                     return label.point
@@ -3533,7 +3750,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if frame.page == Page.SHOP and (not current_shop(frame) or frame.gold is None
                                                 or frame.gold < minimum_gold or not frame.shop_catalog_changed(before)):
                     raise CurrencyWarsUnavailable(f"{stage} 自动刷新结束后未核实货架和余额，停止交易")
-            confirmed = pressed and frame.page == Page.SHOP
+            confirmed = (pressed and current_shop(frame) and frame.gold is not None
+                         and frame.gold >= minimum_gold and frame.shop_catalog_changed(before))
+            if pressed and autonomous and not confirmed:
+                raise CurrencyWarsUnavailable(f"{stage} 刷新已派发，货架回执中断，停止交易")
         except CurrencyWarsRecoverable as error:
             if self.autonomous_strategy is not None and pressed:
                 raise CurrencyWarsUnavailable(f"{stage} 刷新已派发，结果未明，停止购买：{error}") from error
@@ -3541,15 +3761,16 @@ class StrategyRunner(io.CurrencyWarsIO):
         finally:
             if pressed and not confirmed:
                 self.deferred_operations.add((stage, "商店"))
-            if confirmed or pressed and self.autonomous_strategy is None:
+            if confirmed:
                 self.stage_refreshes[stage] = refreshes + 1
-                if price > 0 and self.lineup and self.lineup.a820:
-                    self.a820_paid_refreshes[stage] = self.a820_paid_refreshes.get(stage, 0) + 1
+            if record:
+                record(cw.RefreshReceipt(stage, batch, price, before.gold, frame.gold if confirmed else None,
+                                         changed=confirmed, dispatched=pressed))
         if confirmed:
             self._run_log.count("免费刷新" if price == 0 else "付费刷新")
             self._run_log.trade("刷新", before.gold, frame.gold)
             log.info(f"商店已刷新，报价 {price} 金，金币 {before.gold} → {frame.gold}")
-        return frame, pressed
+        return frame, confirmed
 
     @staticmethod
     def _shop_columns(frame, offers):
@@ -3600,9 +3821,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             previous = self._shop_batch_marks.setdefault(key, {})
             changed = {i for i in previous.keys() & known.keys() if previous[i] != known[i]}
             if len(changed) > 1:
-                self.autonomous_shop_unavailable.setdefault(stage, set()).clear()
-                self.autonomous_catalog_misses.pop(key, None)
-                previous.clear()
+                self._record_automatic_batch(stage, refreshes, None, frame.gold)
+                previous = self._shop_batch_marks.setdefault(key, {})
                 exhausted, attempt = False, 1
                 log.info(f"{stage} 货架多栏变化{sorted(i + 1 for i in changed)}，重新评估整批，解除上批限制")
             previous.update(known)
@@ -3619,7 +3839,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _remember_catalog(self, shop_frame, stage, offers, refreshes, *, sold=None):
         """部分缓存明确保留未知栏。仅授权的策略可在重试耗尽后使用。"""
-        if self.default_strategy:
+        if self.anonymous_slots:
             return
         _, _, unknown = self._shop_columns(shop_frame, offers)
         if unknown and not self._allow_incomplete_catalog(stage, refreshes):
@@ -3632,8 +3852,6 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _shop_needs_visit(self, board, refreshes, experience_price):
         """本节点读过完整商品后，用当前棋盘复算商店决策。不会购买也不会刷新时不再打开商店。"""
         catalog = self.shop_catalog
-        if self.default_strategy:
-            return True
         if catalog is None or catalog.stage != board.stage:
             log.debug(f"{board.stage}本节点还没读过商品，打开商店")
             return True
@@ -3652,7 +3870,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _remember_open_shop(self, frame):
         """自动展开的商店等商品稳定后记下，备战时按当前阵容复算是否还要打开。"""
-        if self.default_strategy or not frame.stage:
+        if self.anonymous_slots or not frame.stage:
             return frame
         stage = frame.stage
         if self.track_reward_nodes:
@@ -3679,20 +3897,17 @@ class StrategyRunner(io.CurrencyWarsIO):
             shop_board = replace(board, gold=frame.gold)
             offers = tuple(offer for offer in self._shop_offers(frame, board.stage, refreshes)
                            if offer.column not in unavailable_columns)
-            if self.default_strategy:
-                offer = self.formation.default_front_offer(shop_board, offers)
-            else:
-                debug = bool(board.lineup and log.logger.isEnabledFor(DEBUG))
-                skipped = {} if debug or board.a820 else None
-                offer = self.shop_rules.shop_purchase(shop_board, offers, experience_price=experience_price, skipped=skipped)
-                if debug:
-                    selected = f"本轮选中{offer.name}（第 {offer.column + 1} 栏）" if offer else "本轮没有购买计划"
-                    details = [f"第 {card.column + 1} 栏 {card.name}（{card.stars} 星，{card.cost} 金）{skipped[card]}"
-                               for card in offers if card in skipped]
-                    if not offers:
-                        details.append("未识别到商品")
-                    mode_name = ui.MODE_NAMES.get(self.mode, "模式未确认")
-                    log.debug(f"货币战争 {mode_name} {board.stage} 商店，" + "；".join([selected, *details]))
+            debug = bool(board.lineup and log.logger.isEnabledFor(DEBUG))
+            skipped = {} if debug else None
+            offer = self.shop_rules.shop_purchase(shop_board, offers, experience_price=experience_price, skipped=skipped)
+            if debug:
+                selected = f"本轮选中{offer.name}（第 {offer.column + 1} 栏）" if offer else "本轮没有购买计划"
+                details = [f"第 {card.column + 1} 栏 {card.name}（{card.stars} 星，{card.cost} 金）{skipped[card]}"
+                           for card in offers if card in skipped]
+                if not offers:
+                    details.append("未识别到商品")
+                mode_name = ui.MODE_NAMES.get(self.mode, "模式未确认")
+                log.debug(f"货币战争 {mode_name} {board.stage} 商店，" + "；".join([selected, *details]))
             if offer:
                 action = cw.BuyShopOfferAction(offer, self.shop_rules.merge_purchase(shop_board, offer))
                 result = self._buy_shop_offer(frame, board, action, offers, refreshes,
@@ -3702,25 +3917,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 frame = result[0]
                 continue
             price = frame.shop_refresh_price
-            if self.default_strategy:
-                if refreshes or price != 0 or not frame.has("免费刷新", area=ui.SHOP_REFRESH):
-                    break
-            else:
-                policy_refreshes = refreshes
-                if board.a820:
-                    unaffordable = next((card for card in offers if card.name in cw.A820_ENDGAME
-                                         and skipped.get(card) == "金币不足"
-                                         and not any(u.name == card.name for u in shop_board.units)), None)
-                    if unaffordable:
-                        log.info(f"{board.stage} 保留当前商店，首张{unaffordable.name}需{unaffordable.cost}金，"
-                                 f"当前{shop_board.gold}金，停止刷新")
-                        break
-                    paid = self.a820_paid_refreshes.get(board.stage, 0)
-                    policy_refreshes = paid if price else max(0, refreshes - paid)
-                if price is None or not self.shop_rules.should_refresh(shop_board, price, policy_refreshes,
-                                                                experience_price=experience_price):
-                    self._remember_catalog(frame, board.stage, offers, refreshes)
-                    break
+            if price is None or not self.shop_rules.should_refresh(
+                    shop_board, price, refreshes, experience_price=experience_price):
+                self._remember_catalog(frame, board.stage, offers, refreshes)
+                break
             frame, pressed = self._refresh_shop(frame, price, refreshes, board.stage)
             refreshes += int(pressed)
             if pressed:
@@ -3734,7 +3934,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._input_block = f"金币{before.gold}→{frame.gold}，需{offer.cost}金"
             return None
         card = same_offer(frame)
-        if card is None or (self.default_strategy and not card.front):
+        if card is None or (self.anonymous_slots and not card.front):
             self._input_block = f"第{offer.column + 1}栏未核对到{offer.name} {offer.stars}★ {offer.cost}金"
             return None
         if not frame.shop_price_matches(card):
@@ -3824,7 +4024,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             pressed = True
             if autonomous:
                 self._run_log.unverified.add(purchase_note)
-            if self.default_strategy:
+            if self.anonymous_slots:
                 self.deferred_operations.add((board.stage, DEFAULT_OPENING_RECRUITMENT))
 
         def buy(f, point, *, mark_sent):
@@ -3883,16 +4083,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if pressed:
                         raise CurrencyWarsUnavailable(f"{board.stage} 购买{offer.name}已派发，结果未明：{error}") from error
                     raise
-                if (not isinstance(error, CurrencyWarsActionUnready) or unavailable_columns is None
-                        or pressed or not board.a820
-                        or not self._strategy_rules().a820_under_pressure(replace(board, gold=before.gold))
-                        or current is None or current.page != Page.SHOP or current.stage not in (None, board.stage)
-                        or current.gold != before.gold):
-                    raise
-                frame = current
-                unavailable_columns.add(offer.column)
-                log.warning(f"{board.stage} A820 {offer.name}购买未发出，跳过该栏并继续核对商店")
-                return frame, refreshes, None
+                raise
             if frame.page != Page.SHOP:
                 if pressed:
                     self.deferred_operations.add((board.stage, "商店"))
@@ -3939,7 +4130,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if not autonomous:
                 self._remember_catalog(before, board.stage, offers, refreshes, sold=offer)
             self.purchased_card = None
-            if not arrival and not merge_pair and not self.default_strategy and not auto_refresh:
+            if not arrival and not merge_pair and not self.anonymous_slots and not auto_refresh:
                 self.purchased_card = PurchasedCard(board.stage, offer.name,
                                                     frozenset(slot.index for slot in board.empty_bench))
         if confirmed and merge_pair and frame.page == Page.BOARD:
@@ -4039,6 +4230,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         count = 1 if board.exp is None else board.purchases_to_level
         if (not stage or not price or price < 0 or action.quoted_price not in (None, price)
                 or board.gold is None or board.level is None or action.probe != (board.exp is None)
+                or not 4 <= action.max_gain <= 8
                 or not 1 <= action.times <= count or (stage, "经验") in self.deferred_operations
                 or action.probe and stage in self.experience_probes):
             raise CurrencyWarsActionUnready(f"{stage} 经验报价、数量或试买状态与指令不符")
@@ -4072,10 +4264,13 @@ class StrategyRunner(io.CurrencyWarsIO):
             leveled = updated.level != board.level or updated.capacity[1] > board.capacity
             if leveled:
                 self.deferred_operations.discard((stage, "部署"))
-            if board.exp and updated.experience:
+            gain = None
+            if board.exp and updated.experience and updated.level in (board.level, board.level + 1):
                 gain = updated.experience[0] - board.exp[0] + (board.exp[1] if leveled else 0)
-                if gain in (4, 5):
+                if 4 <= gain <= action.max_gain:
                     self._experience_gains[stage] = gain
+                else:
+                    gain = None
             self._run_log.count("经验到账")
             self._run_log.trade("买经验", board.gold, updated.gold)
             self._run_log.count("经验扣金", cost)
@@ -4084,11 +4279,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                      f"经验{board.exp}→{updated.experience}，补点={retried}，"
                      f"节点累计输入{self._experience_dispatches[stage]}次，剩余预算{budget}金")
             receipt = cw.ExperienceReceipt(stage, price, cost, 1 + int(retried), updated.level,
-                                           *updated.capacity, updated.experience, retried)
+                                           *updated.capacity, updated.experience, retried,
+                                           before=board, gold_after=updated.gold, gain=gain, page=updated.page)
             if record := getattr(self.autonomous_strategy, "record_experience", None):
                 record(receipt)
             frame = updated
-            if (leveled or action.probe or not frame.experience or frame.experience_cost != price
+            if (leveled or action.probe or action.max_gain > 5 and gain != board.exp_per_purchase
+                    or not frame.experience or frame.experience_cost != price
                     or frame.page not in (Page.BOARD, Page.BENCH_FULL)):
                 log.info(f"{stage} 经验计划结束，已升级、结束试买或购买条件变化")
                 break
@@ -4153,14 +4350,16 @@ class StrategyRunner(io.CurrencyWarsIO):
             amount, limit = board.exp
             if f.level == board.level:
                 return (f.capacity == population and f.experience[1] == limit and f.experience[0] < limit
-                        and f.experience[0] - amount in (4, 5))
+                        and 4 <= f.experience[0] - amount <= action.max_gain)
             return (f.level == board.level + 1 and f.experience[1] != limit
-                    and f.experience[0] + limit - amount in (4, 5))
+                    and 4 <= f.experience[0] + limit - amount <= action.max_gain)
 
         def receipt(f):
             nonlocal previous
             if not sent:
                 return probe and same_board(f) and f.experience is not None and f.gold == board.gold
+            if f.page == Page.CHOICE and f.choice == "补给阶段" and f.stage in (None, stage):
+                raise CurrencyWarsReceiptInterrupted(f"{stage} 购买经验后进入补给，未核实经验，本节点停止购买")
             if retry:
                 unchanged(f)
             if not credited(f):
@@ -4206,10 +4405,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 raise CurrencyWarsUnavailable(f"{stage} 经验输入已派发，无法核实：{error}") from error
             raise
 
-    def _buy_exp(self, frame, board, price, *, defer_at_node=False, retries=2, action=None):
+    def _buy_exp(self, frame, board, price, *, retries=2, action=None):
         if action is not None:
             return self._execute_experience_plan(frame, board, price, action)
-        # 其他阵容保留原有的批量按键和漏按核对。
+        # 未传动作的旧插件沿用批量按键和漏按核对。
         overlays = PREP_OVERLAYS - {frame.page}
         population = board.used, board.capacity
         probe = board.exp is None
@@ -4238,8 +4437,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             sent += 1
             if probe:
                 self.experience_probes.add(board.stage)
-            if defer_at_node:
-                self.deferred_operations.add((board.stage, "经验"))
 
         def send(f, *, mark_sent):
             nonlocal notice_cleared
@@ -4327,37 +4524,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 status = "已确认部分经验到账，本节点暂缓再次购买"
             log.info(f"{board.stage} [经验回执] 计划{purchases}次，{status}，按 F {sent} 次，金币 {board.gold} → {updated.gold}，"
                      f"经验 {board.exp} → {updated.experience}")
-            on_credit = getattr(registry.selected_module(board), "on_experience_credit", None)
-            if on_credit is not None:
-                on_credit(self, board, updated)
-        if (board.a820 and credited and not probe and updated.capacity == population and updated.gold is not None
-                and updated.experience is not None and updated.experience[1] == board.exp[1]):
-            paid, gold_remainder = divmod(board.gold - updated.gold, price)
-            if gold_remainder or not 1 <= paid <= sent:
-                return updated
-            per_purchase, exp_remainder = divmod(updated.experience[0] - board.exp[0], paid)
-            if exp_remainder or not 4 <= per_purchase <= 8:
-                return updated
-            plane = board.stage.partition("-")[0]
-            self.a820_exp_per_plane[plane] = per_purchase
-            if per_purchase != board.exp_per_purchase:
-                log.info(f"{board.stage} A820 已按金币和经验核对，每次购买获得 {per_purchase} 点经验")
-            budget = replace(board, gold=updated.gold, exp=updated.experience, exp_per_purchase=per_purchase)
-            remaining = budget.purchases_to_level
-            if (not batch_confirmed and retries and (not defer_at_node or remaining == 1)
-                    and 0 < remaining <= sent - paid
-                    and self.shop_rules.should_buy_exp(budget, price)):
-                checks = updated.capacity, updated.gold, updated.experience, updated.experience_cost
-                recheck_at = time.monotonic() + 0.8
-
-                def unchanged(f):
-                    return same_board(f) and (f.capacity, f.gold, f.experience, f.experience_cost) == checks
-
-                fresh = self._wait(lambda f: not unchanged(f) or time.monotonic() >= recheck_at, 2)
-                if fresh is not None and unchanged(fresh):
-                    log.info(f"{board.stage} A820 经验与扣费已复核，已到账 {paid} 次，补买 {remaining} 次经验")
-                    return self._buy_exp(fresh, budget, price, defer_at_node=True, retries=retries - 1)
-                return fresh or updated
         return updated
 
     @staticmethod
@@ -4397,27 +4563,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 boss = board.stage in BOSS_STAGES[self.mode]
             if not boss:
                 return frame
-        if board.lineup:
-            return self._equip_team(frame, board)
-        if not self.default_strategy:
-            return frame
-        # 默认策略按费用和星级逐个尝试游戏推荐的配装，每格每节点一次。
-        deployed = sorted((s for s in board.slots if s.unit and s.zone != "bench"),
-                          key=self.formation.default_priority, reverse=True)
-        for slot in deployed:
-            if not frame.inventory_items():
-                return frame
-            key = board.stage, slot.point
-            if key in self.default_equipment_attempted or (slot.unit.equipment or 0) >= 3:
-                continue
-            self.default_equipment_attempted.add(key)
-            frame, _ = self._equip_once(frame, slot)
-            if frame.page != Page.BOARD or frame.stage != board.stage or self.equipment_deferred_stage == board.stage:
-                return frame
-        return frame
+        return self._equip_team(frame, board) if board.lineup else frame
 
     def _equipment_waiting(self, frame, board, slot):
-        """那刻夏策略先给核心和后台主力配装，其余上阵角色留到最终节点或小队生命值偏低时再配。"""
+        """旧插件的装备关注名单优先，终局或低生命时开放其他角色。"""
         if self.equipment_focus is None or slot.unit.name in self.equipment_focus:
             return None
         threshold = cw.EQUIPMENT_SPREAD_HP
@@ -4585,12 +4734,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return False
         return cv2.absdiff(before_inventory, after_inventory).mean() > 1.8
 
-    def _equipment_order(self, board, options):
-        return equipment_order(board, options)
-
     def _equip_team(self, frame, board):
-        if board.a820:
-            return self._a820_equip_team(frame, board)
         started = perf_counter()
         rounds = opened_menus = confirmed = 0
         skipped = {}
@@ -4628,7 +4772,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                         self._remember_equipment(original, slot)
                     options.extend(EquipmentOption(slot, frame.equipment_option(button), worn) for button in actions)
                     last = tried is None and actions and not self._equipment_ahead(original, board, candidates[index + 1:])
-                    best = self._equipment_order(board, tuple(options))[:1] if last else ()
+                    best = equipment_order(board, tuple(options))[:1] if last else ()
                     if best and best[0].slot == slot:
                         # 后面没有要看的角色，这一页正是本轮首选：就地配装，不必关页再重开。
                         log.debug(f"{board.stage}{slot.unit.name}的推荐页正是本轮首选，就地配装")
@@ -4645,7 +4789,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                         return frame
                 if applied:
                     continue
-                choices = tuple(choice for choice in self._equipment_order(board, tuple(options)) if choice != tried)
+                choices = tuple(choice for choice in equipment_order(board, tuple(options)) if choice != tried)
                 if not choices:
                     break
                 for choice in choices:
@@ -4665,38 +4809,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                       f"确认装备更新或扣料 {confirmed} 次，用时 {perf_counter() - started:.2f} 秒")
             self._log_equipment_skips(board.stage, skipped)
 
-
-
-    def _choose_a820_fortune_reward(self, frame, *, previous_count=None):
-        stage = frame.stage or self.last_result_stage
-        names = tuple(dict.fromkeys(item for _, item in A820_GUIDE_LOADOUT
-                                    if self._a820_equipment_reward_score(item) > 0))
-        if stage == BOSS_STAGES[self.mode][-1]:
-            # 令牌已打开且攻略装备未出现时，在最终战可领取有全队收益的成品。
-            names += ("信心注入器", "流星飞翼", "胜利之旗", "武器大师")
-        chosen = next((name for name in names if frame.find(name, area=ui.ITEM_CARD_NAMES)), None)
-        if chosen is None:
-            raise CurrencyWarsPageBlocked(frame, "好运令牌候选未确认有可用装备，保留装备选择")
-        stock = Counter(item for _, item in self._inventory_equipment(frame))
-
-        def option(f, _):
-            if f.choice == ui.FORTUNE_REWARD and (label := f.find(chosen, area=ui.ITEM_CARD_NAMES)):
-                return ui.Label(chosen, (label.point[0], 220))
-            return None
-
-        def received(f):
-            return (f.page == Page.BOARD and f.stage == stage
-                    and (previous_count is None or len(f.good_fortune_tokens) < previous_count)
-                    and Counter(item for _, item in self._inventory_equipment(f))[chosen] > stock[chosen])
-
-        result = self._choose_single(frame, option, lambda f: ui.point(f.choice_confirm()), received,
-                                     f"未确认好运令牌所选{chosen}入包", seconds=10)
-        if previous_count is not None:
-            log.info(f"{stage} A820 好运令牌 {previous_count} → {len(result.good_fortune_tokens)}，领取{chosen}")
-        else:
-            log.info(f"{stage} A820 好运令牌续选，已确认{chosen}入包")
-        return result
-
     @staticmethod
     def _inventory_points_match(before, after, required):
         """Allow an unrelated icon to blink, but retain the occupied cells and all selected items."""
@@ -4707,20 +4819,16 @@ class StrategyRunner(io.CurrencyWarsIO):
         )
 
     def _close_inventory_craft(self, frame, *, stage=None):
-        a820 = self.lineup is not None and self.lineup.a820
-        if a820:
-            stage = stage or frame.stage
-
         def cancel(f):
-            if f.page != Page.INVENTORY_CRAFT or a820 and stage is not None and f.stage not in (stage, None):
+            if f.page != Page.INVENTORY_CRAFT:
                 return None
-            controls = f.inventory_craft_prompt if a820 else f.inventory_craft_buttons
+            controls = f.inventory_craft_buttons
             return controls[0] if controls else None
 
         return self._click_to(
             frame, cancel,
             lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD and (stage is None or f.stage == stage),
-            "未确认取消背包合成弹层", track_control=False, seconds=6 if a820 else AUTONOMOUS_CRAFT_SECONDS,
+            "未确认取消背包合成弹层", track_control=False, seconds=AUTONOMOUS_CRAFT_SECONDS,
             attempts=2,
         )
 
@@ -4731,12 +4839,10 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     @measured("恢复装备页面")
     def _recover_equipment_menu(self, stage):
-        a820 = self.lineup is not None and self.lineup.a820
-
         def known(f):
             return f.page in PREP_OVERLAYS or (
                 f.page in (Page.BOARD, Page.DETAIL, Page.PARTNER_DETAIL, Page.EQUIPMENT) and f.stage == stage
-                or f.page == Page.INVENTORY_CRAFT and (not a820 or f.stage in (stage, None))
+                or f.page == Page.INVENTORY_CRAFT
             )
 
         frame = self._expect(known, 7, "装备操作后无法核对备战界面")
@@ -4753,7 +4859,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             frame = self._expect(known, 5, "装备层关闭后无法识别当前页面")
         if frame.page in PREP_OVERLAYS or frame.page == Page.BOARD:
             return frame
-        if not a820 and frame.page == Page.INVENTORY_CRAFT:
+        if frame.page == Page.INVENTORY_CRAFT:
             raise CurrencyWarsError("背包装备合成弹层仍未关闭，已保留当前页面")
         raise CurrencyWarsError("装备推荐层仍未关闭，已保留当前页面")
 
@@ -4762,13 +4868,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                               lambda f: f.page in (Page.DETAIL, Page.BOARD) or f.page in PREP_OVERLAYS,
                               "未退出装备推荐", seconds=8)
 
-    def _open_equipment(self, frame, slot, *, keep_full_detail=False):
+    def _open_equipment(self, frame, slot, *, keep_full_detail=False, ready=None):
         stage = frame.stage
         board_frame = frame
         try:
-            check_portrait = self.default_strategy or keep_full_detail and self.autonomous_strategy is not None
-            frame = (self._open_detail(frame, slot, check_portrait=True) if check_portrait
-                     else self._open_detail(frame, slot))
+            check_portrait = self.anonymous_slots or self.autonomous_strategy is not None
+            frame = (self._open_detail(frame, slot, check_portrait=True, **({"ready": ready} if ready else {}))
+                     if check_portrait else self._open_detail(frame, slot))
         except CurrencyWarsRecoverable:
             log.info(f"{slot.unit.name}的详情暂未打开，继续检查其他角色")
             return self._recover_equipment_menu(stage)
@@ -4776,17 +4882,17 @@ class StrategyRunner(io.CurrencyWarsIO):
             return self._close_detail(frame)
         if frame.page != Page.DETAIL:
             return frame
-        target = frame.employee_name(local=True) if not self.default_strategy else None
+        target = frame.employee_name(local=True) if not self.anonymous_slots else None
         expected = slot.unit.name
         if keep_full_detail and self.autonomous_strategy is not None:
             target, expected = ui._employee_name(target), ui._employee_name(expected)
-        if not self.default_strategy and target != expected:
+        if not self.anonymous_slots and target != expected:
             log.warning(f"未确认{slot.unit.name}的装备目标，跳过本次穿戴")
             return self._close_detail(frame)
         if keep_full_detail:
             return frame
         if frame.equipment_full() or not frame.find(*ui.DETAIL_RECOMMEND, area=ui.DETAIL_EQUIP):
-            if not self.default_strategy:
+            if not self.anonymous_slots:
                 self._remember_equipment(board_frame, slot)
             return self._close_detail(frame)
         try:
@@ -4814,10 +4920,10 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _equip_on_page(self, frame, board_before, slot, *, preferred=None):
         """在已打开的推荐页上执行一项配装。board_before 是打开前的备战棋盘，用于回执核对。"""
         stage = board_before.stage
-        employee_name = frame.employee_name() if self.default_strategy else slot.unit.name
+        employee_name = frame.employee_name() if self.anonymous_slots else slot.unit.name
 
         def same_employee(f):
-            if self.default_strategy:
+            if self.anonymous_slots:
                 current = f.employee_name()
                 # 同节点从已点击卡片的详情进入推荐，姓名漏一帧无需重读或重开。
                 return not (employee_name and current and current != employee_name)
@@ -4828,6 +4934,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         else:
             matching = [button for button in frame.equipment_actions() if frame.equipment_option(button) == preferred]
             action = matching[0] if len(matching) == 1 else None
+        if action and action.text == "合成" and (preferred or frame.equipment_option(action)).needs_recipe_review:
+            log.warning(f"{stage} 推荐合成的材料或成品未核实，已取消本次输入")
+            action = None
         worn = verify_on_board = False
         if action and not frame.equipment_full() and not frame.equipment_refused():
             before = frame
@@ -4839,7 +4948,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             recipe_changed = 0
 
             def equipment_changed(f):
-                if self.default_strategy:
+                if self.anonymous_slots:
                     return same_employee(f) and f.equipment_slots_changed(before)
                 return f.equipment_changed(before)
 
@@ -4885,7 +4994,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             try:
                 frame = self._action(
                     frame, locate, send, receipt, "装备操作后未确认材料或装备变化",
-                    seconds=4 if self.default_strategy else 7, attempts=1,
+                    seconds=4 if self.anonymous_slots else 7, attempts=1,
                 )
             except (CurrencyWarsActionUnready, CurrencyWarsReceiptTimeout):
                 current = self.frame
@@ -4906,9 +5015,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             if worn:
                 item = f"（{preferred.name}）" if preferred is not None and preferred.name else ""
                 log.info(f"{slot.unit.name}的装备已更新{item}")
-                if (self.lineup and self.lineup.a820 and slot.unit.name == cw.CORE
-                        and "梦境交织星徽" in frame.equipped_names()):
-                    self.a820_dream_equipped = True
             elif frame.equipment_refused():
                 log.info(f"游戏提示{slot.unit.name}当前不符合穿戴条件，继续检查其他角色")
             else:
@@ -4936,11 +5042,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             previous = current
             return stable_board is not None and (len(current[0]) < materials or current[1] > before_count)
 
-        confirmed = frame if frame.page in PREP_OVERLAYS else self._wait(receipt, 2.5 if self.default_strategy else 6)
+        confirmed = frame if frame.page in PREP_OVERLAYS else self._wait(receipt, 2.5 if self.anonymous_slots else 6)
         if confirmed is not None and confirmed.page == Page.BOARD:
             log.info(f"已从备战棋盘确认{slot.unit.name}装备更新或材料扣除")
             return confirmed, True
-        if not self.default_strategy:
+        if not self.anonymous_slots:
             self.equipment_deferred_stage = stage
         if confirmed is None and stable_board is None:
             current = self.frame
@@ -4955,47 +5061,33 @@ class StrategyRunner(io.CurrencyWarsIO):
                      and (board.stage, slot.point) not in self.halo_excluded
                      and not frame.assigned_halo(slot.point)]
         fronts = [slot for slot in available if slot.unit
-                  and (slot.point if self.default_strategy else slot.unit.name) not in self.halo_excluded]
+                  and (slot.point if self.anonymous_slots else slot.unit.name) not in self.halo_excluded]
         if not fronts:
             # 姓名或站位标记漏读时，仍能用已占用且未分配光环的真实卡位进入选主角页。
             fronts = [slot for slot in available if slot.unit is None and frame.slot_occupied(slot.point)]
             if not fronts:
                 raise CurrencyWarsError("主角光环节点没有可确认的前台角色")
             target = fronts[0]
-        elif self.default_strategy:
-            target = max(fronts, key=self.formation.default_priority)
-            stage = frame.stage
-            try:
-                detail = self._open_detail(frame, target, check_portrait=True)
-            except CurrencyWarsRecoverable as error:
-                detail = self._recover_default_board(stage, "读取光环目标", error)
-            if detail.page == Page.DETAIL:
-                if name := detail.employee_name(local=True):
-                    target = replace(target, unit=replace(target.unit, name=name))
-            if detail.page in (Page.DETAIL, Page.PARTNER_DETAIL):
-                frame = self._close_detail(detail)
-                if frame.page != Page.BOARD or frame.stage != stage:
-                    return frame
-            elif detail.page != Page.BOARD or detail.stage != stage:
-                return detail
-            else:
-                frame = detail
         else:
             target = max(fronts, key=lambda slot: (
-                board.is_core(slot.unit.name) and (not board.a820 or board.core_ready),
-                board.a820 and board.core_ready and slot.unit.name in {"花火", "星期日", "知更鸟", "昔涟"},
-                slot.unit.is_output and (not board.a820 or (slot.unit.stars or 0) >= 2 or board.is_core(slot.unit.name)),
+                board.is_core(slot.unit.name), slot.unit.is_output,
                 self.formation.slot_priority(board, slot.unit, "front")))
         ordered = (target, *(slot for slot in fronts if slot.index != target.index))
         self.halo_candidate = HaloSelection(
             board.stage, tuple((slot, frame.slot_mark(slot.point).copy()) for slot in ordered),
-            board=board if board.a820 else None,
         )
+        return self._open_halo_selection(frame)
+
+    def _open_halo_selection(self, frame):
         return self._click_to(
             frame, lambda f: ui.point(f.find("返回主角选择", area=ui.TEA_RETURN)
                                       or f.find("选择主角", area=ui.BOARD_FIGHT)),
             lambda f: f.page == Page.HALO, "未打开主角光环", seconds=18,
         )
+
+    def _skip_halo(self, frame, advanced):
+        return self._click_to(frame, lambda f: ui.point(f.halo_skip()), advanced,
+                              "跳过主角光环后未确认转场", seconds=8, attempts=1)
 
     def _settle_board(self, frame):
         page = frame.page
@@ -5006,7 +5098,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if f.page in PLAY_PAGES - {page}:
                 return True
             stable = (f.page == previous.page == page and f.stage == previous.stage
-                      and f.capacity == previous.capacity and (self.default_strategy or f.gold == previous.gold)
+                      and f.capacity == previous.capacity and (self.anonymous_slots or f.gold == previous.gold)
                       and f.shop_open == previous.shop_open
                       and not f.preparation_banner and not previous.preparation_banner)
             previous = f
@@ -5017,6 +5109,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         if stable is not None:
             verify = (self.verify_opening_cards if self.autonomous_strategy is not None
                       else registry.legacy_opening_check(self.lineup))
+            if self.frame_options and self.frame_options.verify_opening_cards is not None:
+                verify = self.frame_options.verify_opening_cards
             if verify:
                 return self._settle_opening_cards(stable)
             return stable
@@ -5031,7 +5125,9 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     @staticmethod
     def _deployment_layout(board):
-        slots = frozenset((s.zone, s.index, s.occupied, s.blocked, s.unit) for s in board.slots)
+        slots = frozenset((s.zone, s.index, s.occupied, s.blocked, s.unit,
+                           s.evidence.portrait_id if s.evidence and s.evidence.portrait_matches else None)
+                          for s in board.slots)
         return board.stage, board.used, board.capacity, board.hp, slots
 
     def _next_deployment(self, board):
@@ -5116,11 +5212,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         log.info(f"{board.stage}已把暂存角色{stored.unit.name}放回{target.zone}第 {target.index + 1} 格")
         return frame
 
-    def _reject_a820_recruit(self, board, source):
-        self.a820_rejected_recruits.setdefault(board.stage, set()).add(source.unit.name)
-        self.deployment_history.clear()
-        log.warning(f"{board.stage} A820 暂停部署{source.unit.name}，重新核对当前阵容并尝试其它角色")
-
     def _reserve_sale_candidates(self, frame, slots):
         fresh, retry = [], []
         for slot in slots:
@@ -5135,7 +5226,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return (*fresh, *retry)
 
     def _sell_reserve(self, frame, slot, *, identified=False, minimum_price=None,
-                      allow_equipped=False, inherit_to=None):
+                      allow_equipped=False, inherit_to=None, visual_board=None):
         key = frame.stage, slot.point
         if allow_equipped and (not identified or slot.blocked or not slot.unit
                                or slot.unit.has_halo or slot.unit.name in cw.SPECIAL
@@ -5168,14 +5259,18 @@ class StrategyRunner(io.CurrencyWarsIO):
         def sale_still_pending(f):
             return not f.shop_open and not f.preparation_banner and previous.unchanged(f, slot)
 
-        detail = self._open_detail(before, slot, check_portrait=True,
-                                   ready=sale_still_pending if previous is not None else None)
+        def ready(f):
+            if previous is not None and not sale_still_pending(f):
+                return False
+            return visual_board is None or self._visual_cards.matches(f, visual_board, slot, copies=True)
+
+        detail = self._open_detail(before, slot, check_portrait=True, ready=ready)
         if detail.page == Page.PARTNER_DETAIL:
             return self._close_detail(detail), False
         if detail.page != Page.DETAIL:
             return detail, False
         name = slot.unit.name if identified else detail.employee_name()
-        verify_quote = identified and minimum_price is not None and self.lineup and self.lineup.a820
+        verify_quote = identified and minimum_price is not None
         expected_balance = None
         original_gear = None
 
@@ -5192,6 +5287,11 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def sell(f):
             current = f.employee_name(local=identified)
+            if visual_board is not None and (
+                    f.stage not in (None, before.stage) or (current or name) in cw.SPECIAL
+                    or visual_board.is_core(current or name) or (current or name) in self.autonomous_strategy.cores
+                    or name and current != name):
+                return None
             if minimum_price is not None and (current != name or (f.sell_price or 0) < minimum_price):
                 return None
             if (f.preparation_banner or f.shop_open or f.employee_deployment_locked()
@@ -5287,14 +5387,24 @@ class StrategyRunner(io.CurrencyWarsIO):
         stage = frame.stage
         key = stage, slot.point
         special = sale_action is not None
+        checked_reserve = board is not None and not special and minimum_price is not None and require_empty
 
         def original_slot(f):
-            return (self._special_sale_authorized(f, board, slot, sale_action, minimum_price)
-                    and require_empty and not f.shop_open
+            if checked_reserve:
+                if (slot not in board.slots or not slot.occupied or not slot.unit or slot.zone != "bench"
+                        or slot.fixed_partner or slot.blocked or slot.unit.has_halo or slot.unit.equipment != 0
+                        or f.page != frame.page or f.stage != stage or stage != board.stage
+                        or not f.slot_occupied(slot.point)):
+                    return False
+            elif not self._special_sale_authorized(f, board, slot, sale_action, minimum_price):
+                return False
+            return (require_empty and not f.shop_open
                     and f.gold is not None and f.gold == board.gold and f.capacity == (board.used, board.capacity)
                     and slot.point not in f.locked_bench_slots and not f.assigned_halo(slot.point)
                     and f.card_equipment(slot) == 0)
 
+        if checked_reserve and not original_slot(frame):
+            raise CurrencyWarsUnavailable(f"{stage} 出售前候补位、装备、人口或余额变化，保留原角色")
         if special and (not original_slot(frame) or not frame.slot_occupied(slot.point)):
             raise CurrencyWarsUnavailable(f"{stage} 特殊出售的授权、角色、格位或余额未核实")
         if (not stage or frame.page not in BOARD_PAGES or slot.blocked or not slot.unit
@@ -5309,7 +5419,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         name = ui._employee_name(slot.unit.name)
         portrait = before.slot_mark(slot.point).copy()
 
-        guard = {"ready": original_slot} if special else {}
+        guard = {"ready": original_slot} if special or checked_reserve else {}
         detail = self._open_detail(before, slot, check_portrait=True, **guard)
         if detail.page == Page.PARTNER_DETAIL:
             return self._close_detail(detail), False
@@ -5336,7 +5446,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return None
             if (not same_detail(f) or ui._employee_name(f.employee_name(local=True)) != name
                     or f.preparation_banner or f.shop_open or f.employee_deployment_locked()
-                    or require_empty and f.equipped_names()):
+                    or require_empty and f.equipped_names()
+                    or checked_reserve and any(mark.std(axis=(0, 1)).max() >= 24 for mark in f.equipped_slots())):
                 return None
             if minimum_price is not None and (before.gold is None or (f.sell_price or 0) < minimum_price):
                 return None
@@ -5374,7 +5485,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         if frame.page == Page.SHOP or frame.page == Page.BENCH_FULL and frame.shop_open:
             frame = self._close_shop(frame)
         sold = self._finish_forced_sale(frame, key, slot)
-        if not sold and special:
+        if not sold and (special or checked_reserve):
             raise CurrencyWarsUnavailable(f"{stage} 未核实原位变化和准确售价到账，已停止出售")
         return frame, sold
 
@@ -5395,207 +5506,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         balance = f"，金币 {receipt.gold} → {frame.gold}" if receipt.gold is not None and frame.gold is not None else ""
         log.info(f"已出售多余角色{receipt.unit}{balance}")
         return True
-
-    def _default_space_cost(self, frame, board, copies, skipped):
-        if board.used < board.capacity or not board.front_count or not frame.find("购买经验", area=ui.BOARD_XP):
-            return None
-        if board.used == board.capacity and not self.formation.default_deployment(
-                replace(board, capacity=board.capacity + 1), copies, skipped, overflow=True):
-            return None
-        if frame.level is None or frame.level >= 10:
-            return None
-        price = frame.experience_cost
-        presses = cw.experience_purchases(frame.experience)
-        if price is not None and presses and frame.gold is not None and frame.gold >= price * presses:
-            return price
-        return None
-
-    def _defer_default_move(self, stage, source, zone, error, deferred_moves):
-        if isinstance(error, CurrencyWarsActionUnready):
-            # 尚未输入，只在本轮让出该卡位。下一轮用新棋盘重新决定能否部署。
-            deferred_moves.add((source.point, zone))
-        else:
-            zones = ("front", "back") if isinstance(error, CurrencyWarsDuplicateUnit) else (zone,)
-            self.default_deployment_skips.update((stage, source.point, skipped_zone) for skipped_zone in zones)
-
-    def _default_replaced_slots(self, frame, board):
-        # 成功换下的卡在本节点不再换回原位；升星后仍可重新参与比较，也不限制补空位。
-        replaced = set()
-        history = [(point, units) for (stage, point), units in self.default_replacements.items()
-                   if stage == board.stage]
-        for source in self.formation.default_bench(board):
-            for point, units in history:
-                for stars, portrait in units:
-                    if source.unit.stars is not None and stars is not None and source.unit.stars > stars:
-                        continue
-                    if frame.slot_portrait_matches(source.point, portrait):
-                        replaced.add((source.point, point))
-                        break
-        return replaced
-
-    def _prepare_default_team(self, frame, *, make_space=False, deploy_only=False, minimum_free=1):
-        stage = frame.stage
-        board_page = frame.page
-        overflow = board_page == Page.BENCH_FULL
-        opening = self.default_strategy and not overflow and stage == "1-1"
-        deferred_moves = set()
-        try_experience = not deploy_only
-        for _ in range(DEFAULT_PREPARE_LIMIT):
-            layout = frame.slots() if overflow else ()
-            bench_only = overflow and (not layout or not frame.capacity
-                                        or sum(s.occupied for s in layout if s.zone != "bench") != frame.capacity[0])
-            frame, board = self._read_default_board(frame, bench_only=bench_only)
-            if board is None or frame.page != board_page or board.stage != stage:
-                return frame
-            if make_space and not overflow and len(board.empty_bench) >= minimum_free:
-                return frame
-            deployed = tuple(slot for slot in board.field if slot.unit is not None)
-            copies = {slot: copy for slot in self.formation.default_bench(board)
-                      if (copy := frame.deployed_copy(slot, deployed)) is not None}
-            skipped = deferred_moves | {
-                (point, zone) for saved_stage, point, zone in self.default_deployment_skips if saved_stage == stage
-            }
-            move = self.formation.default_deployment(board, copies, skipped, overflow=make_space,
-                                               replaced=self._default_replaced_slots(frame, board))
-            if ((deploy_only or opening and not make_space)
-                    and move is None and not board.front_count and board.used < board.capacity):
-                target = next((s for s in board.slots if s.zone == "front" and not s.occupied and not s.blocked), None)
-                source = next((s for s in board.slots if s.zone == "bench" and not s.blocked and s.unit
-                               and s not in copies and (s.point, "front") not in skipped
-                               and not (s.unit.front or s.unit.back)), None)
-                if target is not None and source is not None:
-                    # 卡位可见而站位标记漏读时，让游戏验证能否上阵。
-                    move = replace(source, unit=replace(source.unit, front=True)), target
-            if move and not move[1].occupied:
-                source, target = move
-                try:
-                    frame = self._move(frame, board, source, target, named=False)
-                except CurrencyWarsRecoverable as error:
-                    self._defer_default_move(stage, source, target.zone, error, deferred_moves)
-                    frame = self._recover_default_board(stage, "上阵", error)
-                if frame.page != board_page or frame.stage != stage:
-                    return frame
-                continue
-            if not deploy_only and not make_space and move and move[1].occupied and board.has_bench_space:
-                frame = self._replace_default_unit(frame, board, *move, deferred_moves=deferred_moves)
-                if frame.page != board_page or frame.stage != stage:
-                    return frame
-                continue
-
-            if try_experience and (stage, "经验") not in self.deferred_operations:
-                if (price := self._default_space_cost(frame, board, copies, skipped)) is not None:
-                    try:
-                        budget = replace(board, gold=frame.gold, level=frame.level, exp=frame.experience)
-                        frame = self._buy_exp(frame, budget, price, defer_at_node=True)
-                    except CurrencyWarsRecoverable as error:
-                        if isinstance(error, CurrencyWarsActionUnready):
-                            try_experience = False
-                        frame = self._recover_default_board(stage, "经验", error)
-                    if frame.page == board_page and frame.capacity and frame.capacity[1] > board.capacity:
-                        self.deferred_operations.discard((stage, "经验"))
-                    if frame.page != board_page or frame.stage != stage:
-                        return frame
-                    continue
-
-            needs_front_seat = (opening and not make_space and not board.front_count and board.used == board.capacity
-                                and self.formation.default_deployment(replace(board, capacity=board.capacity + 1),
-                                                                copies, skipped, overflow=True))
-            if (board.used > board.capacity or needs_front_seat) and board.has_bench_space and not overflow:
-                retreat = next((s for s in sorted((s for s in board.field if s.unit), key=self.formation.default_priority)
-                                if not s.blocked and not s.unit.has_halo and (s.zone == "back" or board.front_count > 1)
-                                and (s.point, "bench") not in skipped), None)
-                if retreat is not None:
-                    try:
-                        frame = self._move(frame, board, retreat, board.empty_bench[0], named=False)
-                    except CurrencyWarsRecoverable as error:
-                        self._defer_default_move(stage, retreat, "bench", error, deferred_moves)
-                        frame = self._recover_default_board(stage, "超额退场", error)
-                    if frame.page != board_page or frame.stage != stage:
-                        return frame
-                    continue
-            if deploy_only:
-                return frame
-
-            needs_spare = make_space or move is not None or board.used > board.capacity
-            candidates = self.formation.default_surplus(board, copies, make_space=needs_spare)
-            slot = next((s for s in self._reserve_sale_candidates(frame, candidates) if not move or s != move[0]), None)
-            if slot is None:
-                if make_space:
-                    raise CurrencyWarsBenchBlocked("没有可安全出售的备战角色")
-                return frame
-            key = stage, slot.point
-            previous = self.reserve_sales.get(key)
-            try:
-                frame, sold = self._sell_reserve(frame, slot)
-            except CurrencyWarsRecoverable as error:
-                if key not in self.reserve_sales:
-                    self.default_sale_skips.add(key)
-                frame = self._recover_default_board(stage, "出售", error)
-                if frame.page != board_page or frame.stage != stage:
-                    return frame
-                continue
-            if not sold:
-                if self.reserve_sales.get(key) is not previous:
-                    return frame
-                self.default_sale_skips.add(key)
-            if frame.page != board_page or frame.stage != stage or make_space and sold:
-                return frame
-        log.warning(f"{stage}默认策略已完成本节点的备战尝试，沿用当前阵容")
-        return frame
-
-    def _recover_default_board(self, stage, operation, error):
-        # 不重发可能已经生效的操作。棋盘仍可用时重读当前阵容并处理下一项。
-        current = self.frame
-        if current and current.stage == stage and current.page in BOARD_PAGES:
-            if isinstance(error, CurrencyWarsReceiptTimeout):
-                current = self._settle_board(current)
-            log.warning(f"{stage}默认策略暂缓{operation}：{error}")
-            return current
-        return self._recover_preparation(stage, operation, error)
-
-    def _replace_default_unit(self, frame, board, incoming, outgoing, *, deferred_moves):
-        spare = board.empty_bench[0]
-        portrait = frame.slot_mark(outgoing.point)
-        incoming_portrait = frame.slot_mark(incoming.point)
-        try:
-            frame = self._move(frame, board, outgoing, spare, replacement=incoming, named=False)
-            if frame.page != Page.BOARD or frame.stage != board.stage:
-                return frame
-            frame, actual = self._read_default_board(frame)
-            if actual is None or frame.stage != board.stage:
-                return frame
-            slots = {slot.point: slot for slot in actual.slots}
-            source, target = slots.get(incoming.point), slots.get(outgoing.point)
-            if (target is None or source is None or source.unit is None
-                    or cv2.absdiff(frame.slot_mark(source.point), incoming_portrait).mean() > 20):
-                raise CurrencyWarsActionUnready("补位前候补角色已变化")
-            benched = slots.get(spare.point)
-            # 记录备战席里的肖像和星级，避免前后台卡面大小不同或落位时费用漏读影响防往返判断。
-            previous = ((benched.unit.stars if benched.unit.stars is not None else outgoing.unit.stars,
-                         frame.slot_mark(spare.point).copy()) if benched and benched.unit else None)
-            updated = self._move(frame, actual, source, target, named=False)
-            if previous is not None and updated.page == Page.BOARD and updated.stage == board.stage:
-                self.default_replacements.setdefault((board.stage, outgoing.point), []).append(previous)
-            return updated
-        except CurrencyWarsRecoverable as error:
-            self._defer_default_move(board.stage, incoming, outgoing.zone, error, deferred_moves)
-            frame = self._recover_default_board(board.stage, "换位", error)
-        if frame.page != Page.BOARD or frame.stage != board.stage:
-            return frame
-        if frame.slot_occupied(outgoing.point):
-            return frame
-        frame, actual = self._read_default_board(frame)
-        if actual is None or frame.stage != board.stage:
-            return frame
-        slots = {slot.point: slot for slot in actual.slots}
-        source, target = slots.get(spare.point), slots.get(outgoing.point)
-        if source is None or target is None or not frame.slot_portrait_matches(spare.point, portrait):
-            return frame
-        try:
-            return self._move(frame, actual, source, target, named=False)
-        except CurrencyWarsRecoverable as error:
-            self._defer_default_move(board.stage, source, outgoing.zone, error, deferred_moves)
-            return self._recover_default_board(board.stage, "复位", error)
 
     def _collect_preparation_rewards(self, frame):
         stage = frame.stage
@@ -5621,33 +5531,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 break
         return frame, True
 
-    def _recruit_default_opening_front(self, frame, board):
-        stage = board.stage
-        key = stage, DEFAULT_OPENING_RECRUITMENT
-        if key in self.deferred_operations:
-            raise CurrencyWarsOpeningBlocked(frame, "开局缺少可上阵的前台角色，商店补位未成功")
-        retire_one = board.used == board.capacity
-        front_open = any(s.zone == "front" and not s.occupied and not s.blocked for s in board.slots)
-        can_retreat = any(s.unit and not s.blocked and not s.unit.has_halo for s in board.field)
-        if not front_open or board.used > board.capacity or retire_one and not can_retreat:
-            raise CurrencyWarsOpeningBlocked(frame, "开局缺少前台角色且没有可用部署位")
-        minimum_free = 2 if retire_one else 1
-        if len(board.empty_bench) < minimum_free:
-            try:
-                return self._prepare_default_team(frame, make_space=True, minimum_free=minimum_free)
-            except CurrencyWarsBenchBlocked as error:
-                raise CurrencyWarsOpeningBlocked(frame, "开局缺少前台角色且无法腾出备战位") from error
-
-        try:
-            frame, _, bought = self._shop(frame, board, self.stage_refreshes.get(stage, 0))
-        except CurrencyWarsRecoverable as error:
-            return self._recover_preparation(stage, DEFAULT_OPENING_RECRUITMENT, error)
-        if frame.page == Page.BOARD and frame.stage == stage:
-            self.deferred_operations.add(key)
-            if bought:
-                self.preparation_progress += 1
-        return frame
-
     def _should_make_shop_space(self, board):
         kept = {} if board.lineup and log.logger.isEnabledFor(DEBUG) else None
         needed = self.shop_rules.should_make_shop_space(board, kept=kept)
@@ -5672,17 +5555,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         if frame.page != Page.BOARD or frame.stage != stage:
             return frame
         self._check_opening_affixes(frame)
-        # 对局内读推荐攻略（开新局 1-1、买第一张卡之前）：_settle_board 已用项目自己的
-        # 稳定判据等掉「本局奇遇/入场动画」，这里棋盘才真正可操作，书本图标不会被弹窗挡住。
         if self._inmatch_guide_pending and stage == "1-1":
-            self._inmatch_guide_pending = False
-            frame = self._apply_inmatch_guide(frame)
-            if frame.page != Page.BOARD or frame.stage != stage:
-                return frame
+            raise CurrencyWarsUnavailable("当前插件不支持局内推荐攻略的自主执行，已停止备战")
         if frame.halo_preview():
             # 从光环临时返回的预览棋盘会锁住商店，先恢复主角选择。正常准备页仍先运营。
-            frame, board = (self._read_default_board(frame) if self.default_strategy
-                            else self._read_board(frame, front_only=True))
+            frame, board = self._read_board(frame, front_only=True)
             return self._enter_halo(frame, board) if board is not None else frame
         frame, ready = self._collect_preparation_rewards(frame)
         if not ready:
@@ -5693,7 +5570,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         refreshes = self.stage_refreshes.get(stage, 0)
         shop_needed = True
         shop_space_checks = 0
-        try_experience = try_disassembly = try_projector = True
+        try_experience = try_disassembly = True
 
         for _ in range(64 if self.lineup else 40):
             frame, board = self._read_board(frame)
@@ -5717,24 +5594,12 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if isinstance(error, CurrencyWarsActionUnready) and self.held_deployment == move:
                         # 暂存这一步还没发出输入，角色仍在原位，按普通部署失败恢复。
                         self.held_deployment = None
-                    rejected = (board.a820 and source.zone == "bench" and destination.zone != "bench"
-                                and isinstance(error, (CurrencyWarsDuplicateUnit, CurrencyWarsReceiptTimeout)))
-                    if rejected:
-                        self._reject_a820_recruit(board, source)
                     frame = self._recover_deployment(board, error)
-                    if rejected and self.held_deployment is None and frame.page == Page.BOARD and frame.stage == stage:
-                        self.deferred_operations.discard((stage, "部署"))
                 else:
                     if frame.page == Page.BOARD and frame.stage == stage:
                         self.deployment_history.add(self._deployment_layout(board))
                         self.deployment_moves = self.deployment_moves[1:]
                         if not self.deployment_moves:
-                            if (board.a820 and self.held_deployment and source.zone == "bench"
-                                    and destination.zone != "bench" and source.unit.name in cw.A820_ENDGAME):
-                                replaced = self.held_deployment[0].unit.name
-                                if replaced not in cw.A820_ENDGAME and replaced != source.unit.name:
-                                    self.a820_replaced_transitions.add(replaced)
-                                    log.info(f"{stage} A820 {source.unit.name}已接替{replaced}，检查退场过渡牌")
                             self.held_deployment = None
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
@@ -5742,7 +5607,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     shop_needed = True
                 continue
             # 阵容外的卡不占备战席：部署已先用它们补满空位，其余立即出售（第一位面留一张过渡卡）。
-            if not board.a820 and (stage, "备战腾位") not in self.deferred_operations and (
+            if (stage, "备战腾位") not in self.deferred_operations and (
                     outsiders := self._reserve_sale_candidates(frame, self.shop_rules.off_roster_bench(board))):
                 slot = outsiders[0]
                 log.debug(f"{stage}备战席的{slot.unit.name}不在阵容内，出售腾出备战位")
@@ -5751,17 +5616,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                     return frame
                 shop_needed = True
                 continue
-            if board.a820 and try_projector and (stage, "投影仪") not in self.deferred_operations:
-                try:
-                    projected = self._a820_apply_projector(frame, board)
-                except CurrencyWarsRecoverable as error:
-                    try_projector = False
-                    projected = self._recover_preparation(stage, "投影仪", error)
-                if projected is not None:
-                    frame = projected
-                    if frame.page != Page.BOARD or frame.stage != stage:
-                        return frame
-                    continue
             if try_disassembly and (stage, "拆装") not in self.deferred_operations:
                 try:
                     disassembled = self._disassemble_for_upgrade(frame, board)
@@ -5776,18 +5630,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     continue
             price = frame.experience_cost
             can_merge = board.lineup and self.shop_rules.has_merge_pair(board)
-            if board.a820 and (stage, "备战腾位") not in self.deferred_operations:
-                sales = dict(self._strategy_rules().a820_preparation_sales(board, experience_price=price))
-                if saleable := self._reserve_sale_candidates(frame, sales):
-                    slot = saleable[0]
-                    log.info(f"{stage} A820 计划出售{slot.unit.name}，{sales[slot]}")
-                    frame = self._sell_for_space(frame, slot, identified=True, minimum_price=1)
-                    if frame.page != Page.BOARD or frame.stage != stage:
-                        return frame
-                    if frame.gold is not None and frame.gold > board.gold:
-                        shop_needed = True
-                    continue
-            if (not board.a820 and (stage, "备战腾位") not in self.deferred_operations and shop_space_checks < 2
+            if ((stage, "备战腾位") not in self.deferred_operations and shop_space_checks < 2
                     and (not shop_needed or not can_merge) and self._should_make_shop_space(board)):
                 shop_space_checks += 1
                 empty = len(board.empty_bench)
@@ -5805,13 +5648,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                     continue
             if ((stage, "商店") not in self.deferred_operations and shop_needed and board.gold is not None
                     and (board.gold > 0 or board.lineup) and (board.has_bench_space or can_merge)
-                    and (board.a820 or self._shop_needs_visit(board, refreshes, price))):
-                shop_exp_price = price
-                if board.a820 and (not try_experience or (stage, "经验") in self.deferred_operations
-                                   or not frame.find("购买经验", area=ui.BOARD_XP)):
-                    shop_exp_price = None
+                    and self._shop_needs_visit(board, refreshes, price)):
                 try:
-                    frame, refreshes, bought = self._shop(frame, board, refreshes, experience_price=shop_exp_price)
+                    frame, refreshes, bought = self._shop(frame, board, refreshes, experience_price=price)
                 except CurrencyWarsRecoverable as error:
                     frame = self._recover_preparation(stage, "商店", error)
                     bought = False
@@ -5827,21 +5666,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if isinstance(error, CurrencyWarsActionUnready):
                         try_experience = False
                     frame = self._recover_preparation(stage, "经验", error)
-                else:
-                    if (board.a820 and (stage, "部署") in self.deferred_operations and frame.page == Page.BOARD
-                            and frame.stage == stage and frame.capacity is not None and frame.capacity[1] > board.capacity):
-                        # 已到账的新人口会改变可用站位，旧布局的暂缓不应锁住新空位。
-                        self.deferred_operations.discard((stage, "部署"))
-                        self.deployment_moves = ()
-                        self.deployment_replan_stage = None
-                        log.info(f"{stage} A820 人口上限 {board.capacity} → {frame.capacity[1]}，重新检查可上场角色")
                 if frame.page != Page.BOARD or frame.stage != stage:
                     return frame
                 shop_needed = (frame.capacity is not None and frame.capacity[1] != board.capacity
                                or board.exp is not None and frame.experience is not None
-                               and frame.experience[1] != board.exp[1]
-                               or board.a820 and (not try_experience
-                                                  or (stage, "经验") in self.deferred_operations))
+                               and frame.experience[1] != board.exp[1])
                 if (frame.capacity is not None and board.capacity is not None and frame.capacity[1] > board.capacity
                         and (stage, "部署") in self.deferred_operations and self.held_deployment is None):
                     # 升级后人口上限变大，暂缓的部署按新棋盘重新规划一次，备战席的角色可以补上。
@@ -5892,7 +5721,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             return None
 
     def _opening_front_empty(self, frame):
-        if (not self.default_strategy or self.result is not None or frame.page != Page.BOARD
+        if (not self.anonymous_slots or self.result is not None or frame.page != Page.BOARD
                 or frame.stage != "1-1" or frame.shop_open or frame.halo_preview()):
             return False
         fight = frame.board_advance
@@ -5915,7 +5744,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _finish_preparation(self, frame, board):
         stage = board.stage
-        if (not self.default_strategy and self.held_deployment is None
+        if (self.held_deployment is None
                 and (stage, "部署") not in self.deferred_operations and (move := self.formation.anaxa_front_fallback(board))):
             try:
                 frame = self._move(frame, board, *move)
@@ -5929,10 +5758,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         frame = self._equip(frame, board)
         if frame.page != Page.BOARD or frame.stage != board.stage:
             return frame
-        if board.a820:
-            self.a820_inventory = tuple(name for _, name in self._inventory_equipment(frame) if name)
-            if self.a820_dream_equipped:
-                self.a820_inventory = (*self.a820_inventory, "梦境交织星徽")
         fight = frame.board_advance
         if fight is None or (fight.text == "出战" and not board.front_count):
             raise CurrencyWarsActionUnready("备战结束时未确认可推进按钮或前台角色")
@@ -5940,8 +5765,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise CurrencyWarsActionUnready("部署人数仍超过上限")
         if fight.text == "选择主角":
             return self._enter_halo(frame, board)
-        if board.a820 and fight.text == "出战" and board.hp is not None:
-            self.a820_last_fight = board.stage, board.hp
         return self._advance_board(frame, fight)
 
     def _mark_battle_entry(self):
@@ -5976,7 +5799,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return self._click_to(
             frame, advance,
             lambda f: f.page in PLAY_PAGES | {Page.CONFIRM_FIGHT}
-            and (f.page != Page.BOARD and (f.page != Page.SHOP or self.default_strategy)
+            and (f.page != Page.BOARD and (f.page != Page.SHOP or self.anonymous_slots)
                  or f.stage != stage),
             f"点击{fight.text}后未确认离开当前备战节点", seconds=22, attempts=2,
             before_click=self._mark_battle_entry if fight.text == "出战" or fight.text.startswith("跳过") else None,
@@ -6004,18 +5827,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         if frame.shop_open:
             return self._close_shop(frame)
         fight = frame.board_advance
-        if fight is None:
+        if fight is None or fight.text == "出战" and self._deployment_blocks_fight(frame):
+            # 旧插件也按自己的布阵和商店规则补位，不能绕过插件决策直接拖动匿名卡。
             return self._prepare(frame)
-        if fight.text == "出战" and self._deployment_blocks_fight(frame):
-            stage = frame.stage
-            frame = self._prepare_default_team(frame, deploy_only=True)
-            if frame.page == Page.BOARD and frame.stage == stage and self._deployment_blocks_fight(frame):
-                # 现有角色仍无法出战，回到正常备战收集奖励或补充角色。
-                return self._prepare(frame)
-            return frame
         if fight.text == "选择主角" or frame.halo_preview():
-            frame, board = (self._read_default_board(frame) if self.default_strategy
-                            else self._read_board(frame, front_only=True))
+            frame, board = self._read_board(frame, front_only=True)
             return self._enter_halo(frame, board) if board is not None else frame
         # 可见的出战按钮由游戏校验前台与人数，识别不全时仍可尝试推进。
         return self._advance_board(frame, fight)
@@ -6072,7 +5888,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _investment_card_effect(self, frame, index):
         text = "".join(label.text for label in frame.investment_card_texts(index))
-        if frame.review_names and not frame.a820:
+        if frame.review_names:
             # 原标题也可能是错位的首行说明。补读改名不能抹掉已经读到的禁选或代价信息。
             card = frame.investment_card_title(index)
             if card and card.raw_text:
@@ -6082,31 +5898,24 @@ class StrategyRunner(io.CurrencyWarsIO):
                     text += "。" + raw
         return text
 
-    def _investment_effects(self, frame, group, *, a820=False, board=None, stage=None):
+    def _investment_effects(self, frame, group):
         # 联动卡逐张检查。已确认的被动收益只排除本卡的风险词，不放行同组的其他卡。
         effects = []
         costs = []
         whitelisted = True
-        known_score = 0
         for index in group:
             card = frame.investment_card_title(index)
             safe = (frame.choice in ui.INVESTMENT_CHOICES and card is not None
                     and investment_text(card.text) in guide.INVESTMENT_WHITELIST)
             whitelisted &= safe
-            value = (self._strategy_rules().a820_investment_score(
-                card.text, board, stage, self.a820_inventory, self.a820_investments,
-            ) if a820 and card else None)
-            if value is not None:
-                known_score += value
-                continue
             text = self._investment_card_effect(frame, index)
             effects.append(text)
             if not safe:
                 costs.append(text)
-        return effects, costs, whitelisted, known_score
+        return effects, costs, whitelisted
 
     def _blacklisted_investment_columns(self, frame):
-        excluded = guide.excluded_investments(self.lineup and self.lineup.a820)
+        excluded = guide.INVESTMENT_BLACKLIST
         blocked = set()
         for group in frame.investment_groups:
             for index in group:
@@ -6117,53 +5926,34 @@ class StrategyRunner(io.CurrencyWarsIO):
                     break
         return blocked
 
-
-
-    def _choice_option(self, frame, *, investment_scores=None):
+    def _choice_option(self, frame):
         title = frame.choice
         labels = frame.texts((200, 220, 1735, 835))
-        a820 = self.lineup is not None and self.lineup.a820
-        supply_items = guide.A820_SUPPLY_ITEMS if a820 else guide.SUPPLY_ITEMS
-        priorities = () if self.default_strategy or self.lineup is None else self.lineup.preferences
+        priorities = () if self.anonymous_slots or self.lineup is None else self.lineup.preferences
         investment = title == "投资环境" or title in ui.INVESTMENT_CHOICES
         blocked_columns = self._blacklisted_investment_columns(frame) if investment else set()
         catalog_first = investment and (
-            self.default_strategy or cfg.get_value("currencywars_investment_priority", "strategy") == "catalog"
+            self.anonymous_slots or cfg.get_value("currencywars_investment_priority", "strategy") == "catalog"
         )
         uncollected = frame.uncollected_investment_columns - blocked_columns if catalog_first else ()
         environments = ()
         preferred_environment = None
-        investment_board = self.last_board if a820 and investment and title != "投资环境" else None
-        investment_stage = (frame.stage or self.last_result_stage or "1-1") if a820 and investment else ""
-        if investment_board is not None and frame.stage and (health := frame.squad_health) is not None:
-            drop = max(0, (investment_board.hp or health) - health)
-            investment_board = replace(investment_board, hp=health, recent_damage=max(drop, investment_board.recent_damage))
         if title == "补给阶段":
-            if a820:
-                layout = self.supply_layout or frame.supply_layout or ui.SUPPLY_CENTERS
-                ranked = self._a820_supply_order(frame, layout)
-                return ranked[0][1] if ranked else None
-            return guide.supply_choice(frame.supply_cards(self.supply_layout), default=self.default_strategy,
+            return guide.supply_choice(frame.supply_cards(self.supply_layout), default=self.anonymous_slots,
                                        board=self.last_board, priorities=priorities)
         if title == "投资环境":
-            environments = guide.environments_for(self.default_strategy, self.lineup)
-            for name in (() if a820 else environments):
+            environments = guide.environments_for(self.anonymous_slots, self.lineup)
+            for name in environments:
                 if preferred_environment := frame.find(name, area=(210, 360, 1720, 420)):
                     if not uncollected:
                         return preferred_environment
                     break
-        if title in ("请选择主角", "选择主角") and not self.default_strategy:
+        if title in ("请选择主角", "选择主角") and not self.anonymous_slots:
             for name in (self.lineup.front if self.lineup else ()):
                 if label := frame.find(name, area=(350, 235, 1615, 795)):
                     return label
         if title == "遭遇节点":
             area = (215, 250, 1720, 1005)
-            if a820:
-                levels = frame.encounter_levels
-                if len(levels) == len(ui.ENCOUNTER_CENTERS) or any(level == 1 for level, _ in levels):
-                    return min(levels, key=lambda option: (option[0], option[1].point))[1]
-                return (frame.find("普通遭遇", "普通挑战", "稳妥迎战", area=area)
-                        or frame.find("离开", "跳过", area=area))
             digits = "一二三四五六七八九"
             levels = []
             for label in frame.texts(area):
@@ -6175,10 +5965,6 @@ class StrategyRunner(io.CurrencyWarsIO):
             return (frame.find("普通遭遇", "普通挑战", "稳妥迎战", area=area)
                     or frame.find("离开", "跳过", area=area))
         if title in ui.RECRUIT_CHOICES or title and title == frame.priced_recruitment:
-            if a820 and title in ui.RECRUIT_CHOICES:
-                eligible = [card for card in frame.recruitment_cards if card.text not in cw.SPECIAL]
-                return max(eligible, key=lambda card: (
-                    self._strategy_rules().a820_reward_recruit_score(self.last_board, card.text), -card.point[0]), default=None)
             return min(frame.recruitment_cards, key=lambda label: (
                 label.text in cw.SPECIAL,
                 priorities.index(label.text) if label.text in priorities else len(priorities),
@@ -6187,15 +5973,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         if title in REWARD_CHOICES:
             if title == "星徽秘典":
                 emblems = [label for label in frame.item_cards() if label.text.endswith("星徽")]
-                return guide.emblem_choice(emblems, self.lineup, a820)
+                return guide.emblem_choice(emblems, self.lineup)
             area = ui.ITEM_CARD_NAMES if title in (ui.EQUIPMENT_REWARD, ui.AHA_EQUIPMENT_REWARD) else (230, 220, 1750, 839)
-            if a820 and title in ui.ITEM_CHOICES:
-                ranked = ((self._a820_equipment_reward_score(label.text), label)
-                          for label in frame.texts(area))
-                score, reward = max(ranked, key=lambda entry: (entry[0], -entry[1].point[0]), default=(0, None))
-                if score > 0:
-                    return reward
-            for name in (*priorities, *supply_items):
+            for name in (*priorities, *guide.SUPPLY_ITEMS):
                 if label := frame.find(name, area=area):
                     return label
             if title in ui.ITEM_CHOICES:
@@ -6211,12 +5991,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         for group in groups:
             if group[0] in blocked_columns:
                 continue
-            known_score = 0
             whitelisted = False
             if investment:
-                effects, cost_effects, whitelisted, known_score = self._investment_effects(
-                    frame, group, a820=a820, board=investment_board, stage=investment_stage,
-                )
+                effects, cost_effects, whitelisted = self._investment_effects(frame, group)
                 effect = "。".join(effects)
                 cost_text = "。".join(cost_effects)
             else:
@@ -6225,15 +6002,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                 effect = "".join(label.text for label in column)
                 cost_text = effect
             assessment = guide.investment_score(
-                effect, cost_text, known_score=known_score, lineup=self.lineup, a820=a820,
+                effect, cost_text, known_score=0, lineup=self.lineup,
                 stage=self.last_result_stage, board=self.last_board, priorities=priorities,
             )
             if assessment is None:
                 continue
             score, restricted = assessment
-            if investment_scores is not None:
-                investment_scores[group[0]] = score
-            if score > 0 or not a820 and score < 0 or whitelisted:
+            if score or whitelisted:
                 if investment:
                     index = group[0]
                     card = frame.investment_card_title(index) or ui.Label("投资卡牌", frame.investment_card_point(index))
@@ -6249,7 +6024,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if card := frame.investment_card_title(index):
                     rank = len(environments) - environments.index(card.text) if card.text in environments else 0
                     catalog_scores.append((rank, score, card))
-                elif self.default_strategy and catalog_fallback is None and not any(word in effect for word in guide.EVENT_RISKS):
+                elif self.anonymous_slots and catalog_fallback is None and not any(word in effect for word in guide.EVENT_RISKS):
                     # 新图鉴图标已定位卡片。漏读标题时仍可选择同组内的固定卡位。
                     catalog_fallback = ui.Label("未收录投资", frame.investment_card_point(index))
         if catalog_scores:
@@ -6262,27 +6037,15 @@ class StrategyRunner(io.CurrencyWarsIO):
         if key in self.deferred_operations:
             return frame
         refresh_points = frame.investment_refresh_points
-        a820 = bool(self.lineup and self.lineup.a820)
 
-        def worth_refreshing(f, group):
-            scores = {}
-            candidate = self._choice_option(f, investment_scores=scores) if a820 else self._choice_option(f)
-            if candidate is None:
-                return True
-            if not a820:
-                return False
-            best = max(scores.values(), default=0)
-            if best >= 65 or not scores:
-                return False
-            selected = min(f.investment_groups, key=lambda other: abs(
-                f.investment_card_point(other[0])[0] - candidate.point[0]))
-            return group != selected and scores.get(group[0], 0) < 45
+        def worth_refreshing(f):
+            return self._choice_option(f) is None
 
         for group, point in zip(frame.investment_groups, refresh_points):
             if (frame.investment_refresh_points != refresh_points
                     or frame.investment_confirm(enabled_only=True)):
                 break
-            if not worth_refreshing(frame, group):
+            if not worth_refreshing(frame):
                 continue
             titles = frame.investment_titles()
             if not all(titles) or frame.investment_refresh_count(point) != 1:
@@ -6292,7 +6055,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             def available(f):
                 if (f.choice == kind and f.investment_refresh_points == refresh_points
                         and f.investment_titles() == titles and f.investment_refresh_count(point) == 1
-                        and not f.investment_confirm(enabled_only=True) and worth_refreshing(f, group)):
+                        and not f.investment_confirm(enabled_only=True) and worth_refreshing(f)):
                     return (point,)
                 return None
 
@@ -6307,7 +6070,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if f.page != Page.CHOICE or f.choice != kind:
                     return False
                 if not issued:
-                    return bool(f.investment_confirm(enabled_only=True) or not worth_refreshing(f, group))
+                    return bool(f.investment_confirm(enabled_only=True) or not worth_refreshing(f))
                 if f.investment_refresh_points != refresh_points or f.investment_refresh_count(point) != 0:
                     return False
                 current = f.investment_titles()
@@ -6333,7 +6096,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame
 
     def _choose_single(self, frame, option, confirm, advanced, message, *, seconds=8, retry_after=2.2,
-                       can_confirm=None, ready_confirm=None, on_confirm=None, on_select=None):
+                       can_confirm=None, ready_confirm=None, on_confirm=None, on_select=None,
+                       on_select_interrupted=None):
         """点选并尝试确认，已有可提交的选项时直接确认，以游戏转场为准。"""
         page, stage, dialog = frame.action_context
         reviewed = self._selection_check is not None
@@ -6392,7 +6156,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return send_confirmation(f, confirm(f), mark_sent, count_attempt=True)
             log.info(f"{dialog or page.value}：选择「{candidate.text}」，位置{candidate.point}")
             result = self._tap(f, candidate.point, mark_sent=mark_sent, before_click=lambda: mark_choice(f, candidate))
-            if confirm is None or reviewed and not attempted:
+            if result is False and on_select_interrupted is not None:
+                on_select_interrupted()
+            if confirm is None or reviewed and not attempted or (page == Page.SVAROG_MODIFICATION and result is False):
                 return result
             current = self._observe()
             if received(current):
@@ -6413,9 +6179,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         log.info(f"{stage} [选择回执] {dialog or page.value}，尝试{attempted}次，转到{updated.page.value}")
         return updated
 
-    def _choose_investment(self, frame):
+    def _choose_investment(self, frame, *, authorization=None):
         title = frame.choice
-        if title in ui.INVESTMENT_CHOICES and not self.default_strategy:
+        original = frame.investment_titles() if authorization else None
+        original_groups = frame.investment_groups if authorization else ()
+        if authorization is None and title in ui.INVESTMENT_CHOICES and not self.anonymous_slots:
             frame = self._refresh_unusable_investments(frame)
             if frame.page != Page.CHOICE or frame.choice != title:
                 return frame
@@ -6426,7 +6194,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         previous_titles = None
         selected_layout = ()
         selected_group = ()
-        a820 = self.lineup is not None and self.lineup.a820
 
         def same_investment(f):
             return f.page == Page.CHOICE and f.choice == title and (stage is None or f.stage in (None, stage))
@@ -6434,6 +6201,12 @@ class StrategyRunner(io.CurrencyWarsIO):
         def option(f, _):
             if previous_titles is not None:
                 return None
+            if authorization:
+                if (f.investment_titles() != original or f.investment_groups != original_groups
+                        or authorization.indices not in original_groups or submitted_frame is not None):
+                    return None
+                index = authorization.indices[0]
+                return f.investment_card_title(index) or ui.Label("投资卡牌", f.investment_card_point(index))
             candidate = self._choice_option(f)
             if candidate is not None:
                 return candidate
@@ -6445,7 +6218,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def remember_selection(f, point):
             nonlocal selected_layout, selected_group
-            if a820 or self._check_dangerous_opening:
+            if self._check_dangerous_opening or self.anonymous_slots and authorization:
                 column = min(range(len(ui.INVESTMENT_CENTERS)),
                              key=lambda index: abs(f.investment_card_point(index)[0] - point[0]))
                 selected_layout = f.investment_titles()
@@ -6464,18 +6237,20 @@ class StrategyRunner(io.CurrencyWarsIO):
                 for index in submitted_group:
                     if index < len(submitted_titles):
                         self._record_affix_change(submitted_titles[index])
-            if a820 and title == "投资环境" and submitted_group:
-                confirmed = [submitted_titles[index] for index in submitted_group if submitted_titles[index]]
-                log.info(f"A820 投资环境已确认：{'、'.join(confirmed) if confirmed else '名称未读'}")
-            if a820 and title in ui.INVESTMENT_CHOICES and submitted_group:
-                confirmed = {submitted_titles[index] for index in submitted_group if submitted_titles[index]}
-                self.a820_investments.update(confirmed)
-                if confirmed:
-                    log.info(f"A820 投资已生效：{'、'.join(sorted(confirmed))}")
             return updated
 
         def enabled_confirmation(f):
-            if previous_titles is not None or a820 and (not selected_group or selected_layout != f.investment_titles()):
+            if authorization:
+                marked = f.investment_selected_column()
+                titles = f.investment_titles()
+                # 点选后有时只剩确认键。只接受刚点的原组，重新出现不同卡名或选中标记时不提交。
+                obscured = (self.anonymous_slots and selected_group == authorization.indices
+                            and selected_layout == original and not any(titles))
+                if (submitted_frame is not None or titles != original and not obscured
+                        or f.investment_groups != original_groups or marked is not None
+                        and marked not in authorization.fixed_columns):
+                    return None
+            if previous_titles is not None:
                 return None
             return f.investment_confirm(enabled_only=True)
 
@@ -6511,20 +6286,23 @@ class StrategyRunner(io.CurrencyWarsIO):
             frame = self.frame
             if frame is None or not same_investment(frame):
                 raise
-            if a820:
+            if authorization and submitted_frame is not None:
                 raise CurrencyWarsPageBlocked(frame, f"「{title}」未确认可选投资或提交回执，已保留当前现场") from error
 
         log.warning(f"「{title}」常规点选未推进，改用固定卡位")
         next_column = 0
 
         def locate_fixed(f):
+            if authorization and (submitted_frame is not None or f.investment_titles() != original
+                                  or f.investment_groups != original_groups):
+                return None
             if previous_titles is not None:
                 return None
             if button := enabled_confirmation(f):
                 return button.point, None
             blocked = self._blacklisted_investment_columns(f)
             for column in range(next_column, len(ui.INVESTMENT_CENTERS)):
-                if column not in blocked:
+                if column not in blocked and (not authorization or column in authorization.fixed_columns):
                     return f.investment_card_point(column), column
             return None
 
@@ -6548,71 +6326,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 raise CurrencyWarsPageBlocked(self.frame, f"「{title}」多次尝试后仍无法提交，已保留当前现场") from error
             raise
 
-    def _refresh_a820_supply(self, frame, layout):
-        key = frame.stage or self.supply_stage, "补给免费刷新"
-        if key in self.deferred_operations or self.supply_pick is not None:
-            return frame
-        ranked = self._a820_supply_order(frame, layout)
-        if (frame.supply_selected() is not False or len(ranked) != len(layout)
-                or any(score <= 0 or score >= 90 for score, _, _ in ranked)):
-            return frame
-        cards = frame.supply_cards(layout)
-        context = frame.action_context
-
-        def button(f):
-            if (f.action_context != context or f.supply_selected() is not False
-                    or f.supply_cards(layout) != cards):
-                return None
-            return ui.point(f.enabled_button(f.find("免费刷新", area=(620, 865, 1430, 1030))))
-
-        if button(frame) is None:
-            return frame
-        try:
-            return self._click_to(
-                frame, button, lambda f: f.action_context == context and f.supply_selected() is False
-                and len(f.supply_cards(layout)) == len(cards) and f.supply_cards(layout) != cards,
-                "未确认免费补给刷新后的候选变化", seconds=8, attempts=1,
-                before_click=lambda: self.deferred_operations.add(key),
-            )
-        except CurrencyWarsRecoverable:
-            self._check_budget()
-            return self.frame
-
-    def _prepare_a820_encounter(self, frame):
-        stage = frame.stage or self.last_result_stage or "未知节点"
-        key = stage, "遭遇刷新"
-        if len(frame.encounter_levels) < len(ui.ENCOUNTER_CENTERS):
-            def cards_loaded(f):
-                return f.page == Page.CHOICE and f.choice == "遭遇节点" and (
-                    len(f.encounter_levels) == len(ui.ENCOUNTER_CENTERS))
-
-            visible = self._wait(cards_loaded, 3)
-            if visible is not None:
-                frame = visible
-            elif self.frame is not None and self.frame.page == Page.CHOICE and self.frame.choice == "遭遇节点":
-                frame = self.frame
-        options = frame.encounter_levels
-        if (key in self.deferred_operations or len(options) != len(ui.ENCOUNTER_CENTERS)
-                or any(level == 1 for level, _ in options) or not (count := frame.encounter_refresh_count)):
-            return frame
-
-        def button(f):
-            if f.choice == "遭遇节点" and f.encounter_levels == options and f.encounter_refresh_count == count:
-                return (671, 900)
-            return None
-
-        try:
-            updated = self._click_to(
-                frame, button, lambda f: f.choice == "遭遇节点" and f.encounter_refresh_count == count - 1,
-                "遭遇免费刷新未确认扣次", seconds=8, attempts=1,
-                before_click=lambda: self.deferred_operations.add(key),
-            )
-        except CurrencyWarsRecoverable:
-            self._check_budget()
-            return self.frame
-        log.info(f"A820 遭遇已免费刷新，剩余次数 {count} → {count - 1}")
-        return updated
-
     def _choose_s2_consumable_reward(self, frame):
         self._reset_supply()
         title = frame.choice
@@ -6630,18 +6343,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         )
 
     def _choose(self, frame):
-        if self.autonomous_strategy is not None:
+        if self.autonomous_dialogs:
             return self._run_autonomous_dialog(frame)
         title = frame.choice
-        a820 = bool(self.lineup and self.lineup.a820)
-        if a820 and title == ui.FORTUNE_REWARD:
-            return self._choose_a820_fortune_reward(frame)
         if title in ui.S2_REWARD_TOOLS:
             return self._choose_s2_consumable_reward(frame)
-        if title == "遭遇节点" and a820:
-            frame = self._prepare_a820_encounter(frame)
-            if frame.page != Page.CHOICE or frame.choice != title:
-                return frame
         if title == "补给阶段":
             if frame.stage is not None:
                 if self.supply_stage not in (None, frame.stage):
@@ -6649,34 +6355,26 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.supply_stage = frame.stage
             self.supply_layout = frame.supply_layout or self.supply_layout
             supply_layout = self.supply_layout or ui.SUPPLY_CENTERS
-            if self.lineup and self.lineup.a820:
-                frame = self._refresh_a820_supply(frame, supply_layout)
-                if frame.page != Page.CHOICE or frame.choice != title:
-                    return frame
             return self._choose_supply(frame, supply_layout)
         self._reset_supply()
         if title == "投资环境" or title in ui.INVESTMENT_CHOICES:
             return self._choose_investment(frame)
         equipment_reward = title == ui.EQUIPMENT_REWARD
         reward_choice = title in REWARD_CHOICES or frame.priced_recruitment is not None
-        track_components = bool(self.lineup and self.lineup.a820 and title in ("简易武装箱", "阿哈·简易武装箱"))
-        selected_component = None
-        submitted_components = ()
-        previous_components = ()
         confirm_area, confirm_point = {
             "遭遇节点": (ui.ENCOUNTER_CONFIRM, (1083, 900)),
         }.get(title, (ui.CHOICE_CONFIRM, None))
 
         def option(f, attempt):
             chosen = self._choice_option(f)
-            if chosen is not None or a820 and (reward_choice or title in ui.ITEM_CHOICES):
+            if chosen is not None:
                 return chosen
             if title in ui.ITEM_CHOICES:
                 details = f.matching(("查看详情",), ui.ITEM_CARD_DETAILS)
                 if details:
                     return ui.Label("详情上方的奖励", (min(details, key=lambda label: label.point[0]).point[0], 230))
             if title == "遭遇节点":
-                return None if a820 else ui.Label("左侧遭遇", (666, 390))
+                return ui.Label("左侧遭遇", (666, 390))
             if reward_choice:
                 centers = {
                     ui.EQUIPMENT_REWARD: ui.EQUIPMENT_REWARD_CENTERS,
@@ -6698,43 +6396,14 @@ class StrategyRunner(io.CurrencyWarsIO):
             if f.has("请选择1个", "请选择一个", area=ui.ITEM_SELECTION):
                 return (960, 984)
 
-        def component_labels(f):
-            return tuple(sorted((label for label in f.texts((230, 220, 1750, 839)) if label.text in BASIC),
-                                key=lambda label: label.point[0]))
-
-        def component_offer(labels):
-            if len(labels) == 3 and all(right.point[0] - left.point[0] > 120 for left, right in zip(labels, labels[1:])):
-                return tuple(label.text for label in labels)
-            return ()
-
-        def remember_component(f, point):
-            nonlocal selected_component, submitted_components, previous_components
-            labels = component_labels(f)
-            selected_component = next((label.text for label in labels if label.point == point), None)
-            submitted_components = component_offer(labels)
-            previous_components = ()
-
         def advanced(f):
-            nonlocal previous_components
-            if f.page in ACTIVE_PAGES and (
-                f.page != Page.CHOICE or f.choice != title
-            ):
-                return True
-            if not (selected_component and submitted_components and f.page == Page.CHOICE and f.choice == title):
-                return False
-            current = component_offer(component_labels(f))
-            changed = bool(current and current == previous_components and current != submitted_components)
-            previous_components = current
-            return changed
+            return f.page in ACTIVE_PAGES and (f.page != Page.CHOICE or f.choice != title)
 
         auto_claim = not equipment_reward and (title in ui.ITEM_CHOICES or frame.priced_recruitment is not None)
         updated = self._choose_single(
             frame, option, None if auto_claim else confirm, advanced, f"「{title}」选择后未转场",
-            ready_confirm=ui.Frame.choice_confirm if equipment_reward and not a820 else None,
-            on_select=remember_component if track_components else None,
+            ready_confirm=ui.Frame.choice_confirm if equipment_reward else None,
         )
-        if selected_component:
-            self.a820_inventory = (*self.a820_inventory, selected_component)
         return updated
 
     @staticmethod
@@ -6770,8 +6439,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         if self.supply_pick is None and not ready(frame) and selected(frame) is None:
             if card is None:
                 label = self._choice_option(frame)
-                if not label and self.lineup and self.lineup.a820:
-                    raise CurrencyWarsPageBlocked(frame, "补给阶段没有可核对的目标卡")
                 x = min(layout, key=lambda x: abs(x - (label.point[0] if label else 960)))
                 card = cw.DialogCard(x, label.text if label else "")
             if card.index not in layout:
@@ -6811,7 +6478,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         if selection.strict_identity:
             raise CurrencyWarsUnavailable(f"{stage} 未严格核实光环目标{target.point}，保留页面：{reason}")
         name = f"「{target.unit.name}」" if target.unit else ""
-        if self.autonomous_strategy is not None:
+        if self.autonomous_dialogs and not selection.position_candidates:
             zone = "前台" if target.zone == "front" else "后台"
             raise CurrencyWarsPageBlocked(
                 frame, f"{stage} 未确认{zone}第 {target.index + 1} 格{name}：{reason}，肖像相似度 {readings}，已暂停授予光环")
@@ -6836,6 +6503,12 @@ class StrategyRunner(io.CurrencyWarsIO):
         return updated
 
     def _place_halo_by_position(self, frame, selection):
+        if self.autonomous_dialogs:
+            if (not selection.position_candidates or selection.strict_identity
+                    or selection.position_candidates[0] != selection.target):
+                raise CurrencyWarsUnavailable("光环原格未获许可")
+            faces = dict(selection.cards)
+            selection = replace(selection, cards=tuple((s, faces[s]) for s in selection.position_candidates))
         before = frame.crop(ui.HALO_TARGET_FACE)
         previous = None
         attempted = 0
@@ -6876,7 +6549,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         if updated.page == Page.HALO:
             index = attempted - 1
             cards = selection.cards[index:] + selection.cards[:index]
-            self.halo_candidate = replace(selection, cards=cards, selected_face=updated.crop(ui.HALO_TARGET_FACE).copy())
+            self.halo_candidate = replace(selection, cards=cards, target=cards[0][0] if selection.target else None,
+                                          selected_face=updated.crop(ui.HALO_TARGET_FACE).copy())
         return updated
 
     def _read_worn_halo(self, frame, slot, catalog_names):
@@ -6960,15 +6634,15 @@ class StrategyRunner(io.CurrencyWarsIO):
             if portrait_matches(frame):
                 break
             if frame.halo_target_present():
-                if placed_target and not selection.strict_identity and (self.default_strategy or target.unit is None):
+                if placed_target and not selection.strict_identity and (self.anonymous_slots or target.unit is None):
                     break
-                if target.unit is not None and (not self.default_strategy or not target.unit.name.endswith("格角色")):
+                if target.unit is not None and (not self.anonymous_slots or not target.unit.name.endswith("格角色")):
                     try:
                         frame, matches = self._inspect_halo_target(frame, target.unit.name)
                     except CurrencyWarsRecoverable as error:
                         return self._recover_halo_identity(self.frame, scores, str(error))
                     if matches or (not selection.strict_identity and matches is None
-                                   and placed_target and self.autonomous_strategy is None):
+                                   and placed_target and not self.autonomous_dialogs):
                         break
                     if selection.strict_identity and (placed_target or matches is None):
                         return self._recover_halo_identity(frame, scores, "中央头像不符且详情未肯定匹配")
@@ -7005,8 +6679,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame
 
     def _halo(self, frame):
-        if self.lineup and self.lineup.a820:
-            return self._a820_halo(frame)
         if self.halo_candidate is None:
             return self._return_halo_board(frame)
         frame = self._select_halo_target(frame)
@@ -7018,21 +6690,16 @@ class StrategyRunner(io.CurrencyWarsIO):
         target, _ = selection.cards[0]
 
         halos = self.lineup.halos if self.lineup else ()
-        if not self.default_strategy and not any(frame.halo_effect_texts()):
+        if not any(frame.halo_effect_texts()):
             frame = self._wait(lambda f: f.page == Page.HALO and any(f.halo_effect_texts()), 3) or frame
         stage = self.last_result_stage
-        full = (self.last_board is not None and self.last_board.stage == stage
-                and self.last_board.used >= self.last_board.capacity)
-        allowed = (0, 1)
-        if self.default_strategy and full:
-            allowed = tuple(index for index in allowed if not frame.halo_uses_extra_capacity(index))
-        retry_refresh = (not self.default_strategy or not allowed) and (stage, "光环刷新") not in self.deferred_operations
+        retry_refresh = (stage, "光环刷新") not in self.deferred_operations
         max_difficulty = 5 if (self.lineup is None and cfg.currencywars_rank_difficulty == "lowest"
                                and target.unit is not None and (target.unit.stars or 0) >= 2) else 0
-        effect = frame.halo_effect(allowed=allowed, preferred=halos)
+        effect = frame.halo_effect(preferred=halos)
         if self.lineup:
             effect = effect or frame.halo_effect(allow_support=True, preferred=halos)
-        refresh_limit = DEFAULT_HALO_REFRESHES if self.default_strategy else (10 if self.lineup else 6)
+        refresh_limit = 10 if self.lineup else 6
         for attempt in range(refresh_limit):
             index = attempt % 2
             if effect or not retry_refresh:
@@ -7062,13 +6729,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             effect = frame.halo_effect(preferred=halos)
             if self.lineup:
                 effect = effect or frame.halo_effect(allow_support=True, preferred=halos)
-            if self.default_strategy and full:
-                allowed = tuple(i for i in (0, 1) if not frame.halo_uses_extra_capacity(i))
-                effect = frame.halo_effect(allowed=allowed, preferred=halos)
-                if allowed:
-                    break
-        effect = (effect or frame.halo_effect(allow_support=True, allowed=allowed, preferred=halos)
-                  or frame.halo_effect(max_difficulty=max_difficulty, allowed=allowed, preferred=halos))
+        effect = (effect or frame.halo_effect(allow_support=True, preferred=halos)
+                  or frame.halo_effect(max_difficulty=max_difficulty, preferred=halos))
         if effect is None and self.lineup:
             # 强制选择且预算已耗尽时，可以接受有明确增益的难度词条。自伤和手动条件仍排除。
             effect = frame.halo_effect(max_difficulty=5, allow_support=True, preferred=halos)
@@ -7078,8 +6740,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         if effect is None and frame.halo_skip():
             try:
-                frame = self._click_to(frame, lambda f: ui.point(f.halo_skip()), advanced,
-                                       "跳过主角光环后未确认转场", seconds=8, attempts=1)
+                frame = self._skip_halo(frame, advanced)
             except CurrencyWarsRecoverable as error:
                 frame = self._expect(lambda f: f.page == Page.HALO or advanced(f),
                                      5, "跳过光环后未识别当前界面")
@@ -7089,7 +6750,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if frame.page != Page.HALO_REPLACE:
                     self.halo_candidate = None
                 return frame
-        effect = effect or frame.halo_effect(max_difficulty=5, allow_support=True, allowed=allowed, preferred=halos)
+        effect = effect or frame.halo_effect(max_difficulty=5, allow_support=True, preferred=halos)
 
         def option(f, attempt):
             if not selection.same_face(f):
@@ -7098,13 +6759,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                 _, index, title = effect
                 return f.halo_title_label(index) or ui.Label(title.text, ui.HALO_OPTION_POINTS[index])
             choices = f.halo_fallbacks()
-            if self.default_strategy and allowed:
-                choices = tuple(label for label in choices if label.point[0] < 960 and 0 in allowed
-                                or label.point[0] > 960 and 1 in allowed)
             if choices:
                 return choices[attempt % len(choices)]
-            indices = allowed or (0, 1)
-            index = indices[attempt % len(indices)]
+            index = attempt % 2
             return ui.Label("光环卡片", ui.HALO_OPTION_POINTS[index])
 
         def confirm(f):
@@ -7170,7 +6827,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame, matches
 
     def _appoint_ranger(self, frame):
-        preferences = () if self.default_strategy or self.lineup is None else self.lineup.preferences
+        preferences = () if self.anonymous_slots or self.lineup is None else self.lineup.preferences
 
         def priority(label):
             return preferences.index(label.text) if label.text in preferences else len(preferences), label.point[0]
@@ -7196,9 +6853,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         started = time.monotonic()
         end = started + DANCE_SECONDS
         stage = frame.stage
-        preferences = () if self.default_strategy or self.lineup is None else self.lineup.preferences
+        preferences = () if self.anonymous_slots or self.lineup is None else self.lineup.preferences
         if preferences:
-            dancers = (cw.CORE, "花火", cw.EVERNIGHT) if self.lineup.a820 else self.lineup.dancers
+            dancers = self.lineup.dancers
             preferences = tuple(dict.fromkeys((*dancers, *preferences)))
 
         # 记录已派发或已识别为选中的卡列。回执被漏读时仍预留名额。
@@ -7341,7 +6998,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if not same_popup(frame) or time.monotonic() >= end:
                     break
             except CurrencyWarsActionUnready as error:
-                if select_card is not None and not card_dispatches and not selections:
+                if not self.inline_dialog_review and select_card is not None and not card_dispatches and not selections:
                     raise CurrencyWarsActionUnready(str(failure("选卡尚未派发，重新识别候选"))) from error
                 raise failure("选卡未派发，已到单次操作或弹窗处理时限") from error
             except CurrencyWarsUnavailable as error:
@@ -7383,13 +7040,20 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.info(f"{stage} 梦境交织共舞已确认，转到{frame.page.value}（选卡派发 {card_dispatches} 次）")
         return frame
 
-    def _choose_special_event(self, frame):
+    def _choose_special_event(self, frame, *, select_free=None):
         event = frame.page
+        confirmed = False
+
+        def submitted(_):
+            nonlocal confirmed
+            confirmed = True
 
         def advanced(f):
             return f.page in ACTIVE_PAGES and f.page != event
 
         def option(f, attempt):
+            if select_free:
+                return None if confirmed else select_free(f)
             free = tuple(card for card, price in f.svarog_offers if price == 0)
             if free:
                 return free[attempt % len(free)]
@@ -7398,6 +7062,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             return ui.Label(last.text, ui.SVAROG_LAST_CARD) if price is None else None
 
         def can_confirm(f, selected):
+            if select_free and (confirmed or select_free(f) != selected):
+                return False
             for card, price in f.svarog_offers:
                 intended = abs(card.point[0] - selected.point[0]) < 60
                 if intended and price not in (0, None):
@@ -7413,8 +7079,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         message = f"{event.value}点选并确认后未转场"
         for retry in (False, True):
             try:
-                return self._choose_single(frame, option, confirm, advanced, message, can_confirm=can_confirm)
+                return self._choose_single(frame, option, confirm, advanced, message, can_confirm=can_confirm,
+                                           on_confirm=submitted if select_free else None)
             except (CurrencyWarsActionUnready, CurrencyWarsReceiptTimeout) as error:
+                if confirmed:
+                    raise
                 if current := self._wait(advanced, 10):
                     log.warning(f"操作回执延迟，已确认转到{current.page.value}：{error}")
                     return current
@@ -7498,8 +7167,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                 raise CurrencyWarsPageBlocked(current, f"{message}，已保留当前现场") from error
             raise
 
-    def _choose_dragon_bond(self, frame):
-        target = self.lineup.dragon_bond if self.lineup else None
+    def _choose_dragon_bond(self, frame, *, target=None, select_card=None):
+        if target is None:
+            target = self.lineup.dragon_bond if self.lineup else None
         use_default = target not in ui.DRAGON_BOND_NAMES
         stage = frame.stage or self.last_result_stage
 
@@ -7512,6 +7182,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         def target_card(f):
             if not same_dialog(f):
                 return None
+            if select_card:
+                return select_card(f)
             if not use_default:
                 return f.dragon_bond_card(target) if all(f.dragon_bond_heading) else None
             cards = [card for name in guide.DRAGON_BOND_PREFERENCES if (card := f.dragon_bond_card(name))]
@@ -7552,26 +7224,12 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _choose_board_effect(self, frame):
         event = frame.page
         stage = frame.stage
-        garden = event == Page.GARDEN and self.lineup and self.lineup.a820
-        board = self.last_board if garden else None
-        hp = frame.squad_health if garden else None
-        gold = frame.gold if garden else None
-        if board is not None:
-            hp = board.hp if hp is None else hp
-            gold = board.gold if gold is None else gold
-        selected = None
         priorities = ("降低敌人属性", "初始能量提升", "免费刷新", "行动提前", "幸运一击率提升", "幸运一击伤害提升",
                       *guide.SAFE_BENEFITS, "获得更多", "获得额外")
-
-        def mark_selected(f, point):
-            nonlocal selected
-            selected = next((label.text for label, _ in f.board_effect_cards if label.point == point), None)
 
         def option(f, attempt):
             offers = []
             cards = f.board_effect_cards
-            if garden and not any(effect or not re.fullmatch(r"第\d+项", label.text) for label, effect in cards):
-                return None
             for label, effect in cards:
                 risky = any(risk in effect for risk in guide.EVENT_RISKS) or bool(re.search(
                     r"(?:敌人|敌方(?:小队|全体|目标)?)(?:获得|提高|提升|增加)", effect
@@ -7580,16 +7238,6 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if score is None and re.search(
                         r"我方(?:小队|全体|前台|后台)[^，。！？]{1,20}(?:提升|提高|增加)\d", effect):
                     score = len(priorities)
-                if garden:
-                    decision = self._strategy_rules().a820_garden_score(
-                        label.text, board=board, stage=stage, hp=hp, gold=gold,
-                        copies=self.a820_garden_recruits[label.text],
-                    )
-                    value = decision if decision is not None else 26 - (score if score is not None else 24)
-                    risky |= value < 0 or bool(re.search(r"交换.{0,12}(?:生命|金币)|花园里的奇美拉们都获得了自由", effect))
-                    if decision is not None and label.text == "严酷恶魔" and value > 0:
-                        risky = False
-                    score = -value
                 offers.append((risky, score if score is not None else len(priorities) + 1, label.point[0], label))
             if not offers:
                 return None
@@ -7605,15 +7253,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         def confirm(f):
             return ui.point(f.find("确认选择", area=ui.BOARD_EFFECT_CONFIRM)) or (1492, 599)
 
-        result = self._choose_single(frame, option, confirm, advanced, f"{event.value}点选并确认后未返回备战",
-                                     on_select=mark_selected if garden else None)
-        if garden and selected is not None:
-            if selected in cw.A820_GARDEN_COMPANIONS:
-                self.a820_garden_recruits[selected] += 1
-            elif selected == "自由之角":
-                self.a820_garden_recruits.clear()
-            log.info(f"{stage} A820 奇兽花园已确认选择「{selected}」并返回对局")
-        return result
+        return self._choose_single(frame, option, confirm, advanced, f"{event.value}点选并确认后未返回备战")
 
     @staticmethod
     def _same_halo_page(frame, stage):
@@ -7635,7 +7275,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._halo_rereads = 0
         while self._same_halo_page(frame, stage):
             entries = [resolve_halo(frame.halo_title(i) or "") for i in (0, 1)]
-            missing = [f"{side}栏标题" for side, entry in zip("左右", entries) if not entry]
+            if self.halo_target_first and not self.catalog_halos:
+                missing = [f"{side}栏标题或效果" for index, side in enumerate("左右")
+                           if not frame.halo_title(index) or not frame.halo_effect_texts()[index]]
+            else:
+                missing = [f"{side}栏标题" for side, entry in zip("左右", entries) if not entry]
             if frame.halo_gold is None and any(e and e.name == "炼金术" for e in entries):
                 missing.append("炼金术金币")
             if not missing and (stage, "光环刷新") not in self.deferred_operations:
@@ -7662,8 +7306,11 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _choose_catalog_halo(self, frame, selection, index, title, advanced, *, on_confirm=None):
         """按原栏完整标题与佩戴者定位，确认已发出后只等转场。"""
         entry = resolve_halo(title)
-        if not entry:
+        read_effect = self.halo_target_first and not self.catalog_halos
+        if not entry and not (read_effect and title):
             raise CurrencyWarsUnavailable("光环标题未匹配图鉴，已停止授予")
+        expected_title = entry.name if entry else title
+        effect = frame.halo_effect_texts()[index] if read_effect else None
         sent = False
 
         def option(f, _):
@@ -7674,8 +7321,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._input_block = "光环页面、节点或授予角色肖像不符"
                 return None
             label = f.halo_title_label(index)
-            if label is None or normalize_catalog_name(label.text) != normalize_catalog_name(entry.name):
-                self._input_block = "光环词条标题不符"
+            if (label is None or normalize_catalog_name(label.text) != normalize_catalog_name(expected_title)
+                    or read_effect and (not effect or f.halo_effect_texts()[index] != effect)):
+                self._input_block = "光环词条标题或效果不符"
                 return None
             return label
 
@@ -7706,7 +7354,8 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _refresh_halo(self, frame, refresh, index=0):
         cost, remaining = refresh
         gold = frame.halo_gold
-        checked = self.catalog_halos or self.halo_target_first
+        target_first = self.halo_target_first and self.autonomous_strategy is not None
+        checked = self.catalog_halos or target_first
         stage = self.halo_candidate.stage if checked and self.halo_candidate else frame.stage
 
         def read_title(f):
@@ -7744,7 +7393,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             current_title = read_title(f) if f.page == Page.HALO else None
             if current_title and current_title != title and f.halo_gold is not None and f.halo_gold >= gold - cost:
                 status = f.halo_refresh_status()
-                if consumed(status) and (not self.halo_target_first and (not checked or remaining is not None)
+                if consumed(status) and (not target_first and (not checked or remaining is not None)
                                          or f.halo_gold == gold - cost):
                     current = current_title, status, f.halo_gold
             settled = current is not None and current == previous
@@ -7757,7 +7406,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         updated = self._click_to(
             frame, lambda f: ui.point(f.find("刷新", area=ui.HALO_REFRESH_AREAS[index]))
             if f.halo_gold == gold and f.halo_refresh_status() == refresh
-            and (not self.halo_target_first or self.halo_candidate.same_face(f))
+            and (not target_first or self.halo_candidate.same_face(f))
             and read_title(f) == title else None,
             refreshed,
             "刷新主角光环后未确认卡片、金币及计价变化", seconds=10, attempts=1, **limits,
@@ -7801,7 +7450,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _cancel_halo_replacement(self, frame):
         selection = self.halo_candidate
-        if self.autonomous_strategy is not None:
+        if self.autonomous_dialogs:
             if selection is not None and (target := selection.target) is not None:
                 self.halo_excluded.add((selection.stage, target.point))
                 self.halo_candidate = replace(selection, target=None, selected_face=None,
@@ -7813,7 +7462,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if target.unit is None:
                 self.halo_excluded.add((self.halo_candidate.stage, target.point))
             else:
-                self.halo_excluded.add(target.point if self.default_strategy else target.unit.name)
+                self.halo_excluded.add(target.point if self.anonymous_slots else target.unit.name)
             self.halo_candidate = None
         return self._dismiss_event_overlay(
             frame, lambda f: ui.point(f.find("取消", area=(552, 631, 930, 720))),
@@ -7968,16 +7617,16 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         return self._click_to(frame, same_button, progressed, "幕后茶歇对话未推进", seconds=12, attempts=2)
 
-    def _record_a820_grade(self, frame):
+    def _record_match_grade(self, frame):
         grade = frame.match_grade
-        if not grade or grade == self.a820_match_grade:
+        if not grade or grade == self.match_grade:
             return
-        if self.a820_match_grade is None:
-            self.a820_match_grade = grade
-            log.info(f"A820 游戏结算评分：{grade}")
-        elif self.a820_match_grade != "冲突":
-            self.a820_match_grade = "冲突"
-            log.warning("A820 游戏结算评分：冲突，留待核对")
+        if self.match_grade is None:
+            self.match_grade = grade
+            log.info(f"游戏结算评分：{grade}")
+        elif self.match_grade != "冲突":
+            self.match_grade = "冲突"
+            log.warning("游戏结算评分：冲突，留待核对")
 
     def _record_match_result(self, frame):
         if frame.page != Page.MATCH_RESULT:
@@ -8142,6 +7791,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         if (current is None or current.page in (Page.UNKNOWN, Page.CONFLICT)
                 or current.page == Page.BOARD and (not current.stage or current.halo_preview())
                 or self._same_recovery_layer(before.action_context, current.action_context)):
+            latest = current or self.frame
+            if (before.page == Page.CHOICE and before.choice in ui.INVESTMENT_CHOICES and latest is not None
+                    and latest.action_context == before.action_context):
+                raise CurrencyWarsPageBlocked(latest, f"「{before.choice}」未确认可选投资或提交回执，保留现场：{error}") from error
             raise CurrencyWarsUnavailable(f"{before.page.value}输入后未能核实转场，保留现场，不重复操作：{error}") from error
         self._unconfirmed_dialog = None
         log.warning(f"{before.choice or before.page.value}仅确认转场到{current.page.value}，奖励待核实")
@@ -8179,7 +7832,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._pending_move_check or self._unconfirmed_dialog is not None
                 or self._consumable_reward is not None or self._pending_consumables):
             raise CurrencyWarsUnavailable(f"尚有输入待核实，不尝试退出页面，已保留现场：{error}") from error
-        if (before is not None and self.lineup and self.lineup.a820 and (
+        if (before is not None and self.autonomous_dialogs and self.halo_target_first and (
                 before.page in {Page.HALO, Page.HALO_DETAIL, Page.HALO_REPLACE, Page.HALO_TIP, Page.HALO_INFO,
                                 Page.HALO_MENTOR} or before.page == Page.BOARD and before.halo_preview())):
             raise CurrencyWarsUnavailable(f"主角光环待处理，已保留当前对局：{error}") from error
@@ -8340,11 +7993,15 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _reset_match_state(self):
         self._reset_enemy_affixes()
+        self._match_id += 1
         entry = catalog().get(self.configured_strategy)
         if entry is not None and "AUTONOMOUS_STRATEGY" in entry.attributes:
             self._set_strategy_for_mode(self.mode)
         if self.autonomous_strategy is not None:
             self.autonomous_strategy.reset_match()
+        self._clear_match_evidence()
+
+    def _clear_match_evidence(self):
         self.autonomous_steps.clear()
         self.autonomous_catalog_misses.clear()
         self.autonomous_exp_replanned.clear()
@@ -8367,22 +8024,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.purchased_card = None
         self.unit_outputs.clear()
         self.stage_refreshes.clear()
-        self.a820_paid_refreshes.clear()
-        self.a820_garden_recruits.clear()
-        self.a820_interest_banks.clear()
-        self.a820_transition_interest_floors.clear()
-        self.a820_match_grade = None
-        self.a820_exp_per_plane.clear()
-        self.a820_investments.clear()
-        self.a820_inventory = ()
-        self.a820_core_loadout = ()
-        self.a820_worn_gear.clear()
-        self.a820_dream_equipped = False
-        self.a820_interest_halo = None
-        self.a820_roles.clear()
-        self.a820_rejected_recruits.clear()
-        self.a820_replaced_transitions.clear()
-        self.a820_last_fight = None
+        self.match_grade = None
+        self.unit_roles.clear()
         self.deployment_stage = None
         self.deployment_moves = ()
         self.deployment_history.clear()
@@ -8393,9 +8036,6 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.experience_top_ups.clear()
         self.disassembly_attempted.clear()
         self.equipment_deferred_stage = None
-        self.default_equipment_attempted.clear()
-        self.default_deployment_skips.clear()
-        self.default_replacements.clear()
         self.default_sale_skips.clear()
         self.overflow_moves.clear()
         self.reserve_sales.clear()
@@ -8423,23 +8063,47 @@ class StrategyRunner(io.CurrencyWarsIO):
         return bool(cfg.get_value("currencywars_inmatch_guide", False))
 
     def _apply_inmatch_guide(self, frame):
-        """读取明确选中的局内攻略，确认返回棋盘后再切换阵容。"""
-        from dynamic_guide import read_and_build_lineup
+        """只在详情、阵容和返回页均已确认后绑定。失败不会进入任何备战决策。"""
+        from tasks.weekly.currency_wars_strategies._autonomous import AutonomousRunner, RecommendedEquipmentRunner
+        from tasks.weekly.currency_wars_strategies._guide_strategy import GuideStrategy
+
+        if not isinstance(self, AutonomousRunner):
+            raise CurrencyWarsUnavailable("当前插件不支持局内推荐攻略的自主执行，已停止备战")
         try:
-            fresh, info = read_and_build_lineup(self, log)
-        except CurrencyWarsTerminalError:
+            from dynamic_guide import read_and_build_lineup
+            guide_input = read_and_build_lineup(self, log)
+            if not isinstance(guide_input, cw.GuideInput) or not guide_input.confirmed:
+                raise CurrencyWarsUnavailable("局内推荐攻略成员、前后台或核心不完整，停止本局备战")
+            current = self._observe()
+            if current.page != Page.BOARD or current.stage != frame.stage:
+                raise CurrencyWarsUnavailable("读取局内推荐攻略后未返回原节点备战页，已停止操作")
+            policy = GuideStrategy(guide_input)
+        except (CurrencyWarsTerminalError, *FATAL_GAME_ERRORS):
             raise
         except Exception as error:
-            raise CurrencyWarsUnavailable(f"对局内推荐攻略读取失败：{error}") from error
-        frame = self._observe()
-        self.autonomous_strategy = None
-        self.lineup = fresh
-        self.default_strategy = False
+            raise CurrencyWarsUnavailable(f"局内推荐攻略读取失败，已停止备战：{error}") from error
+
+        # 沿用公共推荐页入口的能力，不能把匿名读盘或原策略专用的授权带进攻略。
+        capabilities = {name: value for name, value in vars(RecommendedEquipmentRunner).items()
+                        if not name.startswith("_") and not callable(value)}
+        capabilities.update(free_refresh_only=False, independent_three_star=None, three_star_spare_only=frozenset(),
+                            same_star_equipped_names=frozenset(), tracked_bonds=(),
+                            review_names=False, verify_gear_icons=False, read_inventory_cells=False,
+                            verify_opening_cards=registry.legacy_opening_check(policy.lineup))
+        capabilities["frame_options"] = replace(capabilities["frame_options"],
+                                                verify_opening_cards=capabilities["verify_opening_cards"])
+        self._guide_capabilities = {name: getattr(self, name) for name in capabilities}
+        for name, value in capabilities.items():
+            setattr(self, name, value)
+        self.autonomous_strategy = policy
+        self.lineup = policy.lineup
+        self.star_review = self.last_board = self.shop_catalog = self.purchased_card = None
         self.slot_cache.clear()
         self.equipment_checks.clear()
         self.equipment_focus = None
-        log.info(f"对局内已选推荐攻略第一条：{info['title']} 核心={fresh.cores}")
-        return frame
+        log.info(f"局内推荐攻略第一条 {guide_input.title} 核心={policy.cores} "
+                 f"前台={policy.lineup.front} 后台={policy.lineup.back}")
+        return current
 
     def _play(self, frame, *, resume_current=False):
         if not resume_current:
@@ -8468,10 +8132,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             progress = self.preparation_progress
             before = frame
             try:
-                if (not resumed_from_world and self.lineup and self.lineup.a820 and self.mode_confirmed
+                if (not resumed_from_world and self.verify_saved_mode and self.mode_confirmed
                         and self.result is None and self._at_world_entry(frame)):
                     resumed_from_world = True
-                    log.warning("A820 已返回朝露公馆入口，尝试继续标准博弈存档")
+                    log.warning("已返回朝露公馆入口，重新核实存档模式后继续")
                     menu = self._mode_menu(self._homepage(frame), resume_match=True)
                     frame = self._resume_saved_match(menu) if menu.page == Page.MODES else menu
                     continue
@@ -8499,7 +8163,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                     same_stage += 1
                     if same_stage == 17:
                         log.warning(f"节点 {stage or '开局'} 转场较慢，优先推进现有阵容")
-                if (self.autonomous_strategy is None and frame.page == Page.BOARD
+                # 匿名备战也沿用有界的停滞复核。仍调用自主决策，未决输入不得进入弃局流程。
+                visual_retry = self._can_review_field(frame)
+                if ((self.autonomous_strategy is None or visual_retry) and frame.page == Page.BOARD
                         and (same_stage > 16 or prepare_failures >= 2)):
                     conflict = self._conflicted_board_key(frame, tried_conflict)
                     if tried_conflict is not None:
@@ -8538,8 +8204,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             except CurrencyWarsRestartRequested:
                 raise
             except Exception as error:
-                dialog = (self.autonomous_strategy is not None
-                          and before.page in AUTONOMOUS_RECEIPT_PAGES)
+                dialog = self.autonomous_dialogs and before.page in AUTONOMOUS_RECEIPT_PAGES
                 if isinstance(error, CurrencyWarsPageBlocked):
                     if not dialog:
                         frame = self._escape_blocked_page(error, self._escaped_pages)
@@ -8554,7 +8219,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                     continue
                 if before.page in BOARD_PAGES:
                     prepare_failures += 1
-                    if self.autonomous_strategy is not None:
+                    review_field = self._can_review_field(before) and isinstance(
+                        error, (CurrencyWarsReadTimeout, CurrencyWarsActionUnready, CurrencyWarsReceiptTimeout,
+                                FileNotFoundError))
+                    if self.autonomous_strategy is not None and not review_field:
                         if isinstance(error, (CurrencyWarsReadTimeout, CurrencyWarsActionUnready,
                                               CurrencyWarsMoveUnconfirmed)):
                             if prepare_failures > 2:
@@ -8597,6 +8265,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 preparation_fallbacks = 0
             time.sleep(ACTION_POLL)
 
+    def _can_review_field(self, frame):
+        return (self.anonymous_slots and frame.page == Page.BOARD and not self._inmatch_guide_pending
+                and not self.deployment_moves and not self.reserve_sales and not any(self._unsettled_actions()))
+
     def _unsettled_actions(self):
         """汇总现存回执，不根据日志推断是否成功。"""
         for key, name in (
@@ -8611,10 +8283,14 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _autonomous_step(self, frame, stage=None):
         self._check_budget()
         stage = stage or frame.stage or "未知节点"
-        self.autonomous_steps[stage] += 1
-        if self.autonomous_steps[stage] > MAX_AUTONOMOUS_STEPS:
+        if self.autonomous_steps[stage] >= MAX_AUTONOMOUS_STEPS:
             raise CurrencyWarsUnavailable(f"{stage} 自主策略达到 {MAX_AUTONOMOUS_STEPS} 步操作上限")
+        self.autonomous_steps[stage] += 1
         return stage
+
+    def _step_budget(self, stage):
+        used = self.autonomous_steps[stage or "未知节点"]
+        return dict(steps_used=used, steps_remaining=max(0, MAX_AUTONOMOUS_STEPS - used))
 
     def _autonomous_deferred(self, stage):
         ops = {operation for node, operation in self.deferred_operations if node == stage}
@@ -8630,7 +8306,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._pending_move_check.face = self._move_face
 
     def _deploy_move(self, frame, board, move, *, action=None):
-        """两套策略共用同一次拖动的回执。弹窗只结束等待，不代表移动已经完成。"""
+        """同一次拖动只核实一份回执。弹窗只结束等待，不代表移动已经完成。"""
         source, target = move
         if action and (action.allow_same_star_equipped or action.halo_withdrawal):
             if self.held_deployment or not self._authorized_handoff(board, action):
@@ -8657,6 +8333,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             finally:
                 self._dispatching_move = None
         except CurrencyWarsRecoverable as error:
+            if isinstance(error, CurrencyWarsDuplicateUnit) and self._move_dispatched:
+                self._notify_deployment(board, move, rejected=True)
             if overflow and not self._pending_move_check:
                 self._reject_move(self._deployment_layout(board), move, str(error))
                 return self._recover_play_step(frame, error)
@@ -8666,15 +8344,22 @@ class StrategyRunner(io.CurrencyWarsIO):
             return updated
         if updated.page != Page.BOARD or updated.stage != board.stage:
             return self._recover_move(updated, board, move, remaining=remaining)
-        self._finish_move(board, remaining)
+        self._finish_move(board, remaining, move=move if self._move_dispatched else None)
         return updated
 
-    def _finish_move(self, board, remaining):
+    def _notify_deployment(self, board, move, *, rejected=False):
+        if record := getattr(self.autonomous_strategy, "record_deployment", None):
+            withdrawn = self.held_deployment[0] if self.held_deployment else None
+            record(board.stage, move, withdrawn, rejected=rejected)
+
+    def _finish_move(self, board, remaining, *, move=None):
         self._pending_move_check = None
         self._unsent_move_interrupts.clear()
         self.deployment_history.add(self._deployment_layout(board))
         self.deployment_moves = remaining
         if not remaining:
+            if move is not None:
+                self._notify_deployment(board, move)
             self._release_move()
         self.autonomous_equip_done.discard(board.stage)
 
@@ -8839,6 +8524,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             return None
         same = _same_moving_card
         held = self.held_deployment
+        if start.evidence:
+            if (held and held != move and held[1].point != start.point
+                    and not same(slots.get(held[1].point), held[0])):
+                return None
+            interrupted = False  # 位置描述随移动改变，按已复核的肖像编号判定。
         if interrupted:
             if held and held != move and held[1].point != start.point and not same(slots.get(held[1].point), held[0]):
                 return None
@@ -8980,10 +8670,14 @@ class StrategyRunner(io.CurrencyWarsIO):
                     log.info(f"{stage} [调位复核] {start.unit.name}，{'已派发' if sent else '未派发'}，"
                              f"来源={src and src.unit}，目标={dst and dst.unit}，人口={actual.used}/{actual.capacity}，"
                              f"结果={outcome or '待核实'}")
+                if start.evidence and outcome is None:
+                    continue
                 if pending is not None:
                     if outcome is None:
                         continue
                     self._pending_move_check = pending = None
+                if sent and outcome == "未移动" and isinstance(error, CurrencyWarsReceiptTimeout):
+                    self._notify_deployment(board, move, rejected=True)
                 if overflow:
                     # 溢出卡可立即填回来源格。只核实这次腾位，不清除被打断的成组调位。
                     if outcome == "已落位" or (same(dst, start) and not same(src, start)
@@ -8998,7 +8692,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if (start.point, start.unit.name, start.unit.stars) in self.autonomous_worn_gear:
                         self._move_autonomous_worn(start, end, landed_unit=dst.unit)
                     self.preparation_progress += 1
-                    self._finish_move(board, remaining)
+                    self._finish_move(board, remaining, move=move if sent else None)
                     self._run_log.count("调位")
                     log.info(f"{stage} 已核实{start.unit.name}实际落位，不重复拖动")
                     return current
@@ -9101,6 +8795,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._retry_autonomous_item_actions()
 
     def _autonomous_sale_blocks(self, frame, board, *, allow_equipped=False):
+        if self.anonymous_slots:
+            return frozenset(s.point for s in board.slots if s.occupied and (
+                not self._anonymous_reserve(board, s) or (board.stage, s.point) in self.reserve_sales
+                or (board.stage, s.point) in self.default_sale_skips))
         if allow_equipped:
             # 出售后若弹出商店或等待超时，用同节点的缺位与准确金币回执补确认。
             for key, receipt in tuple(self.reserve_sales.items()):
@@ -9224,13 +8922,16 @@ class StrategyRunner(io.CurrencyWarsIO):
             return frame
         self._check_opening_affixes(frame)
         if self._inmatch_guide_pending and stage == "1-1":
-            self._inmatch_guide_pending = False
             frame = self._apply_inmatch_guide(frame)
+            self._inmatch_guide_pending = False
+            # 原策略可能只读匿名卡位。用攻略的读盘选项复核返回页及开局赠卡。
+            frame = self._settle_board(frame)
             if frame.page != Page.BOARD or frame.stage != stage:
                 return frame
-            if self.autonomous_strategy is None:
-                return self._prepare(frame)
 
+        if self._recommendation_stage == stage:
+            # 重新进入备战时依靠角色及物品图像记录决定是否重访，不能以相同名称推断同一批材料。
+            self.autonomous_equip_done.discard(stage)
         last_empty = None
         repeated_empty = False
         while frame.page == Page.BOARD and frame.stage == stage:
@@ -9238,6 +8939,10 @@ class StrategyRunner(io.CurrencyWarsIO):
             if self.autonomous_steps[stage] >= MAX_AUTONOMOUS_STEPS:
                 if self.held_deployment is not None:
                     raise CurrencyWarsUnavailable(f"{stage} 达到备战上限，仍有暂存角色待核对")
+                if self.deployment_moves or self._move_dialog_slots or any(self._unsettled_actions()):
+                    raise CurrencyWarsUnavailable(f"{stage} 达到备战上限，未决操作尚未核实，停止推进")
+                if frame.board_advance and frame.board_advance.text != "出战":
+                    raise CurrencyWarsUnavailable(f"{stage} 达到备战上限，未获跳过或非战斗推进许可")
                 log.warning(f"{stage} 自主备战达到 {MAX_AUTONOMOUS_STEPS} 步上限，核对当前阵容后推进")
                 return self._advance_autonomous_board(frame)
             if self.track_reward_nodes:
@@ -9252,6 +8957,18 @@ class StrategyRunner(io.CurrencyWarsIO):
                     raise CurrencyWarsUnavailable(f"{stage} 暂存角色尚未核实，节点已改变，保留现场")
                 self.deployment_stage, self.deployment_moves = stage, ()
                 self._release_move()
+            if (getattr(self.autonomous_strategy, "restore_halo_preview_first", False) is True
+                    and not (self.held_deployment or self.deployment_moves or any(self._unsettled_actions()))
+                    and frame.halo_preview()):
+                frame, board = self._read_board(frame, front_only=True)
+                if not board or frame.page != Page.BOARD or frame.stage != stage or not frame.halo_preview():
+                    return frame
+                state = cw.PrepSnapshot(board, mode=self.mode, halo_preview=True, **self._step_budget(stage))
+                action = self.autonomous_strategy.decide_prep(state)
+                if not isinstance(action, cw.EnterHaloAction):
+                    raise CurrencyWarsUnavailable("预览棋盘未获恢复光环选择的许可")
+                self._autonomous_step(frame, stage)
+                return self._execute_autonomous_prep(frame, board, action)
             # 有待核实的操作时先处理其回场证据，避免为余次跳过首张棋盘。
             if not (self.deployment_moves or self._sold_slots or self.purchased_card or any(self._unsettled_actions())):
                 frame = self._review_projector_charges(frame, stage)
@@ -9269,12 +8986,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._autonomous_step(frame, stage)
                 frame = self._resume_deployment(frame, board)
                 continue
-            if (self._collect_orbs_first(frame, board)
-                    and self.autonomous_strategy.prioritize_minerals(board)):
+            minerals = self._preparation_orbs(frame, opening=stage == "1-1" and not board.used)
+            collectable = self._collect_orbs_first(frame, board, points=minerals)
+            if collectable and self.autonomous_strategy.prioritize_minerals(board):
                 self._autonomous_step(frame, stage)
-                minerals = cw.CollectRewardsAction("minerals")
-                self._run_log.plan("备战", minerals)
-                frame = self._execute_autonomous_prep(frame, board, minerals)
+                action = cw.CollectRewardsAction("minerals")
+                self._run_log.plan("备战", action)
+                frame = self._execute_autonomous_prep(frame, board, action)
                 continue
             # 读盘可能开过详情并换帧。新出现的缺读仍使用本节点剩余的复核次数。
             if self._projector_rechecks[stage] < 2 and any(
@@ -9285,7 +9003,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             if self._deployment_layout(board) in self.deployment_history and not self.deployment_moves:
                 deferred |= {"部署"}
             advance = frame.board_advance
-            reward_visible = "武装箱" not in deferred and self._box_button(frame)
+            rewards = self._reward_facts(frame, board, self._box_button(frame), minerals=tuple(minerals),
+                                         collectable=collectable, protected=self._protected_move_points(board))
             layout = self._inventory_equipment(frame)
             inventory = tuple(name for _, name in layout if name)
             blocked_sales = self._autonomous_sale_blocks(frame, board, allow_equipped=True)
@@ -9302,8 +9021,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 board=board, mode=self.mode, experience_cost=frame.experience_cost,
                 refreshes_used=self.stage_refreshes.get(stage, 0),
                 advance_text=advance.text if advance else None, halo_preview=frame.halo_preview(),
-                inventory_items=inventory, cached_shop=self.shop_catalog, deferred_ops=deferred,
-                has_uncollected_rewards=bool(reward_visible), disassembly_tool_ready=bool(frame.disassembly_tool()),
+                inventory_items=inventory, inventory_layout=tuple(layout),
+                cached_shop=self.shop_catalog, deferred_ops=deferred,
+                has_uncollected_rewards=rewards.can_open_box, disassembly_tool_ready=bool(frame.disassembly_tool()),
+                rewards=rewards, **self._step_budget(stage),
                 is_reward_node=stage in self._reward_nodes,
                 rail_entry=ui.point(frame.rail_entry()) if self.enable_rail_shop and not self.held_deployment
                 and (stage, "开拓商店查看") not in self.deferred_operations else None,
@@ -9331,15 +9052,13 @@ class StrategyRunner(io.CurrencyWarsIO):
             action = self.autonomous_strategy.decide_prep(state)
             self._run_log.plan("备战", action)
             self._emit_autonomous_trace(prep=state if isinstance(action, cw.AdvanceBoardAction) else None)
-            if isinstance(action, cw.MoveUnitAction) and action.hold_step:
-                # 暂存到备战席的交接还可能需要一次立即补位。
-                remaining_steps = 1 + len(action.remaining) + int(action.target.zone == "bench")
-                if self.autonomous_steps[stage] + remaining_steps > MAX_AUTONOMOUS_STEPS:
+            if isinstance(action, cw.MoveUnitAction):
+                if self.autonomous_steps[stage] + action.required_steps > MAX_AUTONOMOUS_STEPS:
                     log.warning(f"{stage} 备战剩余步数不足以完成换阵，保留当前站位")
-                    if board.front_count:
+                    if board.front_count and "部署" not in deferred:
                         self.deferred_operations.add((stage, "部署"))
                         continue
-                    return self._advance_autonomous_board(frame)
+                    raise CurrencyWarsUnavailable(f"{stage} 剩余步数不足且未获可完成的调位计划，停止推进")
             self._autonomous_step(frame, stage)
             step = self.autonomous_steps[stage]
             self._empty_equip_result = None
@@ -9354,6 +9073,11 @@ class StrategyRunner(io.CurrencyWarsIO):
 
     def _execute_autonomous_prep(self, frame, board, action):
         if isinstance(action, cw.BlockPrepAction):
+            if action.opening_blocked and self._opening_front_empty(frame):
+                raise CurrencyWarsOpeningBlocked(frame, action.reason)
+            if (action.opening_blocked and board.stage == "1-1" and board.used > board.capacity
+                    and self._restartable_board(frame)):
+                raise CurrencyWarsRestartRequested(frame, action.reason)
             raise CurrencyWarsUnavailable(action.reason)
         stage = board.stage
         operation = None
@@ -9364,18 +9088,26 @@ class StrategyRunner(io.CurrencyWarsIO):
                     self._observe_reward_node(frame, stage)
                 if action.target == "minerals":
                     return self._gather(frame) if self._collect_orbs_first(frame, board) else frame
+                if action.target != "box":
+                    raise CurrencyWarsUnavailable(f"{stage} 收奖目标未经确认")
                 if (stage, "武装箱") not in self.deferred_operations and (box := self._box_button(frame)):
                     operation = "武装箱"
+                    if not self._reward_facts(frame, board, box, protected=self._protected_move_points(board)).can_open_box:
+                        raise CurrencyWarsActionUnready("武装箱原格受阻或尚未确认，取消开启")
                     return self._open_box(frame, box)
                 return frame
             if isinstance(action, cw.MoveUnitAction):
                 return self._deploy_move(frame, board, (action.source, action.target), action=action)
             if isinstance(action, cw.SellUnitAction):
+                if action.slot not in board.slots or action.slot.point in self._protected_move_points(board):
+                    raise CurrencyWarsUnavailable(f"{stage} 未确认可售原格，保留棋盘")
                 if action.inherit_to and (not action.allow_equipped or action.slot not in board.slots):
                     raise CurrencyWarsUnavailable("出售移交未获带装许可或未确认原格")
-                guard = {}
+                guard = {"board": board} if action.minimum_price is not None and not action.allow_equipped else {}
                 if action.special_name_once is not None or action.exact_price is not None:
                     guard = {"sale_action": action, "board": board}
+                if action.anonymous is not None:
+                    guard.update(anonymous=action.anonymous, board=board)
                 return self._sell_for_space(frame, action.slot, identified=action.identified,
                                             minimum_price=action.minimum_price, allow_equipped=action.allow_equipped,
                                             inherit_to=action.inherit_to, as_three_star_spare=action.as_three_star_spare,
@@ -9395,6 +9127,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             if isinstance(action, cw.OpenShopAction):
                 operation = "商店"
                 return self._run_autonomous_shop(frame, board)
+            if isinstance(action, cw.ScanRecommendationsAction):
+                operation = "配装"
+                return self._run_recommendations(frame, board, action)
             if isinstance(action, cw.RunEquipAction):
                 if action.sync_slot is not None:
                     operation = f"穿戴核对:{action.sync_slot.point}"
@@ -9456,7 +9191,14 @@ class StrategyRunner(io.CurrencyWarsIO):
                 or slot.unit.stars not in (1, 2, 3) or self._consumable_reward is not None):
             raise CurrencyWarsUnavailable("道具原位、角色或上一次使用结果未确认")
         tools = tuple(tool for tool in frame.s2_consumables if tool.name == item)
-        if directed:
+        if action.expected_charges is not None and (
+                item not in cw.PROJECTORS or len(tools) != 1 or tools[0].charges != action.expected_charges
+                or tools[0].point != action.source_point or board.gold is None or slot not in board.field):
+            raise CurrencyWarsActionUnready("投影仪原格、余次或目标变化，取消复制")
+        if action.token_points and (not token or tuple(t.point for t in tools) != action.token_points
+                                    or action.source_point != action.token_points[0] or slot not in board.field):
+            raise CurrencyWarsActionUnready("令牌原格、数量或目标变化，取消使用")
+        if directed or token and action.source_point is not None:
             tools = tuple(tool for tool in tools if tool.point == action.source_point)
         if not tools or not loose and not all(tool.charges for tool in tools) or (directed or token) and tools[0].charges == 0:
             raise CurrencyWarsActionUnready(f"{stage} 未核对{item}的位置和次数")
@@ -9476,6 +9218,14 @@ class StrategyRunner(io.CurrencyWarsIO):
         def positions(f):
             if not same_board(f):
                 self._input_block = "使用道具前节点或人口变化"
+            elif action.expected_charges is not None and (
+                    f.gold != board.gold or not any(not f.slot_occupied(s.point) for s in board.empty_bench)
+                    or tuple(t for t in f.s2_consumables if t.name == item) != tools):
+                self._input_block = "投影仪原格、余额或空位变化"
+            elif action.token_points and (tuple(t.point for t in f.s2_consumables if t.name == item) != action.token_points
+                                          or f.card_equipment(slot) != slot.unit.equipment
+                                          or self._inventory_equipment(f) != self._inventory_equipment(frame)):
+                self._input_block = "令牌原格、目标穿戴或库存变化"
             elif (not any(t.name == item and t.point == tool.point and t.charges != 0 for t in f.s2_consumables)
                   if loose else tool not in f.s2_consumables or remaining(f) != charges):
                 self._input_block = f"{item}位置或剩余次数未核对，预期{tool.point} 共{charges}次"
@@ -9498,7 +9248,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             portraits = {s.point: frame.slot_mark(s.point) for s in copies}
             slots = (*copies, *board.empty_bench)
             owned = sum(3 ** (s.unit.stars - 1) for s in copies)
-            previous = False
+            previous = None
             sent = False
 
             def dispatched():
@@ -9511,7 +9261,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 if not sent:
                     return False
                 total = 0
-                if same_board(f) and remaining(f) == charges - 1:
+                if (same_board(f) and remaining(f) == charges - 1
+                        and (action.expected_charges is None or f.gold == board.gold and (
+                            charges == 1 or any(t.name == item and t.point == tool.point and t.charges == charges - 1
+                                                for t in f.s2_consumables)))):
                     for candidate in slots:
                         if not f.slot_occupied(candidate.point):
                             continue
@@ -9522,8 +9275,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                             if stars in (1, 2, 3):
                                 total += 3 ** (stars - 1)
                 received = total == owned + 1
-                stable = received and previous
-                previous = received
+                stable = received and previous is not None and (action.expected_charges is None or previous is not f)
+                previous = f if received else None
                 return stable
 
             try:
@@ -9736,7 +9489,15 @@ class StrategyRunner(io.CurrencyWarsIO):
             if self._deployment_blocks_fight(frame):
                 raise CurrencyWarsUnavailable("自主备战的部署人数不符合出战条件，已保留当前现场")
             self._report_loadout_transfers(frame.stage)
-        return self._advance_board(frame, fight)
+        try:
+            return self._advance_board(frame, fight)
+        except CurrencyWarsReceiptTimeout as error:
+            # 匿名棋盘由主循环统一复核。其他入口也只读一次迟到的出战转场，不再点击。
+            if fight.text == "出战" and self._battle_entry_stage == frame.stage and not self._can_review_field(frame):
+                advanced = self._recover_transit(frame, error)
+                if advanced is not None:
+                    return advanced
+            raise
 
     def _run_autonomous_shop(self, frame, board):
         stage = board.stage
@@ -9761,13 +9522,24 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self.deferred_operations.add((stage, "商店"))
                 return self._close_shop(frame)
             refreshes = self.stage_refreshes.get(stage, 0)
-            offers, empty, special, unknown = self._read_shop_batch(frame, stage, refreshes)
+            try:
+                offers, empty, special, unknown = self._read_shop_batch(frame, stage, refreshes)
+            except OSError as error:
+                # 读取当前批次失败时，已核实的刷新不能撤销或重发。
+                key = (stage, "货架重读")
+                if key in self.deferred_operations:
+                    raise CurrencyWarsUnavailable(f"{stage} 重读商店仍失败，停止交易：{error}") from error
+                self.deferred_operations.add(key)
+                log.warning(f"{stage} 读取货架失败，保留已确认的 {refreshes} 次刷新，关店重新读盘：{error}")
+                return self._close_shop(frame)
             log.info(f"{stage} [货架] 刷新{refreshes}次，余额{frame.gold}，商品"
                      f"{[(o.column + 1, o.name, o.stars, o.cost) for o in offers]}，"
                      f"空栏{sorted(i+1 for i in empty)}，未知栏{sorted(i+1 for i in unknown)}，特殊栏{special}")
             state = cw.ShopSnapshot(replace(board, gold=frame.gold), frame.shop_refresh_price, offers,
                                     refreshes, experience_price, unavailable_columns=frozenset(unavailable_columns),
                                     unknown_columns=unknown,
+                                    free_refresh_visible=self.free_refresh_only and frame.shop_refresh_price == 0 and frame.has(
+                                        "免费刷新", area=ui.SHOP_REFRESH),
                                     empty_columns=empty, special_columns=special,
                                     allow_partial=bool(unknown) and self._allow_incomplete_catalog(stage, refreshes),
                                     inventory_items=tuple(self.autonomous_equip_inventory.elements())
@@ -9887,7 +9659,8 @@ class StrategyRunner(io.CurrencyWarsIO):
     def _equipment_facts(self, frame):
         # 暂缓冶炼时仍允许策略评估背包里其他已核实的装备。
         if not self.read_inventory_cells:
-            return {}
+            tool = frame.disassembly_tool()
+            return dict(wrench_point=tool, wrench_charges=frame.wrench_charges(tool) if tool else None)
         tool = frame.disassembly_tool()
         return dict(inventory_cells=frame.inventory_cells,
                     furnace=frame.smelting_furnace, wrench_point=tool,
@@ -10091,7 +9864,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             self.autonomous_strategy.record_emblem_receipt(cw.EmblemReceipt(result, slot, item, stage, (str(evidence),)))
         if result == cw.EmblemResult.UNKNOWN:
             self._run_log.unverified.add(f"{slot.unit.name}穿戴{item}")
-            raise CurrencyWarsUnavailable(f"{stage} 穿戴已派发，结果未知，停止重复拖动。{evidence}") from evidence
+            cause = evidence if isinstance(evidence, BaseException) else None
+            raise CurrencyWarsUnavailable(f"{stage} 穿戴已派发，结果未知，停止重复拖动。{evidence}") from cause
         if result != cw.EmblemResult.APPLIED:
             self.autonomous_equip_failed.add(action.key)
             self._record_transfer_wear(action, str(evidence))
@@ -10116,10 +9890,56 @@ class StrategyRunner(io.CurrencyWarsIO):
             {key for key in self.autonomous_equip_failed if key[0] == "sync"},
         )
 
-    def _expect_reward_items(self, state, items):
+    def _notify_dialog(self, receipt):
+        if record := getattr(self.autonomous_strategy, "record_dialog", None):
+            record(receipt)
+        return receipt
+
+    def _dialog_result(self, state, selected, confirmed, *, departed=True, recruited=(), released=False):
+        self._dialog_sequence += 1
+        receipt = cw.DialogReceipt(self._dialog_sequence, state.stage, state.page, state.title, tuple(selected),
+                                   confirmed, departed, recruited=recruited, released=released)
+        return self._notify_dialog(receipt)
+
+    def _expect_recruit(self, state, receipt):
+        if any(event.event_id == receipt.event_id for event, _ in self._recruit_events):
+            return
+        self._record_recruits(state.title, receipt.selected)
+        if state.board is not None and receipt.selected:
+            self._recruit_events.append((receipt, state.board))
+
+    def _settle_recruits(self, board, *, frame=None):
+        # 只比较本批首次完整读盘，按同名卡的等价张数结算。缺星级或接管无基线均不推算。
+        pending, self._recruit_events = self._recruit_events, []
+        credited = Counter()
+        for receipt, before in pending:
+            if receipt.page == Page.GARDEN:
+                # 花园伙伴不占角色格。只在首次回场补查同节点结果文字，不据选项或转场推断。
+                if frame is not None and receipt.stage == board.stage == frame.stage:
+                    name = receipt.selected[0]
+                    recruited, released = frame.garden_result(name)
+                    if recruited or released:
+                        self._notify_dialog(replace(receipt, recruited=(name,) if recruited else (), released=released))
+                continue
+            name = self._card_name(receipt.selected[0])
+
+            def copies(team):
+                if any(s.occupied and not s.blocked and not s.unit for s in team.slots):
+                    return None
+                return self._copy_count(tuple(s.unit.stars for s in team.slots
+                                              if s.occupied and not s.blocked and s.unit
+                                              and self._card_name(s.unit.name) == name))
+
+            old, actual = copies(before), copies(board)
+            if (name and receipt.stage == board.stage and old is not None and actual is not None
+                    and actual - old > credited[name]):
+                credited[name] += 1
+                self._notify_dialog(replace(receipt, recruited=(name,)))
+
+    def _expect_reward_items(self, state, items, *, receipt=None):
         """连续奖励共用领取前的库存，回到棋盘后只认一次实际增量。"""
         expected = Counter(cw.base_equipment_name(item) for item in items if item)
-        if not expected:
+        if not expected or receipt and any(event.event_id == receipt.event_id for event, _ in self._reward_events):
             return
         if not self._pending_reward_items:
             if (self.autonomous_equip_inventory is None and not state.inventory_items
@@ -10128,9 +9948,12 @@ class StrategyRunner(io.CurrencyWarsIO):
             else:
                 self._reward_inventory_before = Counter(map(cw.base_equipment_name, state.inventory_items))
         self._pending_reward_items.update(expected)
+        if receipt:
+            self._reward_events.append((receipt, expected))
         log.info(f"{state.stage} [奖励待核实] {state.title} {'、'.join(expected.elements())}")
 
     def _settle_reward_items(self, stage, inventory):
+        events, self._reward_events = self._reward_events, []
         if self._reward_inventory_before is None:
             self._pending_reward_items.clear()
             return
@@ -10142,6 +9965,12 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._reward_inventory_before = None
         if received:
             self.autonomous_strategy.record_equipment_reward(tuple(received.elements()))
+            unassigned = received.copy()
+            for receipt, expected in events:
+                actual = unassigned & expected
+                if actual:
+                    self._notify_dialog(replace(receipt, received=tuple(actual.elements())))
+                    unassigned -= actual
             log.info(f"{stage} [奖励到账] {'、'.join(received.elements())}")
         if missing:
             self._run_log.unverified.add(f"奖励入包{'、'.join(missing.elements())}")
@@ -10235,12 +10064,92 @@ class StrategyRunner(io.CurrencyWarsIO):
         detail, gear = self._read_autonomous_detail_gear(detail, slot, frame.stage)
         return (self._close_detail(detail) if detail.page == Page.DETAIL else detail), gear
 
+    def _run_recommendations(self, frame, board, request):
+        """扫描一轮后仅执行一次授权。材料、卡位或穿戴变化均交回备战重新读盘。"""
+        stage, original = board.stage, frame
+        visual = self.anonymous_slots
+        if (not self._equipment_board(frame, board) or not request.slots or visual and len(request.slots) != 1
+                or len({s.point for s in request.slots}) != len(request.slots)
+                or any(s not in board.field or not s.unit or s.blocked or s.fixed_partner for s in request.slots)):
+            raise CurrencyWarsActionUnready("推荐配装名单与当前棋盘不符")
+        self._recommendation_stage = stage
+        inventory = frame.inventory_equipment()
+        options, skipped = [], []
+        for slot in request.slots:
+            if not self._equipment_board(frame, board) or frame.inventory_equipment() != inventory:
+                return frame
+            if not frame.slot_occupied(slot.point) or (frame is not original and not frame.slot_portrait_matches(
+                    slot.point, original.slot_mark(slot.point))):
+                return frame
+            if not visual and (reason := self._equipment_skip_reason(frame, slot)):
+                skipped.append((slot, reason))
+                continue
+            before = frame
+            if visual:
+                def ready(f):
+                    return (self._visual_cards.matches(f, board, slot) and f.inventory_equipment() == inventory)
+
+                if not ready(frame):
+                    return frame
+                frame = self._open_equipment(frame, slot, ready=ready)
+            else:
+                frame = self._open_equipment(frame, slot)
+            if frame.page != Page.EQUIPMENT:
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                skipped.append((slot, "推荐页不可用"))
+                continue
+            worn = frame.equipped_names()
+            confirmed = (frame.stage in (None, stage) and (visual or frame.employee_name(local=True) == slot.unit.name)
+                         and len(worn) == before.card_equipment(slot))
+            actions = frame.equipment_actions()
+            if not visual and (not actions or frame.equipment_refused()):
+                self._remember_equipment(before, slot)
+            for button in actions:
+                item = frame.equipment_option(button)
+                executable = bool(confirmed and all(worn) and recommendation_matches(item, inventory)
+                                  and not frame.equipment_refused() and not frame.equipment_full())
+                options.append(cw.EquipmentOption(slot, item, worn, executable))
+            if visual:
+                # 单格授权留在原推荐页完成，不为执行同一个候选再次进入详情。
+                break
+            frame = self._return_from_equipment(frame)
+            if frame.page != Page.BOARD or frame.stage != stage:
+                return frame
+        self._log_equipment_skips(stage, {slot.unit.name: reason for slot, reason in skipped})
+        state = cw.RecommendedEquipmentSnapshot(board, inventory, tuple(options), tuple(skipped))
+        action = self.autonomous_strategy.decide_recommendation(state)
+        if action is None:
+            if visual and frame.page == Page.EQUIPMENT:
+                return self._return_from_equipment(frame)
+            if self._equipment_board(frame, board) and frame.inventory_equipment() == inventory:
+                self.autonomous_equip_done.add(stage)
+            return frame
+        if not isinstance(action, cw.EquipRecommendationAction):
+            raise CurrencyWarsUnavailable("推荐配装没有具体授权，停止操作")
+        self._autonomous_step(frame, stage)
+        updated, receipt = self._apply_recommendation(frame, state, action, original)
+        self.autonomous_strategy.record_recommendation(receipt)
+        slot = action.option.slot
+        info = f"{stage} 推荐配装 {slot.unit.name} {action.expected_item} {receipt.result}"
+        log.info(info)
+        if receipt.result == "待核实":
+            self._run_log.unverified.add(info)
+            raise CurrencyWarsUnavailable(f"{info}，已派发但没有核实穿戴，停止重复输入")
+        if receipt.result == "已穿戴":
+            self._forget_autonomous_worn(slot.point)
+            self.autonomous_strategy.record_equipped(slot.unit.name, action.expected_item)
+            self._equipment_progress(cw.EquipmentReceipt(stage, action))
+        return updated
+
     def _run_autonomous_inventory_equip(self, frame, board, *, sync_slot=None, before_battle=False):
         if self._pending_equipment:
             return self._settle_equipment(frame)
         stage = board.stage
         inventory = tuple(name for _, name in self._inventory_equipment(frame) if name)
-        unsynced = (sync_slot,) if sync_slot is not None else self._autonomous_loadouts(board, inventory=inventory)[1]
+        unsynced = (sync_slot,) if sync_slot is not None else self._autonomous_loadouts(
+            board, include_bench=getattr(self.autonomous_strategy, "sync_bench_equipment", False) is True,
+            inventory=inventory)[1]
         for slot in unsynced:
             key = self._autonomous_sync_key(stage, slot)
             if sync_slot is None and key in self.autonomous_equip_failed:
@@ -10284,6 +10193,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 mode=self.mode, fast_mode=cfg.currencywars_fast_mode,
                 is_boss_stage=stage in BOSS_STAGES.get(self.mode, ()),
                 unavailable_actions=self._unavailable_equipment(stage, layout),
+                consumables=getattr(frame, "s2_consumables", ()), deferred_ops=self._autonomous_deferred(stage),
                 before_battle=before_battle,
                 disassembly_tool_ready=bool(frame.disassembly_tool()),
                 deferred_disassembly=frozenset(s.point for s in board.slots if s.unit
@@ -10312,6 +10222,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._autonomous_step(frame, stage)
             progress = self.preparation_progress
             action_slot = None
+            if isinstance(action, cw.UseConsumableAction):
+                if action.item != cw.FORTUNE_TOKEN or not action.token_points or action.slot not in board.field:
+                    raise CurrencyWarsUnavailable("未获原格令牌与配装对象授权")
+                self.last_board = board
+                return self._execute_autonomous_prep(frame, board, action)
             if isinstance(action, cw.DisassembleAction):
                 return self._run_disassembly(frame, board, action)
             try:
@@ -10375,8 +10290,9 @@ class StrategyRunner(io.CurrencyWarsIO):
         if frame.shop_open:
             return self._close_shop(frame)
         visual = tuple(frame.slots()) if page == Page.BENCH_FULL else ()
-        bench_only = (page == Page.BENCH_FULL and (not frame.capacity
-                      or sum(s.occupied for s in visual if s.zone != "bench") != frame.capacity[0]))
+        bench_only = (page == Page.BENCH_FULL and (not frame.capacity or (
+            not frame.field_count_matches(visual) if self.anonymous_slots else
+            sum(s.occupied for s in visual if s.zone != "bench") != frame.capacity[0])))
         frame, board = self._read_board(frame, bench_only=bench_only)
         if frame.page != page or frame.stage != stage:
             return frame
@@ -10389,12 +10305,16 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return self._expect(lambda f: f.page in ACTIVE_PAGES - {Page.BENCH_FULL}, 5,
                                     "备战席已有空位，未确认自动安放完成")
             return frame
-        if (page == Page.BOARD and (stage, "武装箱") not in self.deferred_operations
-                and (box := self._box_button(frame)) and self.autonomous_strategy.open_box_for_space(board)):
+        protected = self._protected_move_points(board)
+        box = self._box_button(frame) if page == Page.BOARD else None
+        minerals = (tuple(self._preparation_orbs(frame, opening=stage == "1-1" and not board.used))
+                    if page == Page.BOARD else None)
+        rewards = self._reward_facts(frame, board, box, minerals=minerals, protected=protected)
+        if rewards.can_open_box and self.autonomous_strategy.open_box_for_space(board):
+            self._autonomous_step(frame, stage)
             self._run_log.plan("腾位", cw.CollectRewardsAction("box"))
             return self._open_box(frame, box)
         blocked = self._autonomous_sale_blocks(frame, board, allow_equipped=True)
-        protected = self._protected_move_points(board)
         blocked |= protected
         state = cw.OverflowSnapshot(stage, self._overflow_board(board, protected), visual,
                                     frame.experience_cost,
@@ -10403,11 +10323,16 @@ class StrategyRunner(io.CurrencyWarsIO):
                                     tuple(self.autonomous_equip_inventory.elements())
                                     if self.autonomous_equip_inventory is not None else (),
                                     self._autonomous_loadouts(board, include_bench=True, include_confirmed=True)[0],
-                                    star_conflict=bool(self.star_review and self.star_review.conflict))
+                                    star_conflict=bool(self.star_review and self.star_review.conflict),
+                                    rewards=rewards, **self._step_budget(stage))
         action = self.autonomous_strategy.decide_overflow(state)
         self._run_log.plan("腾位", action)
         self._emit_autonomous_trace()
         self._autonomous_step(frame, stage)
+        if isinstance(action, cw.CollectRewardsAction):
+            if action.target != "box" or not rewards.can_open_box:
+                raise CurrencyWarsUnavailable(f"{stage} 腾位未确认可开启的武装箱，已保留现场")
+            return self._open_box(frame, box)
         if isinstance(action, cw.OverflowMoveAction):
             if action.source.point in protected or action.target.point in protected:
                 raise CurrencyWarsUnavailable(f"{stage} 腾位会占用调位中的卡位，保留棋盘")
@@ -10426,9 +10351,14 @@ class StrategyRunner(io.CurrencyWarsIO):
         if isinstance(action, cw.OverflowSellAction):
             if action.slot.point in protected:
                 raise CurrencyWarsUnavailable(f"{stage} 腾位会出售调位中的角色，保留棋盘")
+            if action.slot not in board.slots or action.slot.point in blocked:
+                raise CurrencyWarsUnavailable(f"{stage} 腾位未确认可售原格，保留棋盘")
             return self._sell_for_space(frame, action.slot, identified=action.identified,
+                                        minimum_price=action.minimum_price,
                                         allow_equipped=action.allow_equipped, inherit_to=action.inherit_to,
-                                        as_three_star_spare=action.as_three_star_spare)
+                                        as_three_star_spare=action.as_three_star_spare,
+                                        board=board if action.minimum_price is not None or action.anonymous else None,
+                                        **({"anonymous": action.anonymous} if action.anonymous else {}))
         if isinstance(action, cw.OverflowAbortAction):
             if state.failed_moves:
                 raise CurrencyWarsUnavailable(f"{stage} 腾位调位未完成，保留棋盘：{action.reason}")
@@ -10438,9 +10368,10 @@ class StrategyRunner(io.CurrencyWarsIO):
         raise TypeError(f"未知自主溢出动作 {action!r}")
 
     @classmethod
-    def _autonomous_supply_cards(cls, frame, layout):
-        if cls.supply_equipment_icons:
-            return frame.supply_cards(layout, detailed=True, equipment_icons=cls.supply_equipment_icons)
+    def _autonomous_supply_cards(cls, frame, layout, *, icons=None):
+        icons = cls.supply_equipment_icons if icons is None else icons
+        if icons:
+            return frame.supply_cards(layout, detailed=True, equipment_icons=icons)
         return frame.supply_cards(layout, detailed=True)
 
     def _dialog_review_deadline(self):
@@ -10466,7 +10397,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame, reading, reads
 
     def _review_employee_detail(self, frame, slot, stage):
-        if (frame.page != Page.DETAIL or frame.a820 or slot.blocked
+        if (frame.page != Page.DETAIL or slot.blocked
                 or slot.fixed_partner or not frame.review_names):
             return frame
         zone = {"front": "前台", "back": "后台", "bench": "备战席"}[slot.zone]
@@ -10514,6 +10445,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         def read(f):
             nonlocal stage
             stage = stage or f.action_context[1]
+            if title == "遭遇节点" and self.autonomous_strategy is not None and self.inline_dialog_review:
+                return dialog_cards.encounter(f, extended=True)
             return dialog_cards.read(f, consumable=consumable)
 
         def same_popup(f):
@@ -10523,7 +10456,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         def check(f):
             if not same_popup(f):
                 raise _SelectionChanged("页面或节点变化")
-            current = dialog_cards.read(f, consumable=consumable)
+            current = read(f)
             if (current.cards != reading.cards if title == "遭遇节点" else current != reading):
                 raise _SelectionChanged(f"候选变化，原={reading.describe()}，当前={current.describe()}")
 
@@ -10563,6 +10496,13 @@ class StrategyRunner(io.CurrencyWarsIO):
             finally:
                 self._selection_check = None
 
+    def _supply_refresh_control(self, frame):
+        if getattr(self.autonomous_strategy, "require_free_supply_button", False) is True:
+            if frame.supply_selected() is not False or frame.supply_refresh_remaining == 0:
+                return None
+            return frame.enabled_button(frame.find("免费刷新", area=(620, 865, 1430, 1030)))
+        return frame.supply_refresh_button()
+
     def _run_supply_refresh(self, frame, stage, layout, *, should_refresh):
         key = stage, "补给刷新"
         blocked = stage, "补给卡面待核对"
@@ -10587,7 +10527,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return (), ()
             layout = f.supply_layout or layout
             self.supply_layout = layout
-            cards = self._autonomous_supply_cards(f, layout)
+            cards = self._autonomous_supply_cards(f, layout, icons=self.supply_equipment_icons)
             incomplete = getattr(f, "incomplete_supply_columns", ())
             identified = {label.point[0]: (label.text, item) for label, item, _ in cards
                           if label.text and item and label.point[0] not in incomplete}
@@ -10653,7 +10593,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if not partial and ((remaining == 0 and selectable) or (stable and not wants_refresh)):
                 self.deferred_operations.add(key)
                 return frame
-            point = ui.point(frame.supply_refresh_button()) if wants_refresh or partial else None
+            point = ui.point(self._supply_refresh_control(frame)) if wants_refresh or partial else None
             if (wants_refresh and stage and stable and point and previous_point and remaining == previous_remaining
                     and frame.same_control(point, previous_frame, previous_point)
                     and time.monotonic() < review_end):
@@ -10783,13 +10723,17 @@ class StrategyRunner(io.CurrencyWarsIO):
         stage = frame.stage or (source.stage if source else None) or supply_stage
         if not stage:
             stage = "1-1" if title == "投资环境" else ""
+            if title in ui.INVESTMENT_CHOICES and self.inline_dialog_review:
+                stage = self.last_result_stage or ""
         equipment_reward = consumable_reward or title in ui.ITEM_CHOICES or "武装箱" in title or "阿哈" in title
-        equipment_context = title in ("补给阶段", "星徽秘典", "4费聘用书") or equipment_reward
+        equipment_context = title in ("补给阶段", "星徽秘典", "4费聘用书", *ui.INVESTMENT_CHOICES) or equipment_reward
         inventory = source.inventory if source else self.autonomous_equip_inventory
         assets = self._supply_assets if self.track_supply and title == "补给阶段" else None
         box_source = None
         if source and source.action:
             assets = tuple(source.inventory.elements()), source.worn
+        elif title == ui.FORTUNE_REWARD and self.read_inventory_cells and source is None:
+            inventory = Counter(n for _, n in self._inventory_equipment(frame) if n)
         elif self._box_assets and equipment_reward and not consumable_reward:
             node, point, box_assets = self._box_assets
             if frame.stage in (None, node):
@@ -10806,6 +10750,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         detail_points = ()
         refresh_remaining = None
         refreshable_groups = ()
+        investment_refresh_counts = ()
         confirm = ui.point(frame.choice_confirm())
         skip = frame.find("离开", "跳过", area=(215, 250, 1720, 1005))
 
@@ -10830,8 +10775,11 @@ class StrategyRunner(io.CurrencyWarsIO):
                           for i, (card, price) in enumerate(frame.svarog_offers))
             fallback = ui.SVAROG_LAST_CARD
         elif page == Page.DRAGON_BOND:
-            cards = tuple(cw.DialogCard(i, name, point=card.point, selected=frame.dragon_bond_selected(card))
+            cards = tuple(cw.DialogCard(i, name, point=card.point, selected=frame.dragon_bond_selected(card),
+                                        active_bond=self.anonymous_slots and frame.has(name, area=ui.DRAGON_BOND_SIDEBAR))
                           for i, name in enumerate(ui.DRAGON_BOND_NAMES) if (card := frame.dragon_bond_card(name)))
+            if self.anonymous_slots and not cards:
+                fallback = ui.DRAGON_BOND_FIRST_CARD
         elif page == Page.DRAGON_CLEANSE:
             cards = labels(frame.dragon_affixes)
         elif page in (Page.GARDEN, Page.HACK):
@@ -10842,8 +10790,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             selected = next((x for x in layout if frame.supply_card_selected(x)), None)
             refresh = ((stage, "补给刷新") not in self.deferred_operations
                        and self.supply_pick is None and selected is None
-                       and not frame.supply_selected() and frame.supply_refresh_button() is not None)
-            entries = supply_cards if supply_cards is not None else self._autonomous_supply_cards(frame, layout)
+                       and not frame.supply_selected() and self._supply_refresh_control(frame) is not None)
+            entries = supply_cards if supply_cards is not None else self._autonomous_supply_cards(
+                frame, layout, icons=self.supply_equipment_icons)
             cards = tuple(
                 cw.DialogCard(x, card.text, point=card.point,
                               supply_item=item, supply_front=front,
@@ -10875,12 +10824,15 @@ class StrategyRunner(io.CurrencyWarsIO):
                 refresh = (remaining is not None and remaining > 0
                            and (stage, "投资环境免费重选") not in self.deferred_operations)
             else:
-                refreshable_groups = tuple(group for group, point in zip(groups, frame.investment_refresh_points)
-                                           if (stage, f"投资刷新{group}") not in self.deferred_operations
-                                           and (frame.investment_refresh_count(point) or 0) > 0)
+                investment_refresh_counts = tuple(
+                    (group, frame.investment_refresh_count(point))
+                    for group, point in zip(groups, frame.investment_refresh_points)
+                    if (stage, f"投资刷新{group}") not in self.deferred_operations
+                )
+                refreshable_groups = tuple(group for group, count in investment_refresh_counts if (count or 0) > 0)
                 refresh = bool(refreshable_groups)
         elif title == "遭遇节点":
-            reading = dialog_cards.encounter(frame)
+            reading = dialog_cards.encounter(frame, extended=self.inline_dialog_review)
             cards = reading.encounter_cards
             refresh_remaining = reading.refresh_remaining
             refresh = (len(cards) == 2 and bool(frame.stage) and (refresh_remaining or 0) > 0
@@ -10898,6 +10850,9 @@ class StrategyRunner(io.CurrencyWarsIO):
             if not cards:
                 details = frame.matching(("查看详情",), ui.ITEM_CARD_DETAILS)
                 detail_points = tuple((label.point[0], 230) for label in details)
+                if (not details and self.inline_dialog_review and title == ui.EQUIPMENT_REWARD
+                        and frame.has("请选择1个", "请选择一个", area=ui.ITEM_SELECTION)):
+                    fallback = (ui.EQUIPMENT_REWARD_CENTERS[0], 230)
         else:
             cards = tuple(cw.DialogCard(i, label.text, "。".join(l.text for l in texts), label.point)
                           for i, label, texts in dialog_cards.event_columns(frame))
@@ -10914,13 +10869,15 @@ class StrategyRunner(io.CurrencyWarsIO):
             box_source=box_source, refresh_remaining=refresh_remaining,
             consumable_slot=source.action.slot if source and source.action else None,
             consumable_item=source.item if source else None, consumable_target=source.target if source else None,
-            refreshable_groups=refreshable_groups,
+            refreshable_groups=refreshable_groups, investment_refresh_counts=investment_refresh_counts,
             acquired_basic_counts=getattr(self.autonomous_strategy, "acquired_basic_counts", ()),
             pending_recruits=tuple(self._pending_recruits.elements()),
-            pending_reward_items=tuple(self._pending_reward_items.elements()),
+            pending_reward_items=tuple(self._pending_reward_items.elements()), hp=frame.squad_health,
+            refreshes_used=sum(1 for node, _ in self._encounter_refreshes if node == stage) if title == "遭遇节点" else 0,
+            resuming=self.verify_saved_mode and not self.mode_confirmed,
         )
 
-    def _finish_autonomous_consumable_reward(self, frame, item):
+    def _finish_autonomous_consumable_reward(self, frame, item, *, receipt=None, verify_gain=False):
         source, self._consumable_reward = self._consumable_reward, None
         self._retry_autonomous_item_actions()
         self.autonomous_equip_done.clear()
@@ -10930,12 +10887,16 @@ class StrategyRunner(io.CurrencyWarsIO):
             if frame.page != Page.BOARD:
                 self.deferred_operations.add((source.stage, source.item))
                 log.warning(f"{source.stage} 好运令牌选装后未返回棋盘，本节点暂停使用令牌")
-        if source and source.action and not token and frame.page != Page.BOARD:
+        strict = verify_gain or bool(source and source.action and (not token or source.action.token_points))
+        if strict and (source is None or frame.page != Page.BOARD):
             raise CurrencyWarsUnavailable("道具选装后未返回棋盘，无法核实到账")
         if source is None or frame.page != Page.BOARD:
             log.info(f"[选装待核实] {item}已转场，未核实道具扣次和入包，不计为已获得")
             return frame
 
+        if self._pending_reward_items:
+            # 道具前的库存是上一批奖励最后可用的结算基准，不能用道具产物抵扣上一批同名待领件。
+            self._settle_reward_items(source.stage, source.inventory.elements())
         expected = cw.base_equipment_name(item)
         observed = None
 
@@ -10947,6 +10908,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                 return True
             if f.stage is None:
                 return False
+            if source.action and source.action.token_points:
+                count = sum(t.name == source.item for t in f.s2_consumables)
+                if count != len(source.action.token_points) - 1:
+                    return False
             if source.charges is not None:
                 counts = [entry.charges for entry in f.s2_consumables if entry.name == source.item
                           and (not source.action or entry.point == source.action.source_point)]
@@ -10962,8 +10927,8 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         updated = frame if received(frame) else self._wait(received, 3)
         if observed is None:
-            if source.action and not token:
-                raise CurrencyWarsUnavailable(f"{source.item}奖励未确认入包，停止重复使用")
+            if strict:
+                raise CurrencyWarsUnavailable(f"{source.item}扣次或奖励未确认入包，停止重复使用")
             self.deferred_operations.add((source.stage, source.item))
             log.warning(f"{source.stage} {source.item}已退出选装，但未核实{item}入包，本节点暂停使用该道具")
             return updated or self.frame or frame
@@ -10971,6 +10936,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._pending_consumables.discard((source.stage, source.item))
             self.autonomous_strategy.record_consumable(source.action)
             self._equipment_progress(cw.EquipmentReceipt(source.stage, source.action, gained=(observed,)))
+        if receipt:
+            self._notify_dialog(replace(receipt, received=(observed,)))
         if record := getattr(self.autonomous_strategy, "record_equipment_reward", None):
             record((observed,))
         if source.item == cw.PRIVILEGE_CARD and observed == expected:
@@ -11073,6 +11040,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 else:
                     if not isinstance(action, cw.SelectDialogIndicesAction):
                         raise CurrencyWarsUnavailable(f"{stage} 投资环境未确认可选卡牌，已保留当前现场")
+                    if self.anonymous_slots and action.fixed_columns:
+                        return self._choose_investment(frame, authorization=action)
                     return self._submit_autonomous_investment(
                         frame, state, action, review=review, selected=selected == (titles, action.indices),
                         on_select=remember_selection,
@@ -11124,7 +11093,23 @@ class StrategyRunner(io.CurrencyWarsIO):
         return frame
 
     def _run_autonomous_dialog(self, frame):
+        if self.inline_dialog_review:
+            # 共舞自身按两次实际选中复核，改装需在点选和确认之间再次核对免费报价。
+            if frame.page == Page.DANCE or self.anonymous_slots and frame.page == Page.DRAGON_BOND:
+                return self._submit_autonomous_dialog(frame)
+            if frame.page == Page.SVAROG_MODIFICATION:
+                return self._choose_special_event(frame, select_free=self._select_free_modification)
+            if (frame.choice == ui.EQUIPMENT_REWARD and self._consumable_reward is None
+                    and frame.has("请选择1个", "请选择一个", area=ui.ITEM_SELECTION)):
+                return self._submit_autonomous_dialog(frame)
         return self._reviewed_selection(frame, self._submit_autonomous_dialog)
+
+    def _select_free_modification(self, frame):
+        state = self._autonomous_dialog_snapshot(frame)
+        action = self.autonomous_strategy.decide_dialog(state)
+        if isinstance(action, cw.SelectDialogIndicesAction) and len(action.indices) == 1:
+            return next((ui.Label(c.title, c.point) for c in state.cards if c.index == action.indices[0]
+                         and c.price == 0 and c.point), None)
 
     def _refresh_encounter(self, frame, state, action):
         stage, count = state.stage, state.refresh_remaining
@@ -11140,7 +11125,7 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def locate(f):
             if same(f) and key not in self._encounter_refreshes:
-                current = dialog_cards.encounter(f)
+                current = dialog_cards.encounter(f, extended=self.inline_dialog_review)
                 if current.cards == tuple(c.title for c in state.cards) and current.refresh_remaining == count:
                     return 671, 900
 
@@ -11204,14 +11189,30 @@ class StrategyRunner(io.CurrencyWarsIO):
                 label = (card.title or f"未识别格{card.index}") if card else "已选卡位不明"
                 log.info(f"{stage} [补给回执] {status}，选择{label}，转至{updated.page.value}")
                 self._run_log.selections.append(f"{stage} 补给 {label}（{status}）")
+                receipt = self._dialog_result(state, (card.title,) if card and (confirmed or card.selected) else (),
+                                              confirmed)
                 if confirmed and card:
-                    self._record_recruits(title, (card.title,))
+                    self._expect_recruit(state, receipt)
                     if self.track_supply:
                         self._pending_supply.append((state, card))
-                        self._expect_reward_items(state, card.supply_item.split("、"))
+                        self._expect_reward_items(state, card.supply_item.split("、"), receipt=receipt)
                 self._supply_assets = None
                 self._reset_supply()
             return updated
+
+        if page == Page.DRAGON_BOND and self.anonymous_slots:
+            # 已有可用确认时由动作直接确认。其余情况按当前帧请求唯一候选，不能重用上次的坐标。
+            def select_card(f):
+                current = self._autonomous_dialog_snapshot(f)
+                result = decide(current)
+                if isinstance(result, cw.SelectDialogIndicesAction) and len(result.indices) == 1:
+                    return next((ui.Label(c.title, c.point) for c in current.cards if c.index == result.indices[0]), None)
+                if (isinstance(result, cw.ClickDialogPointAction) and not current.cards
+                        and result.point == current.fallback_point == ui.DRAGON_BOND_FIRST_CARD):
+                    return ui.Label("羁绊卡片", result.point)
+                return None
+
+            return self._choose_dragon_bond(frame, select_card=select_card)
 
         if page == Page.DANCE:
             def dance_card(f, attempted):
@@ -11252,7 +11253,7 @@ class StrategyRunner(io.CurrencyWarsIO):
             if consumable_reward:
                 raise CurrencyWarsPageBlocked(frame, f"「{title}」未稳定识别到任何可选装备，已保留选装界面")
             if title in ui.INVESTMENT_CHOICES:
-                raise CurrencyWarsPageBlocked(frame, f"「{title}」无法确认可操作的卡位，已保留当前现场")
+                raise CurrencyWarsPageBlocked(frame, f"「{title}」未确认可选投资或提交回执，无法确认可操作的卡位，已保留当前现场")
             if not state.can_skip:
                 raise CurrencyWarsActionUnready(f"「{title}」未读到可安全点选的选项")
             return self._click_to(
@@ -11264,12 +11265,17 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise TypeError(f"未知自主弹窗动作 {action!r}")
 
         if title in ui.INVESTMENT_CHOICES:
+            if isinstance(action, cw.SelectDialogIndicesAction) and action.fixed_columns:
+                return self._choose_investment(frame, authorization=action)
             return self._submit_autonomous_investment(frame, state, action)
 
         preferred = next((c for c in state.cards if isinstance(action, cw.SelectDialogIndicesAction)
                           and c.index in action.indices), None)
-        if page == Page.DRAGON_BOND and preferred is not None and not all(frame.dragon_bond_heading):
-            raise CurrencyWarsActionUnready("双龙吟未确认羁绊选择页")
+        if page == Page.DRAGON_BOND and preferred is not None:
+            if not all(frame.dragon_bond_heading):
+                raise CurrencyWarsActionUnready("双龙吟未确认羁绊选择页")
+            if self.lineup and preferred.title in ui.DRAGON_BOND_NAMES:
+                return self._choose_dragon_bond(frame, target=preferred.title)
 
         def option(f, _):
             current = self._autonomous_dialog_snapshot(f)
@@ -11294,9 +11300,14 @@ class StrategyRunner(io.CurrencyWarsIO):
 
         def can_confirm(f, selected):
             if title == "遭遇节点":
-                return same_dialog(f) and tuple((c.index, c.title) for c in dialog_cards.encounter(f).encounter_cards) == tuple(
+                if not same_dialog(f):
+                    return False
+                current = dialog_cards.encounter(f, extended=self.inline_dialog_review)
+                return tuple((c.index, c.title) for c in current.encounter_cards) == tuple(
                     (c.index, c.title) for c in state.cards)
-            if reward and not consumable_reward:
+            if page == Page.GARDEN:
+                return same_dialog(f) and self._autonomous_dialog_snapshot(f).cards == state.cards
+            if reward:
                 if tuple(c.title for c in self._autonomous_dialog_snapshot(f).cards) != original_names:
                     return False
             if page == Page.SVAROG_MODIFICATION:
@@ -11331,32 +11342,66 @@ class StrategyRunner(io.CurrencyWarsIO):
             button = f.find("确认", "确认选择", "选定", "选择", area=area)
             return ui.point(button) or ((1083, 900) if title == "遭遇节点" else None)
 
+        confirmed = False
+
+        def mark_confirmation(_frame):
+            nonlocal confirmed
+            confirmed = True
+
         def remember_reward_selection(_frame, point):
             nonlocal selected_item
             if preferred is not None and (point == preferred.point or consumable_reward):
                 selected_item = preferred.title
 
         if title in ui.RECRUIT_CHOICES or re.fullmatch(r"[1-5]费聘用书", title):
-            return self._choose_recruit(frame, option, confirm, advanced)
+            return self._choose_recruit(frame, option, confirm, advanced, state)
         if page == Page.DRAGON_CLEANSE:
             return self._submit_dragon_cleanse(
                 frame, option, confirm, advanced, f"「{title}」点选并确认后未转场", can_confirm=can_confirm,
             )
         updated = self._choose_single(
             frame, option, confirm, advanced, f"「{title}」点选并确认后未转场",
-            can_confirm=can_confirm, on_select=remember_reward_selection if reward else None,
+            can_confirm=can_confirm, on_select=remember_reward_selection if reward or page == Page.GARDEN else None,
+            on_confirm=mark_confirmation,
         )
-        if selected_item:
+        if (consumable_reward and not selected_item and isinstance(action, cw.SelectDialogIndicesAction)
+                and action.verify_inventory_gain):
+            raise CurrencyWarsUnavailable(f"{stage} 选装候选未核实，停止重复操作")
+        if page == Page.GARDEN:
+            recruited = released = False
+            if selected_item and confirmed and updated.stage == stage and stage:
+                recruited, released = updated.garden_result(selected_item)
+            receipt = self._dialog_result(state, (selected_item,) if selected_item else (), confirmed,
+                                          recruited=(selected_item,) if recruited else (), released=released)
+            if (confirmed and selected_item and stage and updated.stage in (None, stage)
+                    and not (recruited or released)):
+                self._recruit_events.append((receipt, None))
+        elif selected_item:
+            receipt = self._dialog_result(state, (selected_item,), confirmed)
             if consumable_reward:
-                return self._finish_autonomous_consumable_reward(updated, selected_item)
-            self._expect_reward_items(state, (selected_item,))
+                verify_gain = isinstance(action, cw.SelectDialogIndicesAction) and action.verify_inventory_gain
+                if verify_gain:
+                    if not confirmed:
+                        raise CurrencyWarsUnavailable(f"{stage} 选装未核对确认输入，停止重复操作")
+                    if self._consumable_reward is None:
+                        # 从已打开的选装页接管，只核实本次所选装备的增量，不推断之前已扣几枚令牌。
+                        self._consumable_reward = _ConsumableReward(
+                            title, "", stage, None, Counter(state.inventory_items))
+                return self._finish_autonomous_consumable_reward(updated, selected_item, receipt=receipt,
+                                                                 verify_gain=verify_gain)
+            self._expect_reward_items(state, (selected_item,), receipt=receipt)
         return updated
 
-    def _choose_recruit(self, frame, option, confirm, advanced):
+    def _choose_recruit(self, frame, option, confirm, advanced, state):
         """同类聘用书可以连续弹出。候选变动后不再向上一张发出确认或重复点选。"""
         title = frame.choice
         original = tuple(c.text for c in frame.recruitment_cards)
         chosen = previous = None
+        confirmed = False
+
+        def mark_confirmation(_frame):
+            nonlocal confirmed
+            confirmed = True
 
         def same_cards(f):
             return tuple(c.text for c in f.recruitment_cards) == original
@@ -11380,9 +11425,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         updated = self._choose_single(
             frame, lambda f, attempt: option(f, attempt) if same_cards(f) else None, confirm, received,
             f"「{title}」选人后未确认转场", can_confirm=lambda f, _: same_cards(f), on_select=remember,
+            on_confirm=mark_confirmation,
         )
+        receipt = self._dialog_result(state, (chosen,) if chosen else (), confirmed)
         if chosen:
-            self._record_recruits(title, (chosen,))
+            self._expect_recruit(state, receipt)
         return updated
 
     def _refresh_autonomous_investment(self, frame, state, action, *, review=None):
@@ -11409,6 +11456,8 @@ class StrategyRunner(io.CurrencyWarsIO):
             raise CurrencyWarsPageBlocked(frame, f"{state.stage} {state.title} 未核对到请求的可刷新选项")
         count = remaining(frame)
         titles = tuple(frame.investment_titles())
+        if not environment and state.investment_refresh_counts and dict(state.investment_refresh_counts).get(group) != count:
+            raise CurrencyWarsActionUnready("投资刷新余次已变化，取消原授权")
         if not count:
             self.deferred_operations.add(key)
             log.warning(f"{state.stage} {state.title}组 {group} 刷新次数未核对，停止刷新该组，重新决策")
@@ -11515,6 +11564,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         original = frame.investment_titles()
         original_count = frame.environment_refresh_remaining if review is not None else None
         submitted = previous_titles = None
+        interrupted = False
 
         def authorized(f, confirming=False):
             if (f.page != state.page or f.choice != state.title or f.stage not in (None, state.stage)
@@ -11525,13 +11575,24 @@ class StrategyRunner(io.CurrencyWarsIO):
             return marked is None or marked in group
 
         def option(f, _):
-            if (not selected and submitted is None and authorized(f) and f.investment_titles() == original
-                    and f.investment_groups == frame.investment_groups and group in f.investment_groups):
-                return f.investment_card_title(group[0]) or ui.Label("投资卡牌", f.investment_card_point(group[0]))
+            # 普通投资点卡未生效时，只能在原组、原牌面、没有选中标记和可用确认键时重选。
+            if (submitted is None and authorized(f) and f.investment_titles() == original
+                    and f.investment_groups == frame.investment_groups and group in f.investment_groups
+                    and (not selected or (interrupted and review is None and f.investment_selected_column() is None
+                                          and not f.investment_confirm(enabled_only=True)))):
+                label = f.investment_card_title(group[0])
+                if label and all(len(indices) == 1 for indices in state.groups):
+                    return label
+                return ui.Label(original[group[0]] or "投资卡牌", f.investment_card_point(group[0]))
             return None
 
+        def allow_recheck():
+            nonlocal interrupted
+            interrupted = True
+
         def remember_selection(f, _):
-            nonlocal selected
+            nonlocal selected, interrupted
+            interrupted = False
             selected = f.investment_titles() == original
             if selected and on_select is not None:
                 on_select()
@@ -11571,9 +11632,11 @@ class StrategyRunner(io.CurrencyWarsIO):
         updated = self._choose_single(
             frame, option, lambda f: ui.point(enabled(f)), advanced, f"「{state.title}」确认后未转场",
             seconds=10, retry_after=4, ready_confirm=enabled, on_confirm=remember_confirmation,
-            on_select=remember_selection,
+            on_select=remember_selection, on_select_interrupted=allow_recheck,
         )
         names = "、".join(original[i] if i < len(original) and original[i] else "未识别" for i in group)
+        selected_names = tuple(original[i] for i in group if i < len(original) and original[i]) if selected else ()
+        self._dialog_result(state, selected_names, submitted is not None)
         if submitted is not None:
             # 本局的投资记录取决于确认回执，与是否采集整批说明文字无关。
             if record := getattr(self.autonomous_strategy, "record_investment", None):
@@ -11695,6 +11758,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         if page != Page.TEA and page in ACTIVE_PAGES:
             self.tea_menu_fallback = None
         if page == Page.MODES:
+            if self.verify_saved_mode and frame.unfinished_match and frame.menu_mode not in ui.MODE_NAMES:
+                raise CurrencyWarsUnavailable("未确认未完成对局的博弈模式，已保留原存档")
             expected_mode = self.mode if self.mode_confirmed else None
             if (frame.unfinished_match and frame.menu_mode is not None
                     and (expected_mode is None or frame.menu_mode == expected_mode)):
@@ -11889,16 +11954,50 @@ class StrategyRunner(io.CurrencyWarsIO):
             log.warning(f"货币战争周期奖励待核对：{error}")
             return self.frame or frame, self.weekly_score, False
 
-    def _set_strategy_for_mode(self, mode):
-        if self.configured_strategy is None:
-            return
+    def _set_strategy_for_mode(self, mode, *, confirmed=None):
         selected = self.configured_strategy
+        if selected is None:
+            return
+        if mode not in ui.MODE_NAMES:
+            raise CurrencyWarsUnavailable("博弈模式未确认，停止绑定策略并保留当前对局")
         configured = load_strategy(selected)
+        self.verify_saved_mode = getattr(configured, "VERIFY_SAVED_MODE", False) is True
+        if confirmed is None:
+            confirmed = self.mode_confirmed and mode == self.mode
+        binding = cw.StrategyBinding(selected, self.requested_mode or mode, mode if confirmed else None,
+                                     confirmed, self._match_id)
+        previous = self.binding
+        changed = previous and (previous.strategy_id, previous.mode) != (selected, mode)
+        if self._guide_capabilities is not None:
+            if previous and not changed and previous.match_id == self._match_id:
+                self.binding = binding
+                return selected
+            for name, value in self._guide_capabilities.items():
+                setattr(self, name, value)
+            self._guide_capabilities = None
+        if changed:
+            if self.autonomous_strategy is not None:
+                self.autonomous_strategy.reset_match()
+            self._clear_match_evidence()
         profile = getattr(configured, "MODE_PROFILES", {}).get(mode)
         factory = getattr(configured, "AUTONOMOUS_STRATEGY", None)
-        if self.autonomous_strategy is None or self.autonomous_strategy.strategy_id != selected:
-            self.autonomous_strategy = factory() if factory is not None else None
-        self.default_strategy = selected == registry.DEFAULT_STRATEGY
+        if changed or self.autonomous_strategy is None or self.autonomous_strategy.strategy_id != selected:
+            if factory is None:
+                self.autonomous_strategy = None
+            elif getattr(configured, "MODE_AWARE", False):
+                self.autonomous_strategy = factory(binding)
+            else:
+                self.autonomous_strategy = factory()
+        if self.requires_autonomous_strategy and self.autonomous_strategy is None:
+            raise CurrencyWarsUnavailable(f"策略 {selected} 缺少自主决策实例，已停止绑定")
+        self.binding = binding
+        if options := getattr(configured, "MODE_FRAME_OPTIONS", None):
+            self.frame_options = options.get(mode, type(self).frame_options)
+            for name in ("review_names", "verify_gear_icons", "read_inventory_cells", "verify_opening_cards"):
+                value = getattr(self.frame_options, name, None)
+                setattr(self, name, getattr(type(self), name) if value is None else value)
+            for name in ("track_battle_health", "allow_partial_shop", "track_supply"):
+                setattr(self, name, getattr(self.autonomous_strategy, name, getattr(type(self), name)))
         if profile is None:
             self.lineup = getattr(configured, "LINEUP", None)
             self.equipment_focus = getattr(configured, "EQUIPMENT_FOCUS", None)
@@ -11931,7 +12030,13 @@ class StrategyRunner(io.CurrencyWarsIO):
             else:
                 log.info(f"货币战争旧策略 {configured} 已自动迁移为「{label}」（{selected}）")
         self.configured_strategy = selected
-        active_strategy = self._set_strategy_for_mode(mode)
+        self.lowest_difficulty = cfg.currencywars_rank_difficulty == "lowest"
+        self.requested_mode = mode
+        # 同一实例再次接管时，等存档实读后再决定是否丢弃此前已确认的运营历史。
+        existing = self.binding
+        retain = (existing and existing.strategy_id == selected and existing.confirmed
+                  and self.result is None and self.verify_saved_mode)
+        active_strategy = self._set_strategy_for_mode(existing.mode if retain else mode, confirmed=bool(retain))
         log.hr(f"准备货币战争·入画奇航 ({active_strategy})", "0")
         started = time.monotonic()
         self._begin_run_log(selected, mode, weekly, resume, loop)
@@ -11939,29 +12044,28 @@ class StrategyRunner(io.CurrencyWarsIO):
         self.deadline = None if limit is None else started + limit
         log.info("货币战争总时限：不限" if limit is None else f"货币战争总时限：{limit // 60} 分钟")
         self.weekly_score = None
+        self.mode = mode
+        self.mode_confirmed = False
         if self.autonomous_strategy is not None:
             self._start_match_sent = False
             if self.result is not None:
                 self._reset_match_state()
         self.result = None
         self.screenshot = None
-        self.mode = mode
-        # 直接接管局内页面时先用配置读棋盘，续局菜单显示的才是该局模式。
-        self.mode_confirmed = False
         matches = 0
         claimed = False
         try:
             with screenshot_retry_timeout(CAPTURE_SECONDS):
                 frame = self._observe()
-                if (resume and self.lineup and self.lineup.a820
+                if (resume and self.verify_saved_mode
                         and (frame.page in (Page.BOARD, Page.INVENTORY_CRAFT, Page.HALO, Page.SHOP, Page.PREP_COLLAPSED)
-                             or mode == "normal" and self._a820_final_fortune_reward(frame)
-                             or self._a820_saved_reveal_ready(frame)
-                             or self._a820_choice_board_return(frame) is not None
-                             or self._a820_garden_board_return(frame) is not None
-                             or self._a820_node_result_ready(frame)
+                             or self._can_resume_reward(frame)
+                             or self._saved_reveal_ready(frame)
+                             or self._choice_board_return(frame) is not None
+                             or self._garden_board_return(frame) is not None
+                             or self._node_result_ready(frame)
                              or self._native_exit_prompt(frame))):
-                    frame = self._a820_resume_from_live_board(frame)
+                    frame = self._resume_from_live_board(frame)
                 score = None
                 if weekly and not self._can_take_over(frame, resume=resume):
                     frame = self._enter_with_recovery(frame, resume=resume, weekly_entry=True, loop=loop)
@@ -11981,11 +12085,13 @@ class StrategyRunner(io.CurrencyWarsIO):
                         self.result = self.screenshot = None
                         self.mode = mode
                         self.mode_confirmed = False
+                        self._start_match_sent = False
+                        self._reset_match_state()
                         self._set_strategy_for_mode(mode)
                     took_over = self._can_take_over(frame, resume=resume)
                     if took_over:
-                        if self.lineup and self.lineup.a820 and not self.mode_confirmed:
-                            raise CurrencyWarsUnavailable("当前局内画面无法确认博弈模式，请从标准博弈存档入口继续")
+                        if self.verify_saved_mode and not self.mode_confirmed:
+                            raise CurrencyWarsUnavailable("当前局内画面无法确认博弈模式，已保留现场，请从存档入口继续")
                         log.info(f"从「{frame.choice or frame.page.value}」接管当前货币战争对局")
                     elif self.result is None:
                         match_number = (self._loop_matches if loop else matches) + 1
@@ -12002,8 +12108,10 @@ class StrategyRunner(io.CurrencyWarsIO):
                             self._save_failure("暂未确认可进入的货币战争对局，保留当前游戏画面")
                             break
                         frame = entered
-                    if self.lineup and self.lineup.a820 and not (self.mode_confirmed and self.mode == "normal"):
-                        raise CurrencyWarsUnavailable("未确认已进入标准博弈，已保留当前画面")
+                    if self.verify_saved_mode:
+                        if not self.mode_confirmed or self.mode not in ui.MODE_NAMES:
+                            raise CurrencyWarsUnavailable("未确认当前对局的博弈模式，已保留当前画面")
+                        self._set_strategy_for_mode(self.mode, confirmed=True)
                     matches += 1
                     if loop:
                         self._loop_matches += 1

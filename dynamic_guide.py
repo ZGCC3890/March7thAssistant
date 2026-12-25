@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""任务内动态攻略读取：打开游戏内攻略面板第一条，识别阵容，构造 Lineup。
+"""任务内动态攻略读取：打开游戏内攻略面板第一条，识别阵容，构造 GuideInput。
 
-由策略在备战时调用，通过货币战争输入和 OCR 接口读取本局攻略。
+由公共流程在备战时调用，通过货币战争输入和 OCR 接口读取本局攻略。
 """
 import json
 import re
 import time
 
+from tasks.weekly.currency_wars_driver import GuideInput, Lineup
 from tasks.weekly.currency_wars_io import CurrencyWarsTerminalError
 from utils.paths import layout
 
@@ -88,9 +89,11 @@ def _read_detail(controls, logger):
         if any(t.startswith("【") and "】" in t for t, _ in texts):
             break
     logger.debug("动态攻略：已点选下层「推荐攻略」tab")
-    first_box = next((b for t, b in texts if t.startswith("【") and "】" in t), None)
-    if first_box is None:
+    entries = [(t, box) for t, box in texts if t.startswith("【") and "】" in t]
+    if not entries:
         raise CurrencyWarsTerminalError("动态攻略：未识别到第一条攻略标题")
+    selected = min(entries, key=lambda item: (item[1][0][1], item[1][0][0]))
+    first_box = selected[1]
     opened = _click(controls, (max(first_box[0][0] - 5, 0), max(first_box[0][1] - 5, 0),
                                first_box[2][0] + 5, first_box[2][1] + 5))
     if not opened:
@@ -101,7 +104,8 @@ def _read_detail(controls, logger):
         observation = controls.read_screen()
         detail_texts = _texts(observation)
         if any("攻略详情" in t or "运营思路" in t or "阵容详情" in t for t, _ in detail_texts):
-            return detail_texts, observation.image.copy()
+            # 标题来自本次实际点击的条目，详情页可能只显示运营思路。
+            return [selected, *detail_texts], observation.image.copy()
     raise CurrencyWarsTerminalError("动态攻略：详情页未加载完成")
 
 
@@ -134,9 +138,11 @@ def _match_avatars(image):
     for p in CH_DIR.glob("*.png"):
         g = cv2.cvtColor(np.array(Image.open(p).convert("RGB")), cv2.COLOR_RGB2BGR)
         gray = cv2.cvtColor(g, cv2.COLOR_BGR2GRAY)
-        k, d = sift.detectAndCompute(gray, None)
+        _, d = sift.detectAndCompute(gray, None)
         if d is not None:
-            gallery[p.stem] = (k, d)
+            gallery[p.stem] = d
+    if not gallery:
+        raise CurrencyWarsTerminalError("动态攻略：角色头像库为空，停止本局备战")
     bf = cv2.BFMatcher()
     details = {}
 
@@ -151,21 +157,26 @@ def _match_avatars(image):
     def one(box, prefix, index):
         card = cv2.cvtColor(np.array(image.crop(box).convert("RGB")), cv2.COLOR_RGB2BGR)
         marked = has_c_mark(card)
-        k, d = sift.detectAndCompute(cv2.cvtColor(card, cv2.COLOR_BGR2GRAY), None)
+        _, d = sift.detectAndCompute(cv2.cvtColor(card, cv2.COLOR_BGR2GRAY), None)
         if d is None:
+            if marked:
+                details[f"{prefix}_{index}"] = [{"cn": "核心未识别", "score": 0, "unresolved": True}]
             return None
         scores = []
-        for en, (kg, dg) in gallery.items():
+        for en, dg in gallery.items():
             ms = bf.knnMatch(d, dg, k=2)
-            good = [m for m, n in ms if m.distance < 0.72 * n.distance]
+            good = [pair for pair in ms if len(pair) == 2 and pair[0].distance < 0.72 * pair[1].distance]
             scores.append((len(good), en))
         scores.sort(reverse=True)
         top = scores[0]
         second = scores[1][0] if len(scores) > 1 else 0
-        name = NAMES.get(top[1], top[1]) if top[0] >= MIN_MATCHES and top[0] >= RATIO * second else None
+        name = NAMES.get(top[1]) if top[0] >= MIN_MATCHES and top[0] >= RATIO * second else None
         details[f"{prefix}_{index}"] = [
             {"score": s, "en": en, "cn": NAMES.get(en, en)} for s, en in scores[:3]
         ]
+        if not name and (marked or top[0] >= MIN_MATCHES):
+            # 这张卡有核心角标或已有明显头像匹配，不能把冲突读数当成空位。
+            details[f"{prefix}_{index}"][0]["unresolved"] = True
         if marked and name:
             c_cards.append(name)  # C 标志角色的名字（输出C，可能多个）
         return name
@@ -188,19 +199,35 @@ def _parse_operation(text):
     return result
 
 
+def _members_complete(front, back, details):
+    return (len(front) >= 2 and len(front) + len(back) >= 4
+            and not any(v and v[0].get("unresolved") for v in details.values()))
+
+
 def read_and_build_lineup(controls, logger):
-    """主入口：读第一条攻略→构造 Lineup。返回 (Lineup, info)。"""
+    """L3 仅在原页完成读取并确认返回备战后交付攻略。"""
     texts, image = _read_detail(controls, logger)
     # 头像图片异步加载：文字("攻略详情")先渲染，头像可能还是占位色块。
     # 用识别结果本身当就绪判据，不完整就在当前详情页重截重试，不重新导航。
     front, back, details, c_cards = _match_avatars(image)
     for attempt in range(3):
-        if len(front) >= 2 and len(front) + len(back) >= 4:
+        if _members_complete(front, back, details) and c_cards:
             break
         logger.debug(f"动态攻略：头像未加载完(第{attempt+1}次) front={front} back={back}，等待重截")
         time.sleep(0.8)
         image = controls.read_image().copy()
         front, back, details, c_cards = _match_avatars(image)
+    guide = _parse_guide(texts, front, back, details, c_cards, image.size)
+    if not guide.confirmed:
+        raise CurrencyWarsTerminalError("动态攻略：阵容身份或前后台站位不完整，停止本局备战")
+    if not _back_to_battle(controls):
+        raise CurrencyWarsTerminalError("动态攻略：读完攻略后未确认返回备战页，停止本局备战")
+    logger.debug(f"动态攻略详情 {guide!r} 头像匹配={details}")
+    return guide
+
+
+def _parse_guide(texts, front, back, details, c_cards, image_size) -> GuideInput:
+    """L2 只解析本次详情，不操作页面。"""
     title = next((t for t, _ in texts if t.startswith("【") and "】" in t), "")
     title_targets = dict(re.findall(r"(\d+)\s*([\u4e00-\u9fa5]{2,6})", title))
     bonds = []
@@ -217,19 +244,17 @@ def read_and_build_lineup(controls, logger):
 
     # 识别不完整时停止，避免把漏读的角色当作阵容外卡卖掉。
     # 详情页共有 4 前台 + 5 后台框，正常攻略至少识别出 2 前台、合计 4 个。
-    if len(front) < 2 or len(front) + len(back) < 4:
+    if not _members_complete(front, back, details):
         tops = {k: (v[0]["cn"], v[0]["score"]) for k, v in details.items() if v}
-        raise CurrencyWarsTerminalError(f"动态攻略：头像配对不完整 front={front} back={back} top1={tops} 图尺寸={image.size}")
+        raise CurrencyWarsTerminalError(f"动态攻略：头像配对不完整 front={front} back={back} top1={tops} 图尺寸={image_size}")
     op = _parse_operation(operation)
     late_c = front[0]
     cores = tuple(n for n in dict.fromkeys(c_cards) if n in front + back)
-    if not cores:
-        raise CurrencyWarsTerminalError("动态攻略：未从角色头像识别到核心标记")
-    core = cores[0]
+    if not cores or set(cores) != set(c_cards):
+        raise CurrencyWarsTerminalError("动态攻略：未从角色头像完整确认核心标记")
     key_supports = tuple(dict.fromkeys([*op["key_supports"], late_c]))
     stars = tuple((n, 3) for n in dict.fromkeys([*cores, late_c]) if n)
 
-    from tasks.weekly.currency_wars_driver import Lineup
     lineup = Lineup(
         cores=cores, front=tuple(front), back=tuple(back), stars=stars,
         compatible_front=frozenset(front),
@@ -240,13 +265,6 @@ def read_and_build_lineup(controls, logger):
         key_supports=key_supports, level_from=op["level_from"],
         three_star_level=op["three_star_level"], settle_with=(), halos=(), emblems=(),
     )
-    info = {"title": title, "bonds": bonds, "operation": operation,
-            "front": front, "back": back, "core": core, "details": details}
-    # 完整诊断（含每个头像 top3 匹配分）只在 DEBUG 输出：普通用户日志里太长看不懂。
-    top3 = {k: [(x["cn"], x["score"]) for x in v[:3]] for k, v in details.items()}
-    logger.debug(f"动态攻略详情 title={title!r} bonds={bonds} operation={operation!r} "
-                 f"front={front} back={back} core={core} top3={top3}")
-    logger.info(f"动态攻略（每局自动读取）：{title} 核心={cores} 前台={tuple(front)} 后台={tuple(back)}")
-    if not _back_to_battle(controls):
-        raise CurrencyWarsTerminalError("动态攻略：读完攻略后未确认返回备战页")
-    return lineup, info
+    return GuideInput(lineup, title, operation, tuple(
+        (b["name"], b["target"], tuple(b["thresholds"])) for b in bonds
+    ), source="局内推荐攻略第一条", complete=True)

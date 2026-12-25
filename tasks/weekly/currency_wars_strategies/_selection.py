@@ -32,20 +32,30 @@ class Reading:
         return "、".join(f"{i}栏={text or '未识别'}" for i, text in enumerate(self.cards, 1)) or "无候选"
 
 
-def encounter(frame) -> Reading:
+def encounter(frame, *, extended=False) -> Reading:
     """一帧内按真实左右栏记录标题，不把标题编号解释成难度。"""
     centers = ui.ENCOUNTER_CENTERS
     columns = [[] for _ in centers]
-    for label in frame.texts((215, 250, 1720, 1005)):
-        if re.fullmatch(r"遭遇其[一二三四]", label.text):
+    labels = frame.texts((215, 250, 1720, 1005))
+    pattern = r"遭遇其[一二三四五六七八九1-9]" if extended else r"遭遇其[一二三四]"
+    ordinary = extended and not any(re.fullmatch(pattern, label.text) for label in labels)
+    for label in labels:
+        if re.fullmatch(pattern, label.text) or ordinary and label.text in ("普通遭遇", "普通挑战", "稳妥迎战"):
             i = min(range(len(centers)), key=lambda j: abs(centers[j] - label.point[0]))
             columns[i].append(label)
+    if extended and getattr(frame, "options", None) and frame.options.read_encounter_icons:
+        for _, label in frame.encounter_levels:
+            i = centers.index(label.point[0])
+            if not columns[i]:
+                columns[i].append(label)
     cards = tuple(cw.DialogCard(i, row[0].text, point=row[0].point)
                   for i, row in enumerate(columns) if len(row) == 1)
     names = tuple(row[0].text if len(row) == 1 else "" for row in columns)
     remaining = frame.encounter_refresh_count
     missing = ""
-    if "遭遇其一" not in names:
+    if extended and getattr(frame, "options", None) and frame.options.read_encounter_icons and not all(names):
+        missing = "遭遇标题或难度标记不全"
+    if not extended and "遭遇其一" not in names:
         if not all(names):
             missing = "遭遇标题不全"
         elif remaining is None:
@@ -98,7 +108,9 @@ def read(frame, *, consumable=False):
         complete = len(cards) == expected and all(
             effect and name.text and not re.fullmatch(r"第\d+项", name.text) for name, effect in cards)
         return Reading(tuple(f"{name.text}/{effect or '效果未读到'}" for name, effect in cards),
-                       "" if complete else "名称或效果不全", any(effect for _, effect in cards))
+                       "" if complete else "名称或效果不全", any(effect for _, effect in cards)
+                       or page == Page.GARDEN and any(label.text and not re.fullmatch(r"第\d+项", label.text)
+                                                      for label, _ in cards))
     if page == Page.RANGER:
         return _names(frame.employee_event_candidates, 1, frame.employee_event_details, allow_details=True)
     if page == Page.DANCE:

@@ -23,6 +23,12 @@ a = Analysis(
     hiddenimports=[
         'tasks.weekly.currency_wars_strategies._workflow',
         'tasks.weekly.currency_wars_strategies._autonomous',
+        'tasks.weekly.currency_wars_strategies._anaxa_serval_policy',
+        'tasks.weekly.currency_wars_strategies._default_policy',
+        'tasks.weekly.currency_wars_strategies._guide_policy',
+        'tasks.weekly.currency_wars_strategies._guide_strategy',
+        'dynamic_guide',
+        'tasks.weekly.currency_wars_strategies._s2_policy',
         'tasks.weekly.currency_wars_strategies._scored_choices',
         # CredRead 读取已有凭据时，pywin32 会动态导入此模块来转换 LastWritten。
         'win32timezone',
@@ -36,7 +42,7 @@ a = Analysis(
         'selenium.webdriver.chromium.service',
         'selenium.webdriver.chromium.options',
         'selenium.webdriver.remote.webdriver',
-        'selenium.webdriver.remote.connection',
+        'selenium.webdriver.remote.remote_connection',
         'selenium.webdriver.common.service',
         'selenium.webdriver.common.selenium_manager',
     ],

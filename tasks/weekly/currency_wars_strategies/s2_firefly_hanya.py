@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from itertools import combinations, product
 
 from tasks.weekly import currency_wars_driver as cw
-from tasks.weekly.currency_wars_catalog import HIGH_FIREFLY
 from tasks.weekly.currency_wars_driver import (
     BOSS_STAGES, DEFENSE, Page, Equipment, EquipmentOption, OPENING, SPEED,
     BACK_LEAD, Board as UpstreamBoard, COMBO_SUPPORT, CORE, COSTS, EVERNIGHT, HEALERS,
@@ -161,7 +160,7 @@ RECIPE_PARTS = {name: parts for parts, name in BASE_RECIPES.items()}
 SKATE_RECIPES = frozenset(item for parts, item in BASE_RECIPES.items() if "轮滑鞋" in parts)
 
 
-STRATEGY_ID = HIGH_FIREFLY
+STRATEGY_ID = "s2_firefly_hanya"
 DISPLAY_NAME = "流萤击破（高难）"
 ORDER = 30
 XUEYI_STORM = "火力风暴潮"
@@ -3512,7 +3511,7 @@ def _active_names(board):
 class FireflyAutonomousStrategy(S2Policy):
     """只消费本次观察与已核实的回执。棋盘视图不回写公共调度。"""
 
-    strategy_id = HIGH_FIREFLY
+    strategy_id = STRATEGY_ID
     display_name = DISPLAY_NAME
     cores = _LINEUP.cores
     allow_dual_output = True
