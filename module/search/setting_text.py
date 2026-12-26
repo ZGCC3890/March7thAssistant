@@ -7,7 +7,7 @@ DESCRIPTIONS = {
     'instance_names_challenge_count': '副本最大连续挑战次数（通常不建议修改保持默认即可）',
     'borrow_friends': '检查支援角色需求',
     'currencywarsPresetCard': '刷周积分 / 刷晋升点 / 冲职级',
-    'currencywarsStrategyCard': '改用连击那刻夏',
+    'currencywarsStrategyCard': '更新策略',
     'fightPresetCard': '远程一号位锄地 / 黄泉一号位锄地 / 仅获取特殊物品',
     'script_path': '任务完成后',
     'scheduled_tasks': '定时计划由运行页管理',

@@ -206,15 +206,15 @@ def test_currency_wars_old_config_requires_explicit_migration(open_currency, leg
     assert not page.notice.isHidden()
     page.notice.actionButton.click()
     config._load_config()
-    assert config.get_value("currencywars_strategy") == HIGH_ANAXA
-    assert widget.currencywarsStrategySelectCard.comboBox.currentData() == HIGH_ANAXA
+    assert config.get_value("currencywars_strategy") == A820_ANAXA
+    assert widget.currencywarsStrategySelectCard.comboBox.currentData() == A820_ANAXA
     assert page.notice.isHidden()
 
 
 @pytest.mark.parametrize(("configured", "displayed"), [
     (None, DEFAULT_STRATEGY),
     (DEFAULT_STRATEGY, DEFAULT_STRATEGY),
-    (HIGH_ANAXA, HIGH_ANAXA),
+    (HIGH_ANAXA, None),
     (A820_ANAXA, A820_ANAXA),
     (HIGH_HERTA, HIGH_HERTA),
     (HIGH_FIREFLY, HIGH_FIREFLY),
@@ -226,7 +226,7 @@ def test_currency_wars_settings_lists_visible_strategies(open_currency, configur
 
     assert page.notice.isHidden()
     combo = widget.currencywarsStrategySelectCard.comboBox
-    assert [combo.itemData(index) for index in range(combo.count())] == [DEFAULT_STRATEGY, HIGH_ANAXA, A820_ANAXA, HIGH_FIREFLY, HIGH_HERTA]
+    assert [combo.itemData(index) for index in range(combo.count())] == [DEFAULT_STRATEGY, A820_ANAXA, HIGH_FIREFLY, HIGH_HERTA]
     assert combo.currentData() == displayed
     config._load_config()
     assert config.get_value("currencywars_strategy") == (configured or DEFAULT_STRATEGY)
@@ -282,8 +282,8 @@ def test_currency_wars_quick_presets(open_currency):
     assert widget.currencywarsStrategySelectCard.isHidden()
     actions = preset.menu().actions()
     expected_values = (("overclock", "lowest", DEFAULT_STRATEGY, True),
-                       ("overclock", PROMOTION_CAP_DIFFICULTY, HIGH_ANAXA, False),
-                       ("normal", "highest", HIGH_ANAXA, False))
+                       ("overclock", PROMOTION_CAP_DIFFICULTY, A820_ANAXA, False),
+                       ("normal", "highest", A820_ANAXA, False))
     assert len(actions) == len(expected_values)
     for action, expected in zip(actions, expected_values):
         action.trigger()

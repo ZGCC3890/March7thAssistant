@@ -16,6 +16,7 @@ from module.settings_registry import SETTINGS, Scope, part_value
 from module.special_catalog import SPECIAL_TASKS
 from module.task_catalog import TASKS
 from module.tool_catalog import TOOLS
+from tasks.weekly.currency_wars_catalog import visible_strategy_names
 from .documents import heading_pairs
 from .setting_text import CHOICES, DESCRIPTIONS, PAGE_DESCRIPTIONS
 from .terms import SYNONYMS, normalize, suggestions, synonyms
@@ -74,12 +75,13 @@ def _entries(files):
             desc = providers[item.id].description
         elif item.id == "qqbot_bind":
             path.append("QQ 官方机器人")
-        keywords = (*item.keywords, *item.keys, *CHOICES.get(item.id, {}).values())
+        options = visible_strategy_names() if item.id == "currencywars_strategy" else CHOICES.get(item.id, {})
+        keywords = (*item.keywords, *item.keys, *options.values())
         name = (tr("启用 {name} 通知").format(name=tr(providers[item.id].name))
                 if item.id in providers else tr(item.title))
         if desc:
             explanation = tr(desc)
-        elif options := CHOICES.get(item.id):
+        elif options:
             explanation = tr("可选项包括 {items}").format(items=" / ".join(tr(v) for v in options.values()))
         else:
             explanation = tr(group.title)

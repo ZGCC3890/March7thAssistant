@@ -100,7 +100,7 @@ def _probe(directory):
             if key in (registry.HIGH_ANAXA, registry.HIGH_SERVAL):
                 runner._reset_match_state()
                 assert registry.resolve_strategy(key) == key
-                assert installed[key].visible == (key == registry.HIGH_ANAXA)
+                assert not installed[key].visible
                 policy = runner.autonomous_strategy
                 assert policy.lineup is module.LINEUP and policy.cores == (core,)
                 prep = model.PrepSnapshot(board, mode, has_uncollected_rewards=True)
@@ -238,6 +238,16 @@ def test_task_entry_uses_selected_module_for_start_resume_weekly_and_loop(monkey
         assert type(runner) is selected.RUNNER
         assert runner is calls[0][0]
         assert received == {"resume": False, "weekly": False, "loop": False} | options
+
+
+def test_hidden_anaxa_is_still_loadable_but_not_advertised_in_settings_search():
+    from module.search import _entries
+    from module.localization import tr
+
+    assert registry.resolve_strategy(registry.HIGH_ANAXA) == registry.HIGH_ANAXA
+    entry = next(e for e in _entries(()) if e.setting and e.setting.id == "currencywars_strategy")
+    assert tr(registry.STRATEGY_NAMES[registry.HIGH_ANAXA]) not in entry.result.description
+    assert tr(registry.STRATEGY_NAMES[registry.A820_ANAXA]) in entry.result.description
 
 
 def test_original_lineup_runners_use_common_executor():

@@ -131,6 +131,11 @@ def load_strategy(key):
     return module
 
 
+def visible_strategy_names():
+    """设置和搜索只列出可选策略，已保存的隐藏策略仍可按原标识加载。"""
+    return {key: entry.title for key, entry in catalog().items() if entry.visible}
+
+
 def available_choice(preferred, current=None):
     """快捷预设和旧配置只选择仍安装且可见的策略。"""
     installed = catalog()
@@ -156,7 +161,7 @@ STRATEGY_NAMES = StrategyNames()
 
 def resolve_strategy(value: str) -> str:
     if value in LEGACY_STRATEGIES:
-        migrated = available_choice(HIGH_ANAXA)
+        migrated = available_choice(A820_ANAXA)
         if migrated is not None:
             return migrated
     if value in STRATEGY_NAMES:

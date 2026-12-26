@@ -12,7 +12,7 @@ from module.config import cfg
 from module.localization import tr
 from module.search.setting_text import choice_texts
 from tasks.weekly.currency_wars_affixes import selected_affixes
-from tasks.weekly.currency_wars_catalog import catalog
+from tasks.weekly.currency_wars_catalog import catalog, visible_strategy_names
 
 
 class DangerousAffixesCard(SwitchSettingCardWithAction):
@@ -94,7 +94,7 @@ def build(host):
         texts=choice_texts("currencywars_rank_difficulty"),
         parent=host.card_parent,
     )
-    visible_strategies = {key: entry.title for key, entry in catalog().items() if entry.visible}
+    visible_strategies = visible_strategy_names()
     host.currencywarsStrategySelectCard = ExpandableComboBoxSettingCard(
         "currencywars_strategy",
         UiIcon.LIST,

@@ -234,7 +234,7 @@ def test_task_list_and_header_refresh_repeat_status(window, monkeypatch, qtbot):
 def test_task_switch_reward_strategy_and_default_control(editable, qtbot):
     from app.content.settings_state import defaults_for
     from module.settings_registry import find_setting
-    from tasks.weekly.currency_wars_catalog import HIGH_ANAXA
+    from tasks.weekly.currency_wars_catalog import A820_ANAXA
     window = editable
     tasks = window.taskInterface
     window.stackedWidget.setAnimationEnabled(False)
@@ -254,7 +254,7 @@ def test_task_switch_reward_strategy_and_default_control(editable, qtbot):
     qtbot.waitUntil(notice.isVisible)
     qtbot.mouseClick(notice.actionButton, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(notice.isHidden)
-    assert cfg.currencywars_strategy == HIGH_ANAXA
+    assert cfg.currencywars_strategy == A820_ANAXA
     item = find_setting("use_fuel")
     original = defaults_for(item)[item.id]
     assert window.navigate("setting:use_fuel")

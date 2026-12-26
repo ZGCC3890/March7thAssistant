@@ -6,7 +6,7 @@ from tasks.weekly.currency_wars_strategies._autonomous import RecommendedEquipme
 
 DISPLAY_NAME = "连击那刻夏"
 ORDER = 10
-VISIBLE = True
+VISIBLE = False
 LINEUP = Lineup((CORE,),
                 (CORE, "花火", "知更鸟", "昔涟", "星期日", BACK_LEAD),
                 (BACK_LEAD, "寒鸦", "星期日", "风堇", "千冶·刃", "白露", "缇宝", "不死途"),

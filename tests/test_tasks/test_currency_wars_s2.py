@@ -2786,6 +2786,7 @@ def test_low_cost_card_cannot_use_fee_bar_in_place_of_a_quote(monkeypatch):
 
 
 @pytest.mark.parametrize("legacy", registry.LEGACY_STRATEGIES)
+@pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
 def test_old_strategy_is_saved_and_used_on_start(monkeypatch, tmp_path, world, legacy):
     from module.config.config import Config
 
@@ -2802,13 +2803,15 @@ def test_old_strategy_is_saved_and_used_on_start(monkeypatch, tmp_path, world, l
 
     def launch(frame, resume):
         assert frame is lobby and not resume
-        assert f"currencywars_strategy: {registry.HIGH_ANAXA}" in path.read_text(encoding="utf-8")
+        assert f"currencywars_strategy: {registry.A820_ANAXA}" in path.read_text(encoding="utf-8")
         assert config.currencywars_rank_difficulty == "highest"
+        world.war._start_match_callback(page(Page.RANK))()
         return entered
 
     def play(frame, *, resume_current=False):
         assert frame is entered
-        assert world.war.lineup is registry.load_strategy(registry.HIGH_ANAXA).LINEUP
+        assert world.war.binding.strategy_id == registry.A820_ANAXA
+        assert world.war.lineup is registry.load_strategy(registry.A820_ANAXA).OVERCLOCK_LINEUP
         world.war.result = True
         return lobby
 
@@ -2817,18 +2820,24 @@ def test_old_strategy_is_saved_and_used_on_start(monkeypatch, tmp_path, world, l
     assert world.war.start() is True
 
 
-def test_legacy_migration_write_failure_still_uses_high_anaxa(monkeypatch, world):
+@pytest.mark.parametrize("world", [registry.A820_ANAXA], indirect=True)
+def test_legacy_migration_write_failure_still_uses_a820_anaxa(monkeypatch, world):
     world.cfg.currencywars_strategy = "aglaea"
     world.cfg.set_value = Mock(side_effect=PermissionError("写入失败"))
     lobby = home()
+
+    def launch(frame, resume):
+        world.war._start_match_callback(page(Page.RANK))()
+        return page(Page.BOARD, stage="1-1")
+
     monkeypatch.setattr(world.war, "_observe", lambda: lobby)
-    monkeypatch.setattr(world.war, "_launch", lambda f, resume: f)
+    monkeypatch.setattr(world.war, "_launch", launch)
     monkeypatch.setattr(world.war, "_play", lambda f, **_: setattr(world.war, "result", True) or f)
     monkeypatch.setattr(world.war, "get_reward", lambda f: (f, (18000, 18000), False))
 
     assert world.war.start() is True
-    assert world.war.lineup is registry.load_strategy(registry.HIGH_ANAXA).LINEUP
-    world.cfg.set_value.assert_called_once_with("currencywars_strategy", registry.HIGH_ANAXA)
+    assert world.war.lineup is registry.load_strategy(registry.A820_ANAXA).LINEUP
+    world.cfg.set_value.assert_called_once_with("currencywars_strategy", registry.A820_ANAXA)
     assert world.cfg.currencywars_strategy == "aglaea"
 
 
