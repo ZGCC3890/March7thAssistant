@@ -15,9 +15,12 @@ from tasks.weekly.currency_wars_strategies._facts import (
     employee_name, owned, recipe_cells_match, recipe_matches, recommendation_matches,
 )
 from tasks.weekly.currency_wars_strategies._workflow import (
-    AUTONOMOUS_CRAFT_SECONDS, IDENTITY_STABLE_DIFF, PREP_OVERLAYS, SlotReadUnready,
+    AUTONOMOUS_CRAFT_SECONDS, IDENTITY_STABLE_DIFF, MAX_AUTONOMOUS_STEPS, PREP_OVERLAYS, SlotReadUnready,
     CurrencyWarsReceiptTimeout, CurrencyWarsUnavailable, SlotIdentity, _PendingEquipment, synthesis_drop_point,
 )
+
+RECOMMENDATION_SECONDS = 10
+RECOMMENDATION_ROUNDS = 3
 
 
 class AutonomousActions:
@@ -131,6 +134,9 @@ class AutonomousActions:
         def receipt(current):
             return current, cw.RecommendationReceipt(board.stage, action, result, worn)
 
+        key = self._recommendation_key(board.stage, slot, item)
+        if key in self._paused_recommendations:
+            return receipt(frame)
         visual = self.anonymous_slots
         if visual:
             if (frame.page != Page.EQUIPMENT or not self._visual_cards.matches(original, board, slot)
@@ -154,28 +160,63 @@ class AutonomousActions:
             return f.employee_name(local=True) == slot.unit.name
 
         sent = False
+        verb = "合成" if item.ingredients else "穿戴"
+        label = f"{slot.unit.name}{slot.point} {verb}{item.name}"
+        checked_frame = checked_target = None
+
+        def check_target(f):
+            nonlocal checked_frame, checked_target
+            if f.page != Page.EQUIPMENT or f.stage not in (None, board.stage):
+                reason = "已离开原节点或装备推荐页"
+            elif not same_owner(f):
+                reason = "原角色身份不符"
+            elif f.equipment_full() or f.equipment_refused() or f.equipped_names() != option.worn:
+                reason = "装备已满、已拒绝或原穿戴发生变化"
+            else:
+                matches = [b.point for b in f.equipment_actions() if b.text == verb and f.equipment_option(b) == item]
+                if len(matches) == 1:
+                    checked_frame, checked_target = f, (matches[0],)
+                    return checked_target
+                reason = f"推荐格{item.cell}、产物和材料匹配到{len(matches)}个按钮"
+            checked_frame, checked_target = f, None
+            self._run_log.issue("推荐配装授权失效", f, f"{label}，{reason}")
+            return None
 
         def locate(f):
-            if (f.page != Page.EQUIPMENT or f.stage not in (None, board.stage)
-                    or not same_owner(f) or f.equipment_full() or f.equipment_refused()
-                    or f.equipped_names() != option.worn):
+            nonlocal checked_frame
+            if sent:
                 return None
-            verb = "合成" if item.ingredients else "穿戴"
-            matches = [b.point for b in f.equipment_actions() if b.text == verb and f.equipment_option(b) == item]
-            return (matches[0],) if len(matches) == 1 else None
+            # 初次检查及 changed 已核过本帧。结果只交给紧接着的定位，下一帧重新读取。
+            if f is checked_frame:
+                checked_frame = None
+                return checked_target
+            return check_target(f)
 
         def send(f, button, *, mark_sent):
+            nonlocal result
+
             def dispatched(dispatched_at=None):
                 nonlocal sent
                 mark_sent(dispatched_at)
                 sent = True
-            return self._tap(f, button, mark_sent=dispatched)
+
+            # 缺失派发通知不等于未点击。只有输入前置检查失败或后端明确拒绝才可重新授权。
+            result = "待核实"
+            try:
+                delivered = self._tap(f, button, mark_sent=dispatched)
+            except CurrencyWarsActionUnready:
+                if not sent:
+                    result = "未派发"
+                raise
+            if delivered is False and not sent:
+                result = "未派发"
+            return delivered
 
         def changed(f):
             nonlocal result, worn
             if not sent:
                 # 旧授权在第一次观测到变化时立即失效，不能等原图标再次出现。
-                return locate(f) is None
+                return check_target(f) is None
             if f.page not in (Page.EQUIPMENT, Page.DETAIL):
                 return f.page == Page.BOARD or f.page in PREP_OVERLAYS
             if f.stage not in (None, board.stage) or not same_owner(f):
@@ -190,15 +231,35 @@ class AutonomousActions:
                 return True
             return False
 
-        if locate(frame):
-            try:
-                updated = self._action(frame, locate, send, changed, "推荐配装后未确认原角色穿戴指定产物",
-                                       seconds=7, attempts=1, require_same_points=True)
-            except CurrencyWarsRecoverable:
-                updated = self.frame or frame
-            if sent and result == "未派发":
-                result = "待核实"
-            frame = updated
+        review = self._run_log.review
+        try:
+            for attempt in range(1, RECOMMENDATION_ROUNDS + 1):
+                self._run_log.review = attempt
+                if not check_target(frame):
+                    break
+                if attempt > 1:
+                    self._autonomous_step(frame, board.stage)
+                try:
+                    # 同一推荐格、材料、角色已核实，再由 same_control 检查 5 像素容差和按钮图像。
+                    frame = self._action(frame, locate, send, changed, "推荐配装后未确认原角色穿戴指定产物",
+                                         seconds=RECOMMENDATION_SECONDS, attempts=1,
+                                         single_input_label=f"{label} 第{attempt}/{RECOMMENDATION_ROUNDS}轮")
+                except CurrencyWarsActionUnready as error:
+                    frame = self.frame or frame
+                    if result != "未派发":
+                        break
+                    if (attempt == RECOMMENDATION_ROUNDS
+                            or self.autonomous_steps[board.stage] >= MAX_AUTONOMOUS_STEPS - 1):
+                        self._paused_recommendations.add(key)
+                        log.warning(f"{board.stage} {label} 第{attempt}轮未派发，本节点暂停该件，{error}")
+                        break
+                    log.info(f"{board.stage} {label} 第{attempt}轮未派发，原页重新核验，{error}")
+                    continue
+                except CurrencyWarsRecoverable:
+                    frame = self.frame or frame
+                break
+        finally:
+            self._run_log.review = review
         if result != "待核实" and frame.page in (Page.EQUIPMENT, Page.DETAIL):
             frame = self._return_from_equipment(frame)
         return receipt(frame)

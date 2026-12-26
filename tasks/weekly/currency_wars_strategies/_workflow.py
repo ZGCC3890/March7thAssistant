@@ -815,7 +815,7 @@ class StrategyRunner(io.CurrencyWarsIO):
     @measured("操作")
     def _action(self, frame, locate, send, after, message, *, seconds, attempts, retry_after=2.2,
                 track_control=True, same_view=None, until=None, require_same_points=False, receipt_seconds=None,
-                position_only=False):
+                position_only=False, single_input_label=""):
         """用新画面确认控件稳定，按实际回执推进；只有原操作仍可确认时才重发。"""
         context = frame.action_context
         self._input_block = ""
@@ -892,6 +892,9 @@ class StrategyRunner(io.CurrencyWarsIO):
                     reason = f"原页面{context[0].value}、节点{context[1]}，当前{frame.page.value}，已离开原操作环境"
                 elif target is None:
                     reason = "未找到匹配的操作目标或按钮"
+                elif single_input_label and previous_target is not None:
+                    reason = ("按钮图像变化" if ui.Frame.same_position(target[0], previous_target[0])
+                              else "按钮坐标偏移超过容差")
                 else:
                     reason = f"目标未连续稳定，前次{previous_target}，当前{target}"
                 self._run_log.blocked(reason)
@@ -904,6 +907,18 @@ class StrategyRunner(io.CurrencyWarsIO):
             elif stable_since is None:
                 self._run_log.blocked("")
                 stable_since = now
+            if single_input_label and not sent:
+                # 识别及控件复核也会耗时。每轮最多调用一次输入后端，未派发交回调用方重新授权。
+                checked = time.monotonic()
+                input_end = min(deadline, self.deadline) if self.deadline is not None else deadline
+                expired = checked >= input_end
+                status = "派发前已到达操作时限" if expired else ("目标稳定" if stable else reason)
+                self._run_log.dispatch_review(single_input_label, previous_target and previous_target[0],
+                                              target and target[0],
+                                              checked - started, input_end - checked, status)
+                if expired:
+                    self._run_log.blocked(status)
+                    break
             if (stable and sent < attempts and (until is None or now < deadline)
                     and (not sent or now - stable_since >= retry_after)):
                 dispatched = False
@@ -935,7 +950,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                     if delivered is False and dispatched:
                         log.info("输入后端报告中断，继续核对画面回执")
                     elif not dispatched:
-                        self._run_log.missed_input("输入后端未报告派发")
+                        expired = single_input_label and time.monotonic() >= input_end
+                        self._run_log.missed_input("输入时限已到，后端未报告派发" if expired else "输入后端未报告派发")
                 except (CurrencyWarsTerminalError, _InvestmentEnvironmentReplan):
                     raise
                 except Exception as error:
@@ -944,6 +960,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                         log.warning(f"货币战争输入回执待核对：{error}")
                     else:
                         self._run_log.missed_input(str(error))
+                if single_input_label and not dispatched:
+                    break
                 if receipt_end is not None:
                     deadline = receipt_end
                 elif dispatched:
@@ -974,6 +992,8 @@ class StrategyRunner(io.CurrencyWarsIO):
         if not sent:
             reason = self._run_log.block_reason or "目标未稳定或输入后端未派发"
             log.info(f"[未输入] {message}，{reason}，复核{checks}帧，其中{located}帧找到目标，时限{seconds}秒")
+            if single_input_label:
+                raise CurrencyWarsActionUnready(reason)
         elif (receipt_end is not None and (pending := self._pending_equipment)
               and isinstance(pending.action, cw.CraftEquipmentAction)
               and pending.operation == self._run_log.operation):
@@ -1816,6 +1836,7 @@ class StrategyRunner(io.CurrencyWarsIO):
         self._pending_equipment = None
         self._unsent_equipment = Counter()
         self._paused_wears = set()
+        self._paused_recommendations = set()
         self._recommendation_stage = None
         self._loadout_transfers: list[_LoadoutTransfer] = []
         self._pending_consumables = set()
@@ -8231,6 +8252,7 @@ class StrategyRunner(io.CurrencyWarsIO):
                     self._run_log.stage_changed(stage)
                     self._unsent_equipment.clear()
                     self._paused_wears.clear()
+                    self._paused_recommendations.clear()
                     self._loadout_transfers.clear()
                     log.info(f"货币战争节点 {stage}")
                 if frame.page in (Page.BATTLE, Page.NODE_RESULT, Page.MATCH_RESULT, Page.TIMED_SHOP):
@@ -10259,6 +10281,11 @@ class StrategyRunner(io.CurrencyWarsIO):
             self._run_log.issue("穿戴详情", detail, f"{slot.unit.name}{slot.point} 详情{gear}")
         return (self._close_detail(detail) if detail.page == Page.DETAIL else detail), gear
 
+    @staticmethod
+    def _recommendation_key(stage, slot, item):
+        # 同一产物的推荐格可能变化。仅暂停原角色的这件装备，保留其他候选。
+        return stage, slot.point, slot.unit.name, slot.unit.stars, item.name
+
     def _run_recommendations(self, frame, board, request):
         """扫描一轮后仅执行一次授权。材料、卡位或穿戴变化均交回备战重新读盘。"""
         stage, original = board.stage, frame
@@ -10302,7 +10329,8 @@ class StrategyRunner(io.CurrencyWarsIO):
                 self._remember_equipment(before, slot)
             for button in actions:
                 item = frame.equipment_option(button)
-                executable = bool(confirmed and all(worn) and recommendation_matches(item, inventory)
+                executable = bool(self._recommendation_key(stage, slot, item) not in self._paused_recommendations
+                                  and confirmed and all(worn) and recommendation_matches(item, inventory)
                                   and not frame.equipment_refused() and not frame.equipment_full())
                 options.append(cw.EquipmentOption(slot, item, worn, executable))
             if visual:

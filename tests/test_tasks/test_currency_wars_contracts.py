@@ -435,6 +435,180 @@ def test_recommendations_compare_all_roles_and_recheck_before_input(monkeypatch,
     assert tap.call_count == 2 and receipts[-1].result == "待核实"
 
 
+@pytest.fixture
+def sunday_recommendation(monkeypatch):
+    """使用真实的 _action、按钮图像比较及回执分类，仅替换画面来源、时钟和输入。"""
+    runner = _lineup_runner(registry.HIGH_ANAXA)
+    slot = cw.Slot("front", 3, (1173, 405), True, cw.Unit("星期日", True, True, 1, False, 0))
+    team = replace(board(slot), stage="1-4", hp=79)
+    item = cw.Equipment("星航履", ("光能电池", "轮滑鞋"), (1284, 656))
+    option = cw.EquipmentOption(slot, item, ())
+    inventory = tuple(zip(POINTS, item.ingredients))
+    state = cw.RecommendedEquipmentSnapshot(team, inventory, (option,))
+    original = SimpleNamespace(page=cw.Page.BOARD, stage=team.stage, inventory_equipment=lambda: inventory,
+                               slot_occupied=lambda p: True, slot_mark=lambda p: p,
+                               slot_portrait_matches=lambda p, mark: p == mark, card_equipment=lambda s: 0)
+    fixture = SimpleNamespace(runner=runner, state=state, original=original, item=item, now=0., frames=[], events=[],
+                              action=cw.EquipRecommendationAction(option, item.name))
+    image = Image.new("RGB", (1920, 1080))
+
+    def menu(x=1307, *, worn=(), product=item, owner="星期日", stage=team.stage, background=image):
+        f = ui.Frame(background, ())
+        f.page, f.stage = cw.Page.EQUIPMENT, stage
+        f.employee_name = lambda **kw: owner
+        f.equipment_full = f.equipment_refused = lambda: False
+        f.equipped_names = lambda: worn
+        f.equipment_actions = lambda: (ui.Label("合成", (x, 720)),)
+        f.equipment_option = Mock(return_value=product)
+        f.equipment_changed = lambda before: bool(worn)
+        return f
+
+    def advance(seconds):
+        fixture.now += seconds
+
+    def observe(**kw):
+        seconds, frame = fixture.frames.pop(0)
+        advance(seconds)
+        runner.frame = frame
+        return frame
+
+    def tap(frame, point, *, mark_sent):
+        mark_sent(fixture.now)
+        return True
+
+    fixture.menu = menu
+    fixture.apply = lambda: runner._apply_recommendation(original, state, fixture.action, original)[1]
+    runner._equipment_board = lambda f, b: f is original
+    runner._open_equipment = Mock(return_value=menu())
+    runner._return_from_equipment = Mock(return_value=original)
+    runner._observe = observe
+    runner._tap = Mock(side_effect=tap)
+    runner._run_log.issue = Mock()
+    monkeypatch.setattr(_workflow, "time", SimpleNamespace(monotonic=lambda: fixture.now, sleep=advance))
+    monkeypatch.setattr(_workflow.log, "info", fixture.events.append)
+    return fixture
+
+
+@pytest.mark.parametrize("shift", [-5, 1, 5])
+def test_recommendation_slow_stable_button_uses_current_point_and_reads_frame_once(sunday_recommendation, shift):
+    case = sunday_recommendation
+    target = case.menu(1307 + shift)
+    case.frames.extend([(7.08, target), (1, case.menu(worn=("星航履",)))])
+    assert case.apply().result == "已穿戴"
+    case.runner._tap.assert_called_once()
+    assert case.runner._tap.call_args.args == (target, (1307 + shift, 720))
+    case.runner._open_equipment.return_value.equipment_option.assert_called_once()
+    target.equipment_option.assert_called_once()
+    assert any("复核耗时7.08秒" in e and "剩余2.92秒" in e and "1307" in e for e in case.events)
+
+
+@pytest.mark.parametrize("fault", ["deadline", "backend", "offset", "pixels"])
+def test_recommendation_rechecks_in_place_then_succeeds_on_third_round(sunday_recommendation, fault):
+    case = sunday_recommendation
+    runner = case.runner
+    first, second = case.menu(), case.menu()
+    if fault == "backend":
+        dispatch = runner._tap.side_effect
+        runner._tap.side_effect = lambda *a, **kw: False if runner._tap.call_count <= 2 else dispatch(*a, **kw)
+    elif fault == "offset":
+        first = case.menu(1313)
+    elif fault == "pixels":
+        first = case.menu(background=Image.new("RGB", (1920, 1080), "white"))
+    delay = {"deadline": 10.1, "backend": 0.2}.get(fault, 9.9)
+    case.frames.extend([(delay, first), (delay, second), (1, case.menu()), (1, case.menu(worn=("星航履",)))])
+    assert case.apply().result == "已穿戴"
+    assert runner._tap.call_count == (3 if fault == "backend" else 1)
+    runner._open_equipment.assert_called_once()
+    runner._return_from_equipment.assert_called_once()
+    assert runner._run_log.review == 0 and not runner._paused_recommendations
+    assert runner._run_log.issue.call_count == 2
+    assert any("第3/3轮" in e for e in case.events)
+    reason = {"deadline": "派发前已到达操作时限", "backend": "输入后端未报告派发",
+              "offset": "按钮坐标偏移超过容差", "pixels": "按钮图像变化"}[fault]
+    assert any(reason in e for e in case.events)
+
+
+@pytest.mark.parametrize("change", ["owner", "stage", "worn", "cell", "materials", "page"])
+def test_recommendation_revoked_target_stops_retry(sunday_recommendation, change):
+    case = sunday_recommendation
+    altered = case.menu(**{
+        "owner": dict(owner="白露"), "stage": dict(stage="1-5"), "worn": dict(worn=("反重力皮靴",)),
+        "cell": dict(product=replace(case.item, cell=(1147, 656))),
+        "materials": dict(product=replace(case.item, ingredients=("轮滑鞋", "轮滑鞋"))), "page": {},
+    }[change])
+    if change == "page":
+        altered.page = cw.Page.BOARD
+    case.frames.extend([(10.1, case.menu()), (1, altered)])
+    assert case.apply().result == "未派发"
+    case.runner._tap.assert_not_called()
+    assert case.runner._run_log.issue.call_args.args[1] is altered
+    assert not case.runner._paused_recommendations
+
+
+def test_recommendation_exhaustion_pauses_only_this_item_and_resets(sunday_recommendation):
+    case = sunday_recommendation
+    runner, state = case.runner, case.state
+    case.frames.extend((10.1, case.menu()) for _ in range(3))
+    assert case.apply().result == "未派发"
+    assert runner._run_log.issue.call_count == 3
+    assert case.apply().result == "未派发"
+    runner._open_equipment.assert_called_once()
+    runner._tap.assert_not_called()
+    slot = case.action.option.slot
+    for stage, target, item in (("1-5", slot, case.item), ("1-4", replace(slot, point=(888, 405)), case.item),
+                                ("1-4", slot, replace(case.item, name="反重力皮靴"))):
+        assert runner._recommendation_key(stage, target, item) not in runner._paused_recommendations
+    runner._equipment_skip_reason = lambda *a: None
+    runner._open_equipment.return_value = case.menu(product=replace(case.item, cell=(1147, 656)))
+    runner.autonomous_strategy.decide_recommendation = Mock(return_value=None)
+    runner._run_recommendations(case.original, state.board, cw.ScanRecommendationsAction((slot,)))
+    snapshot, = runner.autonomous_strategy.decide_recommendation.call_args.args
+    assert not snapshot.options[0].executable
+    runner._reset_board_tracking()
+    assert not runner._paused_recommendations
+
+
+@pytest.mark.parametrize("missing", ["receipt", "dispatch", "exception"])
+def test_recommendation_missing_receipt_never_repeats_input(sunday_recommendation, missing):
+    case = sunday_recommendation
+    case.frames.extend([(0.2, case.menu()), (11, case.menu())])
+    if missing == "dispatch":
+        case.runner._tap = Mock(return_value=True)
+    elif missing == "exception":
+        case.runner._tap = Mock(side_effect=RuntimeError("派发状态不明"))
+    case.runner._wait = Mock(return_value=None)
+    assert case.apply().result == "待核实"
+    case.runner._tap.assert_called_once()
+    case.runner._return_from_equipment.assert_not_called()
+    assert not case.runner._paused_recommendations
+
+
+def test_recommendation_stop_at_step_limit_and_keep_outer_review(sunday_recommendation):
+    case = sunday_recommendation
+    case.runner._run_log.review = 5
+    case.runner.autonomous_steps["1-4"] = _workflow.MAX_AUTONOMOUS_STEPS - 1
+    case.frames.append((10.1, case.menu()))
+    assert case.apply().result == "未派发"
+    assert case.runner._paused_recommendations
+    assert case.runner._run_log.review == 5
+    case.runner._tap.assert_not_called()
+
+
+def test_recommendation_late_receipt_confirms_without_new_input(sunday_recommendation):
+    case = sunday_recommendation
+    case.frames.extend([(1, case.menu()), (11, case.menu())])
+    late = case.menu(worn=("星航履",))
+
+    def wait(predicate, seconds):
+        assert seconds > 0 and predicate(late)
+        return late
+
+    case.runner._wait = wait
+    assert case.apply().result == "已穿戴"
+    case.runner._tap.assert_called_once()
+    case.runner._run_log.issue.assert_not_called()
+
+
 @pytest.mark.parametrize("key", [registry.HIGH_ANAXA, registry.HIGH_SERVAL])
 def test_first_target_halo_facts_budget_and_preview(key):
     from tasks.weekly.currency_wars_strategies import _facts

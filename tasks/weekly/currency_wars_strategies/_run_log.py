@@ -337,6 +337,11 @@ class RunLog:
         step.block = "" if step.inputs else reason
         log.info(f"{self.stage} [操作#{step.operation}] 第{attempt}次尝试未记录派发，{reason}，页面={self.page}")
 
+    def dispatch_review(self, label, previous, current, elapsed, remaining, status):
+        log.info(f"{self.stage} [操作#{self.operation}] [派发复核] {label}，"
+                 f"坐标{previous or '无'}→{current or '无'}，复核耗时{elapsed:.2f}秒，"
+                 f"剩余{max(0, remaining):.2f}秒，{status}")
+
     @property
     def block_reason(self):
         return self.stack[-1].block if self.stack else ""
