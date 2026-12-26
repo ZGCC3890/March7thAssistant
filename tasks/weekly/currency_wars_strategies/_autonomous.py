@@ -32,6 +32,8 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
     supply_equipment_icons = ("折叠小刀", "幸运星", "光能电池", "轮滑鞋", "生命之花", cw.RED_DIAMOND, cw.BLUE_DIAMOND)
 
     def _reread_autonomous(self, before, stage, error=None):
+        if error is not None:
+            self._run_log.issue("棋盘重读", before, error)
         if before.page not in (Page.BOARD, Page.BENCH_FULL):
             return self._observe()
         pending = self._pending_move_check
@@ -293,6 +295,7 @@ class AutonomousRunner(AutonomousActions, StrategyRunner):
                 self._expect_copies(name, None)
             evidence = (board.stage, check.prior_count, tuple(n for _, n in check.layout), stars, check.offered)
             if not check.paused:
+                self._run_log.issue("星级复核", self.frame, f"{name} 原持牌{check.prior_count}，复核{stars}")
                 self._run_log.count("核心复核未决")
                 if review.rounds == review.limit:
                     log.warning(f"{board.stage} {name}同一持牌结构复核已达{review.limit}轮，"

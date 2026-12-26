@@ -40,6 +40,12 @@ def _texts(observation):
     return [(text, box) for box, (text, _) in observation.labels]
 
 
+def _guide_issue(controls, reason, image):
+    journal = getattr(controls, "_run_log", None)
+    if journal is not None:
+        journal.issue("局内攻略", None, reason, image=image)
+
+
 def _dismiss_overlays(controls, logger):
     """关掉挡在备战页上的一次性弹窗（本局奇遇/节点说明等），否则书本图标点不到。"""
     for _ in range(4):
@@ -51,6 +57,7 @@ def _dismiss_overlays(controls, logger):
         _click(controls, (700, 560, 760, 620), retries=1)
         import time as _t
         _t.sleep(0.7)
+    _guide_issue(controls, "备战页弹窗未关闭", observation.image)
     return False
 
 
@@ -72,11 +79,13 @@ def _read_detail(controls, logger):
         if any("热门攻略" in t or "推荐攻略" in t or "攻略" in t for t, _ in texts):
             break
     if not any("热门攻略" in t or "推荐攻略" in t for t, _ in texts):
+        _guide_issue(controls, "攻略列表未识别", observation.image)
         raise CurrencyWarsTerminalError(f"动态攻略：未识别到攻略列表。当前文字={[t for t, _ in texts][:12]}")
     # 对局内面板第二层有「推荐攻略|热门攻略|收藏」，推荐攻略才是按当前阵容动态推荐的列表。
     # 默认通常已选中推荐攻略，但显式点一次以防游戏记住了别的 tab（上层"热门攻略"也含同名，取 y<170 的下层）。
     rec = next((b for t, b in texts if "推荐攻略" in t), None)
     if rec is None:
+        _guide_issue(controls, "攻略标签未识别", observation.image)
         raise CurrencyWarsTerminalError("动态攻略：未识别到推荐攻略标签")
     if not _click(controls, (rec[0][0] - 5, rec[0][1] - 5, rec[2][0] + 5, rec[2][1] + 5)):
         raise CurrencyWarsTerminalError("动态攻略：无法点选推荐攻略")
@@ -91,6 +100,7 @@ def _read_detail(controls, logger):
     logger.debug("动态攻略：已点选下层「推荐攻略」tab")
     entries = [(t, box) for t, box in texts if t.startswith("【") and "】" in t]
     if not entries:
+        _guide_issue(controls, "攻略标题未识别", observation.image)
         raise CurrencyWarsTerminalError("动态攻略：未识别到第一条攻略标题")
     selected = min(entries, key=lambda item: (item[1][0][1], item[1][0][0]))
     first_box = selected[1]
@@ -106,6 +116,7 @@ def _read_detail(controls, logger):
         if any("攻略详情" in t or "运营思路" in t or "阵容详情" in t for t, _ in detail_texts):
             # 标题来自本次实际点击的条目，详情页可能只显示运营思路。
             return [selected, *detail_texts], observation.image.copy()
+    _guide_issue(controls, "攻略详情未识别", observation.image)
     raise CurrencyWarsTerminalError("动态攻略：详情页未加载完成")
 
 
@@ -124,6 +135,7 @@ def _back_to_battle(controls):
         # 详情页和列表页的返回箭头都在右上角同一位置（实测），统一用 BACK_LIST。
         _click(controls, BACK_LIST, retries=2)
         time.sleep(0.8)
+    _guide_issue(controls, "返回备战未确认", observation.image)
     return False
 
 
@@ -213,10 +225,13 @@ def read_and_build_lineup(controls, logger):
     for attempt in range(3):
         if _members_complete(front, back, details) and c_cards:
             break
+        _guide_issue(controls, f"头像重读{attempt + 1}，前台{front}，后台{back}", image)
         logger.debug(f"动态攻略：头像未加载完(第{attempt+1}次) front={front} back={back}，等待重截")
         time.sleep(0.8)
         image = controls.read_image().copy()
         front, back, details, c_cards = _match_avatars(image)
+    if not _members_complete(front, back, details) or not c_cards:
+        _guide_issue(controls, "阵容身份或核心不完整", image)
     guide = _parse_guide(texts, front, back, details, c_cards, image.size)
     if not guide.confirmed:
         raise CurrencyWarsTerminalError("动态攻略：阵容身份或前后台站位不完整，停止本局备战")

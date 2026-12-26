@@ -222,6 +222,23 @@ def test_all_weekly_reward_flows_succeed_with_single_notification(scene, entry, 
     reward.save_error_screenshot.assert_not_called()
 
 
+def test_weekly_missing_control_reports_only_fresh_image(scene, monkeypatch):
+    old = reward.auto.screenshot
+    report = Mock()
+    monkeypatch.setattr(reward.auto, "click_element", Mock(return_value=False))
+    assert not reward.claim_weekly_reward(on_issue=report)
+    report.assert_called_once_with("一键领取未确认", None)
+    fresh = old.copy()
+
+    def missing(*args, **kwargs):
+        reward.auto.screenshot = fresh
+        return False
+
+    monkeypatch.setattr(reward.auto, "click_element", missing)
+    assert not reward.claim_weekly_reward(on_issue=report)
+    assert report.call_args.args[1] is fresh
+
+
 def test_normal_reward_remaining_button_still_succeeds(scene):
     """Issue #1568：正常奖励已弹出并关闭后，不因其它满额档位保留按钮而判失败。"""
     scene.flow = "normal"

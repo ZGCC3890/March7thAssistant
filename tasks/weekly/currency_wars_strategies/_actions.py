@@ -507,6 +507,8 @@ class AutonomousActions:
                     except CurrencyWarsActionUnready:
                         updated = self.frame
                 if updated.page == Page.INVENTORY_CRAFT:
+                    self._run_log.issue("合成预览", updated,
+                                        f"预期{action.result} {action.ingredients}，材料实读{observed}，未确认合成")
                     updated = self._close_inventory_craft(updated, stage=stage)
             if updated.page in PREP_OVERLAYS:
                 return updated
@@ -517,6 +519,7 @@ class AutonomousActions:
             frame, start, end = updated, end, start
 
     def _wear_from_cell(self, frame, board, action, worn):
+        self._input_block = ""
         mode, slot, item = action.acceptance, action.slot, action.item
         stage = board.stage
         chip, dice, basic = (mode == cw.EquipAcceptance.CHIP, mode == cw.EquipAcceptance.DICE,
@@ -560,6 +563,7 @@ class AutonomousActions:
         if observed_count != count and not reused:
             frame, verified = self._inspect_slot_gear(frame, slot)
             if verified is None or len(verified) != count or Counter(verified) != Counter(worn):
+                self._run_log.issue("原穿戴复核", frame, f"{slot.point} 预期{worn}，详情{verified}")
                 raise CurrencyWarsActionUnready("棋盘穿戴数与原记录不符，未通过详情复核")
         expected = stock - Counter((item,))
         sent = refused = changed = False
@@ -679,6 +683,7 @@ class AutonomousActions:
     def _inspect_worn_halo(self, frame, owner, request):
         frame, actual = self._read_worn_halo(frame, owner, S2_HALOS)
         if request.expected and actual != request.expected:
+            self._run_log.issue("光环详情", frame, f"{request.owner} 预期{request.expected}，实读{actual}")
             raise CurrencyWarsUnavailable(f"{request.owner}光环替换未核实，预期{request.expected}，实读{actual}")
         return frame, actual
 

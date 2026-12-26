@@ -1,12 +1,14 @@
 """货币战争运行记录。只消费本局已有观测和回执，不在日志路径截图、识别或发送输入。"""
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from functools import wraps
 from time import perf_counter
+from weakref import ref
 
 from module.logger import log
 from tasks.weekly import currency_wars_driver as cw
+from utils.screenshot_util import save_recognition_frame
 
 
 def _counts(items):
@@ -71,15 +73,15 @@ class ShopReceipt:
     batch: int
     column: int
     confirmed: bool = False
-    pending: dict[str, None] = field(default_factory=dict)
+    pending: dict[str, object] = field(default_factory=dict)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         if not self.confirmed:
-            for detail in self.pending:
-                self.journal.shop_failure(self.stage, self.batch, self.column, detail, "购买未确认，")
+            for detail, frame in self.pending.items():
+                self.journal.shop_failure(self.stage, self.batch, self.column, detail, "购买未确认，", frame=frame)
 
 
 def _slot_text(slot):
@@ -121,7 +123,7 @@ def _plan_text(action):
 
 
 class RunLog:
-    def __init__(self, tracked_employees=(), *, pending=tuple):
+    def __init__(self, tracked_employees=(), *, pending=tuple, match=1):
         self.pending = pending
         # 只供诊断。跨页接续由执行器的实际回执管理。
         self.unverified = set()
@@ -151,6 +153,52 @@ class RunLog:
         self.milestones = {}
         self.finished = False
         self.failures = Counter()
+        self.match = match
+        self.review = 0
+        self._frame_number = 0
+        self._images = deque(maxlen=16)
+        self.diagnostics = Counter()
+
+    def _image_number(self, image):
+        # 只留弱引用，旧帧不会因为日志而占用图像内存。
+        for previous, number, name in self._images:
+            if previous() is image:
+                return number, name
+        self._frame_number += 1
+        return self._frame_number, None
+
+    def issue(self, scope, frame, reason, *, image=None, attempt=None):
+        """记录判断时的帧。不得在诊断路径调用惰性识别属性或取上一张截图。"""
+        started = perf_counter()
+        self.diagnostics["触发"] += 1
+        operation = self.operation or str(self.plan_number)
+        attempt = self.review if attempt is None else attempt
+        number = "-"
+        values = getattr(frame, "__dict__", {})
+        page = getattr(values.get("page"), "value", None) or self.page
+        stage = values.get("stage") or self.stage
+        try:
+            if image is None:
+                image = values.get("image")
+            if image is None:
+                location = "无有效帧"
+                self.diagnostics["无有效帧"] += 1
+            else:
+                number, name = self._image_number(image)
+                if name:
+                    location = f"复用 {name}"
+                    self.diagnostics["复用"] += 1
+                else:
+                    location = save_recognition_frame(image, operation=operation, attempt=attempt, number=number)
+                    self._images.appendleft((ref(image), number, location))
+                    self.diagnostics["保存"] += 1
+        except Exception as error:
+            self.diagnostics["写入失败"] += 1
+            location = f"写入失败 {error}"
+        self.diagnostics["耗时"] += perf_counter() - started
+        sent = next((s.reported for s in reversed(self.stack) if s.operation), None)
+        log.info(f"[识别异常截图] 局{self.match} {stage or '-'} {page or '-'} {scope} 操作#{operation} "
+                 f"轮次{attempt} 帧{number} 派发{sent if sent is not None else '-'}，{reason}，{location}")
 
     def once(self, key, value):
         if key in self.snapshots and self.snapshots[key] == value:
@@ -162,9 +210,10 @@ class RunLog:
         self.node[key] += amount
         self.total[key] += amount
 
-    def shop_failure(self, stage, batch, column, detail, context):
+    def shop_failure(self, stage, batch, column, detail, context, *, frame=None):
         if self.once(("商店识别失败", stage, batch, column), detail):
             log.info(f"{stage} [商店识别失败] 第{column + 1}栏，刷新批次={batch}，{context}{detail}")
+            self.issue("货架", frame, f"批次{batch} 第{column + 1}栏识别失败")
 
     @property
     def prefix(self):
@@ -297,6 +346,10 @@ class RunLog:
             self.stack[-1].block = reason
 
     def capture(self, observation):
+        image = getattr(observation, "image", None)
+        if image is not None and hasattr(image, "__weakref__"):
+            self._frame_number += 1
+            self._images.appendleft((ref(image), self._frame_number, None))
         self.timing["截图"] += observation.capture_seconds
         self.timing["OCR"] += observation.ocr_seconds
         self.timing["帧"] += 1
@@ -403,6 +456,11 @@ class RunLog:
         if self.finished:
             return
         self.finished = True
+        if self.diagnostics:
+            stats = self.diagnostics
+            log.info(f"[识别异常截图汇总] 局{self.match} 触发{stats['触发']} 保存{stats['保存']} "
+                     f"复用{stats['复用']} 无有效帧{stats['无有效帧']} 写入失败{stats['写入失败']} "
+                     f"耗时{stats['耗时']:.2f}秒")
         for number, product in tuple(self.late_crafts.items()):
             self.unverified.add(f"合成#{number} {product}")
             self.finish_craft(number, product, None)

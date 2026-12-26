@@ -74,23 +74,29 @@ def _wait_follow_up_limit(checks=2, delay=0.5):
     return False
 
 
-def _close_reward_receipt(on_receipt, notified):
+def _close_reward_receipt(on_receipt, notified, on_issue=None):
     time.sleep(2)
     if not notified and on_receipt is not None:
         notified = True
         image = auto.screenshot if auto.take_screenshot() else None
         on_receipt(image)
+    before = auto.screenshot if on_issue else None
     if not (auto.click_element(REWARD_CLOSE, "image", 0.8, max_retries=10)
             or auto.click_element("点击空白处关闭", "text", crop=REWARD_DISMISS_CROP, include=True)):
+        if on_issue:
+            on_issue(f"关闭周期奖励展示失败，区域{REWARD_DISMISS_CROP}", auto.screenshot if auto.screenshot is not before else None)
         log.warning("未能点击关闭周期奖励展示")
     time.sleep(1)
     return notified
 
 
-def claim_weekly_reward(*, on_receipt=None):
+def claim_weekly_reward(*, on_receipt=None, on_issue=None):
     """积分奖励页打开后调用；使用游戏自带「一键领取」，支持助燃券满额自动清理。"""
     pause_ctl.checkpoint()
+    before = auto.screenshot if on_issue else None
     if not auto.click_element(ONE_KEY_RECEIVE, "image", ONE_KEY_RECEIVE_THRESHOLD, max_retries=10):
+        if on_issue:
+            on_issue("一键领取未确认", auto.screenshot if auto.screenshot is not before else None)
         return False
 
     claimed = False
@@ -104,11 +110,12 @@ def claim_weekly_reward(*, on_receipt=None):
 
     while remaining_checks > 0:
         pause_ctl.checkpoint()
+        before = auto.screenshot if on_issue else None
         remaining_checks -= 1
 
         if auto.find_element(REWARD_CLOSE, "image", 0.8):
             claimed = True
-            notified = _close_reward_receipt(on_receipt, notified)
+            notified = _close_reward_receipt(on_receipt, notified, on_issue)
             if cleaned:
                 return True
             # 普通奖励先展示时，关闭后可能紧接着弹出助燃券满额提示。
@@ -157,5 +164,8 @@ def claim_weekly_reward(*, on_receipt=None):
         time.sleep(1)
 
     log.warning(reason)
+    if on_issue:
+        on_issue(f"{reason}，最后检查区域{getattr(auto, 'screenshot_pos', None)}",
+                 auto.screenshot if auto.screenshot is not before else None)
     save_error_screenshot(log, propagate_errors=FATAL_GAME_ERRORS, error=reason)
     return claimed

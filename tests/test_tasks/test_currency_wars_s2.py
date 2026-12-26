@@ -4392,6 +4392,107 @@ def test_battle_toggles_once_and_never_acts_on_transient_board(monkeypatch, worl
     world.auto.drag_mouse.assert_not_called()
 
 
+def test_recognition_frames_keep_original_pixels_without_replacing_failure_marker(isolated_layout, monkeypatch):
+    from utils import paths, runs
+    from tasks.weekly.currency_wars_strategies import _run_log
+
+    messages = []
+    monkeypatch.setattr(_run_log.log, "info", messages.append)
+    journal = task.RunLog(match=2)
+    journal.plan("配装", model.SkipEquipAction())
+    marker = runs.failure_screenshot_marker()
+    images = [Image.new("RGB", (32, 18), (i, 12, 24)) for i in range(6)]
+    for i, image in enumerate(images):
+        frame = Frame(image, ())
+        frame.__dict__.update(stage="2-4", page=Page.BOARD)
+        journal.capture(task.io.Observation(image, [], 0, 0))
+        journal.issue("原穿戴", frame, "光速螺旋桨", attempt=i)
+        journal.issue("回场复核", frame, "再次报告", attempt=i)
+    assert runs.failure_screenshot_marker() == marker
+    files = list(Path(paths.error_screenshots_dir()).glob("error_cw_*.png"))
+    assert len(files) == 6 and journal.diagnostics["复用"] == 6
+    for i in range(6):
+        path = next(p for p in files if p.name.endswith(f"_1_{i}_{i+1}.png"))
+        with Image.open(path) as saved:
+            assert saved.tobytes() == images[i].tobytes()
+        assert any(path.name in line and f"轮次{i}" in line and "局2 2-4" in line for line in messages)
+
+
+def test_recognition_does_not_reuse_last_frame_or_change_result_on_write_failure(world, monkeypatch):
+    from tasks.weekly.currency_wars_strategies import _run_log
+
+    journal = world.war._run_log
+    old, recovered = page(Page.BOARD), page(Page.SHOP)
+    world.war.frame = old
+    damaged = CANVAS.copy()
+    writer = Mock(side_effect=OSError("无空间"))
+    monkeypatch.setattr(_run_log, "save_recognition_frame", writer)
+    ocr_error = task.CurrencyWarsReadTimeout("OCR失败")
+    ocr_error.image = damaged
+    take = Mock(side_effect=[RuntimeError("无截图"), ocr_error, recovered])
+    monkeypatch.setattr(world.war, "_capture", take)
+    assert world.war._observe() is recovered
+    assert take.call_count == 3 and writer.call_count == 1 and writer.call_args.args[0] is damaged
+    assert journal.diagnostics["无有效帧"] == journal.diagnostics["写入失败"] == 1
+    assert not task.save_error_screenshot.called
+
+
+def test_frame_reports_local_recognition_errors_from_same_capture(world, monkeypatch):
+    original = CANVAS.copy()
+    issue = Mock()
+    monkeypatch.setattr(world.war._run_log, "issue", issue)
+    monkeypatch.setattr(task.io.CurrencyWarsIO, "read_screen", lambda: task.io.Observation(original, [], 0, 0))
+    monkeypatch.setattr(task.io.CurrencyWarsIO, "read_region_text", Mock(side_effect=ValueError("局部OCR中断")))
+    frame = world.war._capture()
+    issue.reset_mock()
+    assert frame.read_local((40, 40, 100, 110)) is None
+    assert issue.call_args.args[1] is frame and frame.image is original
+    monkeypatch.setattr(frame, "match", Mock(side_effect=OSError("战斗模板缺失")))
+    assert frame.auto_off is None
+    assert issue.call_args.args[:2] == ("自动战斗", frame)
+
+
+def test_result_conflict_and_timeout_save_the_observed_page_before_recovery(world, monkeypatch):
+    from tasks.weekly.currency_wars_strategies import _run_log
+
+    frame = page(Page.MATCH_RESULT, has=lambda *args, **kwargs: True)
+    world.war.frame = frame
+    writer = Mock(return_value="result.png")
+    monkeypatch.setattr(_run_log, "save_recognition_frame", writer)
+    monkeypatch.setattr(world.war, "_wait", lambda *args: None)
+    world.war._record_match_result(frame)
+    assert world.war.result is None and writer.call_args.args[0] is frame.image
+    with pytest.raises(task.CurrencyWarsReadTimeout, match="未读到结算"):
+        world.war._expect(lambda _: False, 3, "未读到结算")
+    assert writer.call_count == 1 and world.war._run_log.diagnostics["复用"] == 1
+
+
+def test_ocr_error_carries_the_original_image(world):
+    world.auto.screenshot = CANVAS.copy()
+    world.auto.perform_ocr.side_effect = ValueError("识别中断")
+    with pytest.raises(task.CurrencyWarsReadTimeout) as failure:
+        task.io.CurrencyWarsIO.read_screen()
+    assert failure.value.image is world.auto.screenshot
+    world.auto.take_screenshot.assert_called_once()
+
+
+def test_dialog_review_keeps_failed_frame_even_if_next_read_succeeds(world, monkeypatch):
+    from tasks.weekly.currency_wars_strategies import _run_log
+
+    first, last = page(Page.CHOICE, stage="1-2"), page(Page.CHOICE, stage="1-2")
+    first.image, last.image = CANVAS.copy(), CANVAS.copy()
+    writer = Mock(return_value="diagnostic.png")
+    monkeypatch.setattr(_run_log, "save_recognition_frame", writer)
+    take = Mock(return_value=last)
+    monkeypatch.setattr(world.war, "_observe", take)
+    read = lambda f: SimpleNamespace(missing="第2栏" if f is first else "", describe=lambda: "补给")
+    actual, reading, reads = world.war._read_dialog(
+        first, title="补给", read=read, same_popup=lambda _: True, end=100)
+    assert (actual, reading.missing, reads) == (last, "", 1)
+    assert take.call_count == 1 and writer.call_count == 1
+    assert writer.call_args.args[0] is first.image
+
+
 def test_auto_off_uses_the_project_c_template_with_the_battle_hud():
     image = CANVAS.copy()
     with Image.open("assets/images/share/base/not_auto.png") as mark:
@@ -5337,7 +5438,7 @@ def test_red_dot_claims_weekly_reward_and_records_full_score(monkeypatch, world,
         state.keys.append((state.frame.page, key)), setattr(state, "frame", full_lobby)
     )
 
-    def fake_claim(*, on_receipt=None):
+    def fake_claim(*, on_receipt=None, on_issue=None):
         if claimed and on_receipt is not None:
             on_receipt(weekly_page.image)
         return claimed
@@ -15539,6 +15640,40 @@ class TestPhase3B:
             with pytest.raises(task.CurrencyWarsActionUnready):
                 self.war._equip_directed(initial, self.team, action, ())
             assert not self.drags
+
+    @pytest.mark.parametrize("fault", ["unknown", "changed_owner", "budget", "all_unsent", "wrong_item", "stale"])
+    def test_authorized_unsent_review_never_repeats_unknown_drag_or_changes_target(self, fault):
+        initial = self.screen(((self.a, "甲"), (self.b, "乙")))
+        state = self.inputs(initial)
+        if fault in ("all_unsent", "wrong_item"):
+            def observe():
+                state.frame = self.war.frame = self.screen(((self.a, "甲"), (self.b, "乙")))
+                return state.frame
+
+            self.patch.setattr(self.war, "_observe", observe)
+        action = model.EquipInventoryItemAction(self.owner, "甲", self.a, same_owner_refit=True, unsent_reviews=5)
+        self.policy.decide_inventory_equip.return_value = action
+        wear = Mock()
+        self.patch.setattr(self.war, "_wear_from_cell", wear)
+        if fault == "unknown":
+            wear.return_value = (initial, model.EmblemResult.UNKNOWN, "派发后无回执")
+            with pytest.raises(task.CurrencyWarsUnavailable, match="停止重复拖动"):
+                self.war._run_autonomous_inventory_equip(initial, self.team)
+            assert wear.call_count == 1 and not self.war._paused_wears
+            return
+        wear.side_effect = task.CurrencyWarsActionUnready("原穿戴未核实")
+        if fault == "changed_owner":
+            initial.slot_portrait_matches = lambda *_: False
+        elif fault == "budget":
+            self.war.autonomous_steps[self.team.stage] = task.MAX_AUTONOMOUS_STEPS - 2
+        elif fault == "wrong_item":
+            self.policy.decide_inventory_equip.side_effect = [action, replace(action, item="乙", source_cell=self.b)]
+        assert self.war._run_autonomous_inventory_equip(initial, self.team) is self.war.frame
+        assert wear.call_count == (6 if fault == "all_unsent" else 1)
+        self.policy.record_equipped.assert_not_called()
+        assert action.key in self.war._unavailable_equipment(self.team.stage, ())
+        assert action.key not in self.war._unavailable_equipment("新节点", ())
+        assert not self.drags
 
     def test_unsent_wear_replans_once_and_isolates_one_item(self):
         initial = self.screen(((self.a, "甲"), (self.b, "乙")))

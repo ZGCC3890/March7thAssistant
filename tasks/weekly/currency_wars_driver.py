@@ -1188,6 +1188,8 @@ class EquipInventoryItemAction:
     emblem: bool = False
     allow_basic_transfer: bool = False
     verify_detail: bool = False
+    # 仅授权同人回穿在明确未派发时重新核验，不增加已派发动作的重试。
+    unsent_reviews: int = 0
 
     @property
     def key(self) -> tuple[str, ...]:

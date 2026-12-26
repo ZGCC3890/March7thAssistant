@@ -1870,6 +1870,98 @@ def test_firefly_crafts_after_last_wrench_and_leaves_other_slots_open(monkeypatc
     world.auto.click_element_with_pos.assert_not_called()
 
 
+def _refit_after_boot(world, *, partial=False):
+    strategy = world.war.autonomous_strategy
+    fly = _p4_slot("front", 0, "流萤", equipment=3)
+    team = _p4_board(fly, _p4_slot("bench", 0, "流萤", stars=1), stage="2-4")
+    worn = ("光速螺旋桨", "武器大师", "幻造巨铠")
+    action = strategy.decide_inventory_equip(_p4_bag(team, ("轮滑鞋", "轮滑鞋"), ((fly.point, worn),), 1))
+    assert action.same_owner_refit and strategy.core_refit is None
+    strategy.record_equipment_progress(cw.EquipmentReceipt(team.stage, action, gained=worn[:2] if partial else worn))
+    fly = replace(fly, unit=replace(fly.unit, equipment=1))
+    team = replace(team, slots=(fly, team.slots[1]))
+    bag = _p4_bag(team, worn, ((fly.point, ("反重力皮靴",)),))
+    return strategy, fly, team, bag
+
+
+def test_core_refit_authority_requires_same_owner_complete_receipt_and_node(world):
+    strategy, fly, team, bag = _refit_after_boot(world)
+    assert set(strategy.core_refit.required) == policy.FIREFLY_CORE_GEAR
+    prep = _p4_prep(team, equip_done=True, inventory_items=bag.inventory, worn_gear=bag.worn_gear)
+    assert strategy.decide_prep(prep) == cw.RunEquipAction()
+    action = strategy.decide_inventory_equip(bag)
+    assert action.slot == fly and action.item == "光速螺旋桨" and action.unsent_reviews == 5
+    assert not strategy.decide_battle(team, returned_to_prep=True).blocked
+    moved = replace(fly, point=(999, 405))
+    shifted = _p4_bag(replace(team, slots=(moved,)), bag.inventory, ((moved.point, ("反重力皮靴",)),))
+    assert not strategy.decide_inventory_equip(shifted).unsent_reviews
+    assert strategy.core_refit is None
+    strategy.reset_match()
+    strategy, _, _, bag = _refit_after_boot(world, partial=True)
+    assert not strategy.decide_inventory_equip(bag).unsent_reviews
+    strategy.reset_match()
+    strategy, _, team, bag = _refit_after_boot(world)
+    assert not strategy.decide_inventory_equip(replace(bag, board=replace(team, stage="2-5"))).unsent_reviews
+
+
+@pytest.mark.parametrize("success_at", [1, 5, None])
+def test_core_refit_only_retries_unsent_and_reauthorizes_changed_cell(world, monkeypatch, success_at):
+    strategy, fly, team, bag = _refit_after_boot(world)
+    war = world.war
+    target = strategy.decide_inventory_equip(bag)
+    a, b = (1844, 325), (1766, 402)
+    worn = ("反重力皮靴",)
+
+    def view(origin):
+        f = page(Page.BOARD, stage=team.stage, capacity=(1, 1), s2_consumables=(),
+                 slot_occupied=lambda _: True, slot_portrait_matches=lambda *_: True,
+                 card_equipment=lambda _: 1 if origin else 2, disassembly_tool=lambda: None,
+                 smelting_furnace=None, black_hole_slots=set(), locked_bench_slots=set(),
+                 same_inventory_item=lambda *_: True, gear_icon_marks=lambda _, n: ("新图标",) * n,
+                 worn_icons_match=lambda _, current, saved: current == saved)
+        return inventory_frame(f, bag=((origin, target.item),) if origin else ())
+
+    initial, moved, applied = view(a), view(b), view(None)
+    state = drive(monkeypatch, world, initial)
+    war._remember_autonomous_worn(fly, worn)
+    war._gear_marks[fly.point] = ("旧图标",)
+    attempts, drags = [], []
+    issues = Mock()
+    monkeypatch.setattr(war._run_log, "issue", issues)
+
+    def inspect(frame, slot):
+        assert slot == fly
+        attempts.append(war._run_log.review)
+        state.frame = moved
+        war.frame = view(b)
+        return war.frame, worn if len(attempts) == success_at else None
+
+    def drag(frame, start, end, *, before_drag, mark_sent, **kwargs):
+        drags.append((start, end))
+        mark_sent()
+        before_drag()
+        state.frame = applied
+        return True
+
+    monkeypatch.setattr(war, "_inspect_slot_gear", inspect)
+    monkeypatch.setattr(war, "_drag", drag)
+    result = war._run_autonomous_inventory_equip(initial, team)
+    assert attempts == list(range(1, (success_at or 5) + 1))
+    assert war._run_log.review == 0
+    failures = [c.kwargs["attempt"] for c in issues.call_args_list if c.args[0] == "回穿未派发"]
+    assert failures == list(range(success_at or 6))
+    if success_at:
+        assert result is applied and drags == [(b, fly.point)]
+        assert war.autonomous_worn_gear[fly.point, "流萤", fly.unit.stars] == (*worn, "光速螺旋桨")
+    else:
+        assert not drags and result is war.frame
+        assert target.key in war._unavailable_equipment(team.stage, ((a, target.item),))
+        war._retry_autonomous_item_actions()
+        assert war._run_autonomous_inventory_equip(moved, team) is moved
+        assert len(attempts) == 5 and not drags
+        assert not strategy.core_refit and not strategy.decide_battle(team, returned_to_prep=True).blocked
+
+
 def test_firefly_reserves_last_wrench_for_core(monkeypatch, world):
     b = board(slot("front", 0, replace(CORE, name="流萤", equipment=3)),
               lineup=LINEUP, stage="2-4", final_node="3-7")
@@ -2235,6 +2327,8 @@ def test_firefly_shop_failure_during_purchase_waits_for_receipt(world, monkeypat
     assert war.confirmed_copies.get("灵砂") == (copies if confirmed else None)
     assert sum("目标栏过渡" in line for line in lines) == int(not confirmed)
     assert sum("另一栏未匹配" in line for line in lines) == 1
+    assert any("[识别异常截图]" in line and "第2栏识别失败" in line for line in lines)
+    assert any("[识别异常截图]" in line and "第4栏识别失败" in line for line in lines) == (not confirmed)
 
 
 @pytest.mark.parametrize("case", ["miss", "twice", "debit", "portrait", "bench", "catalog", "rich", "earlier"])

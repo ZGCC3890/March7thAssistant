@@ -724,6 +724,7 @@ def same_gear_marks(current, previous, *, occluded=False) -> bool:
 
 class Frame:
     options = FrameOptions()
+    on_recognition_issue = None
     review_names = True
     detail_name_unconfirmed = False
     shop_read_context = ""
@@ -810,12 +811,17 @@ class Frame:
 
     normalize_local_text = staticmethod(normalized)
 
+    def _recognition_issue(self, scope, error):
+        if self.on_recognition_issue is not None:
+            self.on_recognition_issue(scope, self, error)
+
     def read_local(self, area: Area, *, recognition_only=False, all_lines=False, original_size=False) -> str | None:
         try:
             value = CurrencyWarsIO.read_region_text(self.crop(area), recognition_only=recognition_only,
                                                     all_lines=all_lines, original_size=original_size)
             return self.normalize_local_text(value) if value is not None else None
         except Exception as error:
+            self._recognition_issue("局部文字", f"区域{area} {error}")
             log.debug(f"货币战争局部文字暂未识别（{area}）：{error}")
             return None
 
@@ -995,6 +1001,7 @@ class Frame:
                 slot.zone == "front" and slot.occupied and self.assigned_halo(slot.point) for slot in slots
             )
         except (OSError, cv2.error) as error:
+            self._recognition_issue("人口光环", error)
             log.debug(f"货币战争暂未核对部署人数中的光环加成：{error}")
             return False
 
@@ -1142,6 +1149,7 @@ class Frame:
                 if self.match(path, area, threshold):
                     return True
             except (OSError, cv2.error) as error:
+                self._recognition_issue("战斗控件", f"{path} {error}")
                 log.debug(f"货币战争战斗控件暂未识别（{path}）：{error}")
         return False
 
@@ -1150,6 +1158,7 @@ class Frame:
         try:
             return bool(self.match("share/base/not_auto.png", AUTO_HINT, 0.9))
         except (OSError, cv2.error) as error:
+            self._recognition_issue("自动战斗", error)
             log.debug(f"货币战争暂未识别自动战斗状态：{error}")
             return None
 
@@ -1210,6 +1219,7 @@ class Frame:
             if self.reward_close():
                 return Page.REWARD_RECEIPT
         except (OSError, cv2.error) as error:
+            self._recognition_issue("奖励关闭按钮", error)
             log.debug(f"货币战争奖励关闭按钮暂未识别：{error}")
             return Page.UNKNOWN
         if self.find("积分奖励", area=WEEKLY_TITLE):

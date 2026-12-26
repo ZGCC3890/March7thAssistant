@@ -7,6 +7,23 @@ from utils import paths
 _notified_runs = set()
 
 
+def save_recognition_frame(image, *, operation, attempt, number):
+    """保存已参与判断的游戏原图，不重新取图，不改写任务的失败截图标记。"""
+    from utils import runs
+    from utils.pause import pause_ctl
+
+    pause_ctl.check_stop()
+    directory = paths.error_screenshots_dir()
+    os.makedirs(directory, exist_ok=True)
+    session = runs._current_session
+    run = session.run_id if session else "local"
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    name = f"error_cw_{run}_{timestamp}_{operation}_{attempt}_{number}.png"
+    path = os.path.join(directory, name)
+    image.save(path, compress_level=1)
+    return name
+
+
 def save_error_screenshot(logger, *, propagate_errors=(), error=None, kind="task", since=None):
     """
     保存错误截图到日志目录。

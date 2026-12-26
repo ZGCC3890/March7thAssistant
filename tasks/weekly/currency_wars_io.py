@@ -38,6 +38,8 @@ class CurrencyWarsRecoverable(CurrencyWarsError):
 class CurrencyWarsReadTimeout(CurrencyWarsRecoverable):
     """读取状态超时，等待本身没有发送任何输入。"""
 
+    image = None
+
 
 class CurrencyWarsActionUnready(CurrencyWarsRecoverable):
     """最新画面未满足动作前置条件，尚未发出输入。"""
@@ -122,7 +124,9 @@ class CurrencyWarsIO:
         try:
             auto.perform_ocr(raise_on_error=True)
         except Exception as error:
-            raise CurrencyWarsReadTimeout(f"OCR 识别失败：{error}") from error
+            failure = CurrencyWarsReadTimeout(f"OCR 识别失败：{error}")
+            failure.image = image
+            raise failure from error
         recognized = perf_counter()
         return Observation(image, auto.ocr_result, captured - started, recognized - captured)
 

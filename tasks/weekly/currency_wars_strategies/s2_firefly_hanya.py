@@ -3508,6 +3508,18 @@ def _active_names(board):
     return field_names(board.field)
 
 
+@dataclass(frozen=True)
+class _CoreRefit:
+    removal: cw.DisassembleAction
+    required: tuple[str, ...]
+
+    def matches(self, slot):
+        source = self.removal.slot
+        return bool(slot and slot.zone == "front" and not slot.blocked and slot.unit
+                    and slot.point == source.point and slot.unit.name == source.unit.name
+                    and slot.unit.stars == source.unit.stars)
+
+
 class FireflyAutonomousStrategy(S2Policy):
     """只消费本次观察与已核实的回执。棋盘视图不回写公共调度。"""
 
@@ -3549,6 +3561,7 @@ class FireflyAutonomousStrategy(S2Policy):
         self.consumed = set()
         self.disassembled = set()
         self.refitting = set()
+        self.refit_candidate = self.core_refit = None
         self.emblems.failed.clear()
         self.equip_layout = None
         self.last_material_layout = None
@@ -3809,6 +3822,11 @@ class FireflyAutonomousStrategy(S2Policy):
             return cw.EnterHaloAction()
         if state.has_uncollected_rewards:
             return cw.CollectRewardsAction()
+        if self.core_refit:
+            if ("配装" not in deferred and self.core_refit.matches(_field_slot(board, _LINEUP.core))
+                    and state.inventory_items):
+                return trace.choose(cw.RunEquipAction(), "主核回穿", "优先核对拆装后尚未穿回的核心件")
+            self.core_refit = None
         if state.rail_entry and "开拓商店查看" not in deferred and not self.rail_seen:
             self.rail_seen = True
             return cw.OpenRailShopAction(stage, state.rail_entry)
@@ -4145,6 +4163,16 @@ class FireflyAutonomousStrategy(S2Policy):
             self.disassembled.add(owner)
             if receipt.action.same_owner_refit:
                 self.refitting.add(owner)
+            candidate, self.refit_candidate = self.refit_candidate, None
+            if (candidate and candidate.removal == receipt.action
+                    and not (Counter(receipt.action.expected_worn) - Counter(receipt.gained))):
+                self.core_refit = candidate
+        elif (self.core_refit and isinstance(receipt.action, cw.EquipInventoryItemAction)
+              and receipt.action.unsent_reviews and self.core_refit.matches(receipt.action.slot)
+              and receipt.action.item in receipt.consumed):
+            equipped = (*receipt.action.expected_worn, receipt.action.item)
+            if not (Counter(self.core_refit.required) - Counter(equipped)):
+                self.core_refit = None
         # 只记净变化。返料不扣，替代产物不记成配方目标。
         self.inventory = tuple((Counter(self.inventory) - Counter(receipt.consumed) + Counter(receipt.gained)).elements())
 
@@ -4210,6 +4238,7 @@ class FireflyAutonomousStrategy(S2Policy):
 
     def decide_inventory_equip(self, state: cw.InventoryEquipSnapshot) -> cw.InventoryEquipAction:
         self._node(state.stage)
+        self.refit_candidate = None
         self.mode = state.mode
         trace = self._trace_plan(state, "配装")
         trace.debug.append(f"库存 {state.inventory}，穿戴 {state.worn_gear}，扳手{state.wrench_charges}次")
@@ -4395,6 +4424,24 @@ class _FireflyGear:
         if action.key not in self.state.unavailable_actions:
             return action
 
+    def _plan_refit(self, removal, worn):
+        # 先计原有核心件，再按原优先级给缺件分配实物。轮滑鞋不能同时用于皮靴和螺旋桨。
+        required = list((Counter(worn) & Counter({"反重力皮靴": 2, "光速螺旋桨": 1})).elements())
+        parts = {p: n for p, n in self.bag if n in FIREFLY_MATERIALS}
+        for name in ("反重力皮靴", "光速螺旋桨"):
+            if name in required or len(required) == 3:
+                continue
+            if not self.stock[name]:
+                pair = next(((a, b) for a, b in combinations(parts, 2)
+                             if RECIPES.get(frozenset((parts[a], parts[b]))) == name), None)
+                if not pair:
+                    continue
+                for point in pair:
+                    del parts[point]
+            required.append(name)
+        if required:
+            self.policy.refit_candidate = _CoreRefit(removal, tuple(required))
+
     def _core(self):
         slot = self.core
         worn = self.gear(slot)
@@ -4405,7 +4452,10 @@ class _FireflyGear:
             if not self.board.firefly_core_gear_ready:
                 goals.discard("星航履")
             if firefly_refit_improves(worn, goals, temporary=self.temporary):
-                return self._remove(slot, slot, "refit")
+                removal = self._remove(slot, slot, "refit")
+                if removal and slot.unit.name == _LINEUP.core:
+                    self._plan_refit(removal, worn)
+                return removal
             return None
         useful = [n for n in goals if firefly_gear_quality((*worn, n)) > firefly_gear_quality(worn)
                   and not (n == "杀红眼" and not self.charges)
@@ -4645,6 +4695,20 @@ class _FireflyGear:
     def choose(self, trace=None):
         if trace is None:
             trace = self.policy._trace_plan(self.state, "配装")
+        refit = self.policy.core_refit
+        if refit and not self.state.before_battle:
+            worn = self.gear(self.core)
+            if refit.matches(self.core) and worn is not None:
+                missing = Counter(refit.required) - Counter(worn)
+                if missing:
+                    action = self._core()
+                    if (isinstance(action, cw.EquipInventoryItemAction) and action.item in missing
+                            and action.same_owner_refit and not action.emblem and action.acceptance is None):
+                        return trace.choose(replace(action, unsent_reviews=5), "主核回穿",
+                                            "同一角色拆装后优先穿回核心件")
+                    if isinstance(action, cw.CraftEquipmentAction) and action.result in missing:
+                        return trace.choose(action, "主核回穿", "合成本次回穿所需的核心件")
+            self.policy.core_refit = None
         if self.state.before_battle:
             if action := self._last_material():
                 return trace.choose(action, "末件穿戴", "出战前使用最后一件散件")
